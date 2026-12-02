@@ -846,10 +846,22 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         }
     });
     let output_sha256 = match job.output.clone().filter(|_| !job.output_is_directory) {
-        Some(file) => tokio::task::spawn_blocking(move || file_sha256(&file))
-            .await
-            .ok()
-            .flatten(),
+        Some(file) => match tokio::task::spawn_blocking({
+            let file = file.clone();
+            move || file_sha256(&file)
+        })
+        .await
+        {
+            Ok(Some(digest)) => Some(digest),
+            Ok(None) => {
+                tracing::warn!(path = %file.display(), "the output file could not be read to checksum it");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(path = %file.display(), %error, "the checksum task did not finish");
+                None
+            }
+        },
         None => None,
     };
     let run = HostRun {

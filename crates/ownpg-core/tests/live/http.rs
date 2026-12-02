@@ -1034,6 +1034,20 @@ async fn oauth_tokens_are_checked_against_the_issuer_keys() {
     let (status, body, _) = remote.call_tool("pg_health", Some("not.a.jwt")).await;
     assert_eq!(status, 401, "{body}");
 
+    let scopeless = issuer.token(
+        "k1",
+        json!({"iss": "https://issuer.test", "aud": audience, "sub": "alice", "exp": now() + 600, "scope": "email profile"}),
+    );
+    let (status, body, _) = remote.call_tool("pg_health", Some(&scopeless)).await;
+    assert_eq!(status, 401, "{body}");
+    assert!(
+        body["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("none of this server's scopes"),
+        "{body}"
+    );
+
     let nameless = issuer.token(
         "k1",
         json!({"iss": "https://issuer.test", "aud": audience, "exp": now() + 600, "scope": "ownpg:read"}),

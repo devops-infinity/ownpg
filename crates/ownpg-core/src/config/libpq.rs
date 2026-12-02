@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::describe::MASKED;
 use super::environment::Environment;
 use super::profile::{handle_permissions, open_file, read_capped, read_capped_handle};
 use super::{ChannelBinding, Secret, SslMode, SslNegotiation};
@@ -255,10 +256,22 @@ impl LibpqLayer {
     }
 }
 
+const SECRET_KEYWORDS: [&str; 4] = [
+    "password",
+    "sslpassword",
+    "oauth_client_secret",
+    "scram_client_key",
+];
+
 fn cannot_honor(keyword: &str, value: &str) -> Error {
+    let shown = if SECRET_KEYWORDS.contains(&keyword) {
+        MASKED
+    } else {
+        value
+    };
     Error::ConfigInvalid {
         setting: keyword.to_owned(),
-        value: value.to_owned(),
+        value: shown.to_owned(),
         detail: "OwnPG cannot honor this libpq setting, so it refuses to connect without it; remove it or connect with a client that supports it".to_owned(),
     }
 }
@@ -670,6 +683,24 @@ mod tests {
             assert!(parse_dsn(refused).is_err(), "{refused} was accepted");
         }
         assert!(parse_dsn("postgresql://db/app?sslnegotiation=sideways").is_err());
+    }
+
+    #[test]
+    fn a_refused_secret_keyword_never_echoes_its_value() {
+        for dsn in [
+            "host=db sslpassword=hunter2",
+            "host=db oauth_client_secret=hunter2",
+            "host=db scram_client_key=hunter2",
+        ] {
+            let message = parse_dsn(dsn).unwrap_err().to_string();
+            assert!(
+                !message.contains("hunter2"),
+                "the value leaked in: {message}"
+            );
+            assert!(message.contains(MASKED), "{message}");
+        }
+        let message = parse_dsn("host=db replication=database").unwrap_err().to_string();
+        assert!(message.contains("database"), "{message}");
     }
 
     #[test]

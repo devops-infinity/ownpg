@@ -242,7 +242,7 @@ a-long-random-token-for-client-a read-only client-a
 another-long-random-token ownpg:read,ownpg:write,ownpg:ddl migrations
 ```
 
-For OAuth, set `OWNPG_OAUTH_ISSUER`, `OWNPG_OAUTH_JWKS_URL`, and `OWNPG_OAUTH_AUDIENCE`. A client that supports MCP's protected-resource discovery reads `/.well-known/oauth-protected-resource/mcp` to find the authorization server on its own.
+For OAuth, set `OWNPG_OAUTH_ISSUER`, `OWNPG_OAUTH_JWKS_URL`, and `OWNPG_OAUTH_AUDIENCE`. A client that supports MCP's protected-resource discovery reads `/.well-known/oauth-protected-resource/mcp` to find the authorization server on its own. The token it presents must carry at least one of the same `ownpg:*` scopes; a token whose `scope` and `scp` claims hold none of them is refused rather than treated as read-only.
 
 Settings for the HTTP listener:
 

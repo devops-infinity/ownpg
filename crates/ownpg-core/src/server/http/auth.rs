@@ -119,6 +119,14 @@ pub struct BearerTokens {
     tokens: Vec<BearerToken>,
 }
 
+fn recognized_scopes(claimed: Vec<String>) -> Option<Vec<String>> {
+    let scopes: Vec<String> = claimed
+        .into_iter()
+        .filter(|scope| ALL_SCOPES.contains(&scope.as_str()))
+        .collect();
+    (!scopes.is_empty()).then_some(scopes)
+}
+
 fn parse_scopes(text: &str) -> Option<Vec<String>> {
     if let Some(mode) = Mode::parse(text) {
         return Some(scopes_for_mode(mode));
@@ -489,10 +497,15 @@ impl Oauth {
             &self.settings.audience.value,
             now_seconds(),
         )?;
+        let Some(scopes) = recognized_scopes(claims.scopes()) else {
+            return Err(Rejection::unauthorized(
+                "the token carries none of this server's scopes",
+            ));
+        };
         Ok(Principal::from_token(
             name,
             PrincipalKind::TokenSubject,
-            claims.scopes(),
+            scopes,
         ))
     }
 }
@@ -722,6 +735,16 @@ mod tests {
     fn scope_claims_come_from_scope_and_scp() {
         let claims = claims(Some(100), None, "https://issuer", serde_json::json!("aud"));
         assert_eq!(claims.scopes(), ["ownpg:ddl", "ownpg:read", "ownpg:write"]);
+    }
+
+    #[test]
+    fn a_token_with_no_scope_of_this_server_is_refused() {
+        assert_eq!(
+            recognized_scopes(vec!["ownpg:read".to_owned(), "email".to_owned()]),
+            Some(vec!["ownpg:read".to_owned()])
+        );
+        assert_eq!(recognized_scopes(vec!["email".to_owned()]), None);
+        assert_eq!(recognized_scopes(Vec::new()), None);
     }
 
     #[test]

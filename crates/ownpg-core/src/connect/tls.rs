@@ -31,6 +31,7 @@ pub enum RootSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsPlan {
+    pub mode: SslMode,
     pub driver_mode: tokio_postgres::config::SslMode,
     pub verification: Verification,
     pub roots: RootSource,
@@ -202,6 +203,7 @@ pub fn build(connection: &ConnectionSettings, target: &str) -> Result<Tls> {
     Ok(Tls {
         connector: MakeRustlsConnect::new(config),
         plan: TlsPlan {
+            mode,
             driver_mode,
             verification,
             roots,
@@ -432,6 +434,7 @@ mod tests {
         ];
         for (mode, driver, verification) in cases {
             let tls = build(&connection(mode, None), "db").unwrap();
+            assert_eq!(tls.plan.mode, mode, "{mode}");
             assert_eq!(tls.plan.driver_mode, driver, "{mode}");
             assert_eq!(tls.plan.verification, verification, "{mode}");
             assert!(!tls.plan.client_certificate);
@@ -475,6 +478,7 @@ mod tests {
     #[test]
     fn the_plan_description_reads_plainly() {
         let plan = TlsPlan {
+            mode: SslMode::VerifyFull,
             driver_mode: tokio_postgres::config::SslMode::Require,
             verification: Verification::Full,
             roots: RootSource::Platform,

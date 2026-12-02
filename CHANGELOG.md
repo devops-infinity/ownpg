@@ -17,6 +17,17 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - `tools/release.sh` pushes the container image to `ghcr.io/devops-infinity/ownpg` under the version and `latest`, as `linux/amd64`, beside the crates, npm, Homebrew, and GitHub release steps. `OWNPG_SKIP_CONTAINER=1` skips it on a host without docker or without a `ghcr.io` login.
 - `tools/verify.sh` gains the steps it was missing: the MSRV check against Rust 1.89, the suppression recheck dates, the manifest versions against `Cargo.toml`, the 80 percent coverage floor, and a secret scan of the tree and of the commit history.
 
+### Fixed
+
+- An audit line longer than the 64 KiB recovery window no longer breaks the chain: restarting hashes the complete last line, so the new chain-start marker links to the whole line and `ownpg audit verify` accepts it.
+- `pg_health` and `pg_doctor` report whether a connection is actually encrypted, observed during the TLS handshake, instead of inferring it from the configured `sslmode`. A pooled connection that falls back to plaintext is now reported as plaintext, and a Unix socket as not applicable.
+- A JSON Web Key Set now drops an RSA key whose modulus or exponent is outside the sizes the verifier accepts, so a key endpoint that answers with an oversized component cannot leave that allocation held for the life of the process. The EC and Ed25519 branches already checked their component widths.
+- The audit log narrows an existing file to owner-only read and write when it opens it, instead of leaving the mode a previous umask gave it. The mode was already set on creation and on a rotated file.
+- A refused libpq keyword no longer echoes its value when the keyword is a credential. `sslpassword`, `oauth_client_secret`, and `scram_client_key` are shown as `set` in the error, which otherwise printed the value to the terminal and to any log that captured it.
+- A JSON Web Token whose `scope` and `scp` claims carry none of this server's `ownpg:*` scopes is now refused with a 401. It used to authenticate and then pass the read-scope check, because a principal holding an empty scope list was treated as holding every scope. Claims are also filtered to the scopes this server recognises before they reach that check.
+- Repeating a savepoint name in one transaction handle no longer appends a second copy to the handle's savepoint list, which grew without a bound while the handle stayed open.
+- A dump or base backup whose output file cannot be read for a checksum now logs a warning instead of reporting success with the digest left out.
+
 ## [0.1.2] - 2026-09-24
 
 ### Added
