@@ -688,21 +688,51 @@ fn remove_closed(path: &Path) -> std::io::Result<Option<String>> {
 }
 
 fn last_line_hash(file: &mut File) -> std::io::Result<String> {
-    let length = file.metadata()?.len();
-    if length == 0 {
+    if file.metadata()?.len() == 0 {
         return Ok(String::new());
     }
-    file.seek(SeekFrom::Start(length.saturating_sub(TAIL_SCAN_BYTES)))?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail)?;
-    if tail.last() == Some(&b'\n') {
-        tail.pop();
+    Ok(sha256_hex(&read_tail(file)?.line))
+}
+
+#[derive(Debug, Default)]
+struct Tail {
+    line: Vec<u8>,
+    terminated: bool,
+}
+
+fn read_tail(file: &mut File) -> std::io::Result<Tail> {
+    let length = file.metadata()?.len();
+    if length == 0 {
+        return Ok(Tail {
+            line: Vec::new(),
+            terminated: true,
+        });
     }
-    let last_line = tail
-        .rsplit(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    Ok(sha256_hex(last_line))
+    file.seek(SeekFrom::Start(length - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    let terminated = last.first() == Some(&b'\n');
+    let end = if terminated { length - 1 } else { length };
+    let mut suffix = Vec::new();
+    let mut position = end;
+    while position > 0 {
+        let start = position.saturating_sub(TAIL_SCAN_BYTES);
+        file.seek(SeekFrom::Start(start))?;
+        let mut block = vec![0u8; (position - start) as usize];
+        file.read_exact(&mut block)?;
+        if let Some(newline) = block.iter().rposition(|byte| *byte == b'\n') {
+            let mut line = block.split_off(newline + 1);
+            line.append(&mut suffix);
+            return Ok(Tail { line, terminated });
+        }
+        block.append(&mut suffix);
+        suffix = block;
+        position = start;
+    }
+    Ok(Tail {
+        line: suffix,
+        terminated,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -745,6 +775,7 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
         options.mode(0o600);
     }
     let mut file = options.open(path).map_err(unwritable)?;
+    restrict_open_file(&file, path)?;
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => unwritable(std::io::Error::other(
             "another process holds this audit file; give each server its own audit_path",
@@ -786,30 +817,40 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
     Ok(open)
 }
 
+#[cfg(unix)]
+fn restrict_open_file(file: &File, path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = 0o600;
+    let metadata = file.metadata().map_err(|source| Error::AuditUnwritable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.permissions().mode() & 0o777 == mode {
+        return Ok(());
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|source| Error::AuditUnwritable {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+#[cfg(not(unix))]
+fn restrict_open_file(_file: &File, _path: &Path) -> Result<()> {
+    Ok(())
+}
+
 fn recover_tail(file: &mut File) -> std::io::Result<(u64, String)> {
     let mut written = file.metadata()?.len();
     if written == 0 {
         return Ok((0, String::new()));
     }
-    let start = written.saturating_sub(TAIL_SCAN_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail)?;
-    if tail.last() != Some(&b'\n') {
+    let tail = read_tail(file)?;
+    if !tail.terminated {
         file.write_all(b"\n")?;
         written += 1;
-        let torn = tail
-            .rsplit(|byte| *byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        return Ok((written, sha256_hex(torn)));
     }
-    tail.pop();
-    let last_line = tail
-        .rsplit(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    Ok((written, sha256_hex(last_line)))
+    Ok((written, sha256_hex(&tail.line)))
 }
 
 fn write_line(open: &mut OpenLog, text: &str) -> Result<()> {
@@ -1063,6 +1104,53 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_links_to_a_complete_line_longer_than_the_tail_scan_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut entry = entry("pg_run_query");
+        entry.relations = vec!["r".repeat((TAIL_SCAN_BYTES as usize) + 321)];
+        {
+            let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
+            sink.record(&entry).unwrap();
+        }
+        {
+            let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
+            sink.record(&self::entry("pg_describe")).unwrap();
+        }
+        assert_eq!(verify_chain(&path).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_torn_long_last_line_is_terminated_and_linked_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        {
+            let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
+            sink.record(&entry("pg_run_query")).unwrap();
+        }
+        let mut torn = String::from("{\"v\":1,\"tool\":\"");
+        torn.push_str(&"t".repeat((TAIL_SCAN_BYTES as usize) + 77));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(torn.as_bytes());
+        fs::write(&path, bytes).unwrap();
+        {
+            let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
+            sink.record(&self::entry("pg_describe")).unwrap();
+        }
+        let raw = fs::read_to_string(&path).unwrap();
+        let raw_lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(raw_lines.len(), 5);
+        assert_eq!(raw_lines[2], torn);
+        let marker: serde_json::Value = serde_json::from_str(raw_lines[3]).unwrap();
+        assert_eq!(
+            marker["prev"],
+            sha256_hex(raw_lines[2].as_bytes()),
+            "the restart marker must link to the full torn line"
+        );
+        assert!(verify_chain(&path).unwrap_err().contains("line 3"));
+    }
+
+    #[test]
     fn a_second_writer_on_the_same_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let first = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
@@ -1175,6 +1263,21 @@ mod tests {
             0o600
         );
         assert_eq!(fs::metadata(&nested).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_left_readable_by_others_is_narrowed_to_the_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("data");
+        fs::create_dir(&nested).unwrap();
+        let path = nested.join("audit.jsonl");
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let sink = Sink::open(&settings(&nested, 0), &nested, None).unwrap();
+        sink.record(&entry("x")).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     }
 
     #[test]
@@ -1385,6 +1488,28 @@ mod tests {
         );
         assert!(verify_chain(sink.path().unwrap()).is_ok());
         drop(holder);
+    }
+
+    #[test]
+    fn pruning_hashes_the_whole_last_line_when_it_crosses_the_tail_scan_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("audit-default-41.jsonl");
+        let mut long_line = String::from("{\"v\":1,\"marker\":\"chain-start\",\"pad\":\"");
+        long_line.push_str(&"x".repeat((TAIL_SCAN_BYTES as usize) + 123));
+        long_line.push_str("\"}");
+        fs::write(&old, format!("{long_line}\n")).unwrap();
+        age(&old, 400);
+        let sink = Sink::open(&per_process(dir.path(), 366), dir.path(), None).unwrap();
+        assert!(!old.exists());
+        let written = lines(sink.path().unwrap());
+        let pruned = written
+            .iter()
+            .find(|line| line["marker"] == "pruned")
+            .unwrap();
+        assert_eq!(
+            pruned["pruned"][0]["last_hash"],
+            sha256_hex(long_line.as_bytes())
+        );
     }
 
     #[test]

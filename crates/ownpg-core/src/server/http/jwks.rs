@@ -168,6 +168,9 @@ pub fn decode_base64url(text: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+const RSA_MODULUS_BYTES: usize = 1024;
+const RSA_EXPONENT_BYTES: usize = 8;
+
 fn key_from_jwk(jwk: &Jwk) -> Option<VerifyingKey> {
     if jwk
         .public_key_use
@@ -177,10 +180,14 @@ fn key_from_jwk(jwk: &Jwk) -> Option<VerifyingKey> {
         return None;
     }
     match jwk.kty.as_str() {
-        "RSA" => Some(VerifyingKey::Rsa {
-            n: decode_base64url(jwk.n.as_deref()?)?,
-            e: decode_base64url(jwk.e.as_deref()?)?,
-        }),
+        "RSA" => {
+            let n = decode_base64url(jwk.n.as_deref()?)?;
+            let e = decode_base64url(jwk.e.as_deref()?)?;
+            if n.len() > RSA_MODULUS_BYTES || e.is_empty() || e.len() > RSA_EXPONENT_BYTES {
+                return None;
+            }
+            Some(VerifyingKey::Rsa { n, e })
+        }
         "EC" => {
             let curve = match jwk.crv.as_deref()? {
                 "P-256" => Curve::P256,
@@ -516,5 +523,23 @@ mod tests {
         assert_eq!(keys.len(), 1);
         assert!(keys.contains_key("ed"));
         assert!(parse_key_set(br#"{"keys": []}"#).is_err());
+    }
+
+    #[test]
+    fn an_oversized_rsa_component_is_left_out_of_the_key_set() {
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let encode = |bytes: usize| engine.encode(vec![7u8; bytes]);
+        let e = engine.encode([1u8, 0, 1]);
+        let body = serde_json::json!({
+            "keys": [
+                {"kty": "RSA", "kid": "huge", "n": encode(1025), "e": e},
+                {"kty": "RSA", "kid": "wide", "n": encode(256), "e": encode(9)},
+                {"kty": "RSA", "kid": "blank", "n": encode(256), "e": ""},
+                {"kty": "RSA", "kid": "fits", "n": encode(256), "e": e}
+            ]
+        });
+        let keys = parse_key_set(serde_json::to_vec(&body).unwrap().as_slice()).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(keys.contains_key("fits"));
     }
 }

@@ -2,7 +2,7 @@ use crate::support;
 
 use ownpg_core::config::FlagLayer;
 use ownpg_core::connect::role::RoleProfile;
-use ownpg_core::connect::{Connector, Via};
+use ownpg_core::connect::{Connector, TlsUse, Via};
 
 #[tokio::test]
 async fn a_tcp_connection_pins_the_schema_reads_the_version_and_the_role() {
@@ -48,6 +48,7 @@ async fn a_tcp_connection_pins_the_schema_reads_the_version_and_the_role() {
     let role = RoleProfile::load(&session.client).await.unwrap();
     assert_eq!(role.name, scratch.user);
     assert!(session.is_alive().await);
+    assert_eq!(session.info.tls_used, TlsUse::Plain);
     assert!(session.info.tls_warning().is_some());
     drop(session);
 }
@@ -97,6 +98,7 @@ async fn a_socket_directory_host_connects_over_the_unix_socket() {
     let connector = Connector::new(support::shared(settings));
     let session = connector.connect().await.expect("the socket connects");
     assert_eq!(session.info.via, Via::Socket);
+    assert_eq!(session.info.tls_used, TlsUse::NotApplicable);
     assert!(session.info.tls.is_none());
     assert!(session.info.tls_warning().is_none());
     drop(session);

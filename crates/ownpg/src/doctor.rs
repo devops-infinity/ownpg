@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use ownpg_core::config::{Settings, Sources, resolve};
+use ownpg_core::connect::TlsUse;
 use ownpg_core::engine::Engine;
 use ownpg_core::server::audit_probe;
 use ownpg_core::tools::health::{
@@ -272,9 +273,9 @@ async fn run_connected_checks(
             CheckStatus::Ok,
             false,
             match info.tls_used {
-                Some(true) => "encrypted and verified as configured".to_owned(),
-                Some(false) => "not encrypted, as configured".to_owned(),
-                None => "not applicable on a Unix socket".to_owned(),
+                TlsUse::Encrypted => "encrypted as configured".to_owned(),
+                TlsUse::Plain => "not encrypted, as configured".to_owned(),
+                TlsUse::NotApplicable => "not applicable on a Unix socket".to_owned(),
             },
         ),
     });

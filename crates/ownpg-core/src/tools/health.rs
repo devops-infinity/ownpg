@@ -8,6 +8,7 @@ use super::catalog;
 use super::monitoring;
 use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
 use crate::config::describe::{SettingLine, describe};
+use crate::connect::TlsUse;
 use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::shape::UNTRUSTED_NOTICE;
@@ -516,8 +517,11 @@ pub async fn doctor_report(
         .collect();
     let tls = match (&info.tls, info.tls_used) {
         (None, _) => "not applicable (socket)".to_owned(),
-        (Some(plan), Some(true)) => format!("encrypted, {}", plan.describe()),
-        (Some(plan), _) => format!("not encrypted, {}", plan.describe()),
+        (Some(plan), TlsUse::Encrypted) => format!("encrypted, {}", plan.describe()),
+        (Some(plan), TlsUse::Plain) => {
+            format!("not encrypted (sslmode={}), {}", plan.mode.as_str(), plan.describe())
+        }
+        (Some(_), TlsUse::NotApplicable) => "not applicable (socket)".to_owned(),
     };
     Ok(DoctorReport {
         target: info.target.clone(),

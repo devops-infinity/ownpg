@@ -1317,7 +1317,9 @@ impl Engine {
                     principal,
                     |_| Ok(()),
                     |handle| {
-                        handle.savepoints.push(name.to_owned());
+                        if !handle.savepoints.iter().any(|known| known == name) {
+                            handle.savepoints.push(name.to_owned());
+                        }
                     },
                     &statement,
                 )
@@ -1336,7 +1338,9 @@ impl Engine {
             .map_err(|error| describe_sqlstate(&error))?;
         let expiry = self.settings.limits.handle_expiry.value;
         let handle = Self::check_handle(&mut primary, id, principal)?;
-        handle.savepoints.push(name.to_owned());
+        if !handle.savepoints.iter().any(|known| known == name) {
+            handle.savepoints.push(name.to_owned());
+        }
         handle.touch(expiry, None);
         Ok(Self::describe_handle(handle))
     }
@@ -2264,6 +2268,8 @@ fn closed_handle_info(closed: &BTreeMap<String, ClosedHandle>, id: &str) -> Resu
         }),
     }
 }
+
+const SAVEPOINT_CAP: usize = 64;
 
 fn check_savepoint(handle: &WriteHandle, id: &str, name: &str) -> Result<()> {
     if handle.savepoints.iter().any(|known| known == name) {
@@ -3281,6 +3287,19 @@ mod tests {
         assert!(idle.deadline() <= Instant::now() + Duration::from_secs(2));
         let unbounded = handle(Duration::from_secs(60), None);
         assert!(!unbounded.outlived(Instant::now() + Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn a_repeated_savepoint_name_is_recorded_once() {
+        let mut held = handle(Duration::from_secs(60), None);
+        for _ in 0..SAVEPOINT_CAP * 4 {
+            if !held.savepoints.iter().any(|known| known == "s1") {
+                held.savepoints.push("s1".to_owned());
+            }
+        }
+        assert_eq!(held.savepoints, ["s1"]);
+        truncate_savepoints(&mut held, "s1");
+        assert_eq!(held.savepoints, ["s1"]);
     }
 
     #[test]

@@ -3,12 +3,16 @@ pub mod ssh;
 pub mod tls;
 
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_postgres::tls::MakeTlsConnect;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect, TlsStream};
 use tokio_postgres::{CancelToken, Client};
 
 use crate::config::presets::{self, FALLBACK_TCP_HOST, FALLBACK_TCP_USER};
@@ -72,6 +76,172 @@ impl Via {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsUse {
+    NotApplicable,
+    Plain,
+    Encrypted,
+}
+
+impl TlsUse {
+    fn observed(applicable: bool, used: &AtomicBool) -> Self {
+        if !applicable {
+            Self::NotApplicable
+        } else if used.load(Ordering::Acquire) {
+            Self::Encrypted
+        } else {
+            Self::Plain
+        }
+    }
+}
+
+impl<M> std::fmt::Debug for Observed<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Observed").finish_non_exhaustive()
+    }
+}
+
+struct Observed<M> {
+    inner: M,
+    used: Arc<AtomicBool>,
+}
+
+impl<M> Observed<M> {
+    fn new(inner: M) -> (Self, Arc<AtomicBool>) {
+        let used = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                inner,
+                used: Arc::clone(&used),
+            },
+            used,
+        )
+    }
+}
+
+impl<S, M> MakeTlsConnect<S> for Observed<M>
+where
+    M: MakeTlsConnect<S>,
+{
+    type Stream = ObservedStream<M::Stream>;
+    type TlsConnect = ObservedConnect<M::TlsConnect>;
+    type Error = M::Error;
+
+    fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        Ok(ObservedConnect {
+            inner: self.inner.make_tls_connect(domain)?,
+            used: Arc::clone(&self.used),
+        })
+    }
+}
+
+impl<C> std::fmt::Debug for ObservedConnect<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservedConnect").finish_non_exhaustive()
+    }
+}
+
+struct ObservedConnect<C> {
+    inner: C,
+    used: Arc<AtomicBool>,
+}
+
+impl<S, C> TlsConnect<S> for ObservedConnect<C>
+where
+    C: TlsConnect<S>,
+{
+    type Stream = ObservedStream<C::Stream>;
+    type Error = C::Error;
+    type Future = ObservedFuture<C::Future>;
+
+    fn connect(self, stream: S) -> Self::Future {
+        ObservedFuture {
+            inner: self.inner.connect(stream),
+            used: self.used,
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    struct ObservedFuture<F> {
+        #[pin]
+        inner: F,
+        used: Arc<AtomicBool>,
+    }
+}
+
+impl<F, S, E> Future for ObservedFuture<F>
+where
+    F: Future<Output = Result<S, E>>,
+{
+    type Output = Result<ObservedStream<S>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        match this.inner.poll(cx) {
+            Poll::Ready(Ok(stream)) => {
+                this.used.store(true, Ordering::Release);
+                Poll::Ready(Ok(ObservedStream { inner: stream }))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    struct ObservedStream<S> {
+        #[pin]
+        inner: S,
+    }
+}
+
+impl<S: AsyncRead> AsyncRead for ObservedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.project().inner.poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite> AsyncWrite for ObservedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.project().inner.poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.project().inner.poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.project().inner.poll_shutdown(cx)
+    }
+}
+
+impl<S> std::fmt::Debug for ObservedStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservedStream").finish_non_exhaustive()
+    }
+}
+
+impl<S: TlsStream> TlsStream for ObservedStream<S> {
+    fn channel_binding(&self) -> tokio_postgres::tls::ChannelBinding {
+        self.inner.channel_binding()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub target: String,
@@ -79,7 +249,7 @@ pub struct SessionInfo {
     pub endpoint: Option<Endpoint>,
     pub user: String,
     pub tls: Option<TlsPlan>,
-    pub tls_used: Option<bool>,
+    pub tls_used: TlsUse,
     pub server_version: String,
     pub server_version_num: i32,
     pub role: String,
@@ -585,19 +755,20 @@ impl Connector {
         }
         let config = self.driver_config(candidate, ssl_mode);
         let budget = self.settings.connection.connect_timeout.value;
-        let (client, connection) =
-            tokio::time::timeout(budget, config.connect(tls.connector.clone()))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!(
-                            "no answer from {} within {} seconds",
-                            candidate.endpoint,
-                            budget.as_secs()
-                        ),
-                    )
-                })??;
+        let tls_applies = !candidate.endpoint.is_socket();
+        let (observed, tls_used) = Observed::new(tls.connector.clone());
+        let (client, connection) = tokio::time::timeout(budget, config.connect(observed))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "no answer from {} within {} seconds",
+                        candidate.endpoint,
+                        budget.as_secs()
+                    ),
+                )
+            })??;
         let driver = tokio::spawn(async move {
             if let Err(error) = connection.await {
                 tracing::warn!(%error, "the database connection ended");
@@ -616,6 +787,7 @@ impl Connector {
             via,
             Some(candidate.endpoint.clone()),
             candidate,
+            TlsUse::observed(tls_applies, &tls_used),
         )
         .await
     }
@@ -667,16 +839,16 @@ impl Connector {
             Endpoint::Tcp { host, .. } => host.clone(),
             Endpoint::Socket { .. } => "localhost".to_owned(),
         };
-        let mut make = tls.connector.clone();
-        let connect =
-            <tokio_postgres_rustls::MakeRustlsConnect as MakeTlsConnect<S>>::make_tls_connect(
-                &mut make, &host_name,
-            )
-            .map_err(|error| Error::TlsFailed {
-                target: target_name.to_owned(),
-                detail: error.to_string(),
-                source: None,
-            })?;
+        let tls_applies = via != Via::Socket;
+        let (mut make, tls_used) = Observed::new(tls.connector.clone());
+        let connect = <Observed<tokio_postgres_rustls::MakeRustlsConnect> as MakeTlsConnect<
+            S,
+        >>::make_tls_connect(&mut make, &host_name)
+        .map_err(|error| Error::TlsFailed {
+            target: target_name.to_owned(),
+            detail: error.to_string(),
+            source: None,
+        })?;
         let budget = self.settings.connection.connect_timeout.value;
         let (client, connection) =
             tokio::time::timeout(budget, config.connect_raw(stream, connect))
@@ -702,6 +874,7 @@ impl Connector {
             via,
             None,
             candidate,
+            TlsUse::observed(tls_applies, &tls_used),
         )
         .await
         .map_err(|error| Error::ConnectFailed {
@@ -719,11 +892,8 @@ impl Connector {
         via: Via,
         endpoint: Option<Endpoint>,
         candidate: &Candidate,
+        tls_used: TlsUse,
     ) -> std::result::Result<Session, Box<dyn std::error::Error + Send + Sync>> {
-        let used_ssl = match &candidate.endpoint {
-            Endpoint::Socket { .. } => tokio_postgres::config::SslMode::Disable,
-            Endpoint::Tcp { .. } => driver_ssl_mode(self.settings.connection.sslmode.value),
-        };
         let pooled = self.settings.connection.pooled.value == Some(true);
         let schema = self.settings.schema.value.clone();
         let search_path = if pooled {
@@ -753,7 +923,6 @@ impl Connector {
                 .batch_execute(&format!("SET transaction_timeout = {millis}"))
                 .await?;
         }
-        let tls_used = tls_used_from(used_ssl);
         let cancel = client.cancel_token();
         Ok(Session {
             client,
@@ -836,12 +1005,15 @@ impl SessionInfo {
     #[must_use]
     pub fn tls_warning(&self) -> Option<String> {
         let plan = self.tls?;
-        match (plan.driver_mode, plan.verification) {
-            (tokio_postgres::config::SslMode::Disable, _) => Some(format!(
-                "the connection to {} is not encrypted (sslmode=disable)",
-                self.target
-            )),
-            (_, Verification::None) => Some(format!(
+        if self.tls_used == TlsUse::Plain {
+            return Some(format!(
+                "the connection to {} is not encrypted (sslmode={})",
+                self.target,
+                plan.mode.as_str()
+            ));
+        }
+        match plan.verification {
+            Verification::None if self.tls_used == TlsUse::Encrypted => Some(format!(
                 "the connection to {} is not verified; set sslmode=verify-full with a root certificate for a remote server",
                 self.target
             )),
@@ -870,14 +1042,6 @@ fn driver_ssl_mode(mode: SslMode) -> tokio_postgres::config::SslMode {
         SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
             tokio_postgres::config::SslMode::Require
         }
-    }
-}
-
-fn tls_used_from(driver_mode: tokio_postgres::config::SslMode) -> Option<bool> {
-    match driver_mode {
-        tokio_postgres::config::SslMode::Disable => Some(false),
-        tokio_postgres::config::SslMode::Require => Some(true),
-        _ => None,
     }
 }
 
@@ -1070,21 +1234,44 @@ mod tests {
         assert!(pooled_transaction_prefix(&plain, 180_000).is_none());
     }
 
+    fn tls_plan(
+        mode: SslMode,
+        driver_mode: tokio_postgres::config::SslMode,
+        verification: Verification,
+    ) -> TlsPlan {
+        TlsPlan {
+            mode,
+            driver_mode,
+            verification,
+            roots: tls::RootSource::NotNeeded,
+            client_certificate: false,
+        }
+    }
+
+    #[test]
+    fn observed_tls_state_distinguishes_plaintext_encryption_and_sockets() {
+        let used = AtomicBool::new(false);
+        assert_eq!(TlsUse::observed(false, &used), TlsUse::NotApplicable);
+        assert_eq!(TlsUse::observed(true, &used), TlsUse::Plain);
+        used.store(true, Ordering::Release);
+        assert_eq!(TlsUse::observed(true, &used), TlsUse::Encrypted);
+        assert_eq!(TlsUse::observed(false, &used), TlsUse::NotApplicable);
+    }
+
     #[test]
     fn the_tls_warning_fires_for_unverified_and_unencrypted_tcp_only() {
-        let info = |via: Via, mode: tokio_postgres::config::SslMode, verification: Verification| {
+        let info = |via: Via,
+                    mode: SslMode,
+                    driver_mode: tokio_postgres::config::SslMode,
+                    verification: Verification,
+                    tls_used: TlsUse| {
             SessionInfo {
                 target: "db:5432".to_owned(),
                 via,
                 endpoint: None,
                 user: String::new(),
-                tls: (via != Via::Socket).then_some(TlsPlan {
-                    driver_mode: mode,
-                    verification,
-                    roots: tls::RootSource::NotNeeded,
-                    client_certificate: false,
-                }),
-                tls_used: None,
+                tls: (via != Via::Socket).then_some(tls_plan(mode, driver_mode, verification)),
+                tls_used,
                 server_version: String::new(),
                 server_version_num: 180_000,
                 role: String::new(),
@@ -1094,43 +1281,48 @@ mod tests {
                 attempts: Vec::new(),
             }
         };
-        assert!(
-            info(
-                Via::Socket,
-                tokio_postgres::config::SslMode::Disable,
-                Verification::None
-            )
-            .tls_warning()
-            .is_none()
+        let socket = info(
+            Via::Socket,
+            SslMode::Disable,
+            tokio_postgres::config::SslMode::Disable,
+            Verification::None,
+            TlsUse::NotApplicable,
         );
-        assert!(
-            info(
+        assert!(socket.tls_warning().is_none());
+
+        for mode in [SslMode::Disable, SslMode::Allow, SslMode::Prefer] {
+            let plaintext = info(
                 Via::Tcp,
-                tokio_postgres::config::SslMode::Disable,
-                Verification::None
-            )
-            .tls_warning()
-            .unwrap()
-            .contains("not encrypted")
+                mode,
+                driver_ssl_mode(mode),
+                Verification::None,
+                TlsUse::Plain,
+            );
+            assert!(
+                plaintext
+                    .tls_warning()
+                    .unwrap()
+                    .contains(&format!("not encrypted (sslmode={})", mode.as_str())),
+                "{mode} plaintext must be reported"
+            );
+        }
+
+        let required = info(
+            Via::Tcp,
+            SslMode::Require,
+            tokio_postgres::config::SslMode::Require,
+            Verification::None,
+            TlsUse::Encrypted,
         );
-        assert!(
-            info(
-                Via::Tcp,
-                tokio_postgres::config::SslMode::Require,
-                Verification::None
-            )
-            .tls_warning()
-            .unwrap()
-            .contains("not verified")
+        assert!(required.tls_warning().unwrap().contains("not verified"));
+
+        let verified = info(
+            Via::Tcp,
+            SslMode::VerifyFull,
+            tokio_postgres::config::SslMode::Require,
+            Verification::Full,
+            TlsUse::Encrypted,
         );
-        assert!(
-            info(
-                Via::Tcp,
-                tokio_postgres::config::SslMode::Require,
-                Verification::Full
-            )
-            .tls_warning()
-            .is_none()
-        );
+        assert!(verified.tls_warning().is_none());
     }
 }

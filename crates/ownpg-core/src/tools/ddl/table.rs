@@ -739,8 +739,11 @@ fn exclude_element(element: &str) -> Result<String> {
             detail: format!("`{trimmed}` needs a WITH operator clause"),
         });
     };
-    let body = trimmed[..with_pos].trim();
-    let operator_text = trimmed[with_pos + " with ".len()..].trim();
+    let body = trimmed.get(..with_pos).unwrap_or_default().trim();
+    let operator_text = trimmed
+        .get(with_pos + " with ".len()..)
+        .unwrap_or_default()
+        .trim();
     let rendered_body = index_element(body)?;
     let rendered_operator = operator("elements", operator_text)?;
     Ok(format!("{rendered_body} WITH {rendered_operator}"))
@@ -1033,5 +1036,22 @@ mod tests {
             "USING \"gist\"\" WITH (x=1)) --\" "
         );
         assert!(exclude_method("gist\0").is_err());
+    }
+
+    #[test]
+    fn an_exclude_element_splits_at_its_with_operator_clause() {
+        assert_eq!(
+            exclude_element("room WITH =").unwrap(),
+            "\"room\" WITH ="
+        );
+        assert_eq!(
+            exclude_element("\u{131} WITH &&").unwrap(),
+            "\"\u{131}\" WITH &&"
+        );
+        assert_eq!(
+            exclude_element("lower(name) WITH =").unwrap(),
+            "(lower(name)) WITH ="
+        );
+        assert!(exclude_element("room").is_err());
     }
 }
