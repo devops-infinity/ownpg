@@ -187,7 +187,7 @@ async fn a_lost_connection_is_reconnected_once_and_cursors_are_gone() {
         .await
         .unwrap();
     let cursor = first.cursor.clone().unwrap();
-    let info = engine.info().await;
+    let details = engine.details().await;
     let killer = scratch.client().await;
     killer
         .execute(
@@ -207,7 +207,7 @@ async fn a_lost_connection_is_reconnected_once_and_cursors_are_gone() {
     );
     let gone = engine.fetch(&cursor, caps, "tester").await.unwrap_err();
     assert_eq!(gone.id(), ErrorId::HandleState);
-    assert_eq!(info.database, scratch.database);
+    assert_eq!(details.database, scratch.database);
 }
 
 #[tokio::test]
@@ -377,7 +377,7 @@ async fn pooled_mode_pins_every_setting_per_transaction_with_set_local() {
     let engine = Engine::start(Arc::new(settings), Hints::default())
         .await
         .unwrap();
-    assert!(engine.info().await.pooled);
+    assert!(engine.details().await.pooled);
     let caps = Caps {
         row_cap: 10,
         byte_cap: 100_000,
@@ -514,7 +514,7 @@ async fn pooled_handles_give_each_principal_its_own_connection() {
     assert_eq!(saved.savepoints, ["s1"]);
     engine.rollback_to(&alice.id, "alice", "s1").await.unwrap();
     let committed = engine.commit(&alice.id, "alice").await.unwrap();
-    assert_eq!(committed.statements, 1);
+    assert_eq!(committed.statement_count, 1);
     let rolled = engine.rollback(&bob.id, "bob").await.unwrap();
     assert_eq!(rolled.state.as_str(), "rolled_back");
     assert_eq!(engine.open_transaction_count().await, 0);
@@ -579,7 +579,7 @@ async fn the_second_local_connection_closes_with_the_handle() {
 }
 
 #[tokio::test]
-async fn pooled_mode_runs_vacuum_outside_the_transaction_wrapper() {
+async fn pooled_mode_runs_vacuum_outside_the_transaction_block() {
     let Some(scratch) = support::scratch().await else {
         return;
     };

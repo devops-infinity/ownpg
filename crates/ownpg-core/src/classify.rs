@@ -341,8 +341,8 @@ pub fn classify(sql: &str) -> Result<Classification> {
             strongest = strongest.max(StatementClass::Write);
         }
     }
-    let executes = kind != "ExplainStmt" || classification.explain_analyze;
-    if executes && contains_key(&body, "LockingClause") {
+    let does_execute = kind != "ExplainStmt" || classification.explain_analyze;
+    if does_execute && contains_key(&body, "LockingClause") {
         strongest = strongest.max(StatementClass::Write);
     }
     classification.returns_rows = kind == "SelectStmt";
@@ -468,9 +468,9 @@ fn strip_locations(value: &mut Value) {
                 strip_locations(child);
             }
         }
-        Value::Array(items) => {
-            for item in items {
-                strip_locations(item);
+        Value::Array(elements) => {
+            for element in elements {
+                strip_locations(element);
             }
         }
         _ => {}
@@ -511,12 +511,12 @@ fn object_address_type(remove_type: i64) -> Option<&'static str> {
     })
 }
 
-fn strings(items: Option<&Value>) -> Vec<String> {
-    items
+fn strings(values: Option<&Value>) -> Vec<String> {
+    values
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|item| item.pointer("/node/String/sval").and_then(Value::as_str))
+        .filter_map(|entry| entry.pointer("/node/String/sval").and_then(Value::as_str))
         .map(str::to_owned)
         .collect()
 }
@@ -572,7 +572,7 @@ fn cascade_targets(kind: &str, body: &Value) -> std::result::Result<Vec<CascadeT
                                 .and_then(Value::as_array)
                                 .into_iter()
                                 .flatten()
-                                .filter_map(|arg| arg.pointer("/node/TypeName"))
+                                .filter_map(|argument| argument.pointer("/node/TypeName"))
                                 .map(type_name_text)
                                 .collect()
                         });
@@ -595,7 +595,7 @@ fn cascade_targets(kind: &str, body: &Value) -> std::result::Result<Vec<CascadeT
         }
         "AlterTableStmt" => {
             let relation = body.get("relation");
-            let table: Vec<String> = ["schemaname", "relname"]
+            let key_columns: Vec<String> = ["schemaname", "relname"]
                 .iter()
                 .filter_map(|key| relation.and_then(|relation| relation.get(*key)))
                 .filter_map(Value::as_str)
@@ -616,7 +616,7 @@ fn cascade_targets(kind: &str, body: &Value) -> std::result::Result<Vec<CascadeT
                         _ => return None,
                     };
                     let name = command.get("name").and_then(Value::as_str)?;
-                    let mut names = table.clone();
+                    let mut names = key_columns.clone();
                     names.push(name.to_owned());
                     Some(CascadeTarget {
                         kind: object_kind,
@@ -637,7 +637,7 @@ fn contains_key(value: &Value, key: &str) -> bool {
         Value::Object(object) => object
             .iter()
             .any(|(name, child)| name == key || contains_key(child, key)),
-        Value::Array(items) => items.iter().any(|item| contains_key(item, key)),
+        Value::Array(elements) => elements.iter().any(|element| contains_key(element, key)),
         _ => false,
     }
 }
@@ -789,32 +789,33 @@ fn explain_analyzes(body: &Value) -> bool {
                     .pointer("/node/DefElem/defname")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let arg = option.pointer("/node/DefElem/arg");
-                name.eq_ignore_ascii_case("analyze") && !arg_is_false(arg)
+                let argument = option.pointer("/node/DefElem/arg");
+                name.eq_ignore_ascii_case("analyze") && !argument_is_false(argument)
             })
         })
 }
 
-fn arg_is_false(arg: Option<&Value>) -> bool {
-    let Some(arg) = arg else {
+fn argument_is_false(argument: Option<&Value>) -> bool {
+    let Some(argument) = argument else {
         return false;
     };
-    let text = arg
+    let text = argument
         .pointer("/node/String/sval")
         .and_then(Value::as_str)
         .or_else(|| {
-            arg.pointer("/node/AConst/val/Sval/sval")
+            argument
+                .pointer("/node/AConst/val/Sval/sval")
                 .and_then(Value::as_str)
         })
         .unwrap_or_default();
     matches!(
         text.to_ascii_lowercase().as_str(),
         "false" | "off" | "0" | "no" | "f"
-    ) || arg
+    ) || argument
         .pointer("/node/AConst/val/Boolval/boolval")
         .and_then(Value::as_bool)
         .is_some_and(|value| !value)
-        || arg
+        || argument
             .pointer("/node/Integer/ival")
             .and_then(Value::as_i64)
             .is_some_and(|value| value == 0)
@@ -1009,9 +1010,9 @@ fn walk(value: &Value, found: &mut Findings) {
                 walk(child, found);
             }
         }
-        Value::Array(items) => {
-            for item in items {
-                walk(item, found);
+        Value::Array(elements) => {
+            for element in elements {
+                walk(element, found);
             }
         }
         _ => {}
@@ -1025,10 +1026,10 @@ fn note_destructive(found: &mut Findings, reason: &str) {
 }
 
 fn dotted_name(value: Option<&Value>) -> Option<String> {
-    let items = value?.as_array()?;
-    let parts: Vec<&str> = items
+    let values = value?.as_array()?;
+    let parts: Vec<&str> = values
         .iter()
-        .filter_map(|item| item.pointer("/node/String/sval").and_then(Value::as_str))
+        .filter_map(|entry| entry.pointer("/node/String/sval").and_then(Value::as_str))
         .collect();
     (!parts.is_empty()).then(|| parts.join("."))
 }

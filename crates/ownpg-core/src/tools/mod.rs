@@ -171,7 +171,7 @@ fn sanitize_strings(value: &mut serde_json::Value) {
                 *text = crate::shape::sanitize(text);
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(sanitize_strings),
+        serde_json::Value::Array(elements) => elements.iter_mut().for_each(sanitize_strings),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(sanitize_strings),
         _ => {}
     }
@@ -429,7 +429,7 @@ where
     let mut input_schema = schema_for_input::<P>().map_err(|reason| Error::ProtocolFailed {
         detail: format!("the input schema of {} is invalid: {reason}", spec.name),
     })?;
-    if !spec.read_only {
+    if !spec.is_read_only {
         let mut object = (*input_schema).clone();
         object.insert(
             "run_once_key".to_owned(),
@@ -607,7 +607,7 @@ mod tests {
         for route in &routes {
             assert_eq!(route.tool.name, route.spec.name);
             assert!(
-                route.tool.description.as_ref().map_or(0, |d| d.len()) < 2_048,
+                route.tool.description.as_ref().map_or(0, |text| text.len()) < 2_048,
                 "{} has a description over 2 KiB",
                 route.spec.name
             );

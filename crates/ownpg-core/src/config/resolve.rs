@@ -261,7 +261,7 @@ fn selected_profile(
             return Err(Error::ProfileUnknown {
                 name: name.clone(),
                 path: sources.paths.config_file.clone(),
-                known: Vec::new(),
+                known_names: Vec::new(),
             });
         }
         (None, _) => ProfileEntry::default(),
@@ -477,7 +477,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
             .map(|value| Resolved::new(value, Origin::Libpq));
     }
     let password_file = libpq::password_file_path(env, libpq_layer.passfile.as_deref());
-    let mut from_password_file = false;
+    let mut is_from_password_file = false;
     if password.is_none()
         && let Some(path) = &password_file
     {
@@ -490,7 +490,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
         )? {
             PasswordFileOutcome::Found(secret) => {
                 password = Some(Resolved::new(secret, Origin::Libpq));
-                from_password_file = true;
+                is_from_password_file = true;
             }
             PasswordFileOutcome::IgnoredPermissions { path, mode } => warnings.push(Warning {
                 code: "password_file_ignored",
@@ -502,14 +502,14 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
             PasswordFileOutcome::NoMatch | PasswordFileOutcome::Missing => {}
         }
     }
-    let tries_fallback = user.origin == Origin::Preset
+    let uses_fallback = user.origin == Origin::Preset
         && host.is_none()
         && hostaddr.is_none()
         && ssh.is_none()
         && user.value != presets::FALLBACK_TCP_USER;
-    let fallback_password = if !tries_fallback {
+    let fallback_password = if !uses_fallback {
         None
-    } else if password.is_some() && !from_password_file {
+    } else if password.is_some() && !is_from_password_file {
         password.clone()
     } else {
         match &password_file {
@@ -577,7 +577,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
             ),
         });
     }
-    for keyword in &libpq_layer.ignored {
+    for keyword in &libpq_layer.ignored_keys {
         warnings.push(Warning {
             code: "libpq_setting_ignored",
             message: format!("the libpq setting `{keyword}` has no effect in OwnPG and is ignored"),
@@ -731,10 +731,10 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
             profile.audit_max_bytes,
         )
         .or_preset(DEFAULT_AUDIT_MAX_BYTES),
-        keep_files: Pick::new(
+        keep_file_count: Pick::new(
             None,
             env_u32(env, "OWNPG_AUDIT_KEEP_FILES")?,
-            profile.audit_keep_files,
+            profile.audit_keep_file_count,
         )
         .or_preset(0),
         keep_days: Pick::new(

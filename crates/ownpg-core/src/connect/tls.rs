@@ -34,7 +34,7 @@ pub struct TlsPlan {
     pub driver_mode: tokio_postgres::config::SslMode,
     pub verification: Verification,
     pub roots: RootSource,
-    pub client_certificate: bool,
+    pub has_client_certificate: bool,
 }
 
 impl TlsPlan {
@@ -51,7 +51,7 @@ impl TlsPlan {
             RootSource::Bundled => " with the bundled Mozilla roots",
             RootSource::NotNeeded => "",
         };
-        let client = if self.client_certificate {
+        let client = if self.has_client_certificate {
             ", presenting a client certificate"
         } else {
             ""
@@ -92,7 +92,7 @@ pub fn build(connection: &ConnectionSettings, target: &str) -> Result<Tls> {
         .sslrootcert
         .as_ref()
         .map(|value| value.value.as_path());
-    let client_certificate = connection.sslcert.is_some();
+    let has_client_certificate = connection.sslcert.is_some();
 
     let driver_mode = match mode {
         SslMode::Disable => tokio_postgres::config::SslMode::Disable,
@@ -206,7 +206,7 @@ pub fn build(connection: &ConnectionSettings, target: &str) -> Result<Tls> {
             driver_mode,
             verification,
             roots,
-            client_certificate,
+            has_client_certificate,
         },
     })
 }
@@ -435,7 +435,7 @@ mod tests {
             let tls = build(&connection(mode, None), "db").unwrap();
             assert_eq!(tls.plan.driver_mode, driver, "{mode}");
             assert_eq!(tls.plan.verification, verification, "{mode}");
-            assert!(!tls.plan.client_certificate);
+            assert!(!tls.plan.has_client_certificate);
         }
     }
 
@@ -474,12 +474,12 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_description_reads_plainly() {
+    fn the_plan_description_names_the_verification_and_the_certificate() {
         let plan = TlsPlan {
             driver_mode: tokio_postgres::config::SslMode::Require,
             verification: Verification::Full,
             roots: RootSource::Platform,
-            client_certificate: true,
+            has_client_certificate: true,
         };
         assert_eq!(
             plan.describe(),

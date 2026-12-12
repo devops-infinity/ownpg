@@ -259,8 +259,8 @@ impl BearerTokens {
         self.tokens.is_empty()
     }
 
-    fn lookup(&self, presented: &[u8]) -> Option<&BearerToken> {
-        let digest = digest_of(presented);
+    fn lookup(&self, presented_secret: &[u8]) -> Option<&BearerToken> {
+        let digest = digest_of(presented_secret);
         let mut found = None;
         for token in &self.tokens {
             if bool::from(token.digest.ct_eq(&digest)) {
@@ -323,8 +323,8 @@ impl Claims {
     fn principal_name(&self) -> Option<String> {
         self.sub
             .as_deref()
-            .filter(|sub| !sub.trim().is_empty())
-            .map(|sub| format!("sub:{sub}"))
+            .filter(|subject| !subject.trim().is_empty())
+            .map(|subject| format!("sub:{subject}"))
             .or_else(|| {
                 self.client_id
                     .as_deref()
@@ -505,12 +505,12 @@ pub enum Authenticator {
 }
 
 impl Authenticator {
-    pub fn build(settings: &Settings, environment_tokens: Option<&str>) -> Result<Self> {
+    pub fn build(settings: &Settings, environment_token_text: Option<&str>) -> Result<Self> {
         match &settings.http.auth {
             AuthSettings::None => Ok(Self::None),
             AuthSettings::Bearer {
                 tokens_file,
-                tokens_from_environment,
+                has_environment_tokens,
             } => {
                 let mut tokens = BearerTokens::default();
                 if let Some(file) = tokens_file {
@@ -519,7 +519,7 @@ impl Authenticator {
                         &file.value.display().to_string(),
                     )?;
                 }
-                if *tokens_from_environment && let Some(text) = environment_tokens {
+                if *has_environment_tokens && let Some(text) = environment_token_text {
                     let normalized = text.replace(';', "\n");
                     tokens.merge(
                         BearerTokens::parse_labeled(&normalized, "OWNPG_BEARER_TOKENS", "env")?,

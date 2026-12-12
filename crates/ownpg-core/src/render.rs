@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 
 pub const IDENT_MAX_BYTES: usize = 63;
 
-pub fn validate_ident(argument: &str, name: &str) -> Result<()> {
+pub fn validate_identifier(argument: &str, name: &str) -> Result<()> {
     let invalid = |detail: &str| Error::ArgumentInvalid {
         argument: argument.to_owned(),
         detail: format!("`{name}` {detail}"),
@@ -29,7 +29,7 @@ pub fn validate_ident(argument: &str, name: &str) -> Result<()> {
 }
 
 #[must_use]
-pub fn quote_ident(name: &str) -> String {
+pub fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -51,8 +51,8 @@ pub struct QualifiedName {
 impl QualifiedName {
     pub fn parse(argument: &str, input: &str, scoped_schema: &str) -> Result<Self> {
         let (schema, name) = split_name(input, scoped_schema);
-        validate_ident(argument, &name)?;
-        validate_ident("schema", &schema)?;
+        validate_identifier(argument, &name)?;
+        validate_identifier("schema", &schema)?;
         if schema != scoped_schema && !classify::CATALOG_SCHEMAS.contains(&schema.as_str()) {
             return Err(Error::StatementRefused {
                 rule: format!(
@@ -66,7 +66,11 @@ impl QualifiedName {
 
     #[must_use]
     pub fn sql(&self) -> String {
-        format!("{}.{}", quote_ident(&self.schema), quote_ident(&self.name))
+        format!(
+            "{}.{}",
+            quote_identifier(&self.schema),
+            quote_identifier(&self.name)
+        )
     }
 
     #[must_use]
@@ -75,7 +79,7 @@ impl QualifiedName {
     }
 }
 
-pub fn ident_list(argument: &str, names: &[String]) -> Result<String> {
+pub fn identifier_list(argument: &str, names: &[String]) -> Result<String> {
     if names.is_empty() {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
@@ -84,11 +88,11 @@ pub fn ident_list(argument: &str, names: &[String]) -> Result<String> {
     }
     let mut out = String::new();
     for (index, name) in names.iter().enumerate() {
-        validate_ident(argument, name)?;
+        validate_identifier(argument, name)?;
         if index > 0 {
             out.push_str(", ");
         }
-        out.push_str(&quote_ident(name));
+        out.push_str(&quote_identifier(name));
     }
     Ok(out)
 }
@@ -304,8 +308,8 @@ impl Statement {
         self
     }
 
-    pub fn push_if(&mut self, condition: bool, part: &str) -> &mut Self {
-        if condition {
+    pub fn push_if(&mut self, should_push: bool, part: &str) -> &mut Self {
+        if should_push {
             self.push(part);
         }
         self
@@ -344,11 +348,11 @@ pub fn split_name(name: &str, scoped: &str) -> (String, String) {
 }
 
 fn split_qualified(name: &str) -> Option<(&str, &str)> {
-    let mut in_quotes = false;
-    for (index, c) in name.char_indices() {
-        match c {
-            '"' => in_quotes = !in_quotes,
-            '.' if !in_quotes => return Some((name.get(..index)?, name.get(index + 1..)?)),
+    let mut is_in_quotes = false;
+    for (index, character) in name.char_indices() {
+        match character {
+            '"' => is_in_quotes = !is_in_quotes,
+            '.' if !is_in_quotes => return Some((name.get(..index)?, name.get(index + 1..)?)),
             _ => {}
         }
     }
@@ -381,13 +385,13 @@ mod tests {
 
     #[test]
     fn identifiers_are_validated_and_quoted() {
-        validate_ident("table", "orders").unwrap();
-        validate_ident("table", "Mixed Case").unwrap();
-        assert!(validate_ident("table", "").is_err());
-        assert!(validate_ident("table", &"x".repeat(64)).is_err());
-        assert!(validate_ident("table", "bad\0name").is_err());
-        assert!(validate_ident("table", " padded").is_err());
-        assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
+        validate_identifier("table", "orders").unwrap();
+        validate_identifier("table", "Mixed Case").unwrap();
+        assert!(validate_identifier("table", "").is_err());
+        assert!(validate_identifier("table", &"x".repeat(64)).is_err());
+        assert!(validate_identifier("table", "bad\0name").is_err());
+        assert!(validate_identifier("table", " padded").is_err());
+        assert_eq!(quote_identifier("we\"ird"), "\"we\"\"ird\"");
         assert_eq!(quote_literal("it's"), "'it''s'");
         assert_eq!(quote_literal("back\\slash"), "E'back\\\\slash'");
     }
@@ -473,7 +477,7 @@ mod tests {
             .push("\"app\".\"t\"")
             .push_if(false, "NEVER")
             .push_if(true, "ADD COLUMN");
-        statement.push_fmt(format_args!("{} {}", quote_ident("c"), "int"));
+        statement.push_fmt(format_args!("{} {}", quote_identifier("c"), "int"));
         assert_eq!(
             statement.finish(),
             "ALTER TABLE \"app\".\"t\" ADD COLUMN \"c\" int"

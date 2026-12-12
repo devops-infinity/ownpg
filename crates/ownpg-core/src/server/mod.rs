@@ -177,8 +177,8 @@ impl AuditWriter {
         }
     }
 
-    fn record_ended(&self, ended: Vec<EndedHandle>) {
-        for handle in ended {
+    fn record_ended(&self, ended_handles: Vec<EndedHandle>) {
+        for handle in ended_handles {
             let kind = self
                 .handle_owners
                 .lock()
@@ -243,13 +243,13 @@ impl Server {
         let superuser = engine.role().await?.superuser;
         let settings = Arc::clone(engine.settings());
         let policy = policy::Policy::load(&settings.paths.data_dir.join("callers.json"))?;
-        let loaded: Vec<&'static str> = tool_specs::loaded(&settings)
+        let loaded_tools: Vec<&'static str> = tool_specs::loaded(&settings)
             .iter()
             .map(|spec| spec.name)
             .collect();
         let available = tools::all_routes()?;
         let mut routes = Vec::new();
-        for name in &loaded {
+        for name in &loaded_tools {
             if let Some(route) = available.iter().find(|route| route.spec.name == *name) {
                 routes.push(route.clone());
             }
@@ -611,7 +611,7 @@ impl Server {
             );
             return Some(outcome);
         }
-        if let Err(error) = self.audit_admits(route.spec.read_only).await {
+        if let Err(error) = self.audit_admits(route.spec.is_read_only).await {
             let outcome: Outcome = Err(error.into());
             self.record_tool_call(
                 name,
@@ -745,7 +745,7 @@ impl Server {
             .lock()
             .map(|sinks| sinks.clone())
             .unwrap_or_default();
-        let mut dead = Vec::new();
+        let mut closed_sinks = Vec::new();
         for sink in &sinks {
             let accepted = sink.accepted();
             let subscribed_tables: Vec<String> = if everything {
@@ -759,7 +759,7 @@ impl Server {
             } else {
                 Vec::new()
             };
-            let wanted: Vec<&String> = uris
+            let wanted_uris: Vec<&String> = uris
                 .iter()
                 .filter(|uri| {
                     accepted
@@ -769,12 +769,12 @@ impl Server {
                 })
                 .chain(subscribed_tables.iter())
                 .collect();
-            let mut closed = false;
-            for uri in wanted {
+            let mut is_closed = false;
+            for uri in wanted_uris {
                 match sink.notify_resource_updated(uri.clone()).await {
                     Ok(()) => {}
                     Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => {
-                        closed = true;
+                        is_closed = true;
                         break;
                     }
                     Err(error) => {
@@ -782,24 +782,26 @@ impl Server {
                     }
                 }
             }
-            if !closed && accepted.resources_list_changed == Some(true) {
+            if !is_closed && accepted.resources_list_changed == Some(true) {
                 match sink.notify_resource_list_changed().await {
                     Ok(())
                     | Err(rmcp::service::SubscriptionSendError::NotificationNotAccepted(_)) => {}
-                    Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => closed = true,
+                    Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => {
+                        is_closed = true
+                    }
                     Err(error) => {
                         tracing::debug!(%error, "a resource list change was not delivered");
                     }
                 }
             }
-            if closed {
-                dead.push(sink.id().clone());
+            if is_closed {
+                closed_sinks.push(sink.id().clone());
             }
         }
-        if !dead.is_empty()
+        if !closed_sinks.is_empty()
             && let Ok(mut held) = self.sinks.lock()
         {
-            held.retain(|sink| !dead.contains(sink.id()));
+            held.retain(|sink| !closed_sinks.contains(sink.id()));
         }
         if let Some(peer) = &older_peer {
             for uri in uris.iter().skip(1) {
@@ -809,7 +811,7 @@ impl Server {
                 tracing::debug!(%error, "a resource list change was not delivered");
             }
         }
-        let subscribed: Vec<(Peer<RoleServer>, String)> = match self.older_subscriptions.lock() {
+        let subscriptions: Vec<(Peer<RoleServer>, String)> = match self.older_subscriptions.lock() {
             Ok(mut held) => {
                 held.retain(|(peer, _)| !peer.is_transport_closed());
                 held.iter()
@@ -824,7 +826,7 @@ impl Server {
             }
             Err(_) => Vec::new(),
         };
-        for (peer, uri) in &subscribed {
+        for (peer, uri) in &subscriptions {
             notify_older_peer(peer, uri).await;
         }
     }
@@ -844,7 +846,7 @@ impl Server {
             .is_some_and(|failure| failure.decision() == Decision::Refused);
         self.counters.record_call(refused, outcome.is_err());
         let settings = self.context.settings();
-        let deprecated = self
+        let deprecation_note = self
             .route(tool)
             .is_some_and(|route| route.spec.deprecated.is_some())
             .then(|| "deprecated".to_owned());
@@ -852,7 +854,7 @@ impl Server {
             Ok(Reply::Output(output)) => (
                 &output.facts,
                 output.facts.decision.unwrap_or(Decision::Allowed),
-                deprecated.clone(),
+                deprecation_note.clone(),
                 None,
                 None,
             ),
@@ -869,7 +871,7 @@ impl Server {
                     .facts()
                     .decision
                     .unwrap_or_else(|| failure.decision()),
-                failure.rule().or(deprecated),
+                failure.rule().or(deprecation_note),
                 Some(failure.audit_outcome()),
                 Some(failure.error().id().as_str()),
             ),
@@ -959,7 +961,7 @@ fn build_info(
     features: std::collections::BTreeMap<&'static str, bool>,
 ) -> InitializeResult {
     let names: Vec<&str> = routes.iter().map(|route| route.spec.name).collect();
-    let feature_list: Vec<String> = features
+    let features: Vec<String> = features
         .iter()
         .map(|(name, enabled)| format!("{name}={enabled}"))
         .collect();
@@ -974,7 +976,7 @@ fn build_info(
         prompts::DIAGNOSE_SLOW_QUERY,
         prompts::REVIEW_INDEXES,
         prompts::PLAN_COLUMN_CHANGE,
-        feature_list.join(", ")
+        features.join(", ")
     );
     let capabilities = ServerCapabilities::builder()
         .enable_tools()
@@ -1008,7 +1010,9 @@ fn request_id_from(context: &RequestContext<RoleServer>) -> String {
         if let Some(value) = context.meta.get(key).and_then(serde_json::Value::as_str) {
             let clean: String = value
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+                .filter(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '-')
+                })
                 .take(128)
                 .collect();
             if !clean.is_empty() {
@@ -1060,7 +1064,7 @@ impl ServerHandler for Server {
             let arguments = request.arguments.unwrap_or_default();
             let principal = self.principal_for(&context);
             let next_arguments = arguments.clone();
-            let read_only = self.route(&name).is_some_and(|route| route.spec.read_only);
+            let read_only = self.route(&name).is_some_and(|route| route.spec.is_read_only);
             if tasks::is_task_tool(&name)
                 && context
                     .client_capabilities()

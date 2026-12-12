@@ -132,7 +132,7 @@ pub async fn call_tool(
     match gatekeeper.server.run_once_check(
         &principal.name,
         &name,
-        route.spec.read_only,
+        route.spec.is_read_only,
         &next_arguments,
     ) {
         Ok(None) => {}
@@ -342,8 +342,8 @@ fn tool_entry(route: &Route) -> Option<Value> {
             .map_or(Value::Null, |group| json!(group.as_str())),
     );
     object.insert("scope".to_owned(), json!(route.spec.scope));
-    object.insert("readOnly".to_owned(), json!(route.spec.read_only));
-    object.insert("destructive".to_owned(), json!(route.spec.destructive));
+    object.insert("isReadOnly".to_owned(), json!(route.spec.is_read_only));
+    object.insert("isDestructive".to_owned(), json!(route.spec.is_destructive));
     object.insert(
         "modes".to_owned(),
         json!(

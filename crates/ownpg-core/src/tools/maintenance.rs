@@ -13,7 +13,7 @@ use super::read::facts_for;
 use super::write::dry_run_reply;
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route, text_rows};
 use crate::error::{Error, Result};
-use crate::render::{QualifiedName, ident_list, quote_ident, verify};
+use crate::render::{QualifiedName, identifier_list, quote_identifier, verify};
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
@@ -291,7 +291,10 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
                 .into());
             }
             let limit = args.buffer_usage_limit.trim();
-            if !limit.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+            if !limit
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == ' ')
+            {
                 return Err(Error::ArgumentInvalid {
                     argument: "buffer_usage_limit".to_owned(),
                     detail: "use a size such as 256MB or 0".to_owned(),
@@ -364,7 +367,10 @@ pub fn analyze(call: Call, args: AnalyzeArgs) -> BoxFuture<'static, Outcome> {
         if !args.columns.is_empty()
             && let Some(first) = names.first_mut()
         {
-            first.push_str(&format!(" ({})", ident_list("columns", &args.columns)?));
+            first.push_str(&format!(
+                " ({})",
+                identifier_list("columns", &args.columns)?
+            ));
         }
         let options = if args.skip_locked {
             " (SKIP_LOCKED)"
@@ -433,7 +439,7 @@ pub fn reindex(call: Call, args: ReindexArgs) -> BoxFuture<'static, Outcome> {
             ),
             ReindexScope::Schema => format!(
                 "REINDEX SCHEMA{concurrently} {}",
-                quote_ident(&call.settings().schema.value)
+                quote_identifier(&call.settings().schema.value)
             ),
         };
         run_maintenance(
@@ -601,9 +607,9 @@ pub fn vacuum_needs(call: Call, _args: super::health::NoArgs) -> BoxFuture<'stat
             .catalog_rows(&vacuum_needs_sql(call.engine().features()), &[&scoped])
             .await?;
         let truncated = rows.len() > VACUUM_NEEDS_CAP;
-        let mut needs = Vec::new();
+        let mut missing_fields = Vec::new();
         for row in rows.iter().take(VACUUM_NEEDS_CAP) {
-            needs.push(VacuumNeed {
+            missing_fields.push(VacuumNeed {
                 table: catalog::read_column(row, 0)?,
                 live_rows: catalog::read_column(row, 1)?,
                 dead_rows: catalog::read_column(row, 2)?,
@@ -631,7 +637,7 @@ pub fn vacuum_needs(call: Call, _args: super::health::NoArgs) -> BoxFuture<'stat
                 ("needs_analyze", "bool"),
                 ("last_autovacuum", "text"),
             ],
-            needs
+            missing_fields
                 .iter()
                 .map(|need| {
                     vec![
@@ -649,9 +655,9 @@ pub fn vacuum_needs(call: Call, _args: super::health::NoArgs) -> BoxFuture<'stat
             None,
         );
         let result = VacuumNeeds {
-            row_count: needs.len(),
+            row_count: missing_fields.len(),
             truncated,
-            rows: needs,
+            rows: missing_fields,
             order: "dead_rows desc, table",
             notice: UNTRUSTED_NOTICE,
         };

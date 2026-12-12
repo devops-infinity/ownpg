@@ -233,7 +233,7 @@ expression: tools
     },
     "outputSchema": {
       "$defs": {
-        "ColumnInfo": {
+        "CatalogColumn": {
           "properties": {
             "comment": {
               "type": [
@@ -276,7 +276,7 @@ expression: tools
           ],
           "type": "object"
         },
-        "ConstraintInfo": {
+        "CatalogConstraint": {
           "properties": {
             "definition": {
               "type": "string"
@@ -299,36 +299,7 @@ expression: tools
           ],
           "type": "object"
         },
-        "ExtensionDescription": {
-          "properties": {
-            "comment": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "name": {
-              "type": "string"
-            },
-            "relocatable": {
-              "type": "boolean"
-            },
-            "schema": {
-              "type": "string"
-            },
-            "version": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "version",
-            "schema",
-            "relocatable"
-          ],
-          "type": "object"
-        },
-        "IndexInfo": {
+        "CatalogIndex": {
           "properties": {
             "definition": {
               "type": "string"
@@ -360,24 +331,7 @@ expression: tools
           ],
           "type": "object"
         },
-        "ObjectType": {
-          "enum": [
-            "schema",
-            "table",
-            "view",
-            "materialized_view",
-            "sequence",
-            "function",
-            "procedure",
-            "type",
-            "index",
-            "extension",
-            "publication",
-            "event_trigger"
-          ],
-          "type": "string"
-        },
-        "PartitionInfo": {
+        "CatalogPartition": {
           "properties": {
             "bound": {
               "type": [
@@ -394,7 +348,7 @@ expression: tools
           ],
           "type": "object"
         },
-        "PolicyInfo": {
+        "CatalogPolicy": {
           "properties": {
             "command": {
               "type": "string"
@@ -431,6 +385,71 @@ expression: tools
             "roles"
           ],
           "type": "object"
+        },
+        "CatalogTrigger": {
+          "properties": {
+            "definition": {
+              "type": "string"
+            },
+            "enable_mode": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "definition",
+            "enable_mode"
+          ],
+          "type": "object"
+        },
+        "ExtensionDescription": {
+          "properties": {
+            "comment": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "relocatable": {
+              "type": "boolean"
+            },
+            "schema": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "schema",
+            "relocatable"
+          ],
+          "type": "object"
+        },
+        "ObjectType": {
+          "enum": [
+            "schema",
+            "table",
+            "view",
+            "materialized_view",
+            "sequence",
+            "function",
+            "procedure",
+            "type",
+            "index",
+            "extension",
+            "publication",
+            "event_trigger"
+          ],
+          "type": "string"
         },
         "PrivilegeRow": {
           "properties": {
@@ -482,7 +501,7 @@ expression: tools
             "inherit": {
               "type": "boolean"
             },
-            "member_of": {
+            "member_roles": {
               "items": {
                 "type": "string"
               },
@@ -514,7 +533,7 @@ expression: tools
             "replication",
             "bypass_rls",
             "connection_limit",
-            "member_of",
+            "member_roles",
             "config"
           ],
           "type": "object"
@@ -644,7 +663,7 @@ expression: tools
           "properties": {
             "columns": {
               "items": {
-                "$ref": "#/$defs/ColumnInfo"
+                "$ref": "#/$defs/CatalogColumn"
               },
               "type": "array"
             },
@@ -656,7 +675,7 @@ expression: tools
             },
             "constraints": {
               "items": {
-                "$ref": "#/$defs/ConstraintInfo"
+                "$ref": "#/$defs/CatalogConstraint"
               },
               "type": "array"
             },
@@ -669,7 +688,7 @@ expression: tools
             },
             "indexes": {
               "items": {
-                "$ref": "#/$defs/IndexInfo"
+                "$ref": "#/$defs/CatalogIndex"
               },
               "type": "array"
             },
@@ -687,7 +706,7 @@ expression: tools
             },
             "partitions": {
               "items": {
-                "$ref": "#/$defs/PartitionInfo"
+                "$ref": "#/$defs/CatalogPartition"
               },
               "type": "array"
             },
@@ -696,7 +715,7 @@ expression: tools
             },
             "policies": {
               "items": {
-                "$ref": "#/$defs/PolicyInfo"
+                "$ref": "#/$defs/CatalogPolicy"
               },
               "type": "array"
             },
@@ -722,7 +741,7 @@ expression: tools
             },
             "triggers": {
               "items": {
-                "$ref": "#/$defs/TriggerInfo"
+                "$ref": "#/$defs/CatalogTrigger"
               },
               "type": "array"
             },
@@ -750,30 +769,11 @@ expression: tools
           ],
           "type": "object"
         },
-        "TriggerInfo": {
-          "properties": {
-            "definition": {
-              "type": "string"
-            },
-            "enable_mode": {
-              "type": "string"
-            },
-            "name": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "definition",
-            "enable_mode"
-          ],
-          "type": "object"
-        },
         "TypeDescription": {
           "properties": {
             "attributes": {
               "items": {
-                "$ref": "#/$defs/ColumnInfo"
+                "$ref": "#/$defs/CatalogColumn"
               },
               "type": "array"
             },
@@ -1250,7 +1250,7 @@ expression: tools
         "mode": {
           "type": "string"
         },
-        "open_cursors": {
+        "open_cursor_count": {
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -1335,7 +1335,7 @@ expression: tools
         "tools",
         "settings",
         "attempts",
-        "open_cursors",
+        "open_cursor_count",
         "features",
         "host_programs",
         "version"
@@ -1468,7 +1468,7 @@ expression: tools
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -1477,7 +1477,7 @@ expression: tools
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -1717,7 +1717,7 @@ expression: tools
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -1726,7 +1726,7 @@ expression: tools
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -1955,7 +1955,7 @@ expression: tools
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -1964,7 +1964,7 @@ expression: tools
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2218,7 +2218,7 @@ expression: tools
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -2227,7 +2227,7 @@ expression: tools
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2443,7 +2443,7 @@ expression: tools
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -2452,7 +2452,7 @@ expression: tools
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2730,7 +2730,7 @@ expression: tools
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -2739,7 +2739,7 @@ expression: tools
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2840,7 +2840,17 @@ expression: tools
     },
     "outputSchema": {
       "$defs": {
-        "HandleInfo": {
+        "HandleState": {
+          "enum": [
+            "open",
+            "expired",
+            "committed",
+            "rolled_back",
+            "lost"
+          ],
+          "type": "string"
+        },
+        "HandleStatus": {
           "properties": {
             "expires_in_seconds": {
               "format": "uint64",
@@ -2862,7 +2872,7 @@ expression: tools
             "state": {
               "$ref": "#/$defs/HandleState"
             },
-            "statements": {
+            "statement_count": {
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -2873,20 +2883,10 @@ expression: tools
             "state",
             "principal",
             "savepoints",
-            "statements",
+            "statement_count",
             "expires_in_seconds"
           ],
           "type": "object"
-        },
-        "HandleState": {
-          "enum": [
-            "open",
-            "expired",
-            "committed",
-            "rolled_back",
-            "lost"
-          ],
-          "type": "string"
         },
         "Operation": {
           "enum": [
@@ -2903,7 +2903,7 @@ expression: tools
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "handle": {
-          "$ref": "#/$defs/HandleInfo"
+          "$ref": "#/$defs/HandleStatus"
         },
         "operation": {
           "$ref": "#/$defs/Operation"

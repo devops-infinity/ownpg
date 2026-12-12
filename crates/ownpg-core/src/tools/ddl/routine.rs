@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{Missing, Toggle, cascade_suffix, decimal, if_exists_clause, run_ddl, scoped_name};
 use crate::error::{Error, Result};
 use crate::render::{
-    expression, quote_ident, quote_literal, returns_type, type_name, validate_ident,
+    expression, quote_identifier, quote_literal, returns_type, type_name, validate_identifier,
 };
 use crate::tool_specs;
 use crate::tools::{Call, Outcome, Route, route};
@@ -16,7 +16,7 @@ const ALLOWED_LANGUAGES: [&str; 2] = ["sql", "plpgsql"];
 
 fn safe_language(argument: &str, text: &str) -> Result<String> {
     let trimmed = text.trim();
-    validate_ident(argument, trimmed)?;
+    validate_identifier(argument, trimmed)?;
     let lowered = trimmed.to_ascii_lowercase();
     if !ALLOWED_LANGUAGES.contains(&lowered.as_str()) {
         return Err(Error::ArgumentInvalid {
@@ -163,7 +163,7 @@ pub struct RoutineArgs {
     pub transaction: String,
 }
 
-fn argument_list(arguments: &[Argument], with_defaults: bool) -> Result<String> {
+fn argument_list(arguments: &[Argument], include_defaults: bool) -> Result<String> {
     let mut parts = Vec::new();
     for argument in arguments {
         let mut part = String::new();
@@ -174,12 +174,12 @@ fn argument_list(arguments: &[Argument], with_defaults: bool) -> Result<String> 
             ArgumentMode::Variadic => part.push_str("VARIADIC "),
         }
         if !argument.name.trim().is_empty() {
-            validate_ident("arguments", argument.name.trim())?;
-            part.push_str(&quote_ident(argument.name.trim()));
+            validate_identifier("arguments", argument.name.trim())?;
+            part.push_str(&quote_identifier(argument.name.trim()));
             part.push(' ');
         }
         part.push_str(&type_name("arguments", &argument.data_type)?);
-        if with_defaults && !argument.default.trim().is_empty() {
+        if include_defaults && !argument.default.trim().is_empty() {
             part.push_str(&format!(
                 " DEFAULT {}",
                 expression("arguments", &argument.default)?
@@ -221,7 +221,7 @@ fn config_clauses(field: &str, settings: &[String]) -> Result<Vec<String>> {
                 argument: field.to_owned(),
                 detail: format!("`{setting}` is not name = value"),
             })?;
-        validate_ident(field, name.trim())?;
+        validate_identifier(field, name.trim())?;
         let value = value.trim();
         if value.is_empty() {
             return Err(Error::ArgumentInvalid {
@@ -231,15 +231,17 @@ fn config_clauses(field: &str, settings: &[String]) -> Result<Vec<String>> {
         }
         let rendered = if value.starts_with('\'') {
             expression(field, value)?
-        } else if value
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '-')
-        {
+        } else if value.chars().all(|character| {
+            character.is_alphanumeric() || character == '_' || character == '.' || character == '-'
+        }) {
             value.to_owned()
         } else {
             quote_literal(value)
         };
-        out.push(format!("SET {} = {rendered}", quote_ident(name.trim())));
+        out.push(format!(
+            "SET {} = {rendered}",
+            quote_identifier(name.trim())
+        ));
     }
     Ok(out)
 }
@@ -260,7 +262,7 @@ fn definer_search_path(schema: &str, set_config: &[String]) -> Result<String> {
     }
     Ok(format!(
         "SET search_path = {}, pg_temp",
-        quote_ident(schema)
+        quote_identifier(schema)
     ))
 }
 
@@ -296,7 +298,7 @@ pub fn routine(call: Call, args: RoutineArgs) -> BoxFuture<'static, Outcome> {
                         returns_type("returns", &args.returns)?
                     ));
                 }
-                sql.push_str(&format!(" LANGUAGE {}", quote_ident(&language)));
+                sql.push_str(&format!(" LANGUAGE {}", quote_identifier(&language)));
                 sql.push_str(match args.volatility {
                     Volatility::Unset => "",
                     Volatility::Volatile => " VOLATILE",
@@ -380,7 +382,7 @@ pub fn routine(call: Call, args: RoutineArgs) -> BoxFuture<'static, Outcome> {
                     )?);
                 }
                 if !args.owner.trim().is_empty() {
-                    validate_ident("owner", args.owner.trim())?;
+                    validate_identifier("owner", args.owner.trim())?;
                     if !clauses.is_empty() {
                         return Err(Error::ArgumentInvalid {
                             argument: "owner".to_owned(),
@@ -391,7 +393,7 @@ pub fn routine(call: Call, args: RoutineArgs) -> BoxFuture<'static, Outcome> {
                     (
                         format!(
                             "ALTER {word} {signature} OWNER TO {}",
-                            quote_ident(args.owner.trim())
+                            quote_identifier(args.owner.trim())
                         ),
                         &["AlterOwnerStmt"],
                     )
@@ -410,11 +412,11 @@ pub fn routine(call: Call, args: RoutineArgs) -> BoxFuture<'static, Outcome> {
                 }
             }
             RoutineOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER {word} {signature} RENAME TO {}",
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
@@ -555,8 +557,8 @@ pub struct TriggerArgs {
 
 pub fn trigger(call: Call, args: TriggerArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        validate_ident("name", &args.name)?;
-        let trigger_name = quote_ident(&args.name);
+        validate_identifier("name", &args.name)?;
+        let trigger_name = quote_identifier(&args.name);
         let on_table = |field: &str| -> Result<String> {
             let mut missing = Missing::new();
             missing.need("table", !args.table.trim().is_empty());
@@ -588,14 +590,17 @@ pub fn trigger(call: Call, args: TriggerArgs) -> BoxFuture<'static, Outcome> {
                     if *event == TriggerEvent::Update && !args.update_columns.is_empty() {
                         text.push_str(&format!(
                             " OF {}",
-                            crate::render::ident_list("update_columns", &args.update_columns)?
+                            crate::render::identifier_list("update_columns", &args.update_columns)?
                         ));
                     }
                     events.push(text);
                 }
                 let function = scoped_name(&call, "function", &args.function)?;
-                let literals: Vec<String> =
-                    args.arguments.iter().map(|a| quote_literal(a)).collect();
+                let literals: Vec<String> = args
+                    .arguments
+                    .iter()
+                    .map(|argument| quote_literal(argument))
+                    .collect();
                 let mut sql = format!(
                     "CREATE{}{} TRIGGER {trigger_name} {timing} {} ON {table}",
                     if args.or_replace { " OR REPLACE" } else { "" },
@@ -614,17 +619,17 @@ pub fn trigger(call: Call, args: TriggerArgs) -> BoxFuture<'static, Outcome> {
                 }
                 let mut transitions = Vec::new();
                 if !args.old_table.trim().is_empty() {
-                    validate_ident("old_table", args.old_table.trim())?;
+                    validate_identifier("old_table", args.old_table.trim())?;
                     transitions.push(format!(
                         "OLD TABLE AS {}",
-                        quote_ident(args.old_table.trim())
+                        quote_identifier(args.old_table.trim())
                     ));
                 }
                 if !args.new_table.trim().is_empty() {
-                    validate_ident("new_table", args.new_table.trim())?;
+                    validate_identifier("new_table", args.new_table.trim())?;
                     transitions.push(format!(
                         "NEW TABLE AS {}",
-                        quote_ident(args.new_table.trim())
+                        quote_identifier(args.new_table.trim())
                     ));
                 }
                 if !transitions.is_empty() {
@@ -658,11 +663,11 @@ pub fn trigger(call: Call, args: TriggerArgs) -> BoxFuture<'static, Outcome> {
             }
             TriggerOperation::Rename => {
                 let table = on_table("rename")?;
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER TRIGGER {trigger_name} ON {table} RENAME TO {}",
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )

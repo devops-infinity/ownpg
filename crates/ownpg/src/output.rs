@@ -50,7 +50,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_closed_pipe_ends_the_write_quietly() {
+    fn a_closed_pipe_ends_the_write_without_an_error() {
         let outcome = emit(|_: &mut dyn Write| Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         assert!(outcome.is_ok());
     }

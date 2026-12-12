@@ -73,13 +73,13 @@ impl Via {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionInfo {
+pub struct SessionDetails {
     pub target: String,
     pub via: Via,
     pub endpoint: Option<Endpoint>,
     pub user: String,
     pub tls: Option<TlsPlan>,
-    pub tls_used: Option<bool>,
+    pub is_tls_used: Option<bool>,
     pub server_version: String,
     pub server_version_num: i32,
     pub role: String,
@@ -92,11 +92,11 @@ pub struct SessionInfo {
 pub struct Session {
     pub client: Client,
     pub cancel: CancelToken,
-    pub info: SessionInfo,
+    pub details: SessionDetails,
     tls: Arc<Tls>,
     driver: tokio::task::JoinHandle<()>,
     reopen: Option<Arc<ssh::Reopen>>,
-    kept_alive: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    lifetime_guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -146,7 +146,9 @@ impl Canceller {
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Session").field("info", &self.info).finish()
+        f.debug_struct("Session")
+            .field("details", &self.details)
+            .finish()
     }
 }
 
@@ -200,21 +202,21 @@ impl Session {
             }
             Ok(Err(_)) | Err(_) => return false,
         };
-        let mut reset = Vec::new();
+        let mut reset_statements = Vec::new();
         if open_block {
-            tracing::warn!(target = %self.info.target, "a pooled connection came back inside an open transaction; it is rolled back before reuse");
-            reset.push("ROLLBACK");
+            tracing::warn!(target = %self.details.target, "a pooled connection came back inside an open transaction; it is rolled back before reuse");
+            reset_statements.push("ROLLBACK");
         }
         if temporary {
-            reset.push("DISCARD TEMP");
+            reset_statements.push("DISCARD TEMP");
         }
-        if reset.is_empty() {
+        if reset_statements.is_empty() {
             return true;
         }
         matches!(
             tokio::time::timeout(
                 LIVENESS_TIMEOUT,
-                self.client.batch_execute(&reset.join("; "))
+                self.client.batch_execute(&reset_statements.join("; "))
             )
             .await,
             Ok(Ok(()))
@@ -227,7 +229,7 @@ impl Session {
             token: self.cancel.clone(),
             tls: Arc::clone(&self.tls),
             reopen: self.reopen.clone(),
-            target: self.info.target.clone(),
+            target: self.details.target.clone(),
         }
     }
 
@@ -436,7 +438,7 @@ impl Connector {
         &self,
         candidate: &Candidate,
         ssl_mode: SslMode,
-        session_options: bool,
+        include_session_options: bool,
     ) -> tokio_postgres::Config {
         let settings = &self.settings;
         let connection = &settings.connection;
@@ -493,14 +495,18 @@ impl Connector {
         #[cfg(target_os = "linux")]
         config.tcp_user_timeout(connection.connect_timeout.value);
         let mut options = Vec::new();
-        if session_options && settings.connection.pooled.value != Some(true) {
+        if include_session_options && settings.connection.pooled.value != Some(true) {
             options.extend(
                 session_settings(settings, None)
                     .into_iter()
                     .map(|(name, value)| format!("-c {name}={value}")),
             );
         }
-        if let Some(extra) = connection.options.as_ref().filter(|_| session_options) {
+        if let Some(extra) = connection
+            .options
+            .as_ref()
+            .filter(|_| include_session_options)
+        {
             options.push(extra.value.clone());
         }
         if !options.is_empty() {
@@ -526,7 +532,7 @@ impl Connector {
                         user: candidate.user.clone(),
                         outcome: Ok(()),
                     });
-                    session.info.attempts = attempts;
+                    session.details.attempts = attempts;
                     return Ok(session);
                 }
                 Err(error) => {
@@ -641,13 +647,13 @@ impl Connector {
             }
         };
         let tunnel = ssh::open(ssh, &target_host, target_port, &self.ssh_hints).await?;
-        let (stream, route, reopen, kept_alive) = tunnel.into_parts();
+        let (stream, route, reopen, lifetime_guards) = tunnel.into_parts();
         let target_name = format!("{target_host}:{target_port} via {}", route.join(" -> "));
         let mut session = self
             .connect_over(stream, &target_name, Via::Ssh, &candidate)
             .await?;
         session.reopen = Some(Arc::new(reopen));
-        session.kept_alive = kept_alive;
+        session.lifetime_guards = lifetime_guards;
         Ok(session)
     }
 
@@ -724,9 +730,9 @@ impl Connector {
             Endpoint::Socket { .. } => tokio_postgres::config::SslMode::Disable,
             Endpoint::Tcp { .. } => driver_ssl_mode(self.settings.connection.sslmode.value),
         };
-        let pooled = self.settings.connection.pooled.value == Some(true);
+        let is_pooled = self.settings.connection.pooled.value == Some(true);
         let schema = self.settings.schema.value.clone();
-        let search_path = if pooled {
+        let search_path = if is_pooled {
             String::new()
         } else {
             client
@@ -747,36 +753,36 @@ impl Connector {
         let server_version: String = row.try_get(1)?;
         let role: String = row.try_get(2)?;
         let database: String = row.try_get(3)?;
-        if !pooled && server_version_num >= 170_000 {
+        if !is_pooled && server_version_num >= 170_000 {
             let millis = self.settings.limits.transaction_timeout.value.as_millis();
             client
                 .batch_execute(&format!("SET transaction_timeout = {millis}"))
                 .await?;
         }
-        let tls_used = tls_used_from(used_ssl);
+        let is_tls_used = tls_used_from(used_ssl);
         let cancel = client.cancel_token();
         Ok(Session {
             client,
             cancel,
-            info: SessionInfo {
+            details: SessionDetails {
                 target,
                 via,
                 endpoint,
                 user: candidate.user.clone(),
                 tls: (via != Via::Socket).then_some(tls.plan),
-                tls_used,
+                is_tls_used,
                 server_version,
                 server_version_num,
                 role,
                 database,
                 search_path,
-                pooled,
+                pooled: is_pooled,
                 attempts: Vec::new(),
             },
             tls: Arc::clone(tls),
             driver,
             reopen: None,
-            kept_alive: Vec::new(),
+            lifetime_guards: Vec::new(),
         })
     }
 }
@@ -832,7 +838,7 @@ pub fn pooled_transaction_prefix(settings: &Settings, server_version_num: i32) -
     Some(statements.join("; "))
 }
 
-impl SessionInfo {
+impl SessionDetails {
     #[must_use]
     pub fn tls_warning(&self) -> Option<String> {
         let plan = self.tls?;
@@ -1072,8 +1078,8 @@ mod tests {
 
     #[test]
     fn the_tls_warning_fires_for_unverified_and_unencrypted_tcp_only() {
-        let info = |via: Via, mode: tokio_postgres::config::SslMode, verification: Verification| {
-            SessionInfo {
+        let plan = |via: Via, mode: tokio_postgres::config::SslMode, verification: Verification| {
+            SessionDetails {
                 target: "db:5432".to_owned(),
                 via,
                 endpoint: None,
@@ -1082,9 +1088,9 @@ mod tests {
                     driver_mode: mode,
                     verification,
                     roots: tls::RootSource::NotNeeded,
-                    client_certificate: false,
+                    has_client_certificate: false,
                 }),
-                tls_used: None,
+                is_tls_used: None,
                 server_version: String::new(),
                 server_version_num: 180_000,
                 role: String::new(),
@@ -1095,7 +1101,7 @@ mod tests {
             }
         };
         assert!(
-            info(
+            plan(
                 Via::Socket,
                 tokio_postgres::config::SslMode::Disable,
                 Verification::None
@@ -1104,7 +1110,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            info(
+            plan(
                 Via::Tcp,
                 tokio_postgres::config::SslMode::Disable,
                 Verification::None
@@ -1114,7 +1120,7 @@ mod tests {
             .contains("not encrypted")
         );
         assert!(
-            info(
+            plan(
                 Via::Tcp,
                 tokio_postgres::config::SslMode::Require,
                 Verification::None
@@ -1124,7 +1130,7 @@ mod tests {
             .contains("not verified")
         );
         assert!(
-            info(
+            plan(
                 Via::Tcp,
                 tokio_postgres::config::SslMode::Require,
                 Verification::Full

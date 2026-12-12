@@ -27,12 +27,12 @@ fn main() -> ExitCode {
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let with_backtrace = backtrace_requested();
+        let has_backtrace = backtrace_requested();
         {
             let mut stderr = io::stderr().lock();
-            write_panic_report(&mut stderr, info, with_backtrace);
+            write_panic_report(&mut stderr, info, has_backtrace);
         }
-        if with_backtrace {
+        if has_backtrace {
             previous(info);
         }
     }));
@@ -41,7 +41,7 @@ fn install_panic_hook() {
 fn write_panic_report(
     out: &mut impl Write,
     info: &std::panic::PanicHookInfo<'_>,
-    with_backtrace: bool,
+    has_backtrace: bool,
 ) {
     let _ = writeln!(out, "OwnPG stopped unexpectedly.");
     let _ = writeln!(
@@ -50,7 +50,7 @@ fn write_panic_report(
     );
     let _ = writeln!(out, "{}", build_info::ISSUES_URL);
     let _ = writeln!(out, "  version: {}", build_info::version_line());
-    if !with_backtrace {
+    if !has_backtrace {
         let _ = writeln!(out, "{info}");
     }
 }
@@ -78,8 +78,13 @@ mod tests {
         let result = std::panic::catch_unwind(|| panic!("a deliberate test panic"));
         std::panic::set_hook(previous);
         assert!(result.is_err());
-        let text = String::from_utf8(captured.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .unwrap_or_default();
+        let text = String::from_utf8(
+            captured
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+        )
+        .unwrap_or_default();
         assert!(text.contains("OwnPG stopped unexpectedly."), "{text}");
         assert!(text.contains("a deliberate test panic"), "{text}");
         assert!(text.contains(file!()), "{text}");
@@ -98,8 +103,13 @@ mod tests {
         let result = std::panic::catch_unwind(|| panic!("a second deliberate test panic"));
         std::panic::set_hook(previous);
         assert!(result.is_err());
-        let text = String::from_utf8(captured.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .unwrap_or_default();
+        let text = String::from_utf8(
+            captured
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+        )
+        .unwrap_or_default();
         assert!(text.contains("OwnPG stopped unexpectedly."), "{text}");
         assert!(!text.contains("panicked at"), "{text}");
     }

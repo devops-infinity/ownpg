@@ -17,7 +17,7 @@ use crate::config::Settings;
 use crate::config::programs::find_program;
 use crate::connect::{Endpoint, Via};
 use crate::error::{Error, Result};
-use crate::render::quote_ident;
+use crate::render::quote_identifier;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -83,10 +83,10 @@ fn base_command(program: &Path) -> tokio::process::Command {
 }
 
 pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
-    let mut report = Vec::new();
+    let mut report_lines = Vec::new();
     for name in PROGRAMS {
         let Some(path) = find_program(settings, name) else {
-            report.push(HostProgram {
+            report_lines.push(HostProgram {
                 name: name.to_owned(),
                 path: None,
                 version: None,
@@ -106,13 +106,13 @@ pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
                 .map(str::to_owned),
             _ => None,
         };
-        report.push(HostProgram {
+        report_lines.push(HostProgram {
             name: name.to_owned(),
             path: Some(path.display().to_string()),
             version,
         });
     }
-    report
+    report_lines
 }
 
 struct ConnectionEnv {
@@ -126,12 +126,12 @@ fn pgpass_escape(value: &str) -> String {
 
 async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
     let settings = call.settings();
-    let info = call.engine().info().await;
-    let endpoint = match (info.via, info.endpoint) {
+    let details = call.engine().details().await;
+    let endpoint = match (details.via, details.endpoint) {
         (Via::Ssh, _) | (_, None) => {
             return Err(Error::ConfigInvalid {
                 setting: "ssh".to_owned(),
-                value: info.target,
+                value: details.target,
                 detail: "host programs cannot use the in-process SSH tunnel; connect directly, or run the program on the far host".to_owned(),
             });
         }
@@ -172,7 +172,7 @@ async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
             }
         }
     }
-    vars.push(("PGUSER".to_owned(), info.user.clone()));
+    vars.push(("PGUSER".to_owned(), details.user.clone()));
     vars.push(("PGDATABASE".to_owned(), settings.database.value.clone()));
     vars.push((
         "PGCONNECT_TIMEOUT".to_owned(),
@@ -211,7 +211,7 @@ async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
             &mut file,
             format!(
                 "*:*:*:{}:{}\n",
-                pgpass_escape(&info.user),
+                pgpass_escape(&details.user),
                 pgpass_escape(password.value.expose())
             )
             .as_bytes(),
@@ -235,10 +235,10 @@ const PASSFILE_PREFIX: &str = "ownpg-pgpass-";
 const STALE_PASSFILE_AGE: Duration = Duration::from_secs(86_400);
 
 pub fn sweep_stale_passfiles(data_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(data_dir) else {
+    let Ok(directory_entries) = std::fs::read_dir(data_dir) else {
         return;
     };
-    for entry in entries.filter_map(|entry| entry.ok()) {
+    for entry in directory_entries.filter_map(|entry| entry.ok()) {
         let name = entry.file_name();
         if !name.to_string_lossy().starts_with(PASSFILE_PREFIX) {
             continue;
@@ -349,16 +349,16 @@ fn output_name(argument: &str, value: &str) -> Result<String> {
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let valid = !name.is_empty()
+    let is_valid = !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
         && !name.ends_with('.')
         && !RESERVED_WINDOWS_STEMS.contains(&stem.as_str())
         && !name.ends_with(PARTIAL_SUFFIX)
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !valid {
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+        });
+    if !is_valid {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
             detail: "use a plain file name of letters, digits, dots, underscores, and hyphens that does not start or end with a dot and is not a reserved device name; it lands inside output_dir".to_owned(),
@@ -453,10 +453,10 @@ impl Drop for StagingGuard {
 const STALE_PARTIAL_AGE: Duration = Duration::from_secs(90_000);
 
 fn sweep_stale_partials(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(directory_entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.filter_map(std::result::Result::ok) {
+    for entry in directory_entries.filter_map(std::result::Result::ok) {
         if !entry
             .file_name()
             .to_string_lossy()
@@ -509,15 +509,16 @@ fn compress_spec(value: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let (method, level) = spec.split_once(':').unwrap_or((spec, ""));
-    let method_ok = method.is_empty()
-        || method.chars().all(|c| c.is_ascii_digit())
+    let is_method_allowed = method.is_empty()
+        || method.chars().all(|character| character.is_ascii_digit())
         || matches!(method, "gzip" | "lz4" | "zstd" | "none");
-    let level_ok = level.is_empty()
-        || level.chars().all(|c| c.is_ascii_digit())
-        || level
-            .split(',')
-            .all(|part| part.chars().all(|c| c.is_ascii_alphanumeric() || c == '='));
-    if !method_ok || !level_ok {
+    let is_level_allowed = level.is_empty()
+        || level.chars().all(|character| character.is_ascii_digit())
+        || level.split(',').all(|part| {
+            part.chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '=')
+        });
+    if !is_method_allowed || !is_level_allowed {
         return Err(Error::ArgumentInvalid {
             argument: "compress".to_owned(),
             detail: "use a level such as 6, or a method such as gzip, lz4, zstd, or none with an optional :level".to_owned(),
@@ -534,7 +535,7 @@ fn plain_text(argument: &str, value: &str, max: usize) -> Result<Option<String>>
     if text.len() > max
         || text
             .chars()
-            .any(|c| c.is_control() || matches!(c, '\'' | '"' | '\\'))
+            .any(|character| character.is_control() || matches!(character, '\'' | '"' | '\\'))
     {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
@@ -741,7 +742,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     let progress = call.progress.clone();
     let mut sent = 0usize;
     let mut out_reader = stdout.map(|pipe| BufReader::new(pipe).lines());
-    let mut err_reader = stderr.map(|pipe| BufReader::new(pipe).lines());
+    let mut stderr_reader = stderr.map(|pipe| BufReader::new(pipe).lines());
     let deadline = tokio::time::sleep(Duration::from_secs(job.timeout_seconds.clamp(1, 86_400)));
     tokio::pin!(deadline);
     let status = loop {
@@ -756,7 +757,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
                 _ => out_reader = None,
             },
             line = async {
-                match err_reader.as_mut() {
+                match stderr_reader.as_mut() {
                     Some(reader) => reader.next_line().await,
                     None => std::future::pending().await,
                 }
@@ -770,9 +771,9 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
                     }
                     push_tail(&mut stderr_lines, line);
                 }
-                _ => err_reader = None,
+                _ => stderr_reader = None,
             },
-            status = child.wait(), if out_reader.is_none() && err_reader.is_none() => {
+            status = child.wait(), if out_reader.is_none() && stderr_reader.is_none() => {
                 break status.map_err(|error| Error::SubprocessFailed {
                     program: job.program.to_owned(),
                     status: format!("could not be waited for: {error}"),
@@ -893,21 +894,21 @@ fn file_sha256(path: &Path) -> Option<String> {
 }
 
 fn directory_size(path: &Path) -> Option<u64> {
-    let mut total = 0;
+    let mut total_bytes = 0;
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        let entries = std::fs::read_dir(&dir).ok()?;
-        for entry in entries {
+        let directory_entries = std::fs::read_dir(&dir).ok()?;
+        for entry in directory_entries {
             let entry = entry.ok()?;
             let metadata = entry.metadata().ok()?;
             if metadata.is_dir() {
                 pending.push(entry.path());
             } else {
-                total += metadata.len();
+                total_bytes += metadata.len();
             }
         }
     }
-    Some(total)
+    Some(total_bytes)
 }
 
 const fn default_true() -> bool {
@@ -993,7 +994,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         let settings = call.settings();
         let mut arguments = vec![
             format!("--dbname={}", settings.database.value),
-            format!("--schema={}", quote_ident(&settings.schema.value)),
+            format!("--schema={}", quote_identifier(&settings.schema.value)),
             format!("--format={}", args.format.flag()),
             "--no-password".to_owned(),
         ];
@@ -1189,9 +1190,9 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
         }
         let jobs = number("jobs", &args.jobs)?;
         let transaction_size = number("transaction_size", &args.transaction_size)?;
-        let batched = jobs.is_some() || transaction_size.is_some();
-        let single_transaction = args.single_transaction.as_bool().unwrap_or(!batched);
-        if single_transaction && batched {
+        let is_batched = jobs.is_some() || transaction_size.is_some();
+        let single_transaction = args.single_transaction.as_bool().unwrap_or(!is_batched);
+        if single_transaction && is_batched {
             return Err(Error::ArgumentInvalid {
                 argument: if jobs.is_some() { "jobs" } else { "transaction_size" }.to_owned(),
                 detail: "parallel jobs and transaction_size cannot run inside a single transaction; leave single_transaction unset or false".to_owned(),
@@ -1206,7 +1207,8 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             .into());
         }
         let if_exists = args.clean && args.if_exists.as_bool().unwrap_or(true);
-        let exit_on_error = !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
+        let should_exit_on_error =
+            !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
         let dir = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
         let input = existing_input(&dir, &name)?;
@@ -1228,7 +1230,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             ("--no-owner", args.no_owner),
             ("--no-privileges", args.no_privileges),
             ("--single-transaction", single_transaction),
-            ("--exit-on-error", exit_on_error),
+            ("--exit-on-error", should_exit_on_error),
         ] {
             if set {
                 arguments.push(flag.to_owned());
@@ -1446,14 +1448,14 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
         } else {
             absolute_directory("new_bindir", &args.new_bindir)?
         };
-        let info = call.engine().info().await;
+        let details = call.engine().details().await;
         let mut arguments = vec![
             "--check".to_owned(),
             format!("--old-bindir={}", old_bindir.display()),
             format!("--new-bindir={}", new_bindir.display()),
             format!("--old-datadir={}", old_datadir.display()),
             format!("--new-datadir={}", new_datadir.display()),
-            format!("--username={}", info.user),
+            format!("--username={}", details.user),
         ];
         for (flag, value) in [
             ("--old-port", &args.old_port),

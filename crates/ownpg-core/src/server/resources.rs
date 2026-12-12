@@ -92,12 +92,12 @@ pub fn parse_uri(uri: &str, database: &str, schema: &str) -> Result<ResourceTarg
             "the path is {database}/{schema} or {database}/{schema}/{table}",
         ));
     }
-    let decoded: Option<Vec<String>> = segments
+    let decoded_segments: Option<Vec<String>> = segments
         .iter()
         .map(|segment| percent_decode(segment))
         .collect();
-    let decoded =
-        decoded.ok_or_else(|| not_found("a path segment is not valid percent encoding"))?;
+    let decoded = decoded_segments
+        .ok_or_else(|| not_found("a path segment is not valid percent encoding"))?;
     let mut decoded = decoded.into_iter();
     if decoded.next().as_deref() != Some(database) {
         return Err(not_found(&format!(
@@ -185,10 +185,10 @@ impl Server {
                     })?,
             ),
         };
-        let mut items = Vec::new();
+        let mut listed_resources = Vec::new();
         if after.is_none() {
-            items.extend(crate::skill::resources());
-            items.push(
+            listed_resources.extend(crate::skill::resources());
+            listed_resources.push(
                 Resource::new(self.schema_resource_uri(), schema.clone())
                     .with_title(format!("Schema {schema}"))
                     .with_description("Every object in the scoped schema.")
@@ -202,7 +202,7 @@ impl Server {
             .catalog_rows(RELATIONS_SQL, &[&schema, &limit, &after])
             .await
             .map_err(resource_error)?;
-        let more = rows.len() > LIST_CAP;
+        let has_more = rows.len() > LIST_CAP;
         rows.truncate(LIST_CAP);
         let mut last = None;
         for row in &rows {
@@ -225,13 +225,13 @@ impl Server {
             if let Some(description) = comment.as_deref().and_then(comment_description) {
                 resource = resource.with_description(description);
             }
-            items.push(resource);
+            listed_resources.push(resource);
             last = Some(name);
         }
-        let mut result = ListResourcesResult::with_all_items(items)
+        let mut result = ListResourcesResult::with_all_items(listed_resources)
             .with_ttl_ms(LIST_TTL_MS)
             .with_cache_scope(CacheScope::Private);
-        if more {
+        if has_more {
             result.next_cursor =
                 last.map(|name| format!("{CURSOR_PREFIX}{}", percent_encode(&name)));
         }
@@ -268,8 +268,8 @@ impl Server {
                     DescribeArgs {
                         name: format!(
                             "{}.{}",
-                            crate::render::quote_ident(&settings.schema.value),
-                            crate::render::quote_ident(table)
+                            crate::render::quote_identifier(&settings.schema.value),
+                            crate::render::quote_identifier(table)
                         ),
                         target: DescribeTarget::Relation,
                     },
@@ -277,8 +277,8 @@ impl Server {
                 .await
             }
         };
-        let output = match outcome {
-            Ok(Reply::Output(output)) => output,
+        let reply = match outcome {
+            Ok(Reply::Output(reply)) => reply,
             Ok(Reply::InputRequired(_)) => {
                 return Err(ErrorData::internal_error(
                     "a resource read never asks for input",
@@ -287,7 +287,7 @@ impl Server {
             }
             Err(failure) => return Err(failure_error(uri, &failure)),
         };
-        let text = serde_json::to_string(&output.structured).map_err(|error| {
+        let text = serde_json::to_string(&reply.structured).map_err(|error| {
             ErrorData::internal_error(
                 format!("the resource could not be serialized: {error}"),
                 None,
@@ -317,15 +317,15 @@ fn failure_error(uri: &str, failure: &ToolFailure) -> ErrorData {
 #[must_use]
 pub fn comment_description(comment: &str) -> Option<String> {
     let mut text = String::with_capacity(comment.len().min(COMMENT_CAP));
-    let mut pending_space = false;
+    let mut has_pending_space = false;
     for character in comment.chars() {
         if character.is_whitespace() || character.is_control() {
-            pending_space = !text.is_empty();
+            has_pending_space = !text.is_empty();
             continue;
         }
-        if pending_space {
+        if has_pending_space {
             text.push(' ');
-            pending_space = false;
+            has_pending_space = false;
         }
         text.push(character);
     }

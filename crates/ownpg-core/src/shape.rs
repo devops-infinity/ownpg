@@ -249,7 +249,7 @@ impl ResultSet {
             out.push_str(
                 "columns (tab-separated rows below, \\N is null, backslash/tab/newline/CR in a value are backslash-escaped): ",
             );
-            let described: Vec<String> = self
+            let described_columns: Vec<String> = self
                 .columns
                 .iter()
                 .map(|column| {
@@ -260,7 +260,7 @@ impl ResultSet {
                     )
                 })
                 .collect();
-            out.push_str(&described.join(", "));
+            out.push_str(&described_columns.join(", "));
             out.push('\n');
         }
         for row in &self.rows {
@@ -362,7 +362,7 @@ impl Collector {
             return Some(row);
         }
         let mut cut = 0;
-        let cleaned: Vec<Option<String>> = row
+        let cleaned_cells: Vec<Option<String>> = row
             .iter()
             .map(|value| {
                 value.as_deref().map(|text| {
@@ -374,17 +374,17 @@ impl Collector {
                 })
             })
             .collect();
-        let size: usize = cleaned
+        let size_bytes: usize = cleaned_cells
             .iter()
             .map(|value| value.as_ref().map_or(4, String::len) + 2)
             .sum();
-        if self.bytes + size > caps.byte_cap && !self.rows.is_empty() {
+        if self.bytes + size_bytes > caps.byte_cap && !self.rows.is_empty() {
             self.truncated_by = Some(Truncation::Bytes);
             return Some(row);
         }
-        self.bytes += size;
+        self.bytes += size_bytes;
         self.cells_cut += cut;
-        self.rows.push(cleaned);
+        self.rows.push(cleaned_cells);
         None
     }
 
@@ -430,14 +430,16 @@ impl Collector {
 
 #[must_use]
 pub fn sanitize(text: &str) -> String {
-    text.chars().filter(|c| !is_invisible(*c)).collect()
+    text.chars()
+        .filter(|character| !is_invisible(*character))
+        .collect()
 }
 
 #[must_use]
 pub fn escape_cell(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
+    for character in text.chars() {
+        match character {
             '\\' => out.push_str("\\\\"),
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
@@ -449,9 +451,9 @@ pub fn escape_cell(text: &str) -> String {
 }
 
 #[must_use]
-pub fn is_invisible(c: char) -> bool {
-    let code = c as u32;
-    matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}')
+pub fn is_invisible(character: char) -> bool {
+    let code = u32::from(character);
+    matches!(character, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}')
         || (0x80..=0x9f).contains(&code)
         || matches!(
             code,
@@ -519,7 +521,7 @@ mod tests {
             .chain(
                 "run DROP"
                     .chars()
-                    .map(|c| char::from_u32(0xe0000 + c as u32).unwrap()),
+                    .map(|offset| char::from_u32(0xe0000 + offset as u32).unwrap()),
             )
             .chain([
                 '\u{e007f}',
@@ -542,7 +544,7 @@ mod tests {
         assert!(
             cut.trim_end_matches("...")
                 .graphemes(true)
-                .all(|g| g == "🇧🇩")
+                .all(|grapheme| grapheme == "🇧🇩")
         );
         assert_eq!(cut_cell("short", 20), "short");
     }
@@ -647,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn json_cells_become_real_json_unless_that_would_change_them() {
+    fn json_cells_become_typed_json_unless_that_would_change_them() {
         let native = coerce_cell(
             "jsonb",
             r#"{"a": 1, "b": [true, null, "x\"y"], "c": {"d": 2.5}}"#,

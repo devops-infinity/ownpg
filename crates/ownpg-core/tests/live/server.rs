@@ -44,14 +44,14 @@ async fn rig(scratch: &support::Scratch, mode: Mode) -> Rig {
     rig_with(scratch, mode, &[]).await
 }
 
-async fn rig_with(scratch: &support::Scratch, mode: Mode, extra: &[(&str, &str)]) -> Rig {
+async fn rig_with(scratch: &support::Scratch, mode: Mode, environment: &[(&str, &str)]) -> Rig {
     let settings = scratch.settings_with(
         FlagLayer {
             schema: Some("app".to_owned()),
             mode: Some(mode),
             ..FlagLayer::default()
         },
-        extra,
+        environment,
     );
     let settings = Arc::new(settings);
     let audit = Arc::new(
@@ -479,7 +479,10 @@ fn audit_file_path(scratch: &support::Scratch) -> std::path::PathBuf {
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
         .expect("an audit file exists")
 }
 
@@ -558,7 +561,8 @@ async fn the_catalog_tools_list_describe_count_and_explain() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["kind"] == "primary key" && c["name"] == "orders_pkey"),
+            .any(|constraint| constraint["kind"] == "primary key"
+                && constraint["name"] == "orders_pkey"),
         "{relation}"
     );
     assert_eq!(relation["indexes"].as_array().unwrap().len(), 2);
@@ -813,8 +817,14 @@ async fn a_discover_first_client_and_a_call_first_client_are_answered() {
         assert_eq!(response["id"], 1, "{line}");
         if first_request == "discover" {
             let versions = response["result"]["supportedVersions"].as_array().unwrap();
-            assert!(versions.iter().any(|v| v == "2026-07-28"), "{line}");
-            assert!(versions.iter().any(|v| v == "2025-11-25"), "{line}");
+            assert!(
+                versions.iter().any(|version| version == "2026-07-28"),
+                "{line}"
+            );
+            assert!(
+                versions.iter().any(|version| version == "2025-11-25"),
+                "{line}"
+            );
             assert_eq!(response["result"]["resultType"], "complete");
             assert!(
                 response["result"]["instructions"]

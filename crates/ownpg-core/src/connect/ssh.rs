@@ -37,7 +37,7 @@ pub struct Tunnel {
     pub stream: TunnelStream,
     pub route: Vec<String>,
     reopen: Reopen,
-    kept_alive: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    lifetime_guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 pub struct Reopen {
@@ -135,7 +135,7 @@ impl Tunnel {
         Reopen,
         Vec<Box<dyn std::any::Any + Send + Sync>>,
     ) {
-        (self.stream, self.route, self.reopen, self.kept_alive)
+        (self.stream, self.route, self.reopen, self.lifetime_guards)
     }
 }
 
@@ -404,12 +404,12 @@ async fn open_in_process(
                 ));
             }
         };
-        let offer_password = index == last_hop;
+        let should_offer_password = index == last_hop;
         authenticate(
             &mut handle,
             hop,
             settings,
-            offer_password,
+            should_offer_password,
             hints,
             &keys,
             timeout,
@@ -450,7 +450,7 @@ async fn open_in_process(
             target_host: target_host.to_owned(),
             target_port,
         },
-        kept_alive: vec![Box::new(handles)],
+        lifetime_guards: vec![Box::new(handles)],
     })
 }
 
@@ -544,7 +544,7 @@ async fn authenticate(
     handle: &mut Handle<HostKeyHandler>,
     hop: &Hop,
     settings: &SshSettings,
-    offer_password: bool,
+    should_offer_password: bool,
     hints: &Hints,
     keys: &LoadedKeys,
     timeout: Duration,
@@ -554,7 +554,7 @@ async fn authenticate(
         .map_err(|_| ssh_error(&hop.host, "no answer while negotiating authentication"))?
         .map_err(|error| ssh_error(&hop.host, format!("authentication setup failed: {error}")))?
         .flatten();
-    let mut tried = Vec::new();
+    let mut tried_addresses = Vec::new();
 
     if settings.agent.value
         && let Some(socket) = &hints.agent_socket
@@ -579,10 +579,10 @@ async fn authenticate(
                         match outcome {
                             Ok(Ok(AuthResult::Success)) => return Ok(()),
                             Ok(Ok(AuthResult::Failure { .. })) => {
-                                tried.push(format!("agent key {comment}"));
+                                tried_addresses.push(format!("agent key {comment}"));
                             }
                             Ok(Err(error)) => {
-                                tried.push(format!("agent key {comment} ({error})"));
+                                tried_addresses.push(format!("agent key {comment} ({error})"));
                             }
                             Err(_) => {
                                 return Err(ssh_error(
@@ -593,9 +593,9 @@ async fn authenticate(
                         }
                     }
                 }
-                Err(error) => tried.push(format!("agent ({error})")),
+                Err(error) => tried_addresses.push(format!("agent ({error})")),
             },
-            Err(error) => tried.push(format!("agent socket ({error})")),
+            Err(error) => tried_addresses.push(format!("agent socket ({error})")),
         }
     }
 
@@ -603,11 +603,11 @@ async fn authenticate(
         let key = match keys.get(key_file) {
             Some(Ok(key)) => Arc::clone(key),
             Some(Err(error)) => {
-                tried.push(format!("{} ({error})", key_file.display()));
+                tried_addresses.push(format!("{} ({error})", key_file.display()));
                 continue;
             }
             None => {
-                tried.push(format!("{} (not loaded)", key_file.display()));
+                tried_addresses.push(format!("{} (not loaded)", key_file.display()));
                 continue;
             }
         };
@@ -621,13 +621,15 @@ async fn authenticate(
         .await;
         match outcome {
             Ok(Ok(AuthResult::Success)) => return Ok(()),
-            Ok(Ok(AuthResult::Failure { .. })) => tried.push(key_file.display().to_string()),
-            Ok(Err(error)) => tried.push(format!("{} ({error})", key_file.display())),
+            Ok(Ok(AuthResult::Failure { .. })) => {
+                tried_addresses.push(key_file.display().to_string())
+            }
+            Ok(Err(error)) => tried_addresses.push(format!("{} ({error})", key_file.display())),
             Err(_) => return Err(ssh_error(&hop.host, "no answer during key authentication")),
         }
     }
 
-    if let Some(password) = settings.password.as_ref().filter(|_| offer_password) {
+    if let Some(password) = settings.password.as_ref().filter(|_| should_offer_password) {
         let outcome = tokio::time::timeout(
             timeout,
             handle.authenticate_password(hop.user.clone(), password.value.expose().to_owned()),
@@ -635,8 +637,8 @@ async fn authenticate(
         .await;
         match outcome {
             Ok(Ok(AuthResult::Success)) => return Ok(()),
-            Ok(Ok(AuthResult::Failure { .. })) => tried.push("password".to_owned()),
-            Ok(Err(error)) => tried.push(format!("password ({error})")),
+            Ok(Ok(AuthResult::Failure { .. })) => tried_addresses.push("password".to_owned()),
+            Ok(Err(error)) => tried_addresses.push(format!("password ({error})")),
             Err(_) => {
                 return Err(ssh_error(
                     &hop.host,
@@ -648,13 +650,13 @@ async fn authenticate(
 
     Err(ssh_error(
         &hop.host,
-        if tried.is_empty() {
+        if tried_addresses.is_empty() {
             format!("no authentication method is configured for {}", hop.user)
         } else {
             format!(
                 "every authentication method was refused for {}: {}",
                 hop.user,
-                tried.join(", ")
+                tried_addresses.join(", ")
             )
         },
     ))
@@ -791,7 +793,7 @@ async fn open_system(
             target_host: target_host.to_owned(),
             target_port,
         },
-        kept_alive: vec![Box::new(session), Box::new(socket_dir)],
+        lifetime_guards: vec![Box::new(session), Box::new(socket_dir)],
     })
 }
 

@@ -6,7 +6,7 @@ use super::{
     Missing, cascade_suffix, if_exists_clause, if_not_exists_clause, run_ddl, scoped_name,
 };
 use crate::error::{Error, Result};
-use crate::render::{expression, quote_ident, quote_literal, type_name, validate_ident};
+use crate::render::{expression, quote_identifier, quote_literal, type_name, validate_identifier};
 use crate::shape::ResultSet;
 use crate::tool_specs;
 use crate::tools::catalog;
@@ -151,17 +151,17 @@ pub struct TypeArgs {
 }
 
 fn attribute_sql(attribute: &Attribute) -> Result<String> {
-    validate_ident("attributes", &attribute.name)?;
+    validate_identifier("attributes", &attribute.name)?;
     let mut out = format!(
         "{} {}",
-        quote_ident(&attribute.name),
+        quote_identifier(&attribute.name),
         type_name("attributes", &attribute.data_type)?
     );
     if !attribute.collation.trim().is_empty() {
-        validate_ident("collation", attribute.collation.trim())?;
+        validate_identifier("collation", attribute.collation.trim())?;
         out.push_str(&format!(
             " COLLATE {}",
-            quote_ident(attribute.collation.trim())
+            quote_identifier(attribute.collation.trim())
         ));
     }
     Ok(out)
@@ -185,12 +185,16 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
             let mut missing = Missing::new();
             missing.need("constraint_name", !args.constraint_name.trim().is_empty());
             missing.finish(field)?;
-            validate_ident("constraint_name", args.constraint_name.trim())?;
-            Ok(quote_ident(args.constraint_name.trim()))
+            validate_identifier("constraint_name", args.constraint_name.trim())?;
+            Ok(quote_identifier(args.constraint_name.trim()))
         };
         let (sql, kinds): (String, &[&str]) = match args.operation {
             TypeOperation::CreateEnum => {
-                let labels: Vec<String> = args.labels.iter().map(|l| quote_literal(l)).collect();
+                let labels: Vec<String> = args
+                    .labels
+                    .iter()
+                    .map(|label| quote_literal(label))
+                    .collect();
                 (
                     format!("CREATE TYPE {} AS ENUM ({})", name.sql(), labels.join(", ")),
                     &["CreateEnumStmt"],
@@ -247,12 +251,12 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
             ),
             TypeOperation::DropAttribute => {
                 let attribute = attribute("drop_attribute")?;
-                validate_ident("attribute", &attribute.name)?;
+                validate_identifier("attribute", &attribute.name)?;
                 (
                     format!(
                         "{head}DROP ATTRIBUTE{} {}{}",
                         if_exists_clause(args.if_exists),
-                        quote_ident(&attribute.name),
+                        quote_identifier(&attribute.name),
                         cascade_suffix(args.cascade)
                     ),
                     &["AlterTableStmt"],
@@ -260,11 +264,11 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
             }
             TypeOperation::AlterAttribute => {
                 let attribute = attribute("alter_attribute")?;
-                validate_ident("attribute", &attribute.name)?;
+                validate_identifier("attribute", &attribute.name)?;
                 (
                     format!(
                         "{head}ALTER ATTRIBUTE {} SET DATA TYPE {}{}",
-                        quote_ident(&attribute.name),
+                        quote_identifier(&attribute.name),
                         type_name("attribute", &attribute.data_type)?,
                         cascade_suffix(args.cascade)
                     ),
@@ -281,8 +285,11 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
                     type_name("base_type", &args.base_type)?
                 );
                 if !args.collation.trim().is_empty() {
-                    validate_ident("collation", args.collation.trim())?;
-                    sql.push_str(&format!(" COLLATE {}", quote_ident(args.collation.trim())));
+                    validate_identifier("collation", args.collation.trim())?;
+                    sql.push_str(&format!(
+                        " COLLATE {}",
+                        quote_identifier(args.collation.trim())
+                    ));
                 }
                 if !args.default.trim().is_empty() {
                     sql.push_str(&format!(
@@ -295,10 +302,10 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
                 }
                 if !args.check.trim().is_empty() {
                     if !args.constraint_name.trim().is_empty() {
-                        validate_ident("constraint_name", args.constraint_name.trim())?;
+                        validate_identifier("constraint_name", args.constraint_name.trim())?;
                         sql.push_str(&format!(
                             " CONSTRAINT {}",
-                            quote_ident(args.constraint_name.trim())
+                            quote_identifier(args.constraint_name.trim())
                         ));
                     }
                     sql.push_str(&format!(" CHECK ({})", expression("check", &args.check)?));
@@ -362,17 +369,17 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
                     type_name("base_type", &args.base_type)?
                 )];
                 if !args.subtype_opclass.trim().is_empty() {
-                    validate_ident("subtype_opclass", args.subtype_opclass.trim())?;
+                    validate_identifier("subtype_opclass", args.subtype_opclass.trim())?;
                     options.push(format!(
                         "SUBTYPE_OPCLASS = {}",
-                        quote_ident(args.subtype_opclass.trim())
+                        quote_identifier(args.subtype_opclass.trim())
                     ));
                 }
                 if !args.collation.trim().is_empty() {
-                    validate_ident("collation", args.collation.trim())?;
+                    validate_identifier("collation", args.collation.trim())?;
                     options.push(format!(
                         "COLLATION = {}",
-                        quote_ident(args.collation.trim())
+                        quote_identifier(args.collation.trim())
                     ));
                 }
                 if !args.canonical.trim().is_empty() {
@@ -398,16 +405,16 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
                 )
             }
             TypeOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
-                    format!("{head}RENAME TO {}", quote_ident(&args.new_name)),
+                    format!("{head}RENAME TO {}", quote_identifier(&args.new_name)),
                     &["RenameStmt"],
                 )
             }
             TypeOperation::SetOwner => {
-                validate_ident("owner", &args.owner)?;
+                validate_identifier("owner", &args.owner)?;
                 (
-                    format!("{head}OWNER TO {}", quote_ident(&args.owner)),
+                    format!("{head}OWNER TO {}", quote_identifier(&args.owner)),
                     &["AlterOwnerStmt"],
                 )
             }
@@ -548,11 +555,11 @@ pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome>
                 })
                 .into());
         }
-        validate_ident("name", &args.name)?;
+        validate_identifier("name", &args.name)?;
         if args.operation == ExtensionOperation::Create {
             refuse_dangerous_extension(&args.name)?;
         }
-        let name = quote_ident(&args.name);
+        let name = quote_identifier(&args.name);
         let version = if args.version.trim().is_empty() {
             String::new()
         } else {
@@ -563,7 +570,7 @@ pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome>
                 format!(
                     "CREATE EXTENSION{} {name} SCHEMA {}{version}{}",
                     if_not_exists_clause(args.if_not_exists),
-                    quote_ident(&call.settings().schema.value),
+                    quote_identifier(&call.settings().schema.value),
                     cascade_suffix(args.cascade)
                 ),
                 &["CreateExtensionStmt"],
@@ -659,8 +666,8 @@ pub fn comment(call: Call, args: CommentArgs) -> BoxFuture<'static, Outcome> {
             let mut missing = Missing::new();
             missing.need("member", !args.member.trim().is_empty());
             missing.finish(field)?;
-            validate_ident("member", args.member.trim())?;
-            Ok(quote_ident(args.member.trim()))
+            validate_identifier("member", args.member.trim())?;
+            Ok(quote_identifier(args.member.trim()))
         };
         let object = match args.target {
             CommentTarget::Table => {
@@ -735,15 +742,15 @@ pub fn comment(call: Call, args: CommentArgs) -> BoxFuture<'static, Outcome> {
                     }
                     .into());
                 }
-                format!("SCHEMA {}", quote_ident(&schema))
+                format!("SCHEMA {}", quote_identifier(&schema))
             }
             CommentTarget::Role => {
-                validate_ident("name", args.name.trim())?;
-                format!("ROLE {}", quote_ident(args.name.trim()))
+                validate_identifier("name", args.name.trim())?;
+                format!("ROLE {}", quote_identifier(args.name.trim()))
             }
             CommentTarget::Extension => {
-                validate_ident("name", args.name.trim())?;
-                format!("EXTENSION {}", quote_ident(args.name.trim()))
+                validate_identifier("name", args.name.trim())?;
+                format!("EXTENSION {}", quote_identifier(args.name.trim()))
             }
             CommentTarget::Database => {
                 let database = call.settings().database.value.clone();
@@ -754,7 +761,7 @@ pub fn comment(call: Call, args: CommentArgs) -> BoxFuture<'static, Outcome> {
                     }
                     .into());
                 }
-                format!("DATABASE {}", quote_ident(&database))
+                format!("DATABASE {}", quote_identifier(&database))
             }
         };
         let value = if args.comment.is_empty() {

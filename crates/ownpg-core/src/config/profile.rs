@@ -96,7 +96,7 @@ pub struct ProfileEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_max_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audit_keep_files: Option<u32>,
+    pub audit_keep_file_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_keep_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,7 +181,7 @@ impl ProfileFile {
             .ok_or_else(|| Error::ProfileUnknown {
                 name: name.to_owned(),
                 path: path.to_path_buf(),
-                known: self.profiles.keys().cloned().collect(),
+                known_names: self.profiles.keys().cloned().collect(),
             })
     }
 
@@ -339,7 +339,7 @@ pub fn create_private(path: &Path, bytes: &[u8]) -> Result<()> {
     write_private_file(path, bytes, false)
 }
 
-fn write_private_file(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+fn write_private_file(path: &Path, bytes: &[u8], should_replace: bool) -> Result<()> {
     let unwritable = |source: std::io::Error| Error::ConfigUnwritable {
         path: path.to_path_buf(),
         source,
@@ -357,7 +357,7 @@ fn write_private_file(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     temporary.flush().map_err(unwritable)?;
     temporary.as_file().sync_all().map_err(unwritable)?;
     restrict_to_owner(temporary.path()).map_err(unwritable)?;
-    if replace {
+    if should_replace {
         temporary
             .persist(path)
             .map_err(|error| unwritable(error.error))?;
@@ -522,7 +522,7 @@ mod tests {
             "mode",
             "database",
             "schema",
-            "audit_keep_files",
+            "audit_keep_file_count",
             "ssh",
             "http",
         ] {
@@ -561,7 +561,7 @@ mod tests {
     }
     use crate::error::ErrorId;
 
-    fn temp_file(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
+    fn temporary_file(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         fs::write(&path, text).unwrap();
@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn an_unknown_key_names_the_file_the_line_and_the_key() {
-        let (_dir, path) = temp_file(
+        let (_dir, path) = temporary_file(
             "profiles.toml",
             "format = 1\n\n[profiles.local]\ndatabase = \"app\"\nstrict_rol = true\n",
         );
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_newer_format_is_refused_with_an_upgrade_message() {
-        let (_dir, path) = temp_file("profiles.toml", "format = 2\n");
+        let (_dir, path) = temporary_file("profiles.toml", "format = 2\n");
         let error = ProfileFile::load(&path).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigFormat);
         assert!(error.remedy().contains("Upgrade"));
@@ -645,7 +645,7 @@ bind = "127.0.0.1:8765"
 auth = "bearer"
 tokens_file = "/etc/ownpg/tokens"
 "#;
-        let (_dir, path) = temp_file("profiles.toml", text);
+        let (_dir, path) = temporary_file("profiles.toml", text);
         let loaded = ProfileFile::load(&path).unwrap().unwrap();
         assert_eq!(loaded.format, Some(PROFILE_FORMAT));
         let local = loaded.profile("local", &path).unwrap();
@@ -659,7 +659,7 @@ tokens_file = "/etc/ownpg/tokens"
 
     #[test]
     fn a_missing_format_reads_as_the_current_one() {
-        let (_dir, path) = temp_file("profiles.toml", "[profiles.a]\ndatabase = \"x\"\n");
+        let (_dir, path) = temporary_file("profiles.toml", "[profiles.a]\ndatabase = \"x\"\n");
         let loaded = ProfileFile::load(&path).unwrap().unwrap();
         assert_eq!(loaded.format, None);
         assert!(loaded.profiles.contains_key("a"));
@@ -677,7 +677,7 @@ tokens_file = "/etc/ownpg/tokens"
     #[test]
     fn a_readable_by_others_file_is_refused_and_never_tightened() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let (_dir, path) = temp_file("profiles.toml", "format = 1\n");
+        let (_dir, path) = temporary_file("profiles.toml", "format = 1\n");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let error = ProfileFile::load(&path).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigPermissions);
@@ -689,7 +689,7 @@ tokens_file = "/etc/ownpg/tokens"
     #[test]
     fn a_private_open_refuses_every_shared_mode_and_accepts_an_owner_only_one() {
         use std::os::unix::fs::PermissionsExt;
-        let (_dir, path) = temp_file("secret", "owner only\n");
+        let (_dir, path) = temporary_file("secret", "owner only\n");
         let mut file = open_private(&path).unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
@@ -708,7 +708,7 @@ tokens_file = "/etc/ownpg/tokens"
     #[test]
     fn a_private_open_reads_the_file_it_checked_even_when_the_path_is_swapped() {
         use std::os::unix::fs::PermissionsExt;
-        let (dir, path) = temp_file("secret", "owner only\n");
+        let (dir, path) = temporary_file("secret", "owner only\n");
         let checked = open_private(&path).unwrap();
         let planted = dir.path().join("planted");
         fs::write(&planted, "someone else\n").unwrap();
@@ -722,14 +722,14 @@ tokens_file = "/etc/ownpg/tokens"
     #[test]
     fn a_file_over_the_cap_is_refused() {
         let big = "x".repeat((FILE_CAP_BYTES + 1) as usize);
-        let (_dir, path) = temp_file("profiles.toml", &big);
+        let (_dir, path) = temporary_file("profiles.toml", &big);
         let error = ProfileFile::load(&path).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigTooLarge);
     }
 
     #[test]
     fn the_ssh_section_needs_a_host() {
-        let (_dir, path) = temp_file(
+        let (_dir, path) = temporary_file(
             "profiles.toml",
             "[profiles.a]\ndatabase = \"x\"\n[profiles.a.ssh]\nuser = \"deploy\"\n",
         );

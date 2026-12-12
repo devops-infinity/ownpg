@@ -98,7 +98,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_AUDIT_KEEP_DAYS, OWNPG_AUDIT_KEEP_FILES",
-        "how long closed audit files of this profile are kept: files older than keep_days (366 by default) are removed, and keep_files, when above 0, caps how many are kept; 0 turns each limit off, and every removal is recorded in the chain",
+        "how long closed audit files of this profile are kept: files older than keep_days (366 by default) are removed, and keep_file_count, when above 0, caps how many are kept; 0 turns each limit off, and every removal is recorded in the chain",
     ),
     (
         "OWNPG_AUDIT_ON_FAILURE",
@@ -231,7 +231,7 @@ mod tests {
         }
         assert!(text.contains("130"));
         assert!(text.contains("OWNPG_DATABASE"));
-        assert!(text.contains("audit_keep_files"));
+        assert!(text.contains("audit_keep_file_count"));
         assert!(text.contains("[profiles.<name>.ssh]"));
     }
 

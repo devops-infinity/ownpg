@@ -161,7 +161,7 @@ pub struct TriageOutput {
     pub verdict: Verdict,
     pub reasons: Vec<String>,
     pub checks: Vec<Check>,
-    pub plan: Vec<String>,
+    pub plan_steps: Vec<String>,
     pub next_calls: Vec<NextCall>,
     pub notice: &'static str,
 }
@@ -228,7 +228,7 @@ fn plan_for(focus: TriageFocus) -> Vec<CheckKind> {
 
 pub(crate) async fn triage(call: Call, args: TriageArgs) -> Outcome {
     let schema = call.settings().schema.value.clone();
-    let plan = plan_for(args.focus);
+    let steps = plan_for(args.focus);
     if args.plan_only {
         let arguments = json!({
             "focus": args.focus,
@@ -248,7 +248,7 @@ pub(crate) async fn triage(call: Call, args: TriageArgs) -> Outcome {
                 "the plan was not run; call again with plan_only set to false".to_owned(),
             ],
             checks: Vec::new(),
-            plan: plan.iter().map(|kind| kind.name().to_owned()).collect(),
+            plan_steps: steps.iter().map(|kind| kind.name().to_owned()).collect(),
             next_calls,
             notice: NOTICE,
         };
@@ -256,7 +256,7 @@ pub(crate) async fn triage(call: Call, args: TriageArgs) -> Outcome {
         return Ok(ToolOutput::structured(&output, text)?.into());
     }
     let mut checks = Vec::new();
-    for kind in plan {
+    for kind in steps {
         let check = match kind {
             CheckKind::Table if args.table.is_empty() => Check {
                 name: kind.name().to_owned(),
@@ -276,7 +276,7 @@ pub(crate) async fn triage(call: Call, args: TriageArgs) -> Outcome {
         verdict,
         reasons,
         checks,
-        plan: Vec::new(),
+        plan_steps: Vec::new(),
         next_calls,
         notice: NOTICE,
     };
@@ -566,27 +566,27 @@ async fn table_check(call: &Call, schema: &str, table: &str) -> Check {
 fn verdict_of(checks: &[Check]) -> (Verdict, Vec<String>) {
     let mut verdict = Verdict::Healthy;
     let mut reasons = Vec::new();
-    let mut ran = false;
+    let mut did_run = false;
     for check in checks {
         match check.status {
             CheckStatus::Critical => {
                 verdict = Verdict::Critical;
-                ran = true;
+                did_run = true;
             }
             CheckStatus::Warn => {
                 if verdict != Verdict::Critical {
                     verdict = Verdict::Suspect;
                 }
-                ran = true;
+                did_run = true;
             }
-            CheckStatus::Ok => ran = true,
+            CheckStatus::Ok => did_run = true,
             CheckStatus::Skipped => {}
         }
         if check.status != CheckStatus::Ok {
             reasons.push(format!("{}: {}", check.name, check.detail));
         }
     }
-    if !ran {
+    if !did_run {
         return (Verdict::Unknown, reasons);
     }
     (verdict, reasons)

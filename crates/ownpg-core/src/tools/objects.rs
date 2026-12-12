@@ -99,7 +99,7 @@ fn decode_cursor(cursor: &str) -> Result<Keyset, Error> {
         handle: cursor.to_owned(),
         state: "not a cursor this tool issued".to_owned(),
     };
-    if !cursor.len().is_multiple_of(2) || !cursor.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !cursor.len().is_multiple_of(2) || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(invalid());
     }
     let bytes: Vec<u8> = (0..cursor.len())
@@ -203,13 +203,13 @@ pub fn list_objects(call: Call, args: ListObjectsArgs) -> BoxFuture<'static, Out
                 ],
             )
             .await?;
-        let mut total: i64 = 0;
+        let mut total_count: i64 = 0;
         let mut objects = Vec::new();
         for row in &rows {
             if objects.len() >= LIST_CAP {
                 break;
             }
-            total = catalog::read_column(row, 9)?;
+            total_count = catalog::read_column(row, 9)?;
             let kind_text: String = catalog::read_column(row, 2)?;
             let kind = ObjectType::parse(&kind_text).unwrap_or(ObjectType::Table);
             let wants_summary = args.detail_level == DetailLevel::Summary;
@@ -283,7 +283,7 @@ pub fn list_objects(call: Call, args: ListObjectsArgs) -> BoxFuture<'static, Out
             ],
             text_lines,
             cursor.clone(),
-            Some(total),
+            Some(total_count),
         );
         let facts = AuditFacts {
             operation: Some("list".to_owned()),
@@ -292,17 +292,17 @@ pub fn list_objects(call: Call, args: ListObjectsArgs) -> BoxFuture<'static, Out
             cursor_id: cursor.clone(),
             ..AuditFacts::default()
         };
-        let list = ObjectList {
+        let object_list = ObjectList {
             schema: scoped,
             row_count: objects.len(),
             rows: objects,
             truncated,
             cursor,
-            estimate: total,
+            estimate: total_count,
             order: "schema, name, oid",
             notice: UNTRUSTED_NOTICE,
         };
-        Ok(ToolOutput::structured(&list, text)?
+        Ok(ToolOutput::structured(&object_list, text)?
             .with_facts(facts)
             .into())
     })
@@ -771,8 +771,8 @@ fn render_description(description: &ObjectDescription) -> String {
             if let Some(until) = &role.valid_until {
                 out.push_str(&format!("  valid until: {until}\n"));
             }
-            if !role.member_of.is_empty() {
-                out.push_str(&format!("  member of: {}\n", role.member_of.join(", ")));
+            if !role.member_roles.is_empty() {
+                out.push_str(&format!("  member of: {}\n", role.member_roles.join(", ")));
             }
             for setting in &role.config {
                 out.push_str(&format!("  set {setting}\n"));
@@ -827,7 +827,7 @@ mod tests {
             oid: 16_384,
         };
         let cursor = encode_cursor(&key);
-        assert!(cursor.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(cursor.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(decode_cursor(&cursor).unwrap(), key);
         assert!(decode_cursor("zz").is_err());
         assert!(decode_cursor("abc").is_err());

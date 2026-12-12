@@ -13,7 +13,7 @@ const ACTIVITY_DESCRIPTION: &str = "List client backends from pg_stat_activity: 
 
 const LOCKS_DESCRIPTION: &str = "List lock waits and the blocking chain behind them: for every backend waiting on a lock, the pids blocking it (pg_blocking_pids), the lock type, the relation, the mode, how long it has waited, and the statements on both sides. Sorted by wait duration, longest first, then pid.";
 
-const REPLICATION_DESCRIPTION: &str = "Report replication: whether this server is in recovery, the connected standbys from pg_stat_replication with their state, sync state, and lag in bytes, the replication slots with their type, activity, and retained WAL, and this database's publications with the actions they publish (state) and what they cover (detail): all tables, whole schemas, and the tables in the scoped schema with their column lists and row filters. Rows are sorted by kind, then name.";
+const REPLICATION_DESCRIPTION: &str = "Report replication: whether this server is in recovery, the connected standbys from pg_stat_replication with their state, sync state, and lag in bytes, the replication slots with their type, activity, and the WAL each one holds, and this database's publications with the actions they publish (state) and what they cover (detail): all tables, whole schemas, and the tables in the scoped schema with their column lists and row filters. Rows are sorted by kind, then name.";
 
 const WAL_DESCRIPTION: &str = "Report WAL and checkpoint activity: the current WAL position, wal records, full page images, and bytes from pg_stat_wal, checkpoint counts and timing from pg_stat_checkpointer (PostgreSQL 17 and later) or pg_stat_bgwriter, and I/O totals from pg_stat_io (PostgreSQL 16 and later). One row per source, sorted by source.";
 
@@ -344,7 +344,7 @@ fn version_at_least(installed: &str, needed: (u32, u32)) -> bool {
 const STAT_STATEMENTS_NEEDED: &str = "1.8";
 
 fn exact_bloat_sql(extension_schema: &str, table: &crate::render::QualifiedName) -> String {
-    let extension = crate::render::quote_ident(extension_schema);
+    let extension = crate::render::quote_identifier(extension_schema);
     let relation = quote_literal(&table.sql());
     let name = quote_literal(&table.name);
     format!(
@@ -542,7 +542,7 @@ fn top_queries_sql(extension_schema: &str, order_by: TopQueriesOrder) -> String 
          GROUP BY queryid \
          ORDER BY {order}, queryid",
         redacted_query_sql("query", 500),
-        crate::render::quote_ident(extension_schema)
+        crate::render::quote_identifier(extension_schema)
     )
 }
 

@@ -7,7 +7,9 @@ use super::{
     scoped_name,
 };
 use crate::error::{Error, Result};
-use crate::render::{expression, ident_list, quote_ident, type_name, validate_ident};
+use crate::render::{
+    expression, identifier_list, quote_identifier, type_name, validate_identifier,
+};
 use crate::tool_specs;
 use crate::tools::read::classify_checked;
 use crate::tools::{Call, Outcome, Route, route};
@@ -70,7 +72,7 @@ pub struct IndexArgs {
     pub method: IndexMethod,
     #[serde(default)]
     #[schemars(description = "create: non-key columns to include.")]
-    pub include: Vec<String>,
+    pub include_columns: Vec<String>,
     #[serde(default)]
     #[schemars(description = "create: predicate for a partial index.")]
     pub where_clause: String,
@@ -97,8 +99,8 @@ pub struct IndexArgs {
     pub transaction: String,
 }
 
-pub(crate) fn index_element(element: &str) -> Result<String> {
-    let trimmed = element.trim();
+pub(crate) fn index_expression(term: &str) -> Result<String> {
+    let trimmed = term.trim();
     let lowered = trimmed.to_ascii_lowercase();
     let suffixes = [
         " desc nulls first",
@@ -122,9 +124,12 @@ pub(crate) fn index_element(element: &str) -> Result<String> {
             )
         });
     let body = body.trim();
-    let rendered = if body.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        validate_ident("columns", body)?;
-        quote_ident(body)
+    let rendered = if body
+        .chars()
+        .all(|character| character.is_alphanumeric() || character == '_')
+    {
+        validate_identifier("columns", body)?;
+        quote_identifier(body)
     } else {
         format!("({})", expression("columns", body)?)
     };
@@ -141,8 +146,11 @@ pub fn index(call: Call, args: IndexArgs) -> BoxFuture<'static, Outcome> {
                     .need("columns", !args.columns.is_empty());
                 missing.finish("create")?;
                 let table = scoped_name(&call, "table", &args.table)?;
-                let elements: Result<Vec<String>> =
-                    args.columns.iter().map(|c| index_element(c)).collect();
+                let expressions: Result<Vec<String>> = args
+                    .columns
+                    .iter()
+                    .map(|column| index_expression(column))
+                    .collect();
                 let name = if args.name.trim().is_empty() {
                     if args.if_not_exists {
                         return Err(Error::ArgumentInvalid {
@@ -153,8 +161,8 @@ pub fn index(call: Call, args: IndexArgs) -> BoxFuture<'static, Outcome> {
                     }
                     String::new()
                 } else {
-                    validate_ident("name", args.name.trim())?;
-                    format!(" {}", quote_ident(args.name.trim()))
+                    validate_identifier("name", args.name.trim())?;
+                    format!(" {}", quote_identifier(args.name.trim()))
                 };
                 let method = match args.method {
                     IndexMethod::Btree => "btree",
@@ -175,12 +183,12 @@ pub fn index(call: Call, args: IndexArgs) -> BoxFuture<'static, Outcome> {
                     if_not_exists_clause(args.if_not_exists),
                     name,
                     table.sql(),
-                    elements?.join(", ")
+                    expressions?.join(", ")
                 );
-                if !args.include.is_empty() {
+                if !args.include_columns.is_empty() {
                     sql.push_str(&format!(
                         " INCLUDE ({})",
-                        ident_list("include", &args.include)?
+                        identifier_list("include_columns", &args.include_columns)?
                     ));
                 }
                 if args.nulls_not_distinct {
@@ -220,12 +228,12 @@ pub fn index(call: Call, args: IndexArgs) -> BoxFuture<'static, Outcome> {
             }
             IndexOperation::Rename => {
                 let name = scoped_name(&call, "name", &args.name)?;
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER INDEX {} RENAME TO {}",
                         name.sql(),
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
@@ -356,7 +364,7 @@ pub fn view(call: Call, args: ViewArgs) -> BoxFuture<'static, Outcome> {
                 let columns = if args.columns.is_empty() {
                     String::new()
                 } else {
-                    format!(" ({})", ident_list("columns", &args.columns)?)
+                    format!(" ({})", identifier_list("columns", &args.columns)?)
                 };
                 let mut sql = if args.materialized {
                     format!(
@@ -418,12 +426,12 @@ pub fn view(call: Call, args: ViewArgs) -> BoxFuture<'static, Outcome> {
                 &["DropStmt"],
             ),
             ViewOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER {word} {} RENAME TO {}",
                         name.sql(),
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
@@ -526,7 +534,7 @@ pub struct SequenceArgs {
     pub transaction: String,
 }
 
-fn sequence_options(call: &Call, args: &SequenceArgs, altering: bool) -> Result<String> {
+fn sequence_options(call: &Call, args: &SequenceArgs, is_altering: bool) -> Result<String> {
     let mut parts = Vec::new();
     if !args.as_type.trim().is_empty() {
         parts.push(format!("AS {}", type_name("as_type", &args.as_type)?));
@@ -543,7 +551,7 @@ fn sequence_options(call: &Call, args: &SequenceArgs, altering: bool) -> Result<
     if let Some(value) = number("start", &args.start)? {
         parts.push(format!("START WITH {value}"));
     }
-    if altering && let Some(value) = number("restart", &args.restart)? {
+    if is_altering && let Some(value) = number("restart", &args.restart)? {
         parts.push(format!("RESTART WITH {value}"));
     }
     if let Some(value) = number("cache", &args.cache)? {
@@ -564,8 +572,12 @@ fn sequence_options(call: &Call, args: &SequenceArgs, altering: bool) -> Result<
                     detail: "owned_by is table.column or NONE".to_owned(),
                 })?;
             let table = scoped_name(call, "owned_by", table)?;
-            validate_ident("owned_by", column)?;
-            parts.push(format!("OWNED BY {}.{}", table.sql(), quote_ident(column)));
+            validate_identifier("owned_by", column)?;
+            parts.push(format!(
+                "OWNED BY {}.{}",
+                table.sql(),
+                quote_identifier(column)
+            ));
         }
     }
     Ok(parts.join(" "))
@@ -612,12 +624,12 @@ pub fn sequence(call: Call, args: SequenceArgs) -> BoxFuture<'static, Outcome> {
                 &["DropStmt"],
             ),
             SequenceOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER SEQUENCE {} RENAME TO {}",
                         name.sql(),
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
@@ -661,16 +673,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn index_elements_keep_their_order_suffix_and_wrap_expressions() {
-        assert_eq!(index_element("email").unwrap(), "\"email\"");
+    fn index_expressions_keep_their_order_suffix_and_wrap_operators() {
+        assert_eq!(index_expression("email").unwrap(), "\"email\"");
         assert_eq!(
-            index_element("created_at DESC").unwrap(),
+            index_expression("created_at DESC").unwrap(),
             "\"created_at\" DESC"
         );
         assert_eq!(
-            index_element("lower(email) nulls last").unwrap(),
+            index_expression("lower(email) nulls last").unwrap(),
             "(lower(email)) NULLS LAST"
         );
-        assert!(index_element("email); DROP TABLE t; --").is_err());
+        assert!(index_expression("email); DROP TABLE t; --").is_err());
     }
 }

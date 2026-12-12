@@ -53,7 +53,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn every_unix_platform_probes_the_temp_directory_somewhere() {
+    fn every_unix_platform_probes_the_temporary_directory_somewhere() {
         let dirs = socket_directories();
         assert!(dirs.contains(&PathBuf::from("/tmp")));
         assert!(dirs.contains(&PathBuf::from("/var/run/postgresql")));
