@@ -233,7 +233,7 @@ prune_stale_dirs() {
 prune_units() {
 	local dir="$1"
 	local fingerprints="$dir/.fingerprint"
-	local live stamped current stale found newest rustc_id hash entry
+	local live stamped current stale found newest rustc_id hash line
 	[[ -d "$fingerprints" ]] || return 0
 
 	live="$(find "$fingerprints" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
@@ -313,8 +313,8 @@ prune_units() {
 			"$dir"/deps/*-"$hash" \
 			"$dir"/deps/*-"$hash".* \
 			"$dir"/build/*-"$hash"; do
-			if [[ -e "$entry" ]]; then
-				remove_path "$entry"
+			if [[ -e "$line" ]]; then
+				remove_path "$line"
 			fi
 		done
 	done < <(printf '%s\n' "$STALE_HASHES" | sort -u)
