@@ -41,7 +41,7 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 
 ## Transactions and handles
 
-- `handle.state`: the transaction handle is unknown, closed, or expired. Begin a new one. An idle handle expires after 60 seconds.
+- `handle.state`: the transaction handle is unknown, closed, or expired. Begin another one. An idle handle expires after 60 seconds.
 - `confirmation.required`: a destructive call needs a confirmation. Dry run first, show the user the effect, then pass `confirm: true`.
 - `commit.outcome_unknown`: the connection dropped during COMMIT. Check the row state or the audit log before any retry.
 - `call.cancelled`: the client cancelled the call. Nothing outside a transaction handle is left half applied.
@@ -51,7 +51,8 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 - `sql.failed`: PostgreSQL rejected the statement. The `detail` holds the server message and `sqlstate`.
 - `extension.missing`: an extension the tool needs is not installed. Install it outside the tool, or ask the operator.
 - `extension.outdated`: the extension is older than the tool needs. Update it, or ask the operator.
-- `subprocess.failed`: a host program failed or is missing. Check `--pg-bindir` and that the program is at the server's major version or newer.
+- `host_binary.missing`: a host program is not on `PATH`. Install the PostgreSQL client tools, or set `--pg-bindir` to the directory that holds the program.
+- `subprocess.failed`: a host program ran and failed. Read its own message above, and check that the program is at the server's major version or newer.
 - `update.failed`: the release check could not reach the GitHub API or read its answer. Check the network, then run `ownpg update` again.
 
 ## Audit

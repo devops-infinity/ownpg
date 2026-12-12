@@ -4,7 +4,7 @@
 
 - `ownpg serve` serves MCP over stdio. A local MCP client starts it and stops it. Ctrl-C stops it, and the shutdown drains the service for up to a second, then closes the audit log.
 - `ownpg serve --http` serves MCP at `/mcp`, the REST routes under `/v1`, health at `/healthz/live` and `/healthz/ready`, and the OAuth protected-resource metadata. The default bind is `127.0.0.1:8765`.
-- `ownpg serve` with no subcommand is the same as `ownpg serve`.
+- `ownpg` with no subcommand is the same as `ownpg serve`.
 - `ownpg health` asks `/healthz/ready` and exits 0 when the server is ready and 1 when it is not. `--live` checks only that the process answers.
 
 ## Connecting clients
@@ -54,7 +54,7 @@ The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, incl
 
 - The log lives in the data directory that `ownpg config path` prints, unless `--audit-path` names a file. `--no-audit` turns it off.
 - Each line chains to the line before it. `ownpg audit verify FILE` checks the chain and names the first line that breaks it.
-- A closed file is removed 366 days after it closes. `audit_keep_days` sets another number, and `0` keeps every file.
+- A closed file is removed 366 days after it closes. `audit_keep_days` sets another number of days and `audit_keep_file_count` caps how many files are kept; `0` turns each limit off.
 - While the log cannot be written, OwnPG refuses the tools that can change the database and keeps reads working. `audit_on_failure` set to `refuse-all` or `continue` changes that.
 - The log holds statement hashes and decisions, not row values.
 
@@ -64,9 +64,9 @@ The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, incl
 - `pg_upgrade_check` runs `pg_upgrade --check` before an upgrade. Run `ownpg doctor` before and after an upgrade to compare the resolved settings and the role.
 - Files the host tools write go into the output directory the operator set, never into the database.
 
-## Checking for a new release
+## Checking for a release
 
-`ownpg update` asks the GitHub releases API for the latest tag, compares it with the running version, and prints the current and latest versions and the upgrade command. `--json` prints the same facts as JSON. It never upgrades itself; a failed check exits 5 with the code `update.failed`.
+`ownpg update` asks the GitHub releases API for the newest tag, compares it with the running version, and prints the running and available versions and the upgrade command. `--json` prints the same facts as JSON. It never upgrades itself; a failed check exits 5 with the code `update.failed`.
 
 ## The container
 
@@ -74,4 +74,4 @@ The image serves Streamable HTTP by default on `0.0.0.0:8765`, runs as user 6553
 
 ## Releases and upgrades
 
-`RELEASING.md` holds the release checklist. `ownpg doctor` reports the version, the build commit, and every resolved setting, which is the first thing to read after an upgrade. A breaking change is recorded in `CHANGELOG.md` with the migration step.
+`RELEASING.md` holds the release checklist. `ownpg doctor` reports the version, the build commit, and every resolved setting, which is the first thing to read after an upgrade. A breaking change is recorded in `CHANGELOG.md`, with the names it replaces when a name changes.

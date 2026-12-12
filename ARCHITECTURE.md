@@ -1,6 +1,6 @@
 # Architecture
 
-OwnPG serves one PostgreSQL database and one schema to an AI client. The same tools answer over MCP over stdio, MCP over HTTP, REST, and the command line. This page maps the code and states the rules a change must respect.
+OwnPG serves one PostgreSQL database and one schema to an AI client. The same tools answer over MCP over stdio, MCP over HTTP, and REST. The commands beside them cover the connection check, the profile, the audit log, and the manual. This page maps the code and states the rules a change must respect.
 
 ## Contents
 
@@ -22,10 +22,10 @@ OwnPG serves one PostgreSQL database and one schema to an AI client. The same to
 
 ## Path of a tool call
 
-1. A surface receives the call: MCP over stdio, MCP or REST over HTTP, or a command.
+1. A surface receives the call: MCP over stdio, or MCP or REST over HTTP.
 2. `tool_specs::TOOLS` names the tool and its access rules.
 3. `tools::route` builds the MCP `Tool`, parses the arguments into the handler's type, and runs it.
-4. `Server::call` checks the scope, the audit admission, and the engine, then runs the handler under a request id.
+4. `Server::call` checks the caller's scope and the audit admission, then runs the handler under a request id.
 5. The engine parses and classifies every SQL statement before it reaches PostgreSQL.
 6. `shape.rs` sanitizes every string, and the result is returned as `structuredContent` plus text.
 
@@ -58,10 +58,10 @@ Each fact lives in one place, and every surface reads it from there.
 ## Boundaries
 
 - Behavior lives in `ownpg-core`. The binary parses arguments, calls the library, and renders the answer.
-- A tool is defined once: a `ToolSpec`, an argument type, and a handler registered in `tools::routes`. The MCP list, the REST route, the OpenAPI path, and the docs follow from that entry.
+- A tool is defined once: a `ToolSpec`, an argument type, and a handler exposed by its group's `routes()` list, which `tools::all_routes` collects. The MCP list, the REST route, the OpenAPI path, and the docs follow from that entry.
 - Every failure is the one `Error` type, with a stable dotted code and a remedy. Clients depend on those strings.
 - Data from the database is untrusted. Every string passes `shape::sanitize`, and monitoring statements have their literals replaced before they are shown.
-- The scope check runs in the classifier, in `Server::call`, and in the HTTP guard, and a caller's token scope is checked before the tool runs.
+- The served schema is enforced in the classifier, and the caller's token scope is checked in `Server::call` and in the HTTP guard before the tool runs.
 - No secret comes from a flag, and no secret is printed. `config show` masks every secret.
 - The workspace lints forbid `unsafe` and deny `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `integer_division`, `todo`, `unimplemented`, `dbg_macro`, `print_stdout`, and `print_stderr`.
 
@@ -95,7 +95,7 @@ Tracing goes to stderr and to an optional rotated file. OpenTelemetry metrics sh
 ## Adding a tool
 
 1. Add a `ToolSpec` to `TOOLS` in `tool_specs.rs`.
-2. Add an argument type and a handler, and register them in `tools::routes`.
+2. Add an argument type and a handler, and expose them from the group's `routes()` list.
 3. Name the tool in `skill/SKILL.md` and in `docs/tools.md`. A test fails when either misses one.
-4. Pin the schema snapshot with the existing snapshot test.
+4. Pin the schema snapshot with the snapshot test.
 5. Run `tools/verify.sh`.

@@ -8,15 +8,28 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ### Added
 
-- `tools/smoke.sh` probes a running HTTP server: the two health routes, the MCP handshake, and `tools/list`, reading `OWNPG_BEARER_TOKENS` when the server wants a token.
-- `tools/check-suppressions.py` fails the gate when a `deny.toml` suppression has no recheck date or has passed it.
-- `.gitleaks.toml`, the shared scan configuration the pre-commit hook and the gate both read.
+- `ownpg skill` prints the agent skill that teaches an MCP client the tool choice, the safety rules, and every error remedy.
+- `ownpg sbom` prints a CycloneDX bill of materials for the locked dependencies.
+- `ownpg update` checks the published release and prints the upgrade command, and never upgrades anything itself.
+- A REST view of the tools beside the MCP endpoint: `GET /v1/tools`, `GET /v1/tools/{name}`, `POST /v1/tools/{name}`, `GET /v1/openapi.json`, `GET /v1/capabilities`, and `GET /v1/skill`. A failed call returns an RFC 9457 problem body with the same code and remedy as the MCP surface.
+- MCP tasks: the host-program tools and `pg_vacuum` run as tasks that a client starts, polls, and cancels.
+- Run-once keys: a write tool called with a `run_once_key` returns the first answer when the same key and arguments arrive again.
+- A caller policy file, `callers.json` in the data directory, that limits a named caller's tools, calls per minute, and calls per day.
+- `GET /metrics`, a JSON snapshot of call, error, refusal, rejection, and in-flight counts.
+- CORS for the REST routes, set with `http.allowed_origins`.
+- OpenTelemetry spans over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, beside the metrics.
+- `pg_triage`, a bounded read-only set of checks that returns one verdict with the evidence behind it and typed next calls.
+- Recovery hints: a failed tool result carries `nextCalls`, the tools that can answer the same question.
 
 ### Changed
 
 - `tools/release.sh` pushes the container image to `ghcr.io/devops-infinity/ownpg` under the version and `latest`, as `linux/amd64`, beside the crates, npm, Homebrew, and GitHub release steps. `OWNPG_SKIP_CONTAINER=1` skips it on a host without docker or without a `ghcr.io` login.
-- `tools/verify.sh` gains the steps it was missing: the MSRV check against Rust 1.89, the suppression recheck dates, the manifest versions against `Cargo.toml`, the 80 percent coverage floor, and a secret scan of the tree and of the commit history.
-- Breaking: several names now say what the thing holds. A tool result reports `cascade_targets`, `destructive_reason`, `statement_count`, `open_cursor_count`, `member_roles`, `plan_steps`, `row_count`, `output_path`, and `tool_count`; a health or triage check reports `measured`; `pg_privileges` reports `target`; `pg_type` takes `label` and `new_label`; `pg_aliases` takes `parameter_value`; the doctor error names `tried_addresses`; `pg_index` takes `include_columns`; `/v1/tools` reports `isReadOnly` and `isDestructive`; the profile keys are `http.allow_older_client_sessions` and `audit_keep_file_count`; `ownpg health` takes `--timeout-seconds`; and the library exports `CatalogColumn`, `CatalogConstraint`, `CatalogIndex`, `CatalogTrigger`, `CatalogPolicy`, `CatalogPartition`, `SessionDetails`, `HandleStatus`, `SessionFactory`, and `ProcessContext`. A client or caller that used an old name moves to the new one.
+- **Breaking:** tool result keys carry new names. `cascades_to` becomes `cascade_targets`, `destructive` becomes `destructive_reason`, `statements` becomes `statement_count`, `open_cursors` becomes `open_cursor_count`, `member_of` becomes `member_roles`, `plan` becomes `plan_steps`, `value` becomes `measured` on a check and `text` on a settings line, `count` becomes `row_count`, `output` becomes `output_path`, and `object` becomes `target`.
+- **Breaking:** request arguments carry new names. `pg_index` takes `include_columns` instead of `include`, `pg_type` takes `label` and `new_label` instead of `value` and `new_value`, and the `pg_role` `set_config` argument takes `parameter_value` instead of `value`.
+- **Breaking:** the REST tool list reports `isReadOnly`, `isDestructive`, and `tool_count` instead of `readOnly`, `destructive`, and `count`.
+- **Breaking:** the profile keys are `http.allow_older_client_sessions` and `audit_keep_file_count` instead of `http.older_client_sessions` and `audit_keep_files`, and the `ownpg health` flag is `--timeout-seconds` instead of `--timeout`.
+- **Breaking:** the library exports are `CatalogColumn`, `CatalogConstraint`, `CatalogIndex`, `CatalogTrigger`, `CatalogPolicy`, and `CatalogPartition` instead of the six `*Info` types, `SessionDetails` instead of `SessionInfo`, `HandleStatus` instead of `HandleInfo`, `SessionFactory` instead of `SessionManager`, and `ProcessContext` instead of `Process`. The doctor error names `tried_addresses` instead of `tried`.
+- A caller that used an old name from the entries above moves to the new one, with no alias kept.
 
 ## [0.1.2] - 2026-09-24
 
