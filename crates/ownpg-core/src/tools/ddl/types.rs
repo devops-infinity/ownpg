@@ -83,10 +83,10 @@ pub struct TypeArgs {
     pub labels: Vec<String>,
     #[serde(default)]
     #[schemars(description = "add_value and rename_value: the label.")]
-    pub value: String,
+    pub label: String,
     #[serde(default)]
     #[schemars(description = "rename_value: the new label.")]
-    pub new_value: String,
+    pub new_label: String,
     #[serde(default)]
     #[schemars(description = "add_value: place the label before this one.")]
     pub before: String,
@@ -202,12 +202,12 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
             }
             TypeOperation::AddValue => {
                 let mut missing = Missing::new();
-                missing.need("value", !args.value.is_empty());
+                missing.need("value", !args.label.is_empty());
                 missing.finish("add_value")?;
                 let mut sql = format!(
                     "{head}ADD VALUE{} {}",
                     if_not_exists_clause(args.if_not_exists),
-                    quote_literal(&args.value)
+                    quote_literal(&args.label)
                 );
                 if !args.before.is_empty() {
                     sql.push_str(&format!(" BEFORE {}", quote_literal(&args.before)));
@@ -219,14 +219,14 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
             TypeOperation::RenameValue => {
                 let mut missing = Missing::new();
                 missing
-                    .need("value", !args.value.is_empty())
-                    .need("new_value", !args.new_value.is_empty());
+                    .need("value", !args.label.is_empty())
+                    .need("new_value", !args.new_label.is_empty());
                 missing.finish("rename_value")?;
                 (
                     format!(
                         "{head}RENAME VALUE {} TO {}",
-                        quote_literal(&args.value),
-                        quote_literal(&args.new_value)
+                        quote_literal(&args.label),
+                        quote_literal(&args.new_label)
                     ),
                     &["AlterEnumStmt"],
                 )
@@ -511,9 +511,9 @@ pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome>
                     &[],
                 )
                 .await?;
-            let mut listed = Vec::new();
+            let mut listed_names = Vec::new();
             for row in &rows {
-                listed.push(AvailableExtension {
+                listed_names.push(AvailableExtension {
                     name: catalog::read_column(row, 0)?,
                     default_version: catalog::read_column(row, 1)?,
                     installed_version: catalog::read_column(row, 2)?,
@@ -527,7 +527,7 @@ pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome>
                     ("installed_version", "text"),
                     ("comment", "text"),
                 ],
-                listed
+                listed_names
                     .iter()
                     .map(|extension| {
                         vec![
@@ -542,8 +542,8 @@ pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome>
                 None,
             );
             let available = AvailableExtensions {
-                row_count: listed.len(),
-                rows: listed,
+                row_count: listed_names.len(),
+                rows: listed_names,
                 order: "name",
                 notice: crate::shape::UNTRUSTED_NOTICE,
             };
@@ -669,7 +669,7 @@ pub fn comment(call: Call, args: CommentArgs) -> BoxFuture<'static, Outcome> {
             validate_identifier("member", args.member.trim())?;
             Ok(quote_identifier(args.member.trim()))
         };
-        let object = match args.target {
+        let target_object = match args.target {
             CommentTarget::Table => {
                 format!("TABLE {}", scoped_name(&call, "name", &args.name)?.sql())
             }
@@ -764,12 +764,12 @@ pub fn comment(call: Call, args: CommentArgs) -> BoxFuture<'static, Outcome> {
                 format!("DATABASE {}", quote_identifier(&database))
             }
         };
-        let value = if args.comment.is_empty() {
+        let comment_text = if args.comment.is_empty() {
             "NULL".to_owned()
         } else {
             quote_literal(&args.comment)
         };
-        let sql = format!("COMMENT ON {object} IS {value}");
+        let sql = format!("COMMENT ON {target_object} IS {comment_text}");
         run_ddl(
             &call,
             "pg_comment",

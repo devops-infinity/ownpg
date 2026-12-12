@@ -144,10 +144,10 @@ struct AuditWriter {
 }
 
 impl AuditWriter {
-    fn write(&self, entry: Entry) {
+    fn write(&self, audit_entry: Entry) {
         let sink = Arc::clone(&self.sink);
         self.writes.spawn_blocking(move || {
-            if let Err(error) = sink.record(&entry) {
+            if let Err(error) = sink.record(&audit_entry) {
                 tracing::error!(%error, "the audit line could not be written");
             }
         });
@@ -311,9 +311,9 @@ impl Server {
                     }
                     writer.record_ended(engine.take_ended_handles());
                     if let Some(gauge) = &gauge {
-                        let open = engine.open_cursors().await.len()
+                        let open_count = engine.open_cursors().await.len()
                             + engine.open_transaction_count().await;
-                        gauge.store(open as u64, std::sync::atomic::Ordering::Relaxed);
+                        gauge.store(open_count as u64, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             })
@@ -340,8 +340,8 @@ impl Server {
         })
     }
 
-    fn write_audit(&self, entry: Entry) {
-        self.writer.write(entry);
+    fn write_audit(&self, audit_entry: Entry) {
+        self.writer.write(audit_entry);
     }
 
     pub fn note_http_rejection(&self, reason: &'static str) {
@@ -369,7 +369,7 @@ impl Server {
         &self,
         caller: &str,
         tool: &str,
-        read_only: bool,
+        is_read_only: bool,
         arguments: &rmcp::model::JsonObject,
     ) -> crate::error::Result<Option<serde_json::Value>> {
         let Some(key) = arguments
@@ -378,7 +378,7 @@ impl Server {
         else {
             return Ok(None);
         };
-        if read_only {
+        if is_read_only {
             return Err(crate::error::Error::ArgumentInvalid {
                 argument: "run_once_key".to_owned(),
                 detail: "only a tool that changes the database takes this key".to_owned(),
@@ -533,7 +533,7 @@ impl Server {
     ) {
         let settings = self.context.settings();
         let entry_outcome = outcome.clone();
-        let entry = Entry {
+        let audit_entry = Entry {
             request_id,
             call_id: None,
             tool: request.to_owned(),
@@ -559,7 +559,7 @@ impl Server {
             outcome,
             superuser: self.superuser,
         };
-        self.write_audit(entry);
+        self.write_audit(audit_entry);
         if let Some(metrics) = &self.metrics {
             metrics.record_call(request, decision, entry_outcome.as_deref(), duration);
         }
@@ -876,7 +876,7 @@ impl Server {
                 Some(failure.error().id().as_str()),
             ),
         };
-        let entry = Entry {
+        let audit_entry = Entry {
             request_id,
             call_id: Some(call_id),
             tool: tool.to_owned(),
@@ -902,7 +902,7 @@ impl Server {
             outcome: result,
             superuser: self.superuser,
         };
-        self.write_audit(entry);
+        self.write_audit(audit_entry);
         if let Some(metrics) = &self.metrics {
             metrics.record_call(tool, decision, code, duration);
         }
@@ -1107,7 +1107,7 @@ impl ServerHandler for Server {
                                 return Err(TaskExit::Cancelled);
                             }
                         };
-                        let result = match outcome {
+                        let call_result = match outcome {
                             Some(Ok(Reply::Output(output))) => {
                                 output.into_call_result(result_text)
                             }
@@ -1126,7 +1126,7 @@ impl ServerHandler for Server {
                             }
                         };
                         task_context.set_status_message("finished");
-                        Ok(result)
+                        Ok(call_result)
                     })
                 });
                 return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
@@ -1134,14 +1134,14 @@ impl ServerHandler for Server {
             match self.run_once_check(&principal.name, &name, read_only, &next_arguments) {
                 Ok(None) => {}
                 Ok(Some(replay)) => {
-                    let result: CallToolResult =
+                    let call_result: CallToolResult =
                         serde_json::from_value(replay).map_err(|error| {
                             ErrorData::internal_error(
                                 format!("the stored run-once answer could not be read: {error}"),
                                 None,
                             )
                         })?;
-                    return Ok(CallToolResponse::Complete(result));
+                    return Ok(CallToolResponse::Complete(call_result));
                 }
                 Err(error) => {
                     let failure = tools::ToolFailure::from(error);
@@ -1179,16 +1179,16 @@ impl ServerHandler for Server {
                 .ok_or_else(|| {
                     ErrorData::invalid_params(format!("tool not found: {name}"), None)
                 })?;
-            let response = match outcome {
+            let reply = match outcome {
                 Ok(Reply::Output(output)) => {
-                    let result = output.into_call_result(self.context.settings().result_text.value);
-                    match serde_json::to_value(&result) {
+                    let call_result = output.into_call_result(self.context.settings().result_text.value);
+                    match serde_json::to_value(&call_result) {
                         Ok(value) => {
                             self.run_once_settle(&principal.name, &name, &next_arguments, value)
                         }
                         Err(_) => self.run_once_abandon(&principal.name, &name, &next_arguments),
                     }
-                    CallToolResponse::Complete(result)
+                    CallToolResponse::Complete(call_result)
                 }
                 Ok(Reply::InputRequired(result)) => {
                     self.run_once_abandon(&principal.name, &name, &next_arguments);
@@ -1213,7 +1213,7 @@ impl ServerHandler for Server {
                     )
                 }
             };
-            Ok(response)
+            Ok(reply)
         }
         .instrument(span)
         .await
@@ -1235,7 +1235,7 @@ impl ServerHandler for Server {
             started,
         )?;
         let cursor = request.and_then(|request| request.cursor);
-        let result = self.list_resource_items(cursor.as_deref()).await;
+        let listed = self.list_resource_items(cursor.as_deref()).await;
         self.record_protocol_request(
             "resources/list",
             request_id,
@@ -1243,9 +1243,9 @@ impl ServerHandler for Server {
             &principal,
             Decision::Allowed,
             None,
-            result.as_ref().err().map(protocol_outcome),
+            listed.as_ref().err().map(protocol_outcome),
         );
-        result
+        listed
     }
 
     async fn list_resource_templates(
@@ -1273,7 +1273,7 @@ impl ServerHandler for Server {
                 &request_id,
                 started,
             )?;
-            let result = self.read_resource_item(&request.uri, &principal).await;
+            let contents = self.read_resource_item(&request.uri, &principal).await;
             self.record_protocol_request(
                 "resources/read",
                 request_id,
@@ -1281,9 +1281,9 @@ impl ServerHandler for Server {
                 &principal,
                 Decision::Allowed,
                 None,
-                result.as_ref().err().map(protocol_outcome),
+                contents.as_ref().err().map(protocol_outcome),
             );
-            result.map(ReadResourceResponse::Complete)
+            contents.map(ReadResourceResponse::Complete)
         }
         .instrument(span)
         .await
@@ -1393,7 +1393,7 @@ impl ServerHandler for Server {
             &request_id,
             started,
         )?;
-        let result = self.completion(&request).await;
+        let completions = self.completion(&request).await;
         self.record_protocol_request(
             "completion/complete",
             request_id,
@@ -1401,9 +1401,9 @@ impl ServerHandler for Server {
             &principal,
             Decision::Allowed,
             None,
-            result.as_ref().err().map(protocol_outcome),
+            completions.as_ref().err().map(protocol_outcome),
         );
-        result
+        completions
     }
 
     fn accepted_subscription_filter(

@@ -290,15 +290,15 @@ pub fn returning_prefixed(columns: &[String], prefix: &str) -> Result<String, Er
         return Ok(format!(" RETURNING {prefix}*"));
     }
     identifier_list("returning", columns)?;
-    let listed: Vec<String> = columns
+    let listed_columns: Vec<String> = columns
         .iter()
         .map(|column| format!("{prefix}{}", quote_identifier(column)))
         .collect();
-    Ok(format!(" RETURNING {}", listed.join(", ")))
+    Ok(format!(" RETURNING {}", listed_columns.join(", ")))
 }
 
-fn exact_numbers(field: &str, value: &serde_json::Value) -> Result<(), Error> {
-    match value {
+fn exact_numbers(field: &str, json_value: &serde_json::Value) -> Result<(), Error> {
+    match json_value {
         serde_json::Value::Number(number) if number.is_f64() => {
             let text = number.to_string();
             if crate::shape::significant_digits(&text) > crate::shape::SIGNIFICANT_DIGITS_KEPT {
@@ -313,17 +313,17 @@ fn exact_numbers(field: &str, value: &serde_json::Value) -> Result<(), Error> {
         }
         serde_json::Value::Array(elements) => elements
             .iter()
-            .try_for_each(|element| exact_numbers(field, element)),
-        serde_json::Value::Object(map) => {
-            map.values().try_for_each(|item| exact_numbers(field, item))
-        }
+            .try_for_each(|node| exact_numbers(field, node)),
+        serde_json::Value::Object(map) => map
+            .values()
+            .try_for_each(|map_value| exact_numbers(field, map_value)),
         _ => Ok(()),
     }
 }
 
-fn json_literal(field: &str, value: &serde_json::Value) -> Result<String, Error> {
-    exact_numbers(field, value)?;
-    Ok(format!("{}::jsonb", quote_literal(&value.to_string())))
+fn json_literal(field: &str, json_value: &serde_json::Value) -> Result<String, Error> {
+    exact_numbers(field, json_value)?;
+    Ok(format!("{}::jsonb", quote_literal(&json_value.to_string())))
 }
 
 fn rows_value(rows: &[serde_json::Map<String, serde_json::Value>]) -> serde_json::Value {
@@ -400,7 +400,7 @@ fn dry_run_listing(
     classification: &Classification,
     cascade_targets: Vec<String>,
 ) -> Outcome {
-    let result = DryRun {
+    let dry_run = DryRun {
         dry_run: true,
         sql: sql.to_owned(),
         kind: classification.kind.clone(),
@@ -410,19 +410,19 @@ fn dry_run_listing(
         fingerprint: classification.fingerprint.clone(),
         notice: UNTRUSTED_NOTICE,
     };
-    let cascade_text = if result.cascade_targets.is_empty() {
+    let cascade_text = if dry_run.cascade_targets.is_empty() {
         String::new()
     } else {
         format!(
             "\nCASCADE also drops: {}",
-            result.cascade_targets.join(", ")
+            dry_run.cascade_targets.join(", ")
         )
     };
     let text = format!(
         "dry run: {} ({}){}{cascade_text}\n{}\n",
-        result.kind,
-        result.class,
-        result
+        dry_run.kind,
+        dry_run.class,
+        dry_run
             .destructive_reason
             .as_ref()
             .map_or(String::new(), |rule| format!(", destructive: {rule}")),
@@ -430,7 +430,7 @@ fn dry_run_listing(
     );
     let mut facts = facts_for(classification);
     facts.decision = Some(Decision::DryRun);
-    Ok(ToolOutput::structured(&result, text)?
+    Ok(ToolOutput::structured(&dry_run, text)?
         .with_facts(facts)
         .into())
 }
@@ -474,7 +474,7 @@ pub async fn execute(
     facts.decision = Some(decision);
     let handle_id = (!transaction.trim().is_empty()).then(|| transaction.trim());
     facts.handle_id = handle_id.map(str::to_owned);
-    let result = call
+    let outcome = call
         .engine()
         .run_write(
             sql,
@@ -485,7 +485,7 @@ pub async fn execute(
         )
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    rows_reply(result, facts)
+    rows_reply(outcome, facts)
 }
 
 async fn cascade_listing(
@@ -519,10 +519,10 @@ async fn cascade_listing(
     Ok(super::cascade::listed(&dependents))
 }
 
-fn rows_reply(result: ResultSet, facts: AuditFacts) -> Outcome {
-    let facts = facts.with_result(&result);
-    let text = result.render_text();
-    Ok(ToolOutput::structured(&result, text)?
+fn rows_reply(rows: ResultSet, facts: AuditFacts) -> Outcome {
+    let facts = facts.with_result(&rows);
+    let text = rows.render_text();
+    Ok(ToolOutput::structured(&rows, text)?
         .with_facts(facts)
         .into())
 }
@@ -867,7 +867,7 @@ fn unparsed_reply(sql: &str, args: &RunWriteArgs, failure: ToolFailure) -> Outco
     };
     if args.dry_run {
         facts.decision = Some(Decision::DryRun);
-        let result = DryRun {
+        let dry_run = DryRun {
             dry_run: true,
             sql: sql.to_owned(),
             kind: "unparsed".to_owned(),
@@ -885,7 +885,7 @@ fn unparsed_reply(sql: &str, args: &RunWriteArgs, failure: ToolFailure) -> Outco
 {sql}
 "
         );
-        return Ok(ToolOutput::structured(&result, text)?
+        return Ok(ToolOutput::structured(&dry_run, text)?
             .with_facts(facts)
             .into());
     }
@@ -965,12 +965,12 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     .await
                     .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
                 facts.row_count = Some(loaded);
-                let result = CopyInResult {
+                let copy_in_result = CopyInResult {
                     rows_loaded: loaded,
                     sql,
                 };
                 let text = format!("loaded {} rows into {}\n", loaded, table.display());
-                Ok(ToolOutput::structured(&result, text)?
+                Ok(ToolOutput::structured(&copy_in_result, text)?
                     .with_facts(facts)
                     .into())
             }
@@ -1009,7 +1009,7 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     .await
                     .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
                 let data = crate::shape::sanitize(&String::from_utf8_lossy(&bytes));
-                let result = CopyOutResult {
+                let copy_out_result = CopyOutResult {
                     data_bytes: data.len(),
                     truncated,
                     data,
@@ -1018,14 +1018,14 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                 let text = format!(
                     "{}\n{}{}",
                     UNTRUSTED_NOTICE,
-                    result.data,
+                    copy_out_result.data,
                     if truncated {
                         "\n(cut at the byte cap)\n"
                     } else {
                         ""
                     }
                 );
-                Ok(ToolOutput::structured(&result, text)?
+                Ok(ToolOutput::structured(&copy_out_result, text)?
                     .with_facts(AuditFacts { truncated, ..facts })
                     .into())
             }

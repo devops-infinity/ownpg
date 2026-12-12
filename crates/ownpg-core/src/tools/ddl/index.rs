@@ -3,8 +3,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Missing, Toggle, cascade_suffix, if_exists_clause, if_not_exists_clause, number, run_ddl,
-    scoped_name,
+    Missing, Toggle, cascade_suffix, if_exists_clause, if_not_exists_clause, parse_integer,
+    run_ddl, scoped_name,
 };
 use crate::error::{Error, Result};
 use crate::render::{
@@ -539,22 +539,22 @@ fn sequence_options(call: &Call, args: &SequenceArgs, is_altering: bool) -> Resu
     if !args.as_type.trim().is_empty() {
         parts.push(format!("AS {}", type_name("as_type", &args.as_type)?));
     }
-    if let Some(value) = number("increment", &args.increment)? {
+    if let Some(value) = parse_integer("increment", &args.increment)? {
         parts.push(format!("INCREMENT BY {value}"));
     }
-    if let Some(value) = number("min_value", &args.min_value)? {
+    if let Some(value) = parse_integer("min_value", &args.min_value)? {
         parts.push(format!("MINVALUE {value}"));
     }
-    if let Some(value) = number("max_value", &args.max_value)? {
+    if let Some(value) = parse_integer("max_value", &args.max_value)? {
         parts.push(format!("MAXVALUE {value}"));
     }
-    if let Some(value) = number("start", &args.start)? {
+    if let Some(value) = parse_integer("start", &args.start)? {
         parts.push(format!("START WITH {value}"));
     }
-    if is_altering && let Some(value) = number("restart", &args.restart)? {
+    if is_altering && let Some(value) = parse_integer("restart", &args.restart)? {
         parts.push(format!("RESTART WITH {value}"));
     }
-    if let Some(value) = number("cache", &args.cache)? {
+    if let Some(value) = parse_integer("cache", &args.cache)? {
         parts.push(format!("CACHE {value}"));
     }
     if let Some(cycle) = args.cycle.as_bool() {

@@ -1062,20 +1062,20 @@ expression: tools
             "detail": {
               "type": "string"
             },
+            "measured": {
+              "type": "string"
+            },
             "name": {
               "type": "string"
             },
             "status": {
               "$ref": "#/$defs/Status"
-            },
-            "value": {
-              "type": "string"
             }
           },
           "required": [
             "name",
             "status",
-            "value",
+            "measured",
             "detail"
           ],
           "type": "object"
@@ -1194,13 +1194,13 @@ expression: tools
             "origin": {
               "type": "string"
             },
-            "value": {
+            "text": {
               "type": "string"
             }
           },
           "required": [
             "name",
-            "value",
+            "text",
             "origin"
           ],
           "type": "object"

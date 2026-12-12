@@ -157,7 +157,7 @@ pub(crate) enum Command {
             value_name = "COMMAND",
             help = "Write the page for one command instead of the whole tool. A nested one is named in full, as in `config show`"
         )]
-        command: Vec<String>,
+        command_words: Vec<String>,
     },
 
     #[command(about = "Print the agent skill to stdout")]

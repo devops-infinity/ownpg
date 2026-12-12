@@ -126,16 +126,16 @@ async fn a_small_select_leaves_no_cursor_and_the_transaction_ends() {
         byte_cap: 1_000_000,
         cell_cap: ownpg_core::shape::CELL_CAP_BYTES,
     };
-    let result = engine
+    let outcome = engine
         .run_read_paged("SELECT count(*) FROM big", true, caps, "tester")
         .await
         .unwrap();
-    assert_eq!(result.row_count, 1);
+    assert_eq!(outcome.row_count, 1);
     assert_eq!(
-        result.rows[0][0].as_ref().map(Cell::text).as_deref(),
+        outcome.rows[0][0].as_ref().map(Cell::text).as_deref(),
         Some("5")
     );
-    assert!(result.cursor.is_none());
+    assert!(outcome.cursor.is_none());
     assert!(engine.open_cursors().await.is_empty());
     let state = engine
         .run_read("SHOW transaction_read_only", caps)
@@ -543,7 +543,7 @@ async fn the_second_local_connection_closes_with_the_handle() {
         cell_cap: ownpg_core::shape::CELL_CAP_BYTES,
     };
     let watcher = scratch.client().await;
-    let count = || async {
+    let row_count = || async {
         let row = watcher
             .query_one(
                 "SELECT count(*)::int4 FROM pg_stat_activity WHERE datname = current_database() AND application_name LIKE 'ownpg/%'",
@@ -553,7 +553,7 @@ async fn the_second_local_connection_closes_with_the_handle() {
             .unwrap();
         row.get::<_, i32>(0)
     };
-    assert_eq!(count().await, 1);
+    assert_eq!(row_count().await, 1);
     let handle = engine.begin_transaction("tester").await.unwrap();
     let read = engine
         .run_read("SELECT count(*) FROM big", caps)
@@ -563,16 +563,20 @@ async fn the_second_local_connection_closes_with_the_handle() {
         read.rows[0][0].as_ref().map(Cell::text).as_deref(),
         Some("5")
     );
-    assert_eq!(count().await, 2, "the read opened the second connection");
+    assert_eq!(
+        row_count().await,
+        2,
+        "the read opened the second connection"
+    );
     engine.commit(&handle.id, "tester").await.unwrap();
     for _ in 0..50 {
-        if count().await == 1 {
+        if row_count().await == 1 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(
-        count().await,
+        row_count().await,
         1,
         "the second connection closes with the handle"
     );

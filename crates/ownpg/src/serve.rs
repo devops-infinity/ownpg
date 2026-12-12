@@ -15,10 +15,10 @@ pub(crate) fn run(
     args: &ServeArgs,
     process: &ProcessContext,
 ) -> Result<ExitClass> {
-    let flags = context::flag_layer(&args.connection, global, Some(args))?;
+    let flag_layer = context::flag_layer(&args.connection, global, Some(args))?;
     let lookup = context::keychain_lookup;
     let (settings, warnings) = resolve(
-        flags,
+        flag_layer,
         Sources {
             env: &process.env,
             paths: process.paths.clone(),

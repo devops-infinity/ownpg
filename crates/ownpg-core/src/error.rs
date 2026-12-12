@@ -216,7 +216,7 @@ pub enum Error {
 
     #[error("PostgreSQL could not be reached")]
     ConnectFailed {
-        tried: Vec<String>,
+        tried_addresses: Vec<String>,
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
@@ -475,11 +475,11 @@ impl Error {
             Self::DsnInvalid { .. } => {
                 "Use the `postgresql://user@host:port/database` form or `key=value` pairs.".to_owned()
             }
-            Self::ConnectFailed { tried, .. } => {
-                if tried.is_empty() {
+            Self::ConnectFailed { tried_addresses, .. } => {
+                if tried_addresses.is_empty() {
                     "Run `ownpg doctor` to see what was tried.".to_owned()
                 } else {
-                    format!("Tried: {}. Run `ownpg doctor` for the details.", tried.join(", "))
+                    format!("Tried: {}. Run `ownpg doctor` for the details.", tried_addresses.join(", "))
                 }
             }
             Self::TlsFailed { .. } => {
@@ -634,7 +634,7 @@ mod tests {
                 detail: "x".to_owned(),
             },
             Error::ConnectFailed {
-                tried: vec!["/tmp".to_owned()],
+                tried_addresses: vec!["/tmp".to_owned()],
                 source: "refused".into(),
             },
             Error::TlsFailed {

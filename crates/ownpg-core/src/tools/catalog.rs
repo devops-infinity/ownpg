@@ -451,7 +451,7 @@ pub async fn describe_routines(engine: &Engine, name: &str) -> Result<Vec<Routin
     let scoped = engine.settings().schema.value.clone();
     let (schema, bare) = crate::render::split_name(name, &scoped);
     check_scope(&schema, &scoped)?;
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for row in engine
         .catalog_rows(
             "SELECT n.nspname::text, p.proname::text, p.oid::regprocedure::text, p.prokind::text, l.lanname::text, p.prosecdef, \
@@ -466,7 +466,7 @@ pub async fn describe_routines(engine: &Engine, name: &str) -> Result<Vec<Routin
         .await?
     {
         let kind: String = read_column(&row, 3)?;
-        out.push(RoutineDescription {
+        buffer.push(RoutineDescription {
             schema: read_column(&row, 0)?,
             name: read_column(&row, 1)?,
             signature: read_column(&row, 2)?,
@@ -487,13 +487,13 @@ pub async fn describe_routines(engine: &Engine, name: &str) -> Result<Vec<Routin
             config: read_column(&row, 10)?,
         });
     }
-    if out.is_empty() {
+    if buffer.is_empty() {
         return Err(Error::ArgumentInvalid {
             argument: "name".to_owned(),
             detail: format!("`{name}` names no function or procedure in schema `{schema}`"),
         });
     }
-    Ok(out)
+    Ok(buffer)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -747,7 +747,7 @@ pub async fn describe_privileges(
     engine: &Engine,
     relation: &ResolvedRelation,
 ) -> Result<Vec<PrivilegeRow>> {
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for row in engine
         .catalog_rows(
             "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END, a.privilege_type::text, a.is_grantable, pg_catalog.pg_get_userbyid(a.grantor)::text \
@@ -757,14 +757,14 @@ pub async fn describe_privileges(
         )
         .await?
     {
-        out.push(PrivilegeRow {
+        buffer.push(PrivilegeRow {
             grantee: read_column(&row, 0)?,
             privilege: read_column(&row, 1)?,
             grantable: read_column(&row, 2)?,
             grantor: read_column(&row, 3)?,
         });
     }
-    Ok(out)
+    Ok(buffer)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -782,7 +782,7 @@ pub async fn describe_default_privileges(
     engine: &Engine,
     schema: &str,
 ) -> Result<Vec<DefaultPrivilegeRow>> {
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for row in engine
         .catalog_rows(
             "SELECT pg_catalog.pg_get_userbyid(d.defaclrole)::text, n.nspname::text, \
@@ -797,7 +797,7 @@ pub async fn describe_default_privileges(
         )
         .await?
     {
-        out.push(DefaultPrivilegeRow {
+        buffer.push(DefaultPrivilegeRow {
             for_role: read_column(&row, 0)?,
             schema: read_column(&row, 1)?,
             object_type: read_column(&row, 2)?,
@@ -806,7 +806,7 @@ pub async fn describe_default_privileges(
             grantable: read_column(&row, 5)?,
         });
     }
-    Ok(out)
+    Ok(buffer)
 }
 
 impl ObjectType {

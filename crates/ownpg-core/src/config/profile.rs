@@ -388,12 +388,12 @@ fn sweep_stale_temporaries(directory: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
+    for directory_entry in entries.flatten() {
+        let name = directory_entry.file_name();
         if !name.to_string_lossy().starts_with(TEMPORARY_PREFIX) {
             continue;
         }
-        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+        let Ok(metadata) = fs::symlink_metadata(directory_entry.path()) else {
             continue;
         };
         let stale = metadata
@@ -403,9 +403,9 @@ fn sweep_stale_temporaries(directory: &Path) {
             .is_some_and(|age| age > STALE_TEMPORARY_AGE);
         if metadata.is_file()
             && stale
-            && let Err(error) = fs::remove_file(entry.path())
+            && let Err(error) = fs::remove_file(directory_entry.path())
         {
-            tracing::warn!(%error, path = %entry.path().display(), "a stale temporary file could not be removed");
+            tracing::warn!(%error, path = %directory_entry.path().display(), "a stale temporary file could not be removed");
         }
     }
 }
@@ -508,7 +508,10 @@ mod tests {
     #[test]
     fn the_key_reference_lists_every_table_with_its_keys() {
         let reference = key_reference();
-        let tables: Vec<&str> = reference.iter().map(|entry| entry.table).collect();
+        let tables: Vec<&str> = reference
+            .iter()
+            .map(|table_entry| table_entry.table)
+            .collect();
         assert_eq!(
             tables,
             [

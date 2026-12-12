@@ -22,7 +22,7 @@ pub(crate) fn run(args: &HealthArgs, process: &ProcessContext) -> Result<ExitCla
 }
 
 fn check(args: &HealthArgs, process: &ProcessContext) -> Result<String> {
-    let flags = FlagLayer {
+    let flag_layer = FlagLayer {
         http: HttpFlags {
             enabled: true,
             bind: args.bind.clone(),
@@ -31,7 +31,7 @@ fn check(args: &HealthArgs, process: &ProcessContext) -> Result<String> {
         ..FlagLayer::default()
     };
     let bind = resolve_bind(
-        &flags,
+        &flag_layer,
         &Sources {
             env: &process.env,
             paths: process.paths.clone(),

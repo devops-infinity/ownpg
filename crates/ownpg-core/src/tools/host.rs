@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::confirm::Verdict;
-use super::ddl::{Toggle, number, scoped_name};
+use super::ddl::{Toggle, parse_integer, scoped_name};
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::{Decision, sha256_hex};
 use crate::classify::{Classification, StatementClass};
@@ -120,8 +120,8 @@ struct ConnectionEnv {
     _passfile: Option<tempfile::NamedTempFile>,
 }
 
-fn pgpass_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace(':', "\\:")
+fn pgpass_escape(password: &str) -> String {
+    password.replace('\\', "\\\\").replace(':', "\\:")
 }
 
 async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
@@ -238,18 +238,18 @@ pub fn sweep_stale_passfiles(data_dir: &Path) {
     let Ok(directory_entries) = std::fs::read_dir(data_dir) else {
         return;
     };
-    for entry in directory_entries.filter_map(|entry| entry.ok()) {
-        let name = entry.file_name();
+    for directory_entry in directory_entries.filter_map(|candidate| candidate.ok()) {
+        let name = directory_entry.file_name();
         if !name.to_string_lossy().starts_with(PASSFILE_PREFIX) {
             continue;
         }
-        let stale = entry
+        let stale = directory_entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= STALE_PASSFILE_AGE);
-        if stale && let Err(error) = std::fs::remove_file(entry.path()) {
+        if stale && let Err(error) = std::fs::remove_file(directory_entry.path()) {
             tracing::debug!(%error, "a stale password file could not be removed");
         }
     }
@@ -342,8 +342,8 @@ const RESERVED_WINDOWS_STEMS: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-fn output_name(argument: &str, value: &str) -> Result<String> {
-    let name = value.trim();
+fn output_name(argument: &str, value_text: &str) -> Result<String> {
+    let name = value_text.trim();
     let stem = name
         .split('.')
         .next()
@@ -456,15 +456,15 @@ fn sweep_stale_partials(dir: &Path) {
     let Ok(directory_entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in directory_entries.filter_map(std::result::Result::ok) {
-        if !entry
+    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
+        if !directory_entry
             .file_name()
             .to_string_lossy()
             .ends_with(PARTIAL_SUFFIX)
         {
             continue;
         }
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
             continue;
         };
         let stale = metadata
@@ -473,8 +473,8 @@ fn sweep_stale_partials(dir: &Path) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= STALE_PARTIAL_AGE);
         if stale && !metadata.file_type().is_symlink() {
-            tracing::info!(path = %entry.path().display(), "removing a partial output left by an earlier run");
-            discard_staging(&entry.path(), metadata.is_dir());
+            tracing::info!(path = %directory_entry.path().display(), "removing a partial output left by an earlier run");
+            discard_staging(&directory_entry.path(), metadata.is_dir());
         }
     }
 }
@@ -492,8 +492,8 @@ fn discard_staging(staging: &Path, is_directory: bool) {
     }
 }
 
-fn absolute_directory(argument: &str, value: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(value.trim());
+fn absolute_directory(argument: &str, directory_text: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(directory_text.trim());
     if !path.is_absolute() || !path.is_dir() {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
@@ -503,8 +503,8 @@ fn absolute_directory(argument: &str, value: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn compress_spec(value: &str) -> Result<Option<String>> {
-    let spec = value.trim();
+fn compress_spec(compression: &str) -> Result<Option<String>> {
+    let spec = compression.trim();
     if spec.is_empty() {
         return Ok(None);
     }
@@ -527,8 +527,8 @@ fn compress_spec(value: &str) -> Result<Option<String>> {
     Ok(Some(spec.to_owned()))
 }
 
-fn plain_text(argument: &str, value: &str, max: usize) -> Result<Option<String>> {
-    let text = value.trim();
+fn plain_text(argument: &str, text: &str, max: usize) -> Result<Option<String>> {
+    let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
@@ -564,7 +564,7 @@ pub struct HostRun {
     pub path: String,
     pub arguments: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
+    pub output_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -596,9 +596,9 @@ impl HostRun {
                 .map_or("signal".to_owned(), |code| code.to_string()),
             self.duration_ms
         ));
-        if let Some(output) = &self.output {
+        if let Some(output_path) = &self.output_path {
             text.push_str(&format!(
-                "output: {output} ({} bytes{})\n",
+                "output: {output_path} ({} bytes{})\n",
                 self.output_bytes.unwrap_or(0),
                 self.output_sha256
                     .as_ref()
@@ -694,7 +694,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
             program: job.program.to_owned(),
             path: path.display().to_string(),
             arguments: job.arguments,
-            output: output_text,
+            output_path: output_text,
             output_bytes: None,
             output_sha256: None,
             dry_run: true,
@@ -857,7 +857,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         program: job.program.to_owned(),
         path: path.display().to_string(),
         arguments: job.arguments,
-        output: output_text,
+        output_path: output_text,
         output_bytes,
         output_sha256,
         dry_run: false,
@@ -895,14 +895,14 @@ fn file_sha256(path: &Path) -> Option<String> {
 
 fn directory_size(path: &Path) -> Option<u64> {
     let mut total_bytes = 0;
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    let mut pending_directories = vec![path.to_path_buf()];
+    while let Some(dir) = pending_directories.pop() {
         let directory_entries = std::fs::read_dir(&dir).ok()?;
-        for entry in directory_entries {
-            let entry = entry.ok()?;
-            let metadata = entry.metadata().ok()?;
+        for directory_entry in directory_entries {
+            let directory_entry = directory_entry.ok()?;
+            let metadata = directory_entry.metadata().ok()?;
             if metadata.is_dir() {
-                pending.push(entry.path());
+                pending_directories.push(directory_entry.path());
             } else {
                 total_bytes += metadata.len();
             }
@@ -1019,7 +1019,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         if let Some(compress) = compress_spec(&args.compress)? {
             arguments.push(format!("--compress={compress}"));
         }
-        if let Some(jobs) = number("jobs", &args.jobs)? {
+        if let Some(jobs) = parse_integer("jobs", &args.jobs)? {
             if args.format != DumpFormat::Directory {
                 return Err(Error::ArgumentInvalid {
                     argument: "jobs".to_owned(),
@@ -1188,8 +1188,8 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             }
             .into());
         }
-        let jobs = number("jobs", &args.jobs)?;
-        let transaction_size = number("transaction_size", &args.transaction_size)?;
+        let jobs = parse_integer("jobs", &args.jobs)?;
+        let transaction_size = parse_integer("transaction_size", &args.transaction_size)?;
         let is_batched = jobs.is_some() || transaction_size.is_some();
         let single_transaction = args.single_transaction.as_bool().unwrap_or(!is_batched);
         if single_transaction && is_batched {
@@ -1211,7 +1211,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
         let dir = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
-        let input = existing_input(&dir, &name)?;
+        let existing = existing_input(&dir, &name)?;
         let settings = call.settings();
         let mut arguments = vec![
             format!("--dbname={}", settings.database.value),
@@ -1222,7 +1222,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             let qualified = scoped_name(&call, "tables", table)?;
             arguments.push(format!("--table={}", qualified.name));
         }
-        for (flag, set) in [
+        for (flag_name, is_set) in [
             ("--data-only", args.data_only),
             ("--schema-only", args.schema_only),
             ("--clean", args.clean),
@@ -1232,8 +1232,8 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             ("--single-transaction", single_transaction),
             ("--exit-on-error", should_exit_on_error),
         ] {
-            if set {
-                arguments.push(flag.to_owned());
+            if is_set {
+                arguments.push(flag_name.to_owned());
             }
         }
         if let Some(jobs) = jobs {
@@ -1246,7 +1246,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             arguments.push("--verbose".to_owned());
         }
         arguments.push("--".to_owned());
-        arguments.push(input.display().to_string());
+        arguments.push(existing.display().to_string());
         run_program(
             &call,
             Job {
@@ -1457,19 +1457,19 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
             format!("--new-datadir={}", new_datadir.display()),
             format!("--username={}", details.user),
         ];
-        for (flag, value) in [
+        for (flag_name, flag_value) in [
             ("--old-port", &args.old_port),
             ("--new-port", &args.new_port),
         ] {
-            if let Some(port) = number(flag.trim_start_matches("--"), value)? {
+            if let Some(port) = parse_integer(flag_name.trim_start_matches("--"), flag_value)? {
                 if !(1..=65_535).contains(&port) {
                     return Err(Error::ArgumentInvalid {
-                        argument: flag.trim_start_matches("--").to_owned(),
+                        argument: flag_name.trim_start_matches("--").to_owned(),
                         detail: "a port between 1 and 65535 is required".to_owned(),
                     }
                     .into());
                 }
-                arguments.push(format!("{flag}={port}"));
+                arguments.push(format!("{flag_name}={port}"));
             }
         }
         match args.method {
@@ -1477,7 +1477,7 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
             TransferMethod::Link => arguments.push("--link".to_owned()),
             TransferMethod::Clone => arguments.push("--clone".to_owned()),
         }
-        if let Some(jobs) = number("jobs", &args.jobs)? {
+        if let Some(jobs) = parse_integer("jobs", &args.jobs)? {
             arguments.push(format!("--jobs={}", jobs.clamp(1, 64)));
         }
         if call.progress.is_some() {

@@ -228,7 +228,7 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
     let client_key = write_client_key(dir.path());
     let bastion = start_bastion(client_key.public.clone()).await;
     let known_hosts = dir.path().join("known_hosts");
-    let entry = SshEntry {
+    let ssh_entry = SshEntry {
         host: "127.0.0.1".to_owned(),
         port: Some(bastion.port),
         user: Some("deploy".to_owned()),
@@ -237,7 +237,7 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
         known_hosts: Some(known_hosts.clone()),
         ..SshEntry::default()
     };
-    let strict = Connector::new(Arc::new(tunnel_settings(&scratch, entry.clone(), None)));
+    let strict = Connector::new(Arc::new(tunnel_settings(&scratch, ssh_entry.clone(), None)));
     let error = strict
         .connect()
         .await
@@ -246,7 +246,7 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
     assert!(error.to_string().contains("SHA256:"), "{error}");
     assert!(!known_hosts.exists());
 
-    let trusting = Connector::new(Arc::new(tunnel_settings(&scratch, entry, Some(true))));
+    let trusting = Connector::new(Arc::new(tunnel_settings(&scratch, ssh_entry, Some(true))));
     let session = trusting
         .connect()
         .await
@@ -532,15 +532,15 @@ async fn a_pooled_engine_opens_one_tunnel_per_pooled_connection() {
         )
         .await
         .unwrap();
-    let count: i64 = distinct_pids.rows[0][0]
+    let row_count: i64 = distinct_pids.rows[0][0]
         .as_ref()
         .map(Cell::text)
         .unwrap()
         .parse()
         .unwrap();
     assert!(
-        count >= 3,
-        "{count} tunneled connections for two handles and a read"
+        row_count >= 3,
+        "{row_count} tunneled connections for two handles and a read"
     );
     engine.rollback(&alice.id, "alice").await.unwrap();
     engine.rollback(&bob.id, "bob").await.unwrap();

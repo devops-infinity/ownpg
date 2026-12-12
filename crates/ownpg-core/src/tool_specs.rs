@@ -513,7 +513,7 @@ mod tests {
             "/../../mcpb/manifest.json"
         )))
         .expect("the MCPB manifest parses");
-        let listed: Vec<(String, String)> = manifest["tools"]
+        let listed_pairs: Vec<(String, String)> = manifest["tools"]
             .as_array()
             .expect("tools is an array")
             .iter()
@@ -529,7 +529,7 @@ mod tests {
             .filter(|tool| tool.group.is_none())
             .map(|tool| (tool.name.to_owned(), tool.title.to_owned()))
             .collect();
-        assert_eq!(listed, expected_pairs);
+        assert_eq!(listed_pairs, expected_pairs);
         let prompts: Vec<&str> = manifest["prompts"]
             .as_array()
             .expect("prompts is an array")
@@ -677,9 +677,9 @@ mod snapshots {
             if !accepts_dry_run {
                 continue;
             }
-            let output = serde_json::to_string(&route.tool.output_schema).unwrap();
+            let schema_json = serde_json::to_string(&route.tool.output_schema).unwrap();
             assert!(
-                output.contains("\"dry_run\""),
+                schema_json.contains("\"dry_run\""),
                 "{} accepts dry_run but its output schema has no dry-run shape",
                 route.spec.name
             );

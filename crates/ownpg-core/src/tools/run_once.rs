@@ -36,25 +36,25 @@ impl RunOnce {
         fingerprint: &str,
         now: Instant,
     ) -> Claim {
-        let mut entries = self
+        let mut claims = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.retain(|_, entry| now.duration_since(entry.started) < TTL);
+        claims.retain(|_, claim| now.duration_since(claim.started) < TTL);
         let slot = (caller.to_owned(), tool.to_owned(), key.to_owned());
-        if let Some(entry) = entries.get(&slot) {
-            if entry.fingerprint != fingerprint {
+        if let Some(claim) = claims.get(&slot) {
+            if claim.fingerprint != fingerprint {
                 return Claim::Reused;
             }
-            return match &entry.result {
+            return match &claim.result {
                 Some(result) => Claim::Replay(result.clone()),
                 None => Claim::Running,
             };
         }
-        if entries.len() >= MAX_ENTRIES {
+        if claims.len() >= MAX_ENTRIES {
             return Claim::Running;
         }
-        entries.insert(
+        claims.insert(
             slot,
             Entry {
                 fingerprint: fingerprint.to_owned(),
@@ -66,21 +66,20 @@ impl RunOnce {
     }
 
     pub fn abandon(&self, caller: &str, tool: &str, key: &str) {
-        let mut entries = self
+        let mut claims = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.remove(&(caller.to_owned(), tool.to_owned(), key.to_owned()));
+        claims.remove(&(caller.to_owned(), tool.to_owned(), key.to_owned()));
     }
 
-    pub fn settle(&self, caller: &str, tool: &str, key: &str, result: Value) {
-        let mut entries = self
+    pub fn settle(&self, caller: &str, tool: &str, key: &str, answer: Value) {
+        let mut claims = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = entries.get_mut(&(caller.to_owned(), tool.to_owned(), key.to_owned()))
-        {
-            entry.result = Some(result);
+        if let Some(claim) = claims.get_mut(&(caller.to_owned(), tool.to_owned(), key.to_owned())) {
+            claim.result = Some(answer);
         }
     }
 }
@@ -108,8 +107,8 @@ pub fn fingerprint(arguments: &Map<String, Value>) -> String {
     crate::audit::sha256_hex(canonical.as_bytes())
 }
 
-fn canonical(value: &Value) -> String {
-    match value {
+fn canonical(node: &Value) -> String {
+    match node {
         Value::Object(object) => {
             let mut keys: Vec<&String> = object.keys().collect();
             keys.sort_unstable();

@@ -213,7 +213,7 @@ pub fn dollar_quote(body: &str) -> String {
 }
 
 fn config_clauses(field: &str, settings: &[String]) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for setting in settings {
         let (name, value) = setting
             .split_once('=')
@@ -222,28 +222,28 @@ fn config_clauses(field: &str, settings: &[String]) -> Result<Vec<String>> {
                 detail: format!("`{setting}` is not name = value"),
             })?;
         validate_identifier(field, name.trim())?;
-        let value = value.trim();
-        if value.is_empty() {
+        let setting_value = value.trim();
+        if setting_value.is_empty() {
             return Err(Error::ArgumentInvalid {
                 argument: field.to_owned(),
                 detail: format!("`{setting}` has no value"),
             });
         }
-        let rendered = if value.starts_with('\'') {
-            expression(field, value)?
-        } else if value.chars().all(|character| {
+        let rendered = if setting_value.starts_with('\'') {
+            expression(field, setting_value)?
+        } else if setting_value.chars().all(|character| {
             character.is_alphanumeric() || character == '_' || character == '.' || character == '-'
         }) {
-            value.to_owned()
+            setting_value.to_owned()
         } else {
-            quote_literal(value)
+            quote_literal(setting_value)
         };
-        out.push(format!(
+        buffer.push(format!(
             "SET {} = {rendered}",
             quote_identifier(name.trim())
         ));
     }
-    Ok(out)
+    Ok(buffer)
 }
 
 fn definer_search_path(schema: &str, set_config: &[String]) -> Result<String> {

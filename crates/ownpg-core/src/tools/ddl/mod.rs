@@ -110,7 +110,7 @@ impl Toggle {
     }
 }
 
-pub fn number(field: &str, text: &str) -> Result<Option<i64>> {
+pub fn parse_integer(field: &str, text: &str) -> Result<Option<i64>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -132,7 +132,7 @@ pub fn decimal(field: &str, text: &str) -> Result<Option<f64>> {
     trimmed
         .parse::<f64>()
         .ok()
-        .filter(|value| value.is_finite())
+        .filter(|float_value| float_value.is_finite())
         .map(Some)
         .ok_or_else(|| Error::ArgumentInvalid {
             argument: field.to_owned(),
@@ -210,9 +210,9 @@ mod tests {
     fn toggles_and_numbers_parse() {
         assert_eq!(Toggle::Unset.as_bool(), None);
         assert_eq!(Toggle::On.as_bool(), Some(true));
-        assert_eq!(number("start", " 10 ").unwrap(), Some(10));
-        assert_eq!(number("start", "").unwrap(), None);
-        assert!(number("start", "ten").is_err());
+        assert_eq!(parse_integer("start", " 10 ").unwrap(), Some(10));
+        assert_eq!(parse_integer("start", "").unwrap(), None);
+        assert!(parse_integer("start", "ten").is_err());
         assert_eq!(decimal("cost", "1.5").unwrap(), Some(1.5));
         assert!(decimal("cost", "inf").is_err());
     }

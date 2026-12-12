@@ -125,14 +125,14 @@ pub fn pool_status(call: Call, args: PoolStatusArgs) -> BoxFuture<'static, Outco
                 })
             })?
             .map_err(|error| ToolFailure::from(describe_sqlstate(&error)))?;
-        let result = crate::engine::collect_messages(messages, call.caps(0));
-        let text = result.render_text();
+        let rows = crate::engine::collect_messages(messages, call.caps(0));
+        let text = rows.render_text();
         let facts = AuditFacts {
             operation: Some(format!("pool_status:{}", args.command.sql())),
             ..AuditFacts::default()
         }
-        .with_result(&result);
-        Ok(ToolOutput::structured(&result, text)?
+        .with_result(&rows);
+        Ok(ToolOutput::structured(&rows, text)?
             .with_facts(facts)
             .into())
     })

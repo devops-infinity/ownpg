@@ -546,7 +546,7 @@ impl Connector {
             }
         }
         Err(Error::ConnectFailed {
-            tried: attempts
+            tried_addresses: attempts
                 .iter()
                 .map(|attempt| format!("{} as {}", attempt.target, attempt.user))
                 .collect(),
@@ -688,11 +688,11 @@ impl Connector {
             tokio::time::timeout(budget, config.connect_raw(stream, connect))
                 .await
                 .map_err(|_| Error::ConnectFailed {
-                    tried: vec![format!("{target_name} as {}", candidate.user)],
+                    tried_addresses: vec![format!("{target_name} as {}", candidate.user)],
                     source: format!("no answer within {} seconds", budget.as_secs()).into(),
                 })?
                 .map_err(|error| Error::ConnectFailed {
-                    tried: vec![format!("{target_name} as {}", candidate.user)],
+                    tried_addresses: vec![format!("{target_name} as {}", candidate.user)],
                     source: Box::new(error),
                 })?;
         let driver = tokio::spawn(async move {
@@ -711,7 +711,7 @@ impl Connector {
         )
         .await
         .map_err(|error| Error::ConnectFailed {
-            tried: vec![format!("{target_name} as {}", candidate.user)],
+            tried_addresses: vec![format!("{target_name} as {}", candidate.user)],
             source: error,
         })
     }
@@ -793,7 +793,7 @@ pub fn session_settings(
     server_version_num: Option<i32>,
 ) -> Vec<(&'static str, String)> {
     let limits = &settings.limits;
-    let mut out = vec![
+    let mut buffer = vec![
         (
             "statement_timeout",
             limits.statement_timeout.value.as_millis().to_string(),
@@ -811,12 +811,12 @@ pub fn session_settings(
         ("client_encoding", "UTF8".to_owned()),
     ];
     if server_version_num.is_some_and(|version| version >= 170_000) {
-        out.push((
+        buffer.push((
             "transaction_timeout",
             limits.transaction_timeout.value.as_millis().to_string(),
         ));
     }
-    out
+    buffer
 }
 
 #[must_use]
@@ -892,11 +892,11 @@ mod tests {
     use super::*;
     use crate::config::{Environment, FlagLayer, Sources, resolve};
 
-    fn settings_for(flags: FlagLayer, env: &Environment) -> Settings {
+    fn settings_for(flag_layer: FlagLayer, env: &Environment) -> Settings {
         let dir = tempfile::tempdir().unwrap();
         let paths = crate::config::AppPaths::from_base(dir.path().join("c"), dir.path().join("d"));
         resolve(
-            flags,
+            flag_layer,
             Sources {
                 env,
                 paths,

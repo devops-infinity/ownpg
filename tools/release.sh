@@ -990,13 +990,13 @@ publish_github_release() {
 	[[ -z "$target_repo" ]] || repo_flag=(--repo "$target_repo")
 	local where="${target_repo:-this repository}"
 
-	local -a assets=() entries=()
-	local entry notes="$WORK_DIR/release-notes.md"
+	local -a assets=()
+	local notes="$WORK_DIR/release-notes.md"
 	shopt -s nullglob
-	entries=(target/distrib/*)
+	local -a dist_files=(target/distrib/*)
 	shopt -u nullglob
-	for entry in "${entries[@]}"; do
-		[[ -f "$entry" && "$entry" != *-dist-manifest.json ]] && assets+=("$entry")
+	for dist_file in "${dist_files[@]}"; do
+		[[ -f "$dist_file" && "$dist_file" != *-dist-manifest.json ]] && assets+=("$dist_file")
 	done
 	[[ ${#assets[@]} -gt 0 ]] || die "target/distrib has no files; nothing to upload"
 

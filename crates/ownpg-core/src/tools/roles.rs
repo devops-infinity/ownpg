@@ -3,7 +3,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::catalog;
-use super::ddl::{Missing, Toggle, cascade_suffix, if_exists_clause, number, run_ddl, scoped_name};
+use super::ddl::{
+    Missing, Toggle, cascade_suffix, if_exists_clause, parse_integer, run_ddl, scoped_name,
+};
 use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route, text_rows};
 use crate::error::{Error, Result};
 use crate::render::{
@@ -91,7 +93,7 @@ pub struct RoleArgs {
     pub parameter: String,
     #[serde(default)]
     #[schemars(description = "set_config: the value.")]
-    pub value: String,
+    pub parameter_value: String,
     #[serde(default)]
     #[schemars(description = "rename: the new role name.")]
     pub new_name: String,
@@ -146,19 +148,27 @@ async fn password_literal(call: &Call, args: &RoleArgs) -> Result<Option<String>
 
 fn role_options(args: &RoleArgs, password: Option<&str>) -> Result<Vec<String>> {
     let mut parts = Vec::new();
-    let flag = |value: Toggle, yes_text: &str, no_text: &str| -> Option<String> {
-        value
+    let toggle_option = |toggle: Toggle, yes_text: &str, no_text: &str| -> Option<String> {
+        toggle
             .as_bool()
             .map(|is_on| if is_on { yes_text } else { no_text }.to_owned())
     };
-    parts.extend(flag(args.can_login, "LOGIN", "NOLOGIN"));
-    parts.extend(flag(args.superuser, "SUPERUSER", "NOSUPERUSER"));
-    parts.extend(flag(args.create_db, "CREATEDB", "NOCREATEDB"));
-    parts.extend(flag(args.create_role, "CREATEROLE", "NOCREATEROLE"));
-    parts.extend(flag(args.inherit, "INHERIT", "NOINHERIT"));
-    parts.extend(flag(args.replication, "REPLICATION", "NOREPLICATION"));
-    parts.extend(flag(args.bypass_rls, "BYPASSRLS", "NOBYPASSRLS"));
-    if let Some(limit) = number("connection_limit", &args.connection_limit)? {
+    parts.extend(toggle_option(args.can_login, "LOGIN", "NOLOGIN"));
+    parts.extend(toggle_option(args.superuser, "SUPERUSER", "NOSUPERUSER"));
+    parts.extend(toggle_option(args.create_db, "CREATEDB", "NOCREATEDB"));
+    parts.extend(toggle_option(
+        args.create_role,
+        "CREATEROLE",
+        "NOCREATEROLE",
+    ));
+    parts.extend(toggle_option(args.inherit, "INHERIT", "NOINHERIT"));
+    parts.extend(toggle_option(
+        args.replication,
+        "REPLICATION",
+        "NOREPLICATION",
+    ));
+    parts.extend(toggle_option(args.bypass_rls, "BYPASSRLS", "NOBYPASSRLS"));
+    if let Some(limit) = parse_integer("connection_limit", &args.connection_limit)? {
         parts.push(format!("CONNECTION LIMIT {}", limit.max(-1)));
     }
     if args.clear_password {
@@ -271,21 +281,21 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
                 let mut missing = Missing::new();
                 missing
                     .need("parameter", !args.parameter.trim().is_empty())
-                    .need("value", !args.value.trim().is_empty());
+                    .need("value", !args.parameter_value.trim().is_empty());
                 missing.finish("set_config")?;
                 validate_identifier("parameter", args.parameter.trim())?;
-                let value = args.value.trim();
-                let rendered = if value.starts_with('\'') {
-                    expression("value", value)?
-                } else if value.chars().all(|character| {
+                let parameter_value = args.parameter_value.trim();
+                let rendered = if parameter_value.starts_with('\'') {
+                    expression("value", parameter_value)?
+                } else if parameter_value.chars().all(|character| {
                     character.is_alphanumeric()
                         || character == '_'
                         || character == '.'
                         || character == '-'
                 }) {
-                    value.to_owned()
+                    parameter_value.to_owned()
                 } else {
-                    quote_literal(value)
+                    quote_literal(parameter_value)
                 };
                 (
                     format!(
@@ -410,7 +420,7 @@ fn privilege_list(privileges: &[String], is_maintain_available: bool) -> Result<
         "ALL",
         "ALL PRIVILEGES",
     ];
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for privilege in privileges {
         let upper = privilege.trim().to_ascii_uppercase();
         if !allowed.contains(&upper.as_str()) {
@@ -425,9 +435,9 @@ fn privilege_list(privileges: &[String], is_maintain_available: bool) -> Result<
                 detail: "MAINTAIN exists from PostgreSQL 17 on; this server is older".to_owned(),
             });
         }
-        out.push(upper);
+        buffer.push(upper);
     }
-    Ok(out.join(", "))
+    Ok(buffer.join(", "))
 }
 
 fn role_list(roles: &[String]) -> Result<String> {
@@ -437,16 +447,16 @@ fn role_list(roles: &[String]) -> Result<String> {
             detail: "at least one role is required".to_owned(),
         });
     }
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for role in roles {
         if role.trim().eq_ignore_ascii_case("public") {
-            out.push("PUBLIC".to_owned());
+            buffer.push("PUBLIC".to_owned());
         } else {
             validate_identifier("roles", role.trim())?;
-            out.push(quote_identifier(role.trim()));
+            buffer.push(quote_identifier(role.trim()));
         }
     }
-    Ok(out.join(", "))
+    Ok(buffer.join(", "))
 }
 
 pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
@@ -495,7 +505,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
                 .collect();
             Ok(names?.join(", "))
         };
-        let object = match args.target {
+        let target_object = match args.target {
             GrantTarget::Table => format!("TABLE {}", named("table")?),
             GrantTarget::AllTables => format!("ALL TABLES IN SCHEMA {schema}"),
             GrantTarget::Sequence => format!("SEQUENCE {}", named("sequence")?),
@@ -524,7 +534,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
         let (sql, kinds): (String, &[&str]) = match args.operation {
             GrantOperation::Grant => (
                 format!(
-                    "GRANT {privileges} ON {object} TO {roles}{}",
+                    "GRANT {privileges} ON {target_object} TO {roles}{}",
                     if args.with_grant_option {
                         " WITH GRANT OPTION"
                     } else {
@@ -535,7 +545,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
             ),
             GrantOperation::Revoke => (
                 format!(
-                    "REVOKE {}{privileges} ON {object} FROM {roles}{}",
+                    "REVOKE {}{privileges} ON {target_object} FROM {roles}{}",
                     if args.with_grant_option {
                         "GRANT OPTION FOR "
                     } else {
@@ -665,9 +675,9 @@ pub fn policy(call: Call, args: PolicyArgs) -> BoxFuture<'static, Outcome> {
             Ok(quote_identifier(args.name.trim()))
         };
         let clauses = |include_command: bool| -> Result<String> {
-            let mut out = String::new();
+            let mut buffer = String::new();
             if include_command {
-                out.push_str(match args.command {
+                buffer.push_str(match args.command {
                     PolicyCommand::All => " FOR ALL",
                     PolicyCommand::Select => " FOR SELECT",
                     PolicyCommand::Insert => " FOR INSERT",
@@ -676,18 +686,18 @@ pub fn policy(call: Call, args: PolicyArgs) -> BoxFuture<'static, Outcome> {
                 });
             }
             if !args.roles.is_empty() {
-                out.push_str(&format!(" TO {}", role_list(&args.roles)?));
+                buffer.push_str(&format!(" TO {}", role_list(&args.roles)?));
             }
             if !args.using.trim().is_empty() {
-                out.push_str(&format!(" USING ({})", expression("using", &args.using)?));
+                buffer.push_str(&format!(" USING ({})", expression("using", &args.using)?));
             }
             if !args.with_check.trim().is_empty() {
-                out.push_str(&format!(
+                buffer.push_str(&format!(
                     " WITH CHECK ({})",
                     expression("with_check", &args.with_check)?
                 ));
             }
-            Ok(out)
+            Ok(buffer)
         };
         let (sql, kinds): (String, &[&str]) = match args.operation {
             PolicyOperation::Create => (
@@ -841,7 +851,7 @@ pub struct DefaultPrivileges {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ObjectPrivileges {
-    pub object: String,
+    pub target: String,
     pub rows: Vec<catalog::PrivilegeRow>,
     pub row_count: usize,
     pub notice: &'static str,
@@ -949,16 +959,16 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                     None,
                     None,
                 );
-                let result = ObjectPrivileges {
-                    object: format!("{}.{}", relation.schema, relation.name),
+                let privileges = ObjectPrivileges {
+                    target: format!("{}.{}", relation.schema, relation.name),
                     row_count: rows.len(),
                     rows,
                     notice: UNTRUSTED_NOTICE,
                 };
-                Ok(ToolOutput::structured(&result, text)?
+                Ok(ToolOutput::structured(&privileges, text)?
                     .with_facts(AuditFacts {
                         operation: Some("object".to_owned()),
-                        row_count: Some(result.row_count as u64),
+                        row_count: Some(privileges.row_count as u64),
                         ..AuditFacts::default()
                     })
                     .into())
@@ -1004,7 +1014,7 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                     None,
                     None,
                 );
-                let result = RolePrivileges {
+                let privileges = RolePrivileges {
                     role,
                     has_schema_usage,
                     member_roles: profile.member_roles,
@@ -1013,20 +1023,20 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                 };
                 let text = format!(
                     "role {} usage on {}: {}, member of: {}\n{}",
-                    result.role,
+                    privileges.role,
                     scoped,
-                    result.has_schema_usage,
-                    if result.member_roles.is_empty() {
+                    privileges.has_schema_usage,
+                    if privileges.member_roles.is_empty() {
                         "nothing".to_owned()
                     } else {
-                        result.member_roles.join(", ")
+                        privileges.member_roles.join(", ")
                     },
                     text
                 );
-                Ok(ToolOutput::structured(&result, text)?
+                Ok(ToolOutput::structured(&privileges, text)?
                     .with_facts(AuditFacts {
                         operation: Some("role".to_owned()),
-                        row_count: Some(result.tables.len() as u64),
+                        row_count: Some(privileges.tables.len() as u64),
                         ..AuditFacts::default()
                     })
                     .into())
@@ -1064,16 +1074,16 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                     None,
                     None,
                 );
-                let result = DefaultPrivileges {
+                let privileges = DefaultPrivileges {
                     schema: scoped,
                     row_count: defaults.len(),
                     defaults,
                     notice: UNTRUSTED_NOTICE,
                 };
-                Ok(ToolOutput::structured(&result, text)?
+                Ok(ToolOutput::structured(&privileges, text)?
                     .with_facts(AuditFacts {
                         operation: Some("defaults".to_owned()),
-                        row_count: Some(result.row_count as u64),
+                        row_count: Some(privileges.row_count as u64),
                         ..AuditFacts::default()
                     })
                     .into())
@@ -1159,8 +1169,8 @@ mod tests {
         );
         assert!(privilege_list(&["DROP".to_owned()], true).is_err());
         assert!(privilege_list(&["maintain".to_owned()], true).is_ok());
-        let old = privilege_list(&["MAINTAIN".to_owned()], false).unwrap_err();
-        assert!(old.to_string().contains("PostgreSQL 17"), "{old}");
+        let older = privilege_list(&["MAINTAIN".to_owned()], false).unwrap_err();
+        assert!(older.to_string().contains("PostgreSQL 17"), "{older}");
         assert_eq!(
             role_list(&["public".to_owned(), "app".to_owned()]).unwrap(),
             "PUBLIC, \"app\""

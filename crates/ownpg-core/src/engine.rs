@@ -190,7 +190,7 @@ struct Cursor {
     columns: Vec<Column>,
     estimate: Option<i64>,
     expires_at: Instant,
-    pending: VecDeque<Vec<Option<String>>>,
+    pending_rows: VecDeque<Vec<Option<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -612,11 +612,11 @@ impl Engine {
             .lock()
             .await
             .retain(|lane| !lane.conn.client().is_closed());
-        let object = pool
+        let pooled_session = pool
             .get()
             .await
             .map_err(|error| pool_error(error, self.settings.connection.connect_timeout.value))?;
-        Ok(Lane::from_conn(Conn::Pooled(object)))
+        Ok(Lane::from_conn(Conn::Pooled(pooled_session)))
     }
 
     async fn reuse_pinned(&self) -> Option<Lane> {
@@ -659,7 +659,9 @@ impl Engine {
     ) {
         let now = Instant::now();
         let keep = self.settings.limits.handle_expiry.value;
-        closed.retain(|_, entry| now.saturating_duration_since(entry.closed_at) < keep);
+        closed.retain(|_, closed_handle| {
+            now.saturating_duration_since(closed_handle.closed_at) < keep
+        });
         closed.insert(
             id,
             ClosedHandle {
@@ -798,18 +800,18 @@ impl Engine {
 
     pub async fn open_cursors(&self) -> Vec<CursorSummary> {
         let now = Instant::now();
-        let mut out = Vec::new();
+        let mut buffer = Vec::new();
         {
             let primary = self.primary.lock().await;
-            out.extend(summaries(&primary.lane, now));
+            buffer.extend(summaries(&primary.lane, now));
         }
         if let Some(lane) = self.secondary.lock().await.as_ref() {
-            out.extend(summaries(lane, now));
+            buffer.extend(summaries(lane, now));
         }
         for lane in self.pinned.lock().await.iter() {
-            out.extend(summaries(lane, now));
+            buffer.extend(summaries(lane, now));
         }
-        out
+        buffer
     }
 
     pub async fn sweep(&self) -> Result<usize> {
@@ -1000,9 +1002,9 @@ impl Engine {
         let mut hold = self.read_hold().await?;
         let lane = hold.lane()?;
         let _tracked = self.track(lane.conn.session())?;
-        let result = read_on_lane(lane, self.transaction_prefix(), sql, None, caps, expiry).await;
+        let read = read_on_lane(lane, self.transaction_prefix(), sql, None, caps, expiry).await;
         self.release_hold(hold).await;
-        result
+        read
     }
 
     pub async fn run_read_paged(
@@ -1017,9 +1019,9 @@ impl Engine {
         let mut hold = self.read_hold().await?;
         let lane = hold.lane()?;
         let _tracked = self.track(lane.conn.session())?;
-        let result = read_on_lane(lane, self.transaction_prefix(), sql, owner, caps, expiry).await;
+        let read = read_on_lane(lane, self.transaction_prefix(), sql, owner, caps, expiry).await;
         self.release_hold(hold).await;
-        result
+        read
     }
 
     pub async fn fetch(&self, id: &str, caps: Caps, principal: &str) -> Result<ResultSet> {
@@ -1049,11 +1051,11 @@ impl Engine {
             }
             let mut lane = pinned.remove(position);
             let _tracked = self.track(lane.conn.session())?;
-            let result = fetch_on_lane(&mut lane, id, caps, expiry).await;
+            let page = fetch_on_lane(&mut lane, id, caps, expiry).await;
             if !lane.cursors.is_empty() {
                 pinned.push(lane);
             }
-            return result;
+            return page;
         }
         Err(Error::HandleState {
             handle: id.to_owned(),
@@ -1070,9 +1072,9 @@ impl Engine {
             let mut hold = self.read_hold().await?;
             let lane = hold.lane()?;
             let _tracked = self.track(lane.conn.session())?;
-            let result = catalog_on_lane(lane, self.transaction_prefix(), sql, params).await;
+            let catalog_read = catalog_on_lane(lane, self.transaction_prefix(), sql, params).await;
             self.release_hold(hold).await;
-            result
+            catalog_read
         })
     }
 
@@ -1138,7 +1140,7 @@ impl Engine {
                 let state = primary
                     .closed
                     .get(id)
-                    .map_or("unknown", |entry| entry.state.as_str());
+                    .map_or("unknown", |closed_handle| closed_handle.state.as_str());
                 Err(Error::HandleState {
                     handle: id.to_owned(),
                     state: state.to_owned(),
@@ -1463,7 +1465,7 @@ impl Engine {
             }
             report_backend_pid(primary.lane.conn.client(), backend_pid).await;
             let call = timeout.map(|per_call| (Instant::now(), per_call));
-            let result = timed(
+            let statement = timed(
                 primary.lane.conn.session(),
                 self.timeout_plan(timeout),
                 true,
@@ -1482,12 +1484,12 @@ impl Engine {
                     self.note_closed(&mut primary.closed, handle.id, HandleState::Lost);
                 }
             } else if let Ok(handle) = Self::check_handle(&mut primary, id, principal) {
-                if result.is_ok() {
+                if statement.is_ok() {
                     handle.statement_count += 1;
                 }
                 handle.touch(expiry, call);
             }
-            return result;
+            return statement;
         }
         if self.pool.is_some() {
             let lane = self.checkout().await?;
@@ -1616,9 +1618,9 @@ impl Engine {
         let mut hold = self.read_hold().await?;
         let lane = hold.lane()?;
         let _tracked = self.track(lane.conn.session())?;
-        let result = copy_out_on_lane(lane, self.transaction_prefix(), sql, byte_cap).await;
+        let copy = copy_out_on_lane(lane, self.transaction_prefix(), sql, byte_cap).await;
         self.release_hold(hold).await;
-        result
+        copy
     }
 
     pub async fn run_and_rollback(&self, sql: &str, caps: Caps) -> Result<ResultSet> {
@@ -1709,8 +1711,8 @@ impl Engine {
         pinned_lanes.clear();
         {
             let mut handles = self.pooled_handles.lock().await;
-            let open: Vec<(String, PooledSlot)> = handles.open.drain().collect();
-            for (id, slot) in open {
+            let open_handles: Vec<(String, PooledSlot)> = handles.open.drain().collect();
+            for (id, slot) in open_handles {
                 let held = slot.held.lock().await;
                 if !held.lane.conn.client().is_closed() {
                     let _ = held.lane.conn.client().batch_execute("ROLLBACK").await;
@@ -1740,7 +1742,7 @@ impl Engine {
                 expired_guards.push((id.clone(), guard));
             }
         }
-        let count = expired_guards.len();
+        let expired_count = expired_guards.len();
         for (id, guard) in expired_guards {
             handles.open.remove(&id);
             let reason = guard.handle.expiry_reason(now);
@@ -1748,7 +1750,7 @@ impl Engine {
             self.note_ended(&id, &guard.handle.principal, HandleState::Expired, reason);
             self.note_closed(&mut handles.closed, id, HandleState::Expired);
         }
-        count
+        expired_count
     }
 
     fn open_handle_for(handles: &PooledHandles, principal: &str) -> Option<String> {
@@ -1833,7 +1835,7 @@ impl Engine {
                 state: handles
                     .closed
                     .get(id)
-                    .map_or("unknown", |entry| entry.state.as_str())
+                    .map_or("unknown", |closed_handle| closed_handle.state.as_str())
                     .to_owned(),
             }),
         }
@@ -1871,7 +1873,7 @@ impl Engine {
                         state: handles
                             .closed
                             .get(id)
-                            .map_or("unknown", |entry| entry.state.as_str())
+                            .map_or("unknown", |closed_handle| closed_handle.state.as_str())
                             .to_owned(),
                     });
                 }
@@ -1970,7 +1972,7 @@ impl Engine {
         let _tracked = self.track(guard.lane.conn.session())?;
         let client = guard.lane.conn.client();
         let call = timeout.map(|per_call| (Instant::now(), per_call));
-        let result = timed(
+        let statement = timed(
             guard.lane.conn.session(),
             self.timeout_plan(timeout),
             true,
@@ -1981,14 +1983,14 @@ impl Engine {
             drop(guard);
             self.pooled_lose(id).await;
         } else {
-            if result.is_ok() {
+            if statement.is_ok() {
                 guard.handle.statement_count += 1;
             }
             guard
                 .handle
                 .touch(self.settings.limits.handle_expiry.value, call);
         }
-        result
+        statement
     }
 
     async fn pooled_copy_in(
@@ -2400,12 +2402,12 @@ async fn autocommit(
         .batch_execute(&format!("BEGIN; {transaction_prefix}"))
         .await
         .map_err(|error| describe_sqlstate(&error))?;
-    let result = timed(session, plan, true, || {
+    let statement = timed(session, plan, true, || {
         autocommit_statement(client, sql, caps)
     })
     .await;
-    settle_transaction(client, probe, result.is_ok()).await?;
-    result
+    settle_transaction(client, probe, statement.is_ok()).await?;
+    statement
 }
 
 async fn settle_transaction(
@@ -2456,7 +2458,7 @@ async fn copy_in_on(
             .await
             .map_err(|error| describe_sqlstate(&error))?;
     }
-    let result = async {
+    let copy = async {
         let sink = client
             .copy_in(sql)
             .await
@@ -2471,7 +2473,7 @@ async fn copy_in_on(
     }
     .await;
     if inside_handle {
-        if result.is_ok() {
+        if copy.is_ok() {
             client
                 .batch_execute(&format!("RELEASE SAVEPOINT {SAVEPOINT_NAME}"))
                 .await
@@ -2481,9 +2483,9 @@ async fn copy_in_on(
         }
     }
     if wrap.is_some() {
-        settle_transaction(client, probe, result.is_ok()).await?;
+        settle_transaction(client, probe, copy.is_ok()).await?;
     }
-    result
+    copy
 }
 
 async fn copy_out_on_lane(
@@ -2502,26 +2504,26 @@ async fn copy_out_on_lane(
             .await
             .map_err(|error| describe_sqlstate(&error))?;
         let mut stream = std::pin::pin!(stream);
-        let mut out = Vec::new();
+        let mut buffer = Vec::new();
         let mut truncated = false;
         while let Some(chunk) = stream
             .try_next()
             .await
             .map_err(|error| describe_sqlstate(&error))?
         {
-            if out.len() + chunk.len() > byte_cap {
-                let room = byte_cap.saturating_sub(out.len());
-                out.extend_from_slice(chunk.get(..room).unwrap_or_default());
+            if buffer.len() + chunk.len() > byte_cap {
+                let room = byte_cap.saturating_sub(buffer.len());
+                buffer.extend_from_slice(chunk.get(..room).unwrap_or_default());
                 truncated = true;
                 break;
             }
-            out.extend_from_slice(&chunk);
+            buffer.extend_from_slice(&chunk);
         }
         if truncated {
             let _ = session.cancel_running_statement().await;
             while stream.try_next().await.ok().flatten().is_some() {}
         }
-        Ok((out, truncated))
+        Ok((buffer, truncated))
     })
     .await;
     settle_lane(lane, &outcome).await;
@@ -2545,7 +2547,7 @@ async fn query_rows(
 ) -> Result<Vec<tokio_postgres::Row>> {
     let typed = params
         .iter()
-        .map(|param| (*param as &(dyn ToSql + Sync), param.pg_type()));
+        .map(|parameter| (*parameter as &(dyn ToSql + Sync), parameter.pg_type()));
     let stream = client
         .query_typed_raw(sql, typed)
         .await
@@ -2584,9 +2586,9 @@ async fn read_on_lane(
         Some(principal) => read_through_cursor(lane, sql, principal, caps, expiry).await,
         None => guarded_statement(lane.conn.client(), sql, caps)
             .await
-            .map(|mut result| {
-                result.rows_affected = None;
-                result
+            .map(|mut rows| {
+                rows.rows_affected = None;
+                rows
             }),
     };
     settle_lane(lane, &outcome).await;
@@ -2608,16 +2610,16 @@ async fn fetch_on_lane(
     let name = cursor.name.clone();
     let columns = cursor.columns.clone();
     let estimate = cursor.estimate;
-    let mut pending = std::mem::take(&mut cursor.pending);
+    let mut pending_rows = std::mem::take(&mut cursor.pending_rows);
     let shared = lane.cursors.len() > 1;
     let client = lane.conn.client();
     let page = if shared {
         guarded(client, || {
-            page_from_cursor(client, &name, &mut pending, columns, caps)
+            page_from_cursor(client, &name, &mut pending_rows, columns, caps)
         })
         .await
     } else {
-        page_from_cursor(client, &name, &mut pending, columns, caps).await
+        page_from_cursor(client, &name, &mut pending_rows, columns, caps).await
     };
     let (collector, has_more) = match page {
         Ok(page) => page,
@@ -2634,7 +2636,7 @@ async fn fetch_on_lane(
     };
     if has_more {
         if let Some(cursor) = lane.cursors.get_mut(id) {
-            cursor.pending = pending;
+            cursor.pending_rows = pending_rows;
             cursor.expires_at = Instant::now() + expiry;
         }
         Ok(collector.finish(Some(id.to_owned()), estimate))
@@ -2684,11 +2686,11 @@ async fn read_through_cursor(
         rollback_savepoint(client).await;
         return Err(describe_sqlstate(&error));
     }
-    let mut pending = VecDeque::new();
+    let mut pending_rows = VecDeque::new();
     let page = page_from_cursor(
         lane.conn.client(),
         &name,
-        &mut pending,
+        &mut pending_rows,
         columns.clone(),
         caps,
     )
@@ -2715,7 +2717,7 @@ async fn read_through_cursor(
                 columns,
                 estimate,
                 expires_at: Instant::now() + expiry,
-                pending,
+                pending_rows,
             },
         );
         Ok(collector.finish(Some(id), estimate))
@@ -2822,26 +2824,26 @@ async fn prune_pinned(pinned_lanes: &mut Vec<Lane>) -> usize {
 
 async fn sweep_expired(lane: &mut Lane) -> Result<usize> {
     let now = Instant::now();
-    let expired: Vec<String> = lane
+    let expired_ids: Vec<String> = lane
         .cursors
         .iter()
         .filter(|(_, cursor)| cursor.expires_at <= now)
         .map(|(id, _)| id.clone())
         .collect();
-    let count = expired.len();
-    for id in expired {
+    let expired_count = expired_ids.len();
+    for id in expired_ids {
         close_cursor_now(lane, &id).await?;
     }
-    Ok(count)
+    Ok(expired_count)
 }
 
 async fn fetch_rows(
     client: &tokio_postgres::Client,
     cursor: &str,
-    count: usize,
+    row_count: usize,
 ) -> Result<Vec<SimpleQueryMessage>> {
     client
-        .simple_query(&format!("FETCH FORWARD {count} FROM {cursor}"))
+        .simple_query(&format!("FETCH FORWARD {row_count} FROM {cursor}"))
         .await
         .map_err(|error| describe_sqlstate(&error))
 }
@@ -2853,7 +2855,7 @@ struct MessageShaper {
     columns: Vec<Column>,
     collector: Option<Collector>,
     affected: Option<u64>,
-    truncated_rows: bool,
+    has_truncated_rows: bool,
 }
 
 impl MessageShaper {
@@ -2863,7 +2865,7 @@ impl MessageShaper {
             columns: Vec::new(),
             collector: None,
             affected: None,
-            truncated_rows: false,
+            has_truncated_rows: false,
         }
     }
 
@@ -2880,15 +2882,15 @@ impl MessageShaper {
                 self.collector = Some(Collector::new(self.columns.clone()));
             }
             SimpleQueryMessage::Row(row) => {
-                let values: Vec<Option<String>> = (0..row.len())
+                let cells: Vec<Option<String>> = (0..row.len())
                     .map(|index| row.get(index).map(str::to_owned))
                     .collect();
                 let columns = &self.columns;
                 let target = self
                     .collector
                     .get_or_insert_with(|| Collector::new(columns.clone()));
-                if !target.push(self.caps, values) {
-                    self.truncated_rows = true;
+                if !target.push(self.caps, cells) {
+                    self.has_truncated_rows = true;
                 }
             }
             SimpleQueryMessage::CommandComplete(count) => self.affected = Some(count),
@@ -2897,15 +2899,15 @@ impl MessageShaper {
     }
 
     fn finish(self) -> ResultSet {
-        let mut result = self
+        let mut result_set = self
             .collector
             .unwrap_or_else(|| Collector::new(Vec::new()))
             .finish(None, None);
-        if self.truncated_rows {
-            result.truncated = true;
+        if self.has_truncated_rows {
+            result_set.truncated = true;
         }
-        result.rows_affected = self.affected;
-        result
+        result_set.rows_affected = self.affected;
+        result_set
     }
 }
 
@@ -2952,7 +2954,10 @@ impl TimeoutPlan {
             "{keyword} statement_timeout = '{}ms'",
             per_call.as_millis()
         )];
-        if let Some(configured) = self.transaction_timeout.filter(|value| !value.is_zero()) {
+        if let Some(configured) = self
+            .transaction_timeout
+            .filter(|timeout| !timeout.is_zero())
+        {
             let raised = configured.max(per_call.saturating_add(TIMEOUT_HEADROOM));
             statements.push(format!("{keyword} transaction_timeout = 0"));
             statements.push(format!(
@@ -3001,7 +3006,7 @@ where
         .batch_execute(&plan.raise_statements(per_call, keyword).join("; "))
         .await
         .map_err(|error| describe_sqlstate(&error))?;
-    let result = run().await;
+    let statement = run().await;
     if !inside_transaction && !client.is_closed() {
         let restored = client
             .batch_execute(&plan.restore_statements().join("; "))
@@ -3010,7 +3015,7 @@ where
             tracing::warn!(%error, "the session timeouts could not be restored");
         }
     }
-    result
+    statement
 }
 
 async fn cancel_after<Fut>(session: &Session, limit: Duration, run: Fut) -> Result<ResultSet>
@@ -3053,14 +3058,14 @@ async fn run_then_rollback(
         .batch_execute(&begin_statement(transaction_prefix))
         .await
         .map_err(|error| describe_sqlstate(&error))?;
-    let result = guarded_statement(client, sql, caps).await;
+    let statement = guarded_statement(client, sql, caps).await;
     let rolled_back = client.batch_execute("ROLLBACK").await;
     if let Err(error) = rolled_back
         && !client.is_closed()
     {
         return Err(describe_sqlstate(&error));
     }
-    result
+    statement
 }
 
 async fn page_from_cursor(
@@ -3161,7 +3166,7 @@ mod tests {
     async fn live_connector() -> Option<(Connector, tempfile::TempDir)> {
         let dsn = std::env::var("OWNPG_TEST_DSN")
             .ok()
-            .filter(|value| !value.trim().is_empty())?;
+            .filter(|text| !text.trim().is_empty())?;
         let dir = tempfile::tempdir().unwrap();
         let env = crate::config::Environment::new(
             BTreeMap::from([("OWNPG_DSN".to_owned(), dsn)]),

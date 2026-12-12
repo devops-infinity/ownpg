@@ -91,7 +91,7 @@ pub fn build(connection: &ConnectionSettings, target: &str) -> Result<Tls> {
     let rootcert = connection
         .sslrootcert
         .as_ref()
-        .map(|value| value.value.as_path());
+        .map(|resolved_path| resolved_path.value.as_path());
     let has_client_certificate = connection.sslcert.is_some();
 
     let driver_mode = match mode {

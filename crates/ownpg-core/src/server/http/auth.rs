@@ -126,7 +126,7 @@ fn parse_scopes(text: &str) -> Option<Vec<String>> {
     let scopes: Vec<String> = text
         .split(',')
         .map(str::trim)
-        .filter(|item| !item.is_empty())
+        .filter(|scope| !scope.is_empty())
         .map(str::to_owned)
         .collect();
     if scopes.is_empty()
@@ -302,8 +302,8 @@ fn numeric_date<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    match value {
+    let claim_value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match claim_value {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Number(number)) => number
             .as_u64()
@@ -338,7 +338,7 @@ impl Claims {
             Some(serde_json::Value::String(text)) => vec![text.clone()],
             Some(serde_json::Value::Array(items)) => items
                 .iter()
-                .filter_map(|item| item.as_str())
+                .filter_map(|scope| scope.as_str())
                 .map(str::to_owned)
                 .collect(),
             _ => Vec::new(),
@@ -358,7 +358,7 @@ impl Claims {
                 scopes.extend(
                     items
                         .iter()
-                        .filter_map(|item| item.as_str())
+                        .filter_map(|scope| scope.as_str())
                         .map(str::to_owned),
                 );
             }
@@ -561,8 +561,8 @@ impl Authenticator {
         authorization: Option<&str>,
         anonymous: &Principal,
     ) -> std::result::Result<Principal, Rejection> {
-        let presented = authorization.and_then(|value| {
-            let (scheme, rest) = value.trim().split_once(' ')?;
+        let presented = authorization.and_then(|header_value| {
+            let (scheme, rest) = header_value.trim().split_once(' ')?;
             scheme
                 .eq_ignore_ascii_case("bearer")
                 .then(|| rest.trim().to_owned())

@@ -53,13 +53,13 @@ pub async fn probe(bind: SocketAddr, path: &str, timeout: Duration) -> Result<St
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| not_ready(format!("the probe client could not be built: {error}")))?;
-    let response = client
+    let probe_response = client
         .get(&url)
         .send()
         .await
         .map_err(|error| not_ready(format!("no answer: {error}")))?;
-    let status = response.status();
-    let body = response
+    let status = probe_response.status();
+    let body = probe_response
         .text()
         .await
         .map_err(|error| not_ready(format!("{status} with an unreadable body: {error}")))?;
@@ -125,15 +125,17 @@ impl Gatekeeper {
             serde_json::json!(rejection.description),
         );
         if let Some(seconds) = rejection.retry_after_seconds {
-            let mut response = (
+            let mut http_response = (
                 StatusCode::SERVICE_UNAVAILABLE,
                 axum::Json(serde_json::Value::Object(body)),
             )
                 .into_response();
             if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
+                http_response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, value);
             }
-            return response;
+            return http_response;
         }
         let mut parts = vec![format!("resource_metadata=\"{}\"", self.metadata_url)];
         body.insert(
@@ -152,17 +154,17 @@ impl Gatekeeper {
             .clone()
             .unwrap_or_else(|| crate::tool_specs::SCOPE_READ.to_owned());
         parts.push(format!("scope=\"{scope}\""));
-        let mut response = (
+        let mut http_response = (
             StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::UNAUTHORIZED),
             axum::Json(serde_json::Value::Object(body)),
         )
             .into_response();
-        let value = HeaderValue::from_str(&format!("Bearer {}", parts.join(", ")))
+        let header_value = HeaderValue::from_str(&format!("Bearer {}", parts.join(", ")))
             .unwrap_or_else(|_| HeaderValue::from_static("Bearer"));
-        response
+        http_response
             .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, value);
-        response
+            .insert(header::WWW_AUTHENTICATE, header_value);
+        http_response
     }
 
     fn session_owner(&self, session: &str) -> Option<String> {
@@ -299,7 +301,7 @@ impl Gatekeeper {
 
 fn too_many_requests(wait: Duration) -> Response {
     let seconds = retry_after_seconds(wait);
-    let mut response = (
+    let mut http_response = (
         StatusCode::TOO_MANY_REQUESTS,
         axum::Json(serde_json::json!({
             "jsonrpc": "2.0",
@@ -313,9 +315,11 @@ fn too_many_requests(wait: Duration) -> Response {
     )
         .into_response();
     if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-        response.headers_mut().insert(header::RETRY_AFTER, value);
+        http_response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, value);
     }
-    response
+    http_response
 }
 
 fn header_text(text: &str) -> String {
@@ -343,11 +347,11 @@ fn method_not_allowed(allow_older_client_sessions: bool) -> Response {
     } else {
         ("POST", "only POST is accepted on the MCP endpoint")
     };
-    let mut response = (StatusCode::METHOD_NOT_ALLOWED, text).into_response();
-    response
+    let mut http_response = (StatusCode::METHOD_NOT_ALLOWED, text).into_response();
+    http_response
         .headers_mut()
         .insert(header::ALLOW, HeaderValue::from_static(allowed));
-    response
+    http_response
 }
 
 fn session_not_found() -> Response {
@@ -370,14 +374,14 @@ pub fn client_address(
     headers
         .get_all("x-forwarded-for")
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|header| header.split(','))
         .map(str::trim)
-        .filter_map(|item| {
-            item.trim_matches(['[', ']'])
+        .filter_map(|part| {
+            part.trim_matches(['[', ']'])
                 .parse::<IpAddr>()
                 .ok()
-                .or_else(|| item.parse::<SocketAddr>().ok().map(|address| address.ip()))
+                .or_else(|| part.parse::<SocketAddr>().ok().map(|address| address.ip()))
         })
         .rev()
         .find(|address| !trusted_proxies.contains(address))
@@ -410,7 +414,7 @@ pub async fn guard(
     let authorization = request
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
+        .and_then(|header| header.to_str().ok())
         .map(str::to_owned);
     let principal = match gatekeeper
         .authenticator
@@ -437,14 +441,14 @@ pub async fn guard(
         let method_header = request
             .headers()
             .get(HEADER_MCP_METHOD)
-            .and_then(|value| value.to_str().ok())
+            .and_then(|header| header.to_str().ok())
             .unwrap_or_default()
             .to_owned();
         if method_header == "tools/call"
             && let Some(name) = request
                 .headers()
                 .get(HEADER_MCP_NAME)
-                .and_then(|value| value.to_str().ok())
+                .and_then(|header| header.to_str().ok())
             && let Some(route) = gatekeeper.server.route(name)
             && !principal.allows(route.spec.scope)
         {
@@ -483,7 +487,7 @@ pub async fn guard(
     let session = request
         .headers()
         .get(HEADER_MCP_SESSION)
-        .and_then(|value| value.to_str().ok())
+        .and_then(|header| header.to_str().ok())
         .map(str::to_owned);
     if gatekeeper.allow_older_client_sessions
         && !is_rest
@@ -496,29 +500,29 @@ pub async fn guard(
     }
     let is_closing = *request.method() == Method::DELETE;
     request.extensions_mut().insert(principal);
-    let mut response = next.run(request).await;
+    let mut http_response = next.run(request).await;
     if gatekeeper.allow_older_client_sessions && !is_rest {
         match &session {
             None => {
-                if let Some(created) = response
+                if let Some(created) = http_response
                     .headers()
                     .get(HEADER_MCP_SESSION)
-                    .and_then(|value| value.to_str().ok())
+                    .and_then(|header| header.to_str().ok())
                 {
                     gatekeeper.bind_session(created, &owner).await;
                 }
             }
-            Some(id) if is_closing && response.status().is_success() => {
+            Some(id) if is_closing && http_response.status().is_success() => {
                 gatekeeper.unbind_session(id);
             }
             Some(_) => {}
         }
     }
-    response.headers_mut().insert(
+    http_response.headers_mut().insert(
         header::HeaderName::from_static("x-accel-buffering"),
         HeaderValue::from_static("no"),
     );
-    response
+    http_response
 }
 
 async fn live() -> Response {
@@ -572,12 +576,12 @@ async fn ready(
 }
 
 async fn metadata(State(gatekeeper): State<Arc<Gatekeeper>>) -> Response {
-    let mut response = axum::Json(gatekeeper.metadata()).into_response();
-    response.headers_mut().insert(
+    let mut http_response = axum::Json(gatekeeper.metadata()).into_response();
+    http_response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=300"),
     );
-    response
+    http_response
 }
 
 pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
@@ -870,10 +874,15 @@ mod tests {
     #[tokio::test]
     async fn a_rate_limited_response_carries_a_schema_valid_id() {
         use http_body_util::BodyExt;
-        let response = too_many_requests(Duration::from_secs(1));
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let id = &value["id"];
+        let http_response = too_many_requests(Duration::from_secs(1));
+        let body = http_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = &body_json["id"];
         assert!(
             id.is_string() || id.is_i64() || id.is_u64(),
             "the 2026-07-28 wire schema requires id to be a string or an integer, never null: {id}"
@@ -889,11 +898,14 @@ mod tests {
     }
 
     fn headers(forwarded_headers: &[&str]) -> axum::http::HeaderMap {
-        let mut map = axum::http::HeaderMap::new();
-        for value in forwarded_headers {
-            map.append("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+        let mut headers = axum::http::HeaderMap::new();
+        for header_name in forwarded_headers {
+            headers.append(
+                "x-forwarded-for",
+                HeaderValue::from_str(header_name).unwrap(),
+            );
         }
-        map
+        headers
     }
 
     #[test]

@@ -120,9 +120,9 @@ where
 
 impl<C: rmcp::service::Service<RoleClient>> Rig<C> {
     async fn call(&self, tool: &str, arguments: Value) -> CallToolResult {
-        let object = arguments.as_object().cloned().unwrap_or_default();
+        let argument_map = arguments.as_object().cloned().unwrap_or_default();
         self.client
-            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(object))
+            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(argument_map))
             .await
             .expect("the call returns a result")
     }
@@ -137,8 +137,11 @@ impl<C: rmcp::service::Service<RoleClient>> Rig<C> {
     }
 }
 
-fn structured(result: &CallToolResult) -> Value {
-    result.structured_content.clone().unwrap_or(Value::Null)
+fn structured(call_result: &CallToolResult) -> Value {
+    call_result
+        .structured_content
+        .clone()
+        .unwrap_or(Value::Null)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -312,10 +315,10 @@ async fn the_typed_write_tools_insert_update_delete_merge_and_copy() {
         .await;
     assert_eq!(structured(&binary)["code"], "argument.invalid");
 
-    let count = rig
+    let row_count = rig
         .call("pg_run_query", json!({"sql": "SELECT count(*) FROM items"}))
         .await;
-    assert_eq!(structured(&count)["rows"][0][0], 8);
+    assert_eq!(structured(&row_count)["rows"][0][0], 8);
     rig.finish().await;
 }
 
@@ -396,22 +399,22 @@ async fn destructive_statements_need_confirm_without_elicitation_and_are_prompte
     let audit_file = std::fs::read_dir(&data_dir)
         .unwrap()
         .flatten()
-        .map(|entry| entry.path())
+        .map(|directory_entry| directory_entry.path())
         .find(|path| {
             path.extension()
                 .is_some_and(|extension| extension == "jsonl")
         })
         .unwrap();
-    let content = std::fs::read_to_string(audit_file).unwrap();
+    let log_text = std::fs::read_to_string(audit_file).unwrap();
     assert!(
-        content.contains("\"decision\":\"confirmed_argument\""),
-        "{content}"
+        log_text.contains("\"decision\":\"confirmed_argument\""),
+        "{log_text}"
     );
     assert!(
-        content.contains("\"decision\":\"confirmed_elicitation\""),
-        "{content}"
+        log_text.contains("\"decision\":\"confirmed_elicitation\""),
+        "{log_text}"
     );
-    assert!(content.contains("\"decision\":\"refused\""), "{content}");
+    assert!(log_text.contains("\"decision\":\"refused\""), "{log_text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -641,16 +644,22 @@ async fn an_unparsed_statement_is_reported_by_a_dry_run_and_never_runs_in_any_mo
     let audit_file = std::fs::read_dir(&data_dir)
         .unwrap()
         .flatten()
-        .map(|entry| entry.path())
+        .map(|directory_entry| directory_entry.path())
         .find(|path| {
             path.extension()
                 .is_some_and(|extension| extension == "jsonl")
         })
         .unwrap();
-    let content = std::fs::read_to_string(audit_file).unwrap();
-    assert!(content.contains("\"operation\":\"unparsed\""), "{content}");
-    assert!(content.contains("\"decision\":\"refused\""), "{content}");
-    assert!(!content.contains("\"decision\":\"unparsed\""), "{content}");
+    let log_text = std::fs::read_to_string(audit_file).unwrap();
+    assert!(
+        log_text.contains("\"operation\":\"unparsed\""),
+        "{log_text}"
+    );
+    assert!(log_text.contains("\"decision\":\"refused\""), "{log_text}");
+    assert!(
+        !log_text.contains("\"decision\":\"unparsed\""),
+        "{log_text}"
+    );
 
     let (engine, audit) = engine_and_audit(&scratch, Mode::WriteOnly).await;
     let write_only = rig(engine, audit, "writer", (), ClientLifecycleMode::Initialize).await;
@@ -808,14 +817,14 @@ async fn json_cells_arrive_as_json_values_and_lossy_ones_stay_text() {
     seed_schema(&scratch).await;
     let (engine, audit) = engine_and_audit(&scratch, Mode::ReadWrite).await;
     let rig = rig(engine, audit, "reader", (), ClientLifecycleMode::Initialize).await;
-    let result = rig
+    let reply = rig
         .call(
             "pg_run_query",
             json!({"sql": "SELECT '{\"a\": [1, 2], \"b\": {\"c\": \"x\\\"y\"}}'::jsonb AS doc, json_build_object('k', 'v') AS built, '{\"price\": 12345678901234567.89}'::jsonb AS exact"}),
         )
         .await;
-    assert_ne!(result.is_error, Some(true), "{result:?}");
-    let body = result.structured_content.unwrap();
+    assert_ne!(reply.is_error, Some(true), "{reply:?}");
+    let body = reply.structured_content.unwrap();
     assert_eq!(body["columns"][0]["type"], "jsonb");
     assert_eq!(body["rows"][0][0], json!({"a": [1, 2], "b": {"c": "x\"y"}}));
     assert_eq!(body["rows"][0][1], json!({"k": "v"}));

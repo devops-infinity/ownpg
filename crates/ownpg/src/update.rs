@@ -59,25 +59,27 @@ fn fetch(url: &str) -> Result<String> {
             .map_err(|error| Error::UpdateCheckFailed {
                 detail: format!("the client could not be built: {error}"),
             })?;
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|error| Error::UpdateCheckFailed {
-                detail: format!("the release page could not be reached: {error}"),
-            })?;
-        let status = response.status();
+        let release_response =
+            client
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| Error::UpdateCheckFailed {
+                    detail: format!("the release page could not be reached: {error}"),
+                })?;
+        let status = release_response.status();
         if !status.is_success() {
             return Err(Error::UpdateCheckFailed {
                 detail: format!("the release page answered {status}"),
             });
         }
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|error| Error::UpdateCheckFailed {
-                detail: format!("the release answer could not be read: {error}"),
-            })?;
+        let body: Value =
+            release_response
+                .json()
+                .await
+                .map_err(|error| Error::UpdateCheckFailed {
+                    detail: format!("the release answer could not be read: {error}"),
+                })?;
         body.get("tag_name")
             .and_then(Value::as_str)
             .map(|tag| tag.trim_start_matches('v').to_owned())

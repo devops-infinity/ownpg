@@ -49,8 +49,8 @@ pub struct QualifiedName {
 }
 
 impl QualifiedName {
-    pub fn parse(argument: &str, input: &str, scoped_schema: &str) -> Result<Self> {
-        let (schema, name) = split_name(input, scoped_schema);
+    pub fn parse(argument: &str, sql: &str, scoped_schema: &str) -> Result<Self> {
+        let (schema, name) = split_name(sql, scoped_schema);
         validate_identifier(argument, &name)?;
         validate_identifier("schema", &schema)?;
         if schema != scoped_schema && !classify::CATALOG_SCHEMAS.contains(&schema.as_str()) {

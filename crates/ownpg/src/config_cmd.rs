@@ -17,10 +17,10 @@ pub(crate) fn run(
 ) -> Result<ExitClass> {
     match command {
         ConfigCommand::Show { connection, format } => {
-            let flags = context::flag_layer(connection, global, None)?;
+            let flag_layer = context::flag_layer(connection, global, None)?;
             let lookup = context::keychain_lookup;
             let (settings, warnings) = resolve(
-                flags,
+                flag_layer,
                 Sources {
                     env: &process.env,
                     paths: process.paths.clone(),
@@ -47,7 +47,7 @@ pub(crate) fn run(
                 OutputFormatOption::Text => {
                     emit(|out| {
                         for line in &lines {
-                            writeln!(out, "{} = {} ({})", line.name, line.value, line.origin)?;
+                            writeln!(out, "{} = {} ({})", line.name, line.text, line.origin)?;
                         }
                         Ok(())
                     })
@@ -327,7 +327,7 @@ fn set_ssh_passphrase(
     if file
         .profiles
         .get(profile)
-        .is_none_or(|entry| entry.ssh.is_none())
+        .is_none_or(|profile_entry| profile_entry.ssh.is_none())
     {
         return Err(Error::ArgumentInvalid {
             argument: "profile".to_owned(),
@@ -345,7 +345,7 @@ fn set_ssh_passphrase(
     if let Some(ssh) = file
         .profiles
         .get_mut(profile)
-        .and_then(|entry| entry.ssh.as_mut())
+        .and_then(|profile_entry| profile_entry.ssh.as_mut())
     {
         ssh.passphrase_keychain = Some(true);
     }
@@ -368,7 +368,7 @@ fn unset_ssh_passphrase(process: &ProcessContext, profile: &str) -> Result<ExitC
     if let Some(ssh) = file
         .profiles
         .get_mut(profile)
-        .and_then(|entry| entry.ssh.as_mut())
+        .and_then(|profile_entry| profile_entry.ssh.as_mut())
     {
         ssh.passphrase_keychain = None;
     }

@@ -53,14 +53,14 @@ impl Home {
     }
 
     fn apply(&self, command: &mut Command) {
-        for (name, value) in self.env_vars() {
-            command.env(name, value);
+        for (name, env_value) in self.env_vars() {
+            command.env(name, env_value);
         }
     }
 
     fn apply_std(&self, command: &mut std::process::Command) {
-        for (name, value) in self.env_vars() {
-            command.env(name, value);
+        for (name, env_value) in self.env_vars() {
+            command.env(name, env_value);
         }
     }
 }
@@ -298,14 +298,14 @@ fn doctor_reports_the_live_connection_in_json_and_text() {
     };
     let home = Home::new();
     let mut json = connected(&live, &home);
-    let output = json
+    let command_output = json
         .args(["doctor", "--format", "json"])
         .assert()
         .success()
         .get_output()
         .stdout
         .clone();
-    let verdict: serde_json::Value = serde_json::from_slice(&output).expect("json report");
+    let verdict: serde_json::Value = serde_json::from_slice(&command_output).expect("json report");
     assert_eq!(verdict["format_version"], 1);
     assert!(
         verdict["checks"]
@@ -466,7 +466,7 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
     let by_id = |id: u64| {
         responses
             .iter()
-            .find(|response| response["id"] == id)
+            .find(|answer| answer["id"] == id)
             .cloned()
             .unwrap()
     };
@@ -476,14 +476,14 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
     let data = std::fs::read_dir(home.dir.path().join("data").join("ownpg")).unwrap();
     let audit = data
         .flatten()
-        .map(|entry| entry.path())
+        .map(|directory_entry| directory_entry.path())
         .find(|path| {
             path.extension()
                 .is_some_and(|extension| extension == "jsonl")
         })
         .expect("an audit file");
-    let content = std::fs::read_to_string(audit).unwrap();
-    assert!(content.contains("\"tool\":\"pg_run_query\""));
+    let log_text = std::fs::read_to_string(audit).unwrap();
+    assert!(log_text.contains("\"tool\":\"pg_run_query\""));
 }
 
 #[cfg(unix)]
@@ -667,12 +667,16 @@ fn health_reports_a_running_http_server_as_ready() {
     };
     let mut answer = None;
     for _ in 0..100 {
-        let output = probe(&[]);
-        if output.status.success() {
-            answer = Some(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        let probe_output = probe(&[]);
+        if probe_output.status.success() {
+            answer = Some(
+                String::from_utf8_lossy(&probe_output.stdout)
+                    .trim()
+                    .to_owned(),
+            );
             break;
         }
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(probe_output.status.code(), Some(1));
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let live_only = probe(&["--live"]);
@@ -722,9 +726,12 @@ fn the_first_discover_answer_arrives_quickly() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
-    let response: serde_json::Value = serde_json::from_str(&line).expect("a discover answer");
-    assert_eq!(response["id"], 1, "{line}");
-    assert!(response["result"]["supportedVersions"].is_array(), "{line}");
+    let body_json: serde_json::Value = serde_json::from_str(&line).expect("a discover answer");
+    assert_eq!(body_json["id"], 1, "{line}");
+    assert!(
+        body_json["result"]["supportedVersions"].is_array(),
+        "{line}"
+    );
     eprintln!(
         "startup to the first discover answer: {} ms",
         elapsed.as_millis()

@@ -285,8 +285,8 @@ impl std::fmt::Debug for JwksClient {
 }
 
 fn max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let value = headers.get(reqwest::header::CACHE_CONTROL)?.to_str().ok()?;
-    value
+    let cache_control = headers.get(reqwest::header::CACHE_CONTROL)?.to_str().ok()?;
+    cache_control
         .split(',')
         .map(str::trim)
         .find_map(|directive| directive.strip_prefix("max-age="))
@@ -338,20 +338,20 @@ impl JwksClient {
     }
 
     async fn fetch(&self) -> Result<(HashMap<String, Arc<VerifyingKey>>, Duration), JwksError> {
-        let response = self
+        let jwks_response = self
             .http
             .get(&self.url)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
             .map_err(|error| JwksError::Unreachable(error.to_string()))?;
-        if !response.status().is_success() {
+        if !jwks_response.status().is_success() {
             return Err(JwksError::Unreachable(format!(
                 "status {}",
-                response.status()
+                jwks_response.status()
             )));
         }
-        if response
+        if jwks_response
             .content_length()
             .is_some_and(|length| length > BODY_CAP as u64)
         {
@@ -359,12 +359,12 @@ impl JwksClient {
                 "the document is larger than {BODY_CAP} bytes"
             )));
         }
-        let ttl = max_age(response.headers())
+        let ttl = max_age(jwks_response.headers())
             .unwrap_or(DEFAULT_TTL)
             .clamp(MIN_TTL, MAX_TTL);
-        let mut response = response;
+        let mut jwks_response = jwks_response;
         let mut body = Vec::new();
-        while let Some(chunk) = response
+        while let Some(chunk) = jwks_response
             .chunk()
             .await
             .map_err(|error| JwksError::Unreachable(error.to_string()))?

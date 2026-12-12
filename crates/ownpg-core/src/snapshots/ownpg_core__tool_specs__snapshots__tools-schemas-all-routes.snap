@@ -1216,10 +1216,6 @@ expression: schemas
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "count": {
-          "format": "int64",
-          "type": "integer"
-        },
         "exact": {
           "type": "boolean"
         },
@@ -1235,13 +1231,17 @@ expression: schemas
         "notice": {
           "type": "string"
         },
+        "row_count": {
+          "format": "int64",
+          "type": "integer"
+        },
         "table": {
           "type": "string"
         }
       },
       "required": [
         "table",
-        "count",
+        "row_count",
         "exact",
         "method",
         "notice"
@@ -1390,20 +1390,20 @@ expression: schemas
             "detail": {
               "type": "string"
             },
+            "measured": {
+              "type": "string"
+            },
             "name": {
               "type": "string"
             },
             "status": {
               "$ref": "#/$defs/Status"
-            },
-            "value": {
-              "type": "string"
             }
           },
           "required": [
             "name",
             "status",
-            "value",
+            "measured",
             "detail"
           ],
           "type": "object"
@@ -1513,13 +1513,13 @@ expression: schemas
             "origin": {
               "type": "string"
             },
-            "value": {
+            "text": {
               "type": "string"
             }
           },
           "required": [
             "name",
-            "value",
+            "text",
             "origin"
           ],
           "type": "object"
@@ -6140,6 +6140,11 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
+        "label": {
+          "default": "",
+          "description": "add_value and rename_value: the label.",
+          "type": "string"
+        },
         "labels": {
           "default": [],
           "description": "create_enum: the labels in order.",
@@ -6157,14 +6162,14 @@ expression: schemas
           "description": "Type name, optionally schema-qualified.",
           "type": "string"
         },
+        "new_label": {
+          "default": "",
+          "description": "rename_value: the new label.",
+          "type": "string"
+        },
         "new_name": {
           "default": "",
           "description": "rename: the new name.",
-          "type": "string"
-        },
-        "new_value": {
-          "default": "",
-          "description": "rename_value: the new label.",
           "type": "string"
         },
         "not_null": {
@@ -6192,11 +6197,6 @@ expression: schemas
         },
         "transaction": {
           "default": "",
-          "type": "string"
-        },
-        "value": {
-          "default": "",
-          "description": "add_value and rename_value: the label.",
           "type": "string"
         }
       },
@@ -7336,6 +7336,11 @@ expression: schemas
           "description": "set_config and reset_config: the parameter name.",
           "type": "string"
         },
+        "parameter_value": {
+          "default": "",
+          "description": "set_config: the value.",
+          "type": "string"
+        },
         "password": {
           "default": "",
           "description": "create and alter: the password; it is hashed before it is sent and never logged.",
@@ -7361,11 +7366,6 @@ expression: schemas
         "valid_until": {
           "default": "",
           "description": "create and alter: a timestamp after which the password stops working, or infinity.",
-          "type": "string"
-        },
-        "value": {
-          "default": "",
-          "description": "set_config: the value.",
           "type": "string"
         }
       },
@@ -8336,9 +8336,6 @@ expression: schemas
             "notice": {
               "type": "string"
             },
-            "object": {
-              "type": "string"
-            },
             "row_count": {
               "format": "uint",
               "minimum": 0,
@@ -8349,10 +8346,13 @@ expression: schemas
                 "$ref": "#/$defs/PrivilegeRow"
               },
               "type": "array"
+            },
+            "target": {
+              "type": "string"
             }
           },
           "required": [
-            "object",
+            "target",
             "rows",
             "row_count",
             "notice"
@@ -9963,17 +9963,17 @@ expression: schemas
         "notice": {
           "type": "string"
         },
-        "output": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "output_bytes": {
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "output_path": {
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -10074,17 +10074,17 @@ expression: schemas
         "notice": {
           "type": "string"
         },
-        "output": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "output_bytes": {
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "output_path": {
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -10252,17 +10252,17 @@ expression: schemas
         "notice": {
           "type": "string"
         },
-        "output": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "output_bytes": {
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "output_path": {
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -10404,17 +10404,17 @@ expression: schemas
         "notice": {
           "type": "string"
         },
-        "output": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "output_bytes": {
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "output_path": {
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -10554,17 +10554,17 @@ expression: schemas
         "notice": {
           "type": "string"
         },
-        "output": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "output_bytes": {
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "output_path": {
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -11972,23 +11972,23 @@ expression: schemas
             "detail": {
               "type": "string"
             },
+            "measured": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "name": {
               "type": "string"
             },
             "status": {
               "$ref": "#/$defs/CheckStatus"
-            },
-            "value": {
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "required": [
             "name",
             "status",
-            "value",
+            "measured",
             "detail"
           ],
           "type": "object"

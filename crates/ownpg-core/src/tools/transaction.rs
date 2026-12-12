@@ -115,11 +115,11 @@ pub fn transaction(call: Call, args: TransactionArgs) -> BoxFuture<'static, Outc
             handle_id: Some(handle.id.clone()),
             ..facts
         };
-        let result = TransactionResult {
+        let transaction_result = TransactionResult {
             operation: args.operation,
             handle,
         };
-        Ok(ToolOutput::structured(&result, text)?
+        Ok(ToolOutput::structured(&transaction_result, text)?
             .with_facts(facts)
             .into())
     })

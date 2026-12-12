@@ -281,10 +281,10 @@ enum Answer {
 }
 
 fn answer(responses: Option<&rmcp::model::InputResponses>) -> Answer {
-    let Some(value) = responses.and_then(|map| map.get(REQUEST_KEY)) else {
+    let Some(input_reply) = responses.and_then(|response_map| response_map.get(REQUEST_KEY)) else {
         return Answer::Missing;
     };
-    let action = value
+    let action = input_reply
         .get("action")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
@@ -294,7 +294,7 @@ fn answer(responses: Option<&rmcp::model::InputResponses>) -> Answer {
     if !accepted {
         return Answer::Declined;
     }
-    let proceed = value
+    let proceed = input_reply
         .pointer("/content/proceed")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
@@ -312,8 +312,8 @@ fn short_statement(statement: &str) -> String {
 }
 
 #[must_use]
-pub fn ask(result: InputRequiredResult) -> Reply {
-    Reply::InputRequired(result)
+pub fn ask(input_required: InputRequiredResult) -> Reply {
+    Reply::InputRequired(input_required)
 }
 
 #[cfg(test)]

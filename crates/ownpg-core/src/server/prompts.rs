@@ -80,7 +80,7 @@ fn argument(request: &GetPromptRequestParams, name: &str) -> String {
         .arguments
         .as_ref()
         .and_then(|arguments| arguments.get(name))
-        .and_then(|value| match value {
+        .and_then(|reference| match reference {
             serde_json::Value::String(text) => Some(text.clone()),
             serde_json::Value::Null => None,
             other => Some(other.to_string()),
@@ -89,14 +89,14 @@ fn argument(request: &GetPromptRequestParams, name: &str) -> String {
 }
 
 fn required(request: &GetPromptRequestParams, name: &str) -> Result<String, ErrorData> {
-    let value = argument(request, name);
-    if value.trim().is_empty() {
+    let argument_value = argument(request, name);
+    if argument_value.trim().is_empty() {
         return Err(ErrorData::invalid_params(
             format!("the {name} argument is required"),
             None,
         ));
     }
-    Ok(value)
+    Ok(argument_value)
 }
 
 fn when_loaded(loaded: &[&str], name: &str, line: &str) -> String {

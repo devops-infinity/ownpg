@@ -44,7 +44,7 @@ impl Status {
 pub struct Check {
     pub name: String,
     pub status: Status,
-    pub value: String,
+    pub measured: String,
     pub detail: String,
 }
 
@@ -115,7 +115,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks.push(Check {
             name: "connections".to_owned(),
             status,
-            value: format!("{used} of {usable}"),
+            measured: format!("{used} of {usable}"),
             detail: format!(
                 "{used} client backends against max_connections {max} minus {reserved} reserved"
             ),
@@ -132,13 +132,13 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
     if let Some(row) = rows.first() {
         let hit: i64 = catalog::read_column(row, 0)?;
         let read: i64 = catalog::read_column(row, 1)?;
-        let total = hit + read;
-        let ratio = if total == 0 {
+        let total_blocks = hit + read;
+        let ratio = if total_blocks == 0 {
             1.0
         } else {
-            hit as f64 / total as f64
+            hit as f64 / total_blocks as f64
         };
-        let status = if total < 10_000 {
+        let status = if total_blocks < 10_000 {
             Status::Ok
         } else if ratio < 0.80 {
             Status::Critical
@@ -150,7 +150,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks.push(Check {
             name: "cache_hit_ratio".to_owned(),
             status,
-            value: format!("{:.3}", ratio),
+            measured: format!("{:.3}", ratio),
             detail: format!("{hit} buffer hits and {read} disk reads since the statistics reset"),
         });
     }
@@ -177,7 +177,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks.push(Check {
             name: "transaction_id_age".to_owned(),
             status,
-            value: age.to_string(),
+            measured: age.to_string(),
             detail: format!(
                 "this database's oldest transaction ID is {age} old; autovacuum freezes at {freeze_max}; the cluster maximum is {cluster_max} and wraparound protection stops writes near 2 billion"
             ),
@@ -205,7 +205,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks.push(Check {
             name: "longest_transaction".to_owned(),
             status,
-            value: format!("{longest:.0} s"),
+            measured: format!("{longest:.0} s"),
             detail: "the longest open transaction across client backends, including this one"
                 .to_owned(),
         });
@@ -216,7 +216,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
             } else {
                 Status::Ok
             },
-            value: idle.to_string(),
+            measured: idle.to_string(),
             detail: "sessions holding a transaction open while idle block vacuum and hold locks"
                 .to_owned(),
         });
@@ -240,7 +240,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
             } else {
                 Status::Ok
             },
-            value: invalid.to_string(),
+            measured: invalid.to_string(),
             detail: format!(
                 "indexes in schema {scoped} left invalid by a failed concurrent build; reindex or drop them"
             ),
@@ -266,7 +266,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
             } else {
                 Status::Ok
             },
-            value: format!("{unused} using {bytes} bytes"),
+            measured: format!("{unused} using {bytes} bytes"),
             detail: format!(
                 "indexes in schema {scoped} with zero scans since the statistics reset that are neither unique nor a primary key; pg_indexes_health lists them"
             ),
@@ -301,7 +301,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks.push(Check {
             name: "bloat".to_owned(),
             status,
-            value: format!("{wasted_bytes} of {total_bytes} bytes"),
+            measured: format!("{wasted_bytes} of {total_bytes} bytes"),
             detail: format!(
                 "estimated wasted space across tables and B-tree indexes in schema {scoped} from pg_class and pg_stats{}; pg_bloat lists each relation",
                 if is_uncertain {
@@ -370,7 +370,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks.push(Check {
             name: "replication".to_owned(),
             status,
-            value,
+            measured: value,
             detail,
         });
     }
@@ -386,7 +386,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks.push(Check {
             name: "database_size".to_owned(),
             status: Status::Ok,
-            value: format!("{size_bytes} bytes"),
+            measured: format!("{size_bytes} bytes"),
             detail: "total on-disk size of the connected database".to_owned(),
         });
     }
@@ -417,7 +417,7 @@ pub fn health(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
                 "  {} [{}] {}: {}\n",
                 check.name,
                 check.status.as_str(),
-                check.value,
+                check.measured,
                 check.detail
             ));
         }
@@ -562,8 +562,8 @@ pub async fn doctor_report(
 fn hide_local_paths(report: &mut DoctorReport) {
     let hidden = crate::config::describe::MASKED;
     for line in &mut report.settings {
-        if std::path::Path::new(&line.value).is_absolute() {
-            hidden.clone_into(&mut line.value);
+        if std::path::Path::new(&line.text).is_absolute() {
+            hidden.clone_into(&mut line.text);
         }
     }
     if report.audit_path.is_some() {
@@ -643,7 +643,7 @@ pub fn render_doctor(report: &DoctorReport) -> String {
     for setting in &report.settings {
         text.push_str(&format!(
             "setting {} = {} (from {})\n",
-            setting.name, setting.value, setting.origin
+            setting.name, setting.text, setting.origin
         ));
     }
     for attempt in &report.attempts {
@@ -698,7 +698,7 @@ mod tests {
         Check {
             name: "x".to_owned(),
             status,
-            value: String::new(),
+            measured: String::new(),
             detail: String::new(),
         }
     }
@@ -738,12 +738,12 @@ mod tests {
         shown.settings = vec![
             crate::config::describe::SettingLine {
                 name: "config_file".to_owned(),
-                value: "/home/alice/.config/ownpg/profiles.toml".to_owned(),
+                text: "/home/alice/.config/ownpg/profiles.toml".to_owned(),
                 origin: "preset".to_owned(),
             },
             crate::config::describe::SettingLine {
                 name: "mode".to_owned(),
-                value: "read-only".to_owned(),
+                text: "read-only".to_owned(),
                 origin: "flag".to_owned(),
             },
         ];
@@ -753,8 +753,8 @@ mod tests {
             version: Some("18.6".to_owned()),
         }];
         hide_local_paths(&mut shown);
-        assert_eq!(shown.settings[0].value, "set");
-        assert_eq!(shown.settings[1].value, "read-only");
+        assert_eq!(shown.settings[0].text, "set");
+        assert_eq!(shown.settings[1].text, "read-only");
         assert_eq!(shown.audit_path.as_deref(), Some("set"));
         assert_eq!(shown.host_programs[0].path.as_deref(), Some("set"));
         assert_eq!(shown.host_programs[0].version.as_deref(), Some("18.6"));

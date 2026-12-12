@@ -31,30 +31,30 @@ pub enum ResourceTarget {
 
 #[must_use]
 pub fn percent_encode(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
+    let mut buffer = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
+            buffer.push(char::from(byte));
         } else {
-            let _ = write!(out, "%{byte:02X}");
+            let _ = write!(buffer, "%{byte:02X}");
         }
     }
-    out
+    buffer
 }
 
 fn percent_decode(segment: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(segment.len());
+    let mut buffer = Vec::with_capacity(segment.len());
     let mut bytes = segment.bytes();
     while let Some(byte) = bytes.next() {
         if byte == b'%' {
             let pair = [bytes.next()?, bytes.next()?];
             let pair = std::str::from_utf8(&pair).ok()?;
-            out.push(u8::from_str_radix(pair, 16).ok()?);
+            buffer.push(u8::from_str_radix(pair, 16).ok()?);
         } else {
-            out.push(byte);
+            buffer.push(byte);
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(buffer).ok()
 }
 
 #[must_use]
@@ -228,14 +228,14 @@ impl Server {
             listed_resources.push(resource);
             last = Some(name);
         }
-        let mut result = ListResourcesResult::with_all_items(listed_resources)
+        let mut list_result = ListResourcesResult::with_all_items(listed_resources)
             .with_ttl_ms(LIST_TTL_MS)
             .with_cache_scope(CacheScope::Private);
         if has_more {
-            result.next_cursor =
+            list_result.next_cursor =
                 last.map(|name| format!("{CURSOR_PREFIX}{}", percent_encode(&name)));
         }
-        Ok(result)
+        Ok(list_result)
     }
 
     pub async fn read_resource_item(

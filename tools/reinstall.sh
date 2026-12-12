@@ -308,7 +308,7 @@ prune_units() {
 	[[ -n "$STALE_HASHES" ]] || return 0
 	while IFS= read -r hash; do
 		[[ -n "$hash" ]] || continue
-		for entry in \
+		for line in \
 			"$fingerprints"/*-"$hash" \
 			"$dir"/deps/*-"$hash" \
 			"$dir"/deps/*-"$hash".* \
@@ -330,8 +330,8 @@ prune_incremental() {
 	done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
 	[[ ${#caches[@]} -gt $KEEP_INCREMENTAL ]] || return 0
 	while IFS= read -r line; do
-		entry="${line#* }"
-		remove_path "$entry"
+		cache_dir="${line#* }"
+		remove_path "$cache_dir"
 	done < <(mtimes "${caches[@]}" 2>/dev/null | sort -rn | tail -n +$((KEEP_INCREMENTAL + 1)))
 }
 

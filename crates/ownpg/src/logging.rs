@@ -27,9 +27,10 @@ pub(crate) fn log_filter(global: &GlobalArgs, rust_log: Option<&str>) -> EnvFilt
     };
     let mut env_filter = rust_log.map_or_else(
         || EnvFilter::new(base),
-        |value| EnvFilter::builder().parse_lossy(value),
+        |filter_text| EnvFilter::builder().parse_lossy(filter_text),
     );
-    let names_protocol_target = rust_log.is_some_and(|value| value.contains(PROTOCOL_TARGET));
+    let names_protocol_target =
+        rust_log.is_some_and(|filter_text| filter_text.contains(PROTOCOL_TARGET));
     if !global.quiet
         && !names_protocol_target
         && (global.verbose > 0 || rust_log.is_some())

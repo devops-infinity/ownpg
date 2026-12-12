@@ -29,14 +29,14 @@ async fn run_catalog(call: &Call, operation: &str, sql: &str, row_cap: u32) -> O
     let classification = verify(sql, &["SelectStmt"])?;
     let mut facts = facts_for(&classification);
     facts.operation = Some(operation.to_owned());
-    let result = call
+    let outcome = call
         .engine()
         .run_read(sql, call.caps(row_cap))
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    let facts = facts.with_result(&result);
-    let text = result.render_text();
-    Ok(ToolOutput::structured(&result, text)?
+    let facts = facts.with_result(&outcome);
+    let text = outcome.render_text();
+    Ok(ToolOutput::structured(&outcome, text)?
         .with_facts(facts)
         .into())
 }
@@ -563,14 +563,14 @@ pub fn top_queries(call: Call, args: TopQueriesArgs) -> BoxFuture<'static, Outco
         classification.relations.clear();
         let mut facts = facts_for(&classification);
         facts.operation = Some("top_queries".to_owned());
-        let result = call
+        let outcome = call
             .engine()
             .run_read(&sql, call.caps(args.row_cap))
             .await
             .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        let facts = facts.with_result(&result);
-        let text = result.render_text();
-        Ok(ToolOutput::structured(&result, text)?
+        let facts = facts.with_result(&outcome);
+        let text = outcome.render_text();
+        Ok(ToolOutput::structured(&outcome, text)?
             .with_facts(facts)
             .into())
     })
@@ -647,15 +647,15 @@ mod tests {
             row_cap: 0,
         });
         assert!(changed.contains("name LIKE 'work_%'"));
-        let old = wal_sql(crate::engine::Features::from_version(150_000));
+        let older_server = wal_sql(crate::engine::Features::from_version(150_000));
         let new = wal_sql(crate::engine::Features::from_version(180_000));
-        assert!(old.contains("pg_stat_bgwriter"));
+        assert!(older_server.contains("pg_stat_bgwriter"));
         assert!(new.contains("pg_stat_checkpointer"));
         assert!(new.contains("pg_stat_io"));
         for statement in [
             activity,
             changed,
-            old,
+            older_server,
             new,
             locks_sql(),
             replication_sql(crate::engine::Features::from_version(140_000), "app"),
@@ -695,7 +695,7 @@ mod tests {
     async fn literals_are_masked_in_live_query_text_before_it_is_cut() {
         let Some(dsn) = std::env::var("OWNPG_TEST_DSN")
             .ok()
-            .filter(|value| !value.trim().is_empty())
+            .filter(|text| !text.trim().is_empty())
         else {
             return;
         };
@@ -729,16 +729,16 @@ mod tests {
                 "SELECT * FROM t1 WHERE a = $1 AND b = ? AND c = ? AND d = ? LIMIT ?",
             ),
         ];
-        for (input, expected) in cases {
+        for (case_input, case_expected) in cases {
             let masked: String = client
                 .query_one(
                     &format!("SELECT {}", masked_literals_sql("$1::text")),
-                    &[&input],
+                    &[&case_input],
                 )
                 .await
                 .unwrap()
                 .get(0);
-            assert_eq!(masked, expected, "{input}");
+            assert_eq!(masked, case_expected, "{case_input}");
         }
     }
 }

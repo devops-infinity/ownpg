@@ -21,8 +21,11 @@ impl Dependent {
     }
 }
 
-fn text_array(values: &[String]) -> String {
-    let quoted_values: Vec<String> = values.iter().map(|value| quote_literal(value)).collect();
+fn text_array(literals: &[String]) -> String {
+    let quoted_values: Vec<String> = literals
+        .iter()
+        .map(|literal| quote_literal(literal))
+        .collect();
     format!("ARRAY[{}]::text[]", quoted_values.join(", "))
 }
 

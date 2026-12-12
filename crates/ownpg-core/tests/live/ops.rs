@@ -96,17 +96,17 @@ async fn rig(scratch: &support::Scratch, mode: Mode, groups: Vec<ToolGroup>) -> 
 
 impl Rig {
     async fn call(&self, tool: &str, arguments: Value) -> CallToolResult {
-        let object = arguments.as_object().cloned().unwrap_or_default();
+        let argument_map = arguments.as_object().cloned().unwrap_or_default();
         self.client
-            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(object))
+            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(argument_map))
             .await
             .expect("the call returns a result")
     }
 
     async fn ok(&self, tool: &str, arguments: Value) -> Value {
-        let result = self.call(tool, arguments).await;
-        assert_ne!(result.is_error, Some(true), "{tool}: {result:?}");
-        result.structured_content.unwrap_or(Value::Null)
+        let reply = self.call(tool, arguments).await;
+        assert_ne!(reply.is_error, Some(true), "{tool}: {reply:?}");
+        reply.structured_content.unwrap_or(Value::Null)
     }
 
     async fn finish(self) {

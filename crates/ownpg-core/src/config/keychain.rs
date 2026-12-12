@@ -23,34 +23,34 @@ pub fn password_account(
     ssh: Option<&SshSettings>,
 ) -> String {
     let endpoint = format!("{}@{}:{}", target.user, host_key(target.host), target.port);
-    let mut record = vec![
+    let mut fields = vec![
         BINDING_VERSION.to_owned(),
         "kind=pg-password".to_owned(),
         scope_line(scope, profile_file),
         format!("target=postgresql://{endpoint}"),
     ];
     if let Some(ssh) = ssh {
-        record.extend(route_lines(ssh));
+        fields.extend(route_lines(ssh));
     }
-    account("pg", &endpoint, &record)
+    account("pg", &endpoint, &fields)
 }
 
 #[must_use]
 pub fn ssh_secret_account(scope: KeychainScope, profile_file: &Path, ssh: &SshSettings) -> String {
     let endpoint = bastion(ssh);
-    let mut record = vec![
+    let mut fields = vec![
         BINDING_VERSION.to_owned(),
         "kind=ssh-secret".to_owned(),
         scope_line(scope, profile_file),
         format!("target=ssh://{endpoint}"),
     ];
-    record.extend(
+    fields.extend(
         ssh.jump
             .value
             .iter()
             .map(|jump| format!("via=ssh://{}", jump.trim())),
     );
-    account("ssh", &endpoint, &record)
+    account("ssh", &endpoint, &fields)
 }
 
 #[must_use]
@@ -119,8 +119,8 @@ fn scope_line(scope: KeychainScope, profile_file: &Path) -> String {
     }
 }
 
-fn account(kind: &str, endpoint: &str, record: &[String]) -> String {
-    let digest: String = crate::audit::sha256_hex(record.join("\n").as_bytes())
+fn account(kind: &str, endpoint: &str, fields: &[String]) -> String {
+    let digest: String = crate::audit::sha256_hex(fields.join("\n").as_bytes())
         .chars()
         .take(DIGEST_HEX_CHARS)
         .collect();

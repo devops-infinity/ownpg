@@ -1245,10 +1245,6 @@ expression: tools
     "outputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "count": {
-          "format": "int64",
-          "type": "integer"
-        },
         "exact": {
           "type": "boolean"
         },
@@ -1264,13 +1260,17 @@ expression: tools
         "notice": {
           "type": "string"
         },
+        "row_count": {
+          "format": "int64",
+          "type": "integer"
+        },
         "table": {
           "type": "string"
         }
       },
       "required": [
         "table",
-        "count",
+        "row_count",
         "exact",
         "method",
         "notice"
@@ -1437,20 +1437,20 @@ expression: tools
             "detail": {
               "type": "string"
             },
+            "measured": {
+              "type": "string"
+            },
             "name": {
               "type": "string"
             },
             "status": {
               "$ref": "#/$defs/Status"
-            },
-            "value": {
-              "type": "string"
             }
           },
           "required": [
             "name",
             "status",
-            "value",
+            "measured",
             "detail"
           ],
           "type": "object"
@@ -1569,13 +1569,13 @@ expression: tools
             "origin": {
               "type": "string"
             },
-            "value": {
+            "text": {
               "type": "string"
             }
           },
           "required": [
             "name",
-            "value",
+            "text",
             "origin"
           ],
           "type": "object"
@@ -1771,23 +1771,23 @@ expression: tools
             "detail": {
               "type": "string"
             },
+            "measured": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "name": {
               "type": "string"
             },
             "status": {
               "$ref": "#/$defs/CheckStatus"
-            },
-            "value": {
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "required": [
             "name",
             "status",
-            "value",
+            "measured",
             "detail"
           ],
           "type": "object"

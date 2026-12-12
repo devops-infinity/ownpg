@@ -158,14 +158,14 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
             CheckStatus::Ok,
             false,
             format!(
-                "{} is absent; flags, environment, and libpq sources apply",
+                "{} is absent; flag_layer, environment, and libpq sources apply",
                 config_file.display()
             ),
         )
     });
 
-    let flags = match context::flag_layer(&args.connection, global, None) {
-        Ok(flags) => flags,
+    let flag_layer = match context::flag_layer(&args.connection, global, None) {
+        Ok(flag_layer) => flag_layer,
         Err(error) => {
             checks.push(check(
                 "settings",
@@ -178,7 +178,7 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
     };
     let lookup = context::keychain_lookup;
     let (settings, warnings) = match resolve(
-        flags,
+        flag_layer,
         Sources {
             env: &process.env,
             paths: process.paths.clone(),
@@ -236,13 +236,15 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
             Ok(engine) => engine,
             Err(error) => {
                 let attempts = match &error {
-                    Error::ConnectFailed { tried, .. } => tried.join("; "),
+                    Error::ConnectFailed {
+                        tried_addresses, ..
+                    } => tried_addresses.join("; "),
                     _ => String::new(),
                 };
                 let causes = crate::output::cause_chain(&error);
                 let mut detail = error.to_string();
                 if !attempts.is_empty() {
-                    detail.push_str(&format!(" (tried {attempts})"));
+                    detail.push_str(&format!(" (tried_addresses {attempts})"));
                 }
                 if !causes.is_empty() {
                     detail.push_str(&format!("; caused by: {}", causes.join(" <- ")));

@@ -35,7 +35,7 @@ pub struct Hints {
 
 pub struct Tunnel {
     pub stream: TunnelStream,
-    pub route: Vec<String>,
+    pub hops: Vec<String>,
     reopen: Reopen,
     lifetime_guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -120,9 +120,7 @@ impl Reopen {
 
 impl std::fmt::Debug for Tunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tunnel")
-            .field("route", &self.route)
-            .finish()
+        f.debug_struct("Tunnel").field("hops", &self.hops).finish()
     }
 }
 
@@ -135,7 +133,7 @@ impl Tunnel {
         Reopen,
         Vec<Box<dyn std::any::Any + Send + Sync>>,
     ) {
-        (self.stream, self.route, self.reopen, self.lifetime_guards)
+        (self.stream, self.hops, self.reopen, self.lifetime_guards)
     }
 }
 
@@ -219,7 +217,7 @@ fn ssh_error(host: &str, detail: impl Into<String>) -> Error {
 }
 
 pub fn plan_route(settings: &SshSettings, hints: &Hints) -> Result<Vec<Hop>> {
-    let mut hops = Vec::new();
+    let mut hops: Vec<Hop> = Vec::new();
     let mut specs: Vec<(Option<String>, String, Option<u16>)> = Vec::new();
     for jump in &settings.jump.value {
         let target = parse_ssh_target(jump)?;
@@ -349,7 +347,7 @@ async fn open_in_process(
         keepalive_max: 3,
         ..client::Config::default()
     });
-    let mut route = Vec::new();
+    let mut hop_names: Vec<String> = Vec::new();
     let mut handles: Vec<Handle<HostKeyHandler>> = Vec::new();
     let last_hop = hops.len().saturating_sub(1);
     for (index, hop) in hops.iter().enumerate() {
@@ -415,7 +413,7 @@ async fn open_in_process(
             timeout,
         )
         .await?;
-        route.push(format!("{}@{}:{}", hop.user, hop.host, hop.port));
+        hop_names.push(format!("{}@{}:{}", hop.user, hop.host, hop.port));
         handles.push(handle);
     }
     let last = handles
@@ -444,7 +442,7 @@ async fn open_in_process(
     let handles = Arc::new(handles);
     Ok(Tunnel {
         stream,
-        route,
+        hops: hop_names,
         reopen: Reopen {
             path: ReopenPath::Channel(Arc::clone(&handles)),
             target_host: target_host.to_owned(),
@@ -496,7 +494,7 @@ async fn load_keys(hops: &[Hop], settings: &SshSettings) -> Result<LoadedKeys> {
     let passphrase = settings
         .password
         .as_ref()
-        .map(|value| value.value.expose().to_owned());
+        .map(|resolved_secret| resolved_secret.value.expose().to_owned());
     let host = settings.host.value.clone();
     tokio::task::spawn_blocking(move || {
         files
@@ -780,14 +778,14 @@ async fn open_system(
                 format!("the forward socket did not answer: {error}"),
             )
         })?;
-    let mut route = jumps;
-    route.push(format!(
+    let mut hop_names = jumps;
+    hop_names.push(format!(
         "{}@{}:{} (system ssh)",
         bastion.user, bastion.host, bastion.port
     ));
     Ok(Tunnel {
         stream: TunnelStream::Unix { inner: stream },
-        route,
+        hops: hop_names,
         reopen: Reopen {
             path: ReopenPath::Unix(socket_path),
             target_host: target_host.to_owned(),
@@ -807,15 +805,15 @@ fn sweep_stale_socket_dirs(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
-    for entry in entries.filter_map(std::result::Result::ok) {
-        if !entry
+    for directory_entry in entries.filter_map(std::result::Result::ok) {
+        if !directory_entry
             .file_name()
             .to_string_lossy()
             .starts_with(SOCKET_DIR_PREFIX)
         {
             continue;
         }
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
             continue;
         };
         let stale = metadata
@@ -824,13 +822,14 @@ fn sweep_stale_socket_dirs(parent: &Path) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= STALE_SOCKET_DIR_AGE);
         let live =
-            std::os::unix::net::UnixStream::connect(entry.path().join("forward.sock")).is_ok();
+            std::os::unix::net::UnixStream::connect(directory_entry.path().join("forward.sock"))
+                .is_ok();
         if stale
             && !live
             && metadata.is_dir()
-            && let Err(error) = std::fs::remove_dir_all(entry.path())
+            && let Err(error) = std::fs::remove_dir_all(directory_entry.path())
         {
-            tracing::debug!(%error, path = %entry.path().display(), "a stale ssh socket directory could not be removed");
+            tracing::debug!(%error, path = %directory_entry.path().display(), "a stale ssh socket directory could not be removed");
         }
     }
 }
@@ -848,9 +847,9 @@ async fn open_system(
     ))
 }
 
-pub fn agent_socket_from(value: Option<&str>) -> Option<PathBuf> {
-    let explicit = value
-        .filter(|value| !value.trim().is_empty())
+pub fn agent_socket_from(socket_text: Option<&str>) -> Option<PathBuf> {
+    let explicit = socket_text
+        .filter(|socket_text| !socket_text.trim().is_empty())
         .map(PathBuf::from);
     if cfg!(windows) {
         return explicit.or_else(|| Some(PathBuf::from(r"\\.\pipe\openssh-ssh-agent")));
@@ -866,24 +865,24 @@ mod tests {
     #[test]
     fn only_old_socket_directories_without_a_listener_are_swept() {
         let parent = tempfile::tempdir().unwrap();
-        let old = parent.path().join(format!("{SOCKET_DIR_PREFIX}old"));
+        let previous = parent.path().join(format!("{SOCKET_DIR_PREFIX}old"));
         let live = parent.path().join(format!("{SOCKET_DIR_PREFIX}live"));
         let fresh = parent.path().join(format!("{SOCKET_DIR_PREFIX}fresh"));
         let other = parent.path().join("someone-else");
-        for dir in [&old, &live, &fresh, &other] {
+        for dir in [&previous, &live, &fresh, &other] {
             std::fs::create_dir(dir).unwrap();
         }
         let listener = std::os::unix::net::UnixListener::bind(live.join("forward.sock")).unwrap();
         let long_ago =
             std::time::SystemTime::now() - STALE_SOCKET_DIR_AGE - Duration::from_secs(60);
-        for dir in [&old, &live, &other] {
+        for dir in [&previous, &live, &other] {
             std::fs::File::open(dir)
                 .unwrap()
                 .set_modified(long_ago)
                 .unwrap();
         }
         sweep_stale_socket_dirs(parent.path());
-        assert!(!old.exists());
+        assert!(!previous.exists());
         assert!(live.exists());
         assert!(fresh.exists());
         assert!(other.exists());

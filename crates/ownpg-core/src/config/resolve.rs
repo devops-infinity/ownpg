@@ -73,9 +73,9 @@ struct Pick<T> {
 }
 
 impl<T> Pick<T> {
-    const fn new(flag: Option<T>, env: Option<T>, profile: Option<T>) -> Self {
+    const fn new(flag_value: Option<T>, env: Option<T>, profile: Option<T>) -> Self {
         Self {
-            flag,
+            flag: flag_value,
             env,
             profile,
             libpq: None,
@@ -97,7 +97,8 @@ impl<T> Pick<T> {
         if let Some(value) = self.profile {
             return Some(Resolved::new(value, Origin::Profile));
         }
-        self.libpq.map(|value| Resolved::new(value, Origin::Libpq))
+        self.libpq
+            .map(|libpq_value| Resolved::new(libpq_value, Origin::Libpq))
     }
 
     fn or_preset(self, preset: T) -> Resolved<T> {
@@ -181,14 +182,14 @@ fn env_path(env: &Environment, name: &str) -> Option<PathBuf> {
 
 pub fn parse_tool_groups(text: &str) -> Result<Vec<ToolGroup>> {
     let mut groups = Vec::new();
-    for item in text
+    for part in text
         .split(',')
         .map(str::trim)
-        .filter(|item| !item.is_empty())
+        .filter(|part| !part.is_empty())
     {
-        let group = ToolGroup::parse(item).ok_or_else(|| Error::ConfigInvalid {
+        let group = ToolGroup::parse(part).ok_or_else(|| Error::ConfigInvalid {
             setting: "tools".to_owned(),
-            value: item.to_owned(),
+            value: part.to_owned(),
             detail: "expected write, transactions, ddl, roles, maintenance, monitoring, or host"
                 .to_owned(),
         })?;
@@ -243,15 +244,15 @@ pub fn parse_ssh_target(text: &str) -> Result<SshTarget> {
     Ok(SshTarget { user, host, port })
 }
 
-fn seconds(value: Option<u64>) -> Option<Duration> {
-    value.map(Duration::from_secs)
+fn seconds(raw_seconds: Option<u64>) -> Option<Duration> {
+    raw_seconds.map(Duration::from_secs)
 }
 
 fn selected_profile(
-    flag: Option<&str>,
+    flag_text: Option<&str>,
     sources: &Sources<'_>,
 ) -> Result<(Option<String>, ProfileEntry)> {
-    let name = flag
+    let name = flag_text
         .map(str::to_owned)
         .or_else(|| sources.env.var("OWNPG_PROFILE").map(str::to_owned));
     let file = ProfileFile::load(&sources.paths.config_file)?;
@@ -269,24 +270,24 @@ fn selected_profile(
     Ok((name, profile))
 }
 
-pub fn resolve_bind(flags: &FlagLayer, sources: &Sources<'_>) -> Result<std::net::SocketAddr> {
-    let (_, profile) = selected_profile(flags.profile.as_deref(), sources)?;
+pub fn resolve_bind(flag_layer: &FlagLayer, sources: &Sources<'_>) -> Result<std::net::SocketAddr> {
+    let (_, profile) = selected_profile(flag_layer.profile.as_deref(), sources)?;
     Ok(super::http::pick_bind(
-        flags.http.bind.as_deref(),
+        flag_layer.http.bind.as_deref(),
         sources.env,
         profile
             .http
             .as_ref()
-            .and_then(|entry| entry.bind.as_deref()),
+            .and_then(|profile_entry| profile_entry.bind.as_deref()),
     )?
     .value)
 }
 
-pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<Warning>)> {
+pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<Warning>)> {
     let env = sources.env;
     let mut warnings = Vec::new();
 
-    let (profile_name, profile) = selected_profile(flags.profile.as_deref(), &sources)?;
+    let (profile_name, profile) = selected_profile(flag_layer.profile.as_deref(), &sources)?;
 
     let env_layer = LibpqLayer::from_environment(env)?;
     let service_name = Pick::new(None, None, profile.service.clone())
@@ -309,7 +310,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     let libpq_layer = dsn_layer.over(service_layer.over(env_layer));
 
     let mode = Pick::new(
-        flags.mode,
+        flag_layer.mode,
         env_parsed(
             env,
             "OWNPG_MODE",
@@ -321,7 +322,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     .or_preset(Mode::ReadOnly);
 
     let database = Pick::new(
-        flags.database.clone(),
+        flag_layer.database.clone(),
         env.var("OWNPG_DATABASE").map(str::to_owned),
         profile.database.clone(),
     )
@@ -330,14 +331,14 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     .ok_or(Error::DatabaseMissing)?;
 
     let schema = Pick::new(
-        flags.schema.clone(),
+        flag_layer.schema.clone(),
         env.var("OWNPG_SCHEMA").map(str::to_owned),
         profile.schema.clone(),
     )
     .or_preset(DEFAULT_SCHEMA.to_owned());
 
     let host = Pick::new(
-        flags.host.clone(),
+        flag_layer.host.clone(),
         env.var("OWNPG_HOST").map(str::to_owned),
         profile.host.clone(),
     )
@@ -347,15 +348,15 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
         .with_libpq(libpq_layer.hostaddr.clone())
         .resolve();
     let port = Pick::new(
-        flags.port,
+        flag_layer.port,
         env_u64(env, "OWNPG_PORT")?
-            .map(|value| {
-                u16::try_from(value)
+            .map(|raw_port| {
+                u16::try_from(raw_port)
                     .ok()
                     .filter(|port| *port != 0)
                     .ok_or_else(|| Error::ConfigInvalid {
                         setting: "OWNPG_PORT".to_owned(),
-                        value: value.to_string(),
+                        value: raw_port.to_string(),
                         detail: "expected a number from 1 to 65535".to_owned(),
                     })
             })
@@ -365,7 +366,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     .with_libpq(libpq_layer.port)
     .or_preset(DEFAULT_PORT);
     let user = Pick::new(
-        flags.user.clone(),
+        flag_layer.user.clone(),
         env.var("OWNPG_USER").map(str::to_owned),
         profile.user.clone(),
     )
@@ -405,13 +406,13 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
         profile.result_text,
     )
     .or_preset(ResultText::Full);
-    let mut ssh = resolve_ssh(&flags, env, &profile)?;
+    let mut ssh = resolve_ssh(&flag_layer, env, &profile)?;
     if let (Some(name), Some(ssh_settings)) = (&profile_name, ssh.as_mut())
         && ssh_settings.password.is_none()
         && profile
             .ssh
             .as_ref()
-            .and_then(|entry| entry.passphrase_keychain)
+            .and_then(|profile_entry| profile_entry.passphrase_keychain)
             == Some(true)
         && let Some(lookup) = sources.keychain
     {
@@ -435,7 +436,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     let mut password = Pick::new(
         None,
         env.var("OWNPG_PASSWORD")
-            .map(|value| Secret::new(value.to_owned())),
+            .map(|secret_text| Secret::new(secret_text.to_owned())),
         profile.password.clone().map(Secret::new),
     )
     .resolve();
@@ -444,7 +445,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     {
         password = env
             .var(variable)
-            .map(|value| Resolved::new(Secret::new(value.to_owned()), Origin::Profile));
+            .map(|secret_text| Resolved::new(Secret::new(secret_text.to_owned()), Origin::Profile));
     }
     if password.is_none()
         && profile.password_keychain == Some(true)
@@ -474,7 +475,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
         password = libpq_layer
             .password
             .clone()
-            .map(|value| Resolved::new(value, Origin::Libpq));
+            .map(|libpq_value| Resolved::new(libpq_value, Origin::Libpq));
     }
     let password_file = libpq::password_file_path(env, libpq_layer.passfile.as_deref());
     let mut is_from_password_file = false;
@@ -528,7 +529,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     };
 
     let sslmode = Pick::new(
-        flags.sslmode,
+        flag_layer.sslmode,
         env_parsed(
             env,
             "OWNPG_SSLMODE",
@@ -540,7 +541,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     .with_libpq(libpq_layer.sslmode)
     .or_preset(SslMode::Prefer);
     let sslrootcert = Pick::new(
-        flags.sslrootcert.clone(),
+        flag_layer.sslrootcert.clone(),
         env_path(env, "OWNPG_SSLROOTCERT"),
         profile.sslrootcert.clone(),
     )
@@ -598,8 +599,8 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
         .resolve();
     let pooled = Pick::new(None, env_bool(env, "OWNPG_POOLED")?, profile.pooled)
         .resolve()
-        .map_or(Resolved::preset(None), |value| {
-            Resolved::new(Some(value.value), value.origin)
+        .map_or(Resolved::preset(None), |profile_value| {
+            Resolved::new(Some(profile_value.value), profile_value.origin)
         });
 
     let limits = LimitSettings {
@@ -635,13 +636,15 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
         .or_preset(DEFAULT_CURSOR_EXPIRY),
         row_cap: Pick::new(
             None,
-            env_u64(env, "OWNPG_ROW_CAP")?.map(|value| u32::try_from(value).unwrap_or(u32::MAX)),
+            env_u64(env, "OWNPG_ROW_CAP")?
+                .map(|raw_cap| u32::try_from(raw_cap).unwrap_or(u32::MAX)),
             profile.row_cap,
         )
         .or_preset(DEFAULT_ROW_CAP),
         byte_cap: Pick::new(
             None,
-            env_u64(env, "OWNPG_BYTE_CAP")?.map(|value| u32::try_from(value).unwrap_or(u32::MAX)),
+            env_u64(env, "OWNPG_BYTE_CAP")?
+                .map(|raw_cap| u32::try_from(raw_cap).unwrap_or(u32::MAX)),
             profile.byte_cap,
         )
         .or_preset(DEFAULT_BYTE_CAP),
@@ -674,14 +677,14 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
     }
 
     let strict_role = Pick::new(
-        flags.strict_role,
+        flag_layer.strict_role,
         env_bool(env, "OWNPG_STRICT_ROLE")?,
         profile.strict_role,
     )
-    .or_preset(flags.http.enabled);
+    .or_preset(flag_layer.http.enabled);
 
     let tools = Pick::new(
-        flags.tools.clone(),
+        flag_layer.tools.clone(),
         env.var("OWNPG_TOOLS").map(parse_tool_groups).transpose()?,
         profile.tools.clone(),
     )
@@ -717,10 +720,14 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
         });
     }
     let audit = AuditSettings {
-        enabled: Pick::new(flags.audit, env_bool(env, "OWNPG_AUDIT")?, profile.audit)
-            .or_preset(true),
+        enabled: Pick::new(
+            flag_layer.audit,
+            env_bool(env, "OWNPG_AUDIT")?,
+            profile.audit,
+        )
+        .or_preset(true),
         path: Pick::new(
-            flags.audit_path.clone(),
+            flag_layer.audit_path.clone(),
             env_path(env, "OWNPG_AUDIT_PATH"),
             profile.audit_path.clone(),
         )
@@ -762,17 +769,21 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
         });
     }
 
-    let no_input =
-        Pick::new(flags.no_input, no_input_from_env(env)?, profile.no_input).or_preset(false);
+    let no_input = Pick::new(
+        flag_layer.no_input,
+        no_input_from_env(env)?,
+        profile.no_input,
+    )
+    .or_preset(false);
 
     let pg_bindir = Pick::new(
-        flags.pg_bindir.clone(),
+        flag_layer.pg_bindir.clone(),
         env_path(env, "OWNPG_PG_BINDIR"),
         profile.pg_bindir.clone(),
     )
     .resolve();
     let output_dir = Pick::new(
-        flags.output_dir.clone(),
+        flag_layer.output_dir.clone(),
         env_path(env, "OWNPG_OUTPUT_DIR"),
         profile.output_dir.clone(),
     )
@@ -793,7 +804,7 @@ pub fn resolve(flags: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<
             });
         }
     }
-    let http = super::http::resolve_http(&flags.http, env, profile.http.as_ref(), mode.value)?;
+    let http = super::http::resolve_http(&flag_layer.http, env, profile.http.as_ref(), mode.value)?;
     let settings = Settings {
         profile: profile_name,
         mode,
@@ -846,30 +857,34 @@ fn missing_keychain_entry(profile: &str, account: &str, setting: &str, command: 
 }
 
 fn resolve_ssh(
-    flags: &FlagLayer,
+    flag_layer: &FlagLayer,
     env: &Environment,
     profile: &ProfileEntry,
 ) -> Result<Option<SshSettings>> {
     let target = Pick::new(
-        flags.ssh.as_deref().map(parse_ssh_target).transpose()?,
+        flag_layer
+            .ssh
+            .as_deref()
+            .map(parse_ssh_target)
+            .transpose()?,
         env.var("OWNPG_SSH").map(parse_ssh_target).transpose()?,
-        profile.ssh.as_ref().map(|entry| SshTarget {
-            user: entry.user.clone(),
-            host: entry.host.clone(),
-            port: entry.port,
+        profile.ssh.as_ref().map(|ssh_entry| SshTarget {
+            user: ssh_entry.user.clone(),
+            host: ssh_entry.host.clone(),
+            port: ssh_entry.port,
         }),
     )
     .resolve();
     let Some(target) = target else {
         return Ok(None);
     };
-    let entry = profile.ssh.clone().unwrap_or_default();
+    let ssh_entry = profile.ssh.clone().unwrap_or_default();
     let origin = target.origin;
-    let password = entry
+    let password = ssh_entry
         .password_env
         .as_deref()
         .and_then(|variable| env.var(variable))
-        .map(|value| Resolved::new(Secret::new(value.to_owned()), Origin::Profile));
+        .map(|secret_text| Resolved::new(Secret::new(secret_text.to_owned()), Origin::Profile));
     let resolved = SshSettings {
         host: Resolved::new(target.value.host, origin),
         port: target
@@ -881,48 +896,48 @@ fn resolve_ssh(
             .user
             .map(|user| Resolved::new(user, origin))
             .or_else(|| env.os_user().map(|user| Resolved::preset(user.to_owned()))),
-        key_file: entry
+        key_file: ssh_entry
             .key_file
             .clone()
             .map(|path| Resolved::new(path, Origin::Profile)),
-        agent: entry.agent.map_or(Resolved::preset(true), |agent| {
+        agent: ssh_entry.agent.map_or(Resolved::preset(true), |agent| {
             Resolved::new(agent, Origin::Profile)
         }),
         password,
         trust_new_host: Pick::new(
-            flags.ssh_trust_new_host,
+            flag_layer.ssh_trust_new_host,
             env_bool(env, "OWNPG_SSH_TRUST_NEW_HOST")?,
-            entry.trust_new_host,
+            ssh_entry.trust_new_host,
         )
         .or_preset(false),
         transport: Pick::new(
-            flags.ssh_transport,
+            flag_layer.ssh_transport,
             env_parsed(
                 env,
                 "OWNPG_SSH_TRANSPORT",
                 SshTransport::parse,
                 "in-process or system",
             )?,
-            entry.transport,
+            ssh_entry.transport,
         )
         .or_preset(SshTransport::InProcess),
-        jump: entry
+        jump: ssh_entry
             .jump
             .clone()
             .map_or(Resolved::preset(Vec::new()), |jump| {
                 Resolved::new(jump, Origin::Profile)
             }),
-        known_hosts: entry
+        known_hosts: ssh_entry
             .known_hosts
             .clone()
             .map(|path| Resolved::new(path, Origin::Profile))
             .or_else(|| env.in_home(".ssh/known_hosts").map(Resolved::preset)),
-        config_file: entry
+        config_file: ssh_entry
             .config_file
             .clone()
             .map(|path| Resolved::new(path, Origin::Profile))
             .or_else(|| env.in_home(".ssh/config").map(Resolved::preset)),
-        connect_timeout: entry
+        connect_timeout: ssh_entry
             .connect_timeout_seconds
             .map_or(Resolved::preset(Duration::from_secs(10)), |seconds| {
                 Resolved::new(Duration::from_secs(seconds), Origin::Profile)
@@ -950,12 +965,12 @@ mod tests {
     }
 
     fn resolve_with(
-        flags: FlagLayer,
+        flag_layer: FlagLayer,
         env: &Environment,
         paths: AppPaths,
     ) -> Result<(Settings, Vec<Warning>)> {
         resolve(
-            flags,
+            flag_layer,
             Sources {
                 env,
                 paths,
@@ -973,11 +988,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = Environment::default().with_os_user("sharkar");
         let paths = paths_under(dir.path());
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             database: Some("app".to_owned()),
             ..FlagLayer::default()
         };
-        let (settings, warnings) = resolve_with(flags, &env, paths).unwrap();
+        let (settings, warnings) = resolve_with(flag_layer, &env, paths).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(settings.mode.value, Mode::ReadOnly);
         assert_eq!(settings.mode.origin, Origin::Preset);
@@ -1000,16 +1015,16 @@ mod tests {
     #[test]
     fn the_result_text_setting_reads_full_or_summary_and_refuses_the_rest() {
         let dir = tempfile::tempdir().unwrap();
-        let flags = || FlagLayer {
+        let flag_layer = || FlagLayer {
             database: Some("app".to_owned()),
             ..FlagLayer::default()
         };
         let summary = Environment::default().with_var("OWNPG_RESULT_TEXT", "summary");
-        let (settings, _) = resolve_with(flags(), &summary, paths_under(dir.path())).unwrap();
+        let (settings, _) = resolve_with(flag_layer(), &summary, paths_under(dir.path())).unwrap();
         assert_eq!(settings.result_text.value, ResultText::Summary);
         assert_eq!(settings.result_text.origin, Origin::Environment);
         let wrong = Environment::default().with_var("OWNPG_RESULT_TEXT", "json");
-        let error = resolve_with(flags(), &wrong, paths_under(dir.path())).unwrap_err();
+        let error = resolve_with(flag_layer(), &wrong, paths_under(dir.path())).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigInvalid);
     }
 
@@ -1017,7 +1032,7 @@ mod tests {
     fn remote_mode_refuses_elevated_roles_unless_told_otherwise() {
         let dir = tempfile::tempdir().unwrap();
         let env = Environment::default().with_os_user("sharkar");
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             database: Some("app".to_owned()),
             http: crate::config::HttpFlags {
                 enabled: true,
@@ -1026,13 +1041,14 @@ mod tests {
             },
             ..FlagLayer::default()
         };
-        let (settings, _) = resolve_with(flags.clone(), &env, paths_under(dir.path())).unwrap();
+        let (settings, _) =
+            resolve_with(flag_layer.clone(), &env, paths_under(dir.path())).unwrap();
         assert!(settings.strict_role.value);
         assert_eq!(settings.strict_role.origin, Origin::Preset);
         let relaxed = Environment::default()
             .with_os_user("sharkar")
             .with_var("OWNPG_STRICT_ROLE", "false");
-        let (settings, _) = resolve_with(flags, &relaxed, paths_under(dir.path())).unwrap();
+        let (settings, _) = resolve_with(flag_layer, &relaxed, paths_under(dir.path())).unwrap();
         assert!(!settings.strict_role.value);
         let tight = Environment::default()
             .with_os_user("sharkar")
@@ -1055,14 +1071,14 @@ mod tests {
     #[test]
     fn relative_path_settings_are_refused() {
         let dir = tempfile::tempdir().unwrap();
-        for (name, value) in [
+        for (name, env_value) in [
             ("OWNPG_PG_BINDIR", "bin"),
             ("OWNPG_AUDIT_PATH", "logs/audit.jsonl"),
             ("OWNPG_OUTPUT_DIR", "dumps"),
         ] {
             let env = Environment::default()
                 .with_os_user("sharkar")
-                .with_var(name, value);
+                .with_var(name, env_value);
             let error = resolve_with(
                 FlagLayer {
                     database: Some("app".to_owned()),
@@ -1109,11 +1125,11 @@ mod tests {
             },
         );
         write_profiles(&paths, &file);
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             mode: Some(Mode::ReadOnly),
             ..FlagLayer::default()
         };
-        let (settings, _) = resolve_with(flags, &env, paths).unwrap();
+        let (settings, _) = resolve_with(flag_layer, &env, paths).unwrap();
         assert_eq!(settings.mode.value, Mode::ReadOnly);
         assert_eq!(settings.mode.origin, Origin::Flag);
         assert_eq!(settings.schema.value, "app");
@@ -1143,12 +1159,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = Environment::default();
         let paths = paths_under(dir.path());
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             profile: Some("staging".to_owned()),
             database: Some("x".to_owned()),
             ..FlagLayer::default()
         };
-        let error = resolve_with(flags, &env, paths).unwrap_err();
+        let error = resolve_with(flag_layer, &env, paths).unwrap_err();
         assert_eq!(error.id(), ErrorId::ProfileUnknown);
     }
 
@@ -1199,7 +1215,7 @@ mod tests {
                 .connection
                 .password
                 .as_ref()
-                .map(|value| value.value.expose()),
+                .map(|resolved_secret| resolved_secret.value.expose()),
             Some("from-file")
         );
         assert!(warnings.is_empty());
@@ -1232,8 +1248,10 @@ mod tests {
             .with_os_user("alice");
         let paths = paths_under(dir.path());
         let (settings, _) = resolve_with(FlagLayer::default(), &env, paths.clone()).unwrap();
-        let expose = |value: &Option<Resolved<Secret>>| {
-            value.as_ref().map(|value| value.value.expose().to_owned())
+        let expose = |resolved_secret: &Option<Resolved<Secret>>| {
+            resolved_secret
+                .as_ref()
+                .map(|secret| secret.value.expose().to_owned())
         };
         assert_eq!(
             expose(&settings.connection.password).as_deref(),
@@ -1262,7 +1280,7 @@ mod tests {
         let env = Environment::default().with_os_user("alice");
         let owner = paths_under(&dir.path().join("owner"));
         let foreign = paths_under(&dir.path().join("foreign"));
-        let entry = |host: &str| ProfileEntry {
+        let profile_entry = |host: &str| ProfileEntry {
             database: Some("app".to_owned()),
             host: Some(host.to_owned()),
             password_keychain: Some(true),
@@ -1270,7 +1288,7 @@ mod tests {
         };
         let mut file = ProfileFile::default();
         file.profiles
-            .insert("prod".to_owned(), entry("db.internal"));
+            .insert("prod".to_owned(), profile_entry("db.internal"));
         write_profiles(&owner, &file);
         let owner_settings = resolve_with(
             FlagLayer {
@@ -1308,7 +1326,7 @@ mod tests {
         let mut foreign_file = ProfileFile::default();
         foreign_file
             .profiles
-            .insert("prod".to_owned(), entry("attacker.example"));
+            .insert("prod".to_owned(), profile_entry("attacker.example"));
         write_profiles(&foreign, &foreign_file);
         let (withheld, warnings) = resolve_profile(foreign.clone());
         assert!(withheld.connection.password.is_none());
@@ -1322,7 +1340,7 @@ mod tests {
         let (same_host_other_file, _) = resolve_profile(foreign);
         assert!(same_host_other_file.connection.password.is_none());
         file.profiles
-            .insert("prod".to_owned(), entry("moved.internal"));
+            .insert("prod".to_owned(), profile_entry("moved.internal"));
         write_profiles(&owner, &file);
         let (moved, _) = resolve_profile(owner);
         assert!(moved.connection.password.is_none());
@@ -1372,11 +1390,11 @@ mod tests {
                 .expose(),
             "plain-text"
         );
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             profile: Some("env".to_owned()),
             ..FlagLayer::default()
         };
-        let (settings, _) = resolve_with(flags, &env, paths.clone()).unwrap();
+        let (settings, _) = resolve_with(flag_layer, &env, paths.clone()).unwrap();
         assert_eq!(
             settings
                 .connection
@@ -1396,12 +1414,12 @@ mod tests {
                 None
             })
         };
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             profile: Some("chain".to_owned()),
             ..FlagLayer::default()
         };
         let (settings, _) = resolve(
-            flags,
+            flag_layer,
             Sources {
                 env: &env,
                 paths: paths.clone(),
@@ -1428,12 +1446,12 @@ mod tests {
             });
         }
         write_profiles(&paths, &file);
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             profile: Some("chain".to_owned()),
             ..FlagLayer::default()
         };
         let (settings, _) = resolve(
-            flags,
+            flag_layer,
             Sources {
                 env: &env,
                 paths,
@@ -1462,11 +1480,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = Environment::default().with_var("OWNPG_DATABASE", "app");
         let paths = paths_under(dir.path());
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             tools: Some(vec![ToolGroup::Ddl]),
             ..FlagLayer::default()
         };
-        let error = resolve_with(flags, &env, paths).unwrap_err();
+        let error = resolve_with(flag_layer, &env, paths).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigInvalid);
         assert!(error.to_string().contains("read-only"));
     }
@@ -1513,11 +1531,11 @@ mod tests {
         let (settings, _) = resolve_with(FlagLayer::default(), &env, paths.clone()).unwrap();
         assert!(settings.no_input.value);
         assert_eq!(settings.no_input.origin, Origin::Environment);
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             no_input: Some(false),
             ..FlagLayer::default()
         };
-        let (settings, _) = resolve_with(flags, &env, paths).unwrap();
+        let (settings, _) = resolve_with(flag_layer, &env, paths).unwrap();
         assert!(!settings.no_input.value);
     }
 
@@ -1602,12 +1620,12 @@ mod tests {
             },
         );
         write_profiles(&paths, &file);
-        let flags = FlagLayer {
+        let flag_layer = FlagLayer {
             ssh: Some("deploy@flag-bastion".to_owned()),
             ssh_trust_new_host: Some(false),
             ..FlagLayer::default()
         };
-        let (settings, _) = resolve_with(flags, &env, paths).unwrap();
+        let (settings, _) = resolve_with(flag_layer, &env, paths).unwrap();
         let ssh = settings.ssh.unwrap();
         assert_eq!(ssh.host.value, "flag-bastion");
         assert_eq!(ssh.host.origin, Origin::Flag);

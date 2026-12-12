@@ -108,38 +108,43 @@ impl Policy {
             .usage
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = usage.entry(caller.to_owned()).or_default();
+        let usage_entry = usage.entry(caller.to_owned()).or_default();
         window(
-            &mut entry.minute_start,
-            &mut entry.minute_count,
+            &mut usage_entry.minute_start,
+            &mut usage_entry.minute_count,
             now,
             MINUTE,
         );
-        window(&mut entry.day_start, &mut entry.day_count, now, DAY);
+        window(
+            &mut usage_entry.day_start,
+            &mut usage_entry.day_count,
+            now,
+            DAY,
+        );
         if let Some(cap) = rule.calls_per_minute
-            && entry.minute_count >= cap
+            && usage_entry.minute_count >= cap
         {
             return Err(Error::PolicyRefused {
                 reason: format!("{caller} has used its {cap} calls for this minute"),
             });
         }
         if let Some(cap) = rule.calls_per_day
-            && entry.day_count >= cap
+            && usage_entry.day_count >= cap
         {
             return Err(Error::PolicyRefused {
                 reason: format!("{caller} has used its {cap} calls for this day"),
             });
         }
-        entry.minute_count += 1;
-        entry.day_count += 1;
+        usage_entry.minute_count += 1;
+        usage_entry.day_count += 1;
         Ok(())
     }
 }
 
-fn window(start: &mut Option<Instant>, count: &mut u32, now: Instant, length: Duration) {
+fn window(start: &mut Option<Instant>, call_count: &mut u32, now: Instant, length: Duration) {
     if start.is_none_or(|start| now.duration_since(start) >= length) {
         *start = Some(now);
-        *count = 0;
+        *call_count = 0;
     }
 }
 
@@ -189,9 +194,9 @@ mod tests {
         let path = directory.join("callers.json");
         std::fs::write(&path, r#"{"callers": {"reader": {"tools": ["pg_nope"]}}}"#)
             .expect("the policy file");
-        let result = Policy::load(&path);
+        let loaded = Policy::load(&path);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&directory);
-        assert!(result.is_err());
+        assert!(loaded.is_err());
     }
 }

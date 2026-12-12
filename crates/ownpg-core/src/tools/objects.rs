@@ -259,15 +259,15 @@ pub fn list_objects(call: Call, args: ListObjectsArgs) -> BoxFuture<'static, Out
         };
         let text_lines: Vec<Vec<Option<String>>> = objects
             .iter()
-            .map(|object| {
+            .map(|relation| {
                 vec![
-                    Some(object.schema.clone()),
-                    Some(object.name.clone()),
-                    Some(object.kind.as_str().to_owned()),
-                    object.detail.clone(),
-                    object.size_bytes.map(|size| size.to_string()),
-                    object.estimated_rows.map(|rows| rows.to_string()),
-                    object.comment.clone(),
+                    Some(relation.schema.clone()),
+                    Some(relation.name.clone()),
+                    Some(relation.kind.as_str().to_owned()),
+                    relation.detail.clone(),
+                    relation.size_bytes.map(|size| size.to_string()),
+                    relation.estimated_rows.map(|rows| rows.to_string()),
+                    relation.comment.clone(),
                 ]
             })
             .collect();

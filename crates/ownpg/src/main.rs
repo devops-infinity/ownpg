@@ -56,7 +56,7 @@ fn write_panic_report(
 }
 
 fn backtrace_requested() -> bool {
-    std::env::var("RUST_BACKTRACE").is_ok_and(|value| value != "0")
+    std::env::var("RUST_BACKTRACE").is_ok_and(|backtrace_setting| backtrace_setting != "0")
 }
 
 #[cfg(test)]
@@ -75,9 +75,9 @@ mod tests {
                 write_panic_report(&mut *buffer, info, false);
             }
         }));
-        let result = std::panic::catch_unwind(|| panic!("a deliberate test panic"));
+        let caught = std::panic::catch_unwind(|| panic!("a deliberate test panic"));
         std::panic::set_hook(previous);
-        assert!(result.is_err());
+        assert!(caught.is_err());
         let text = String::from_utf8(
             captured
                 .lock()
@@ -100,9 +100,9 @@ mod tests {
                 write_panic_report(&mut *buffer, info, true);
             }
         }));
-        let result = std::panic::catch_unwind(|| panic!("a second deliberate test panic"));
+        let caught = std::panic::catch_unwind(|| panic!("a second deliberate test panic"));
         std::panic::set_hook(previous);
-        assert!(result.is_err());
+        assert!(caught.is_err());
         let text = String::from_utf8(
             captured
                 .lock()

@@ -89,14 +89,14 @@ async fn rig(scratch: &support::Scratch, lifecycle: ClientLifecycleMode) -> Rig 
 
 impl Rig {
     async fn ok(&self, tool: &str, arguments: Value) -> Value {
-        let object = arguments.as_object().cloned().unwrap_or_default();
-        let result = self
+        let argument_map = arguments.as_object().cloned().unwrap_or_default();
+        let reply = self
             .client
-            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(object))
+            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(argument_map))
             .await
             .expect("the call returns a result");
-        assert_ne!(result.is_error, Some(true), "{tool}: {result:?}");
-        result.structured_content.unwrap_or(Value::Null)
+        assert_ne!(reply.is_error, Some(true), "{tool}: {reply:?}");
+        reply.structured_content.unwrap_or(Value::Null)
     }
 
     fn schema_uri(&self) -> String {
@@ -108,16 +108,16 @@ impl Rig {
     }
 
     async fn read(&self, uri: &str) -> Value {
-        let result = self
+        let reply = self
             .client
             .read_resource(ReadResourceRequestParams::new(uri.to_owned()))
             .await
             .expect("the resource reads");
-        assert_eq!(result.ttl_ms, None);
-        assert_eq!(result.cache_scope, None);
+        assert_eq!(reply.ttl_ms, None);
+        assert_eq!(reply.cache_scope, None);
         let rmcp::model::ResourceContents::TextResourceContents {
             text, mime_type, ..
-        } = &result.contents[0]
+        } = &reply.contents[0]
         else {
             panic!("a text resource is expected");
         };
@@ -205,7 +205,7 @@ async fn resources_mirror_the_catalog_tools_and_refuse_foreign_uris() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|object| object["name"].as_str().unwrap())
+        .map(|resource| resource["name"].as_str().unwrap())
         .collect();
     assert!(objects.contains(&"orders"), "{objects:?}");
     assert!(objects.contains(&"order_totals"), "{objects:?}");
@@ -512,8 +512,8 @@ async fn a_ddl_call_reaches_a_subscription_stream_on_the_current_protocol() {
         json!({"operation": "create", "table": "orders", "name": "orders_customer_idx", "columns": ["customer_id"]}),
     )
     .await;
-    let mut seen = Vec::new();
-    while seen.len() < 2 {
+    let mut seen_uris = Vec::new();
+    while seen_uris.len() < 2 {
         let next = tokio::time::timeout(Duration::from_secs(5), subscription.next())
             .await
             .expect("a notification arrives")
@@ -521,16 +521,16 @@ async fn a_ddl_call_reaches_a_subscription_stream_on_the_current_protocol() {
             .expect("the stream stays open");
         match next {
             ServerNotification::ResourceUpdatedNotification(update) => {
-                seen.push(format!("updated {}", update.params.uri));
+                seen_uris.push(format!("updated {}", update.params.uri));
             }
             ServerNotification::ResourceListChangedNotification(_) => {
-                seen.push("list_changed".to_owned());
+                seen_uris.push("list_changed".to_owned());
             }
             other => panic!("unexpected notification {other:?}"),
         }
     }
     assert_eq!(
-        seen,
+        seen_uris,
         [format!("updated {orders_uri}"), "list_changed".to_owned()]
     );
     assert!(rig.handler.updated_uris.lock().unwrap().is_empty());

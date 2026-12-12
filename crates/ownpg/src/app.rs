@@ -18,7 +18,7 @@ pub(crate) fn run(args: Cli) -> ExitClass {
 
 fn dispatch(args: Cli) -> Result<ExitClass> {
     match &args.command {
-        Some(Command::Man { command }) => return show_manual(command),
+        Some(Command::Man { command_words }) => return show_manual(command_words),
         Some(Command::Skill) => return show_skill(),
         Some(Command::Sbom) => return show_sbom(),
         Some(Command::Completions { shell }) => return show_completions(*shell),
@@ -53,11 +53,11 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
     }
 }
 
-fn show_manual(command_path: &[String]) -> Result<ExitClass> {
+fn show_manual(command_words: &[String]) -> Result<ExitClass> {
     let root = Cli::command();
     let mut current = root.clone();
     let mut walked_steps: Vec<String> = Vec::new();
-    for step in command_path {
+    for step in command_words {
         let Some(found) = current
             .get_subcommands()
             .find(|subcommand| subcommand.get_name() == step)
@@ -84,9 +84,9 @@ fn show_manual(command_path: &[String]) -> Result<ExitClass> {
         current.name(leaked).version(ownpg_core::VERSION)
     };
 
-    let mut rendered = Vec::new();
-    crate::man::render(&page, &mut rendered).map_err(stdout_error)?;
-    emit(|out| out.write_all(&rendered)).map_err(stdout_error)?;
+    let mut rendered_pages = Vec::new();
+    crate::man::render(&page, &mut rendered_pages).map_err(stdout_error)?;
+    emit(|out| out.write_all(&rendered_pages)).map_err(stdout_error)?;
     Ok(ExitClass::Success)
 }
 

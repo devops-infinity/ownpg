@@ -10,15 +10,15 @@ pub const MASKED: &str = "set";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct SettingLine {
     pub name: String,
-    pub value: String,
+    pub text: String,
     pub origin: String,
 }
 
 impl SettingLine {
-    fn new(name: &str, value: impl Into<String>, origin: Origin) -> Self {
+    fn new(name: &str, text: impl Into<String>, origin: Origin) -> Self {
         Self {
             name: name.to_owned(),
-            value: value.into(),
+            text: text.into(),
             origin: origin.label().to_owned(),
         }
     }
@@ -325,10 +325,10 @@ mod tests {
         let rendered = serde_json::to_string(&lines).unwrap();
         assert!(!rendered.contains("hunter2"));
         let password = lines.iter().find(|line| line.name == "password").unwrap();
-        assert_eq!(password.value, MASKED);
+        assert_eq!(password.text, MASKED);
         assert!(lines.iter().all(|line| !line.origin.is_empty()));
         let database = lines.iter().find(|line| line.name == "database").unwrap();
-        assert_eq!(database.value, "app");
+        assert_eq!(database.text, "app");
         assert_eq!(database.origin, "environment");
     }
 }

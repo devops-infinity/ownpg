@@ -46,8 +46,8 @@ fn git_output(root: &Path, arguments: &[&str]) -> Option<String> {
         .args(arguments)
         .output()
         .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .filter(|command_output| command_output.status.success())
+        .and_then(|command_output| String::from_utf8(command_output.stdout).ok())
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty())
 }
@@ -71,8 +71,8 @@ fn packaged_commit() -> Option<String> {
 fn commit_hash() -> String {
     if let Some(env_commit) = env::var("OWNPG_BUILD_COMMIT")
         .ok()
-        .map(|value| value.trim().chars().take(12).collect::<String>())
-        .filter(|value| !value.is_empty())
+        .map(|text| text.trim().chars().take(12).collect::<String>())
+        .filter(|text| !text.is_empty())
     {
         return env_commit;
     }

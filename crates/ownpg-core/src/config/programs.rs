@@ -29,7 +29,7 @@ pub fn find_program(settings: &Settings, name: &str) -> Option<PathBuf> {
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .filter(|entry| entry.is_absolute())
-        .map(|entry| entry.join(&file_name))
+        .filter(|path_entry| path_entry.is_absolute())
+        .map(|search_directory| search_directory.join(&file_name))
         .find(|candidate| is_executable(candidate))
 }
