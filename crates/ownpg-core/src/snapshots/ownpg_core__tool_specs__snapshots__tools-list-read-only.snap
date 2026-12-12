@@ -1724,5 +1724,183 @@ expression: tools
       "idempotentHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "pg_triage",
+    "title": "Diagnose the database with a bounded check plan",
+    "description": "Run a bounded set of read-only checks over the catalog and statistics views and return one verdict with the evidence behind it: connections, long transactions, lock waits, dead rows, vacuum age, invalid and unused indexes, replication lag, transaction id age, and cache hit ratio. focus narrows the set; table adds the checks for one table; plan_only returns the plan without running it. The result carries nextCalls for the tools that go deeper.",
+    "inputSchema": {
+      "$defs": {
+        "TriageFocus": {
+          "enum": [
+            "overall",
+            "connections",
+            "locks",
+            "bloat",
+            "vacuum",
+            "indexes",
+            "replication"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "focus": {
+          "$ref": "#/$defs/TriageFocus",
+          "default": "overall"
+        },
+        "plan_only": {
+          "default": false,
+          "description": "Return the check plan without running it.",
+          "type": "boolean"
+        },
+        "table": {
+          "default": "",
+          "description": "Limit the table checks to this table in the scoped schema; empty runs no table check.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Check": {
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/CheckStatus"
+            },
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "status",
+            "value",
+            "detail"
+          ],
+          "type": "object"
+        },
+        "CheckStatus": {
+          "enum": [
+            "ok",
+            "warn",
+            "critical",
+            "skipped"
+          ],
+          "type": "string"
+        },
+        "NextCall": {
+          "properties": {
+            "after_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "arguments": true,
+            "reason": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool",
+            "arguments",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "TriageFocus": {
+          "enum": [
+            "overall",
+            "connections",
+            "locks",
+            "bloat",
+            "vacuum",
+            "indexes",
+            "replication"
+          ],
+          "type": "string"
+        },
+        "Verdict": {
+          "enum": [
+            "healthy",
+            "suspect",
+            "critical",
+            "unknown"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/Check"
+          },
+          "type": "array"
+        },
+        "focus": {
+          "$ref": "#/$defs/TriageFocus"
+        },
+        "next_calls": {
+          "items": {
+            "$ref": "#/$defs/NextCall"
+          },
+          "type": "array"
+        },
+        "notice": {
+          "type": "string"
+        },
+        "plan": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reasons": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict"
+        }
+      },
+      "required": [
+        "focus",
+        "verdict",
+        "reasons",
+        "checks",
+        "plan",
+        "next_calls",
+        "notice"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Diagnose the database with a bounded check plan",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
   }
 ]

@@ -316,3 +316,67 @@ async fn monitoring_loads_in_read_only_mode_and_maintenance_does_not() {
     assert!(settings["row_count"].is_number());
     rig.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn triage_returns_a_bounded_verdict_and_a_next_step() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let rig = rig(&scratch, Mode::ReadOnly, Vec::new()).await;
+    let planned = rig.ok("pg_triage", json!({"plan_only": true})).await;
+    assert_eq!(planned["verdict"], "unknown");
+    assert!(
+        planned["plan"]
+            .as_array()
+            .is_some_and(|plan| !plan.is_empty())
+    );
+    assert_eq!(planned["next_calls"][0]["tool"], "pg_triage");
+
+    let run = rig.ok("pg_triage", json!({})).await;
+    assert!(run["verdict"].is_string());
+    assert!(
+        run["checks"]
+            .as_array()
+            .is_some_and(|checks| !checks.is_empty())
+    );
+    assert!(run["reasons"].as_array().is_some());
+
+    let focused = rig
+        .ok("pg_triage", json!({"focus": "locks", "table": "events"}))
+        .await;
+    assert_eq!(focused["checks"].as_array().map(Vec::len), Some(2));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_run_once_key_replays_the_first_answer() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let rig = rig(&scratch, Mode::ReadWrite, Vec::new()).await;
+    let arguments = json!({
+        "sql": "UPDATE app.events SET payload = 'once' WHERE id = 1",
+        "dry_run": true,
+        "run_once_key": "rehearsal-key-0001"
+    });
+    let first = rig.ok("pg_run_write", arguments.clone()).await;
+    let second = rig.ok("pg_run_write", arguments).await;
+    assert_eq!(first, second);
+
+    let reused = rig
+        .call(
+            "pg_run_write",
+            json!({
+                "sql": "UPDATE app.events SET payload = 'twice' WHERE id = 1",
+                "dry_run": true,
+                "run_once_key": "rehearsal-key-0001"
+            }),
+        )
+        .await;
+    assert_eq!(reused.is_error, Some(true));
+    assert_eq!(
+        reused.structured_content.unwrap()["code"],
+        "argument.invalid"
+    );
+    rig.finish().await;
+}

@@ -1726,6 +1726,184 @@ expression: tools
     }
   },
   {
+    "name": "pg_triage",
+    "title": "Diagnose the database with a bounded check plan",
+    "description": "Run a bounded set of read-only checks over the catalog and statistics views and return one verdict with the evidence behind it: connections, long transactions, lock waits, dead rows, vacuum age, invalid and unused indexes, replication lag, transaction id age, and cache hit ratio. focus narrows the set; table adds the checks for one table; plan_only returns the plan without running it. The result carries nextCalls for the tools that go deeper.",
+    "inputSchema": {
+      "$defs": {
+        "TriageFocus": {
+          "enum": [
+            "overall",
+            "connections",
+            "locks",
+            "bloat",
+            "vacuum",
+            "indexes",
+            "replication"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "focus": {
+          "$ref": "#/$defs/TriageFocus",
+          "default": "overall"
+        },
+        "plan_only": {
+          "default": false,
+          "description": "Return the check plan without running it.",
+          "type": "boolean"
+        },
+        "table": {
+          "default": "",
+          "description": "Limit the table checks to this table in the scoped schema; empty runs no table check.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "Check": {
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/CheckStatus"
+            },
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "status",
+            "value",
+            "detail"
+          ],
+          "type": "object"
+        },
+        "CheckStatus": {
+          "enum": [
+            "ok",
+            "warn",
+            "critical",
+            "skipped"
+          ],
+          "type": "string"
+        },
+        "NextCall": {
+          "properties": {
+            "after_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "arguments": true,
+            "reason": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool",
+            "arguments",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "TriageFocus": {
+          "enum": [
+            "overall",
+            "connections",
+            "locks",
+            "bloat",
+            "vacuum",
+            "indexes",
+            "replication"
+          ],
+          "type": "string"
+        },
+        "Verdict": {
+          "enum": [
+            "healthy",
+            "suspect",
+            "critical",
+            "unknown"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/Check"
+          },
+          "type": "array"
+        },
+        "focus": {
+          "$ref": "#/$defs/TriageFocus"
+        },
+        "next_calls": {
+          "items": {
+            "$ref": "#/$defs/NextCall"
+          },
+          "type": "array"
+        },
+        "notice": {
+          "type": "string"
+        },
+        "plan": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reasons": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict"
+        }
+      },
+      "required": [
+        "focus",
+        "verdict",
+        "reasons",
+        "checks",
+        "plan",
+        "next_calls",
+        "notice"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Diagnose the database with a bounded check plan",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "pg_insert",
     "title": "Insert rows",
     "description": "Insert one or more rows into a table of the scoped schema. Rows are JSON objects keyed by column name; values are converted to the column types by PostgreSQL. One statement inserts every row with the union of the columns the rows name: a column a row leaves out becomes NULL, and only a column no row names takes its default. Send a decimal with more than 15 significant digits as a JSON string so it arrives exactly; PostgreSQL converts the string to the column type. on_conflict can ignore duplicates or update the listed columns; with update, every row must name the same columns. returning lists the columns to return (\"*\" for all). dry_run shows the statement without running it; transaction runs it inside an open handle.",
@@ -1799,6 +1977,10 @@ expression: tools
         "table",
         "rows"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -2044,6 +2226,10 @@ expression: tools
         "table",
         "set"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -2278,6 +2464,10 @@ expression: tools
       "required": [
         "table"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -2537,6 +2727,10 @@ expression: tools
         "rows",
         "match_on"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -2758,6 +2952,10 @@ expression: tools
       "required": [
         "sql"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -3033,6 +3231,10 @@ expression: tools
       "required": [
         "direction"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -3183,6 +3385,10 @@ expression: tools
       "required": [
         "operation"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {

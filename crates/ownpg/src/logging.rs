@@ -1,6 +1,9 @@
 use std::io;
+use std::io::Write as _;
 use std::path::Path;
 
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_otlp::WithExportConfig as _;
 use ownpg_core::config::AppPaths;
 use ownpg_core::{Error, Result};
 use tracing_subscriber::layer::SubscriberExt;
@@ -12,6 +15,7 @@ use crate::cli::{GlobalArgs, LogFormatArg};
 #[derive(Debug)]
 pub(crate) struct LogGuard {
     _worker: Option<tracing_appender::non_blocking::WorkerGuard>,
+    _tracer: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
 }
 
 pub(crate) fn log_filter(global: &GlobalArgs, rust_log: Option<&str>) -> EnvFilter {
@@ -147,10 +151,38 @@ pub(crate) fn init(global: &GlobalArgs, paths: &AppPaths, human_output: bool) ->
         ),
         None => (None, None),
     };
+    let (otel_layer, tracer) = match std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+        Ok(endpoint) if !endpoint.trim().is_empty() => {
+            ownpg_core::server::ensure_tls_provider();
+            match opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_endpoint(trace_url(&endpoint))
+                .build()
+            {
+                Ok(exporter) => {
+                    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+                        .with_batch_exporter(exporter)
+                        .build();
+                    let layer =
+                        tracing_opentelemetry::layer().with_tracer(provider.tracer("ownpg"));
+                    (Some(layer), Some(provider))
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "ownpg: the trace exporter could not be built: {error}"
+                    );
+                    (None, None)
+                }
+            }
+        }
+        _ => (None, None),
+    };
     tracing_subscriber::registry()
         .with(env_filter)
         .with(stderr_layer)
         .with(file_layer)
+        .with(otel_layer)
         .try_init()
         .map_err(|error| Error::ProtocolFailed {
             detail: format!("the log subscriber could not start: {error}"),
@@ -161,7 +193,20 @@ pub(crate) fn init(global: &GlobalArgs, paths: &AppPaths, human_output: bool) ->
             "the log directory is readable by other users, and log files created there inherit that access"
         );
     }
-    Ok(LogGuard { _worker: worker })
+    Ok(LogGuard {
+        _worker: worker,
+        _tracer: tracer,
+    })
+}
+
+#[must_use]
+pub(crate) fn trace_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1/traces") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/v1/traces")
+    }
 }
 
 const MAX_LOG_FILES: usize = 8;
@@ -309,6 +354,27 @@ mod tests {
         assert_eq!(
             resolve_log_path(Path::new("logs/ownpg.log"), &paths),
             Path::new("logs/ownpg.log")
+        );
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn the_trace_endpoint_ends_at_v1_traces() {
+        assert_eq!(
+            trace_url("http://127.0.0.1:4318"),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            trace_url("http://127.0.0.1:4318/"),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            trace_url("http://127.0.0.1:4318/v1/traces"),
+            "http://127.0.0.1:4318/v1/traces"
         );
     }
 }

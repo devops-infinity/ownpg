@@ -259,3 +259,68 @@ mod tests {
         );
     }
 }
+
+#[derive(Debug, Default)]
+pub struct Counters {
+    calls: AtomicU64,
+    errors: AtomicU64,
+    refusals: AtomicU64,
+    http_rejections: AtomicU64,
+    in_flight: AtomicU64,
+}
+
+impl Counters {
+    pub fn record_call(&self, refused: bool, failed: bool) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if refused {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        if failed {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_http_rejection(&self) {
+        self.http_rejections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn begin(&self) {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn end(&self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "calls": self.calls.load(Ordering::Relaxed),
+            "errors": self.errors.load(Ordering::Relaxed),
+            "refusals": self.refusals.load(Ordering::Relaxed),
+            "httpRejections": self.http_rejections.load(Ordering::Relaxed),
+            "inFlight": self.in_flight.load(Ordering::Relaxed),
+        })
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+
+    #[test]
+    fn counters_track_calls_errors_refusals_and_in_flight() {
+        let counters = Counters::default();
+        counters.begin();
+        counters.record_call(false, false);
+        counters.record_call(true, true);
+        counters.record_http_rejection();
+        counters.end();
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot["calls"], 2);
+        assert_eq!(snapshot["errors"], 1);
+        assert_eq!(snapshot["refusals"], 1);
+        assert_eq!(snapshot["httpRejections"], 1);
+        assert_eq!(snapshot["inFlight"], 0);
+    }
+}

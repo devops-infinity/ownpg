@@ -324,7 +324,7 @@ fn doctor_reports_the_live_connection_in_json_and_text() {
         "{verdict}"
     );
     assert_eq!(verdict["report"]["database"], live.database);
-    assert_eq!(verdict["report"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(verdict["report"]["tools"].as_array().unwrap().len(), 8);
 
     let mut text = connected(&live, &home);
     text.arg("doctor")
@@ -471,7 +471,7 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
             .unwrap()
     };
     assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(by_id(3)["result"]["structuredContent"]["rows"][0][0], 1);
     let data = std::fs::read_dir(home.dir.path().join("data").join("ownpg")).unwrap();
     let audit = data
@@ -533,7 +533,12 @@ fn serve_stops_on_sigint_while_stdin_stays_open() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    assert!(status.success(), "{status:?}");
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        use std::io::Read;
+        pipe.read_to_string(&mut stderr).ok();
+    }
+    assert!(status.success(), "{status:?} stderr: {stderr}");
     drop(stdin);
 }
 
@@ -557,6 +562,16 @@ fn the_completion_script_is_written_for_every_shell_offered() {
             .stdout(predicate::str::contains("ownpg"))
             .stderr(predicate::str::is_empty());
     }
+}
+
+#[test]
+fn the_skill_is_printed_for_an_agent() {
+    ownpg()
+        .arg("skill")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("# OwnPG"))
+        .stderr(predicate::str::is_empty());
 }
 
 #[test]
@@ -585,7 +600,7 @@ fn an_unknown_manual_command_carries_its_error_id_and_the_usage_class() {
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("error: `nope` is not a command"))
         .stderr(predicate::str::contains(
-            "try: Use one of: serve, doctor, health, config, audit, man, completions.",
+            "try: Use one of: serve, doctor, health, config, audit, man, skill, sbom, update, completions.",
         ))
         .stderr(predicate::str::contains("code: command.unknown"));
 }

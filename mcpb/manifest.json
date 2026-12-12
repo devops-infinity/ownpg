@@ -52,7 +52,8 @@
     { "name": "pg_count", "description": "Count rows in a table" },
     { "name": "pg_explain", "description": "Explain a statement's plan" },
     { "name": "pg_health", "description": "Summarize server health" },
-    { "name": "pg_doctor", "description": "Report the connection and its settings" }
+    { "name": "pg_doctor", "description": "Report the connection and its settings" },
+    { "name": "pg_triage", "description": "Diagnose the database with a bounded check plan" }
   ],
   "tools_generated": true,
   "prompts": [

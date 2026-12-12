@@ -76,6 +76,7 @@ pub(crate) fn run(global: &GlobalArgs, args: &ServeArgs, process: &Process) -> R
                 )
                 .await?,
             );
+            server.bind_self();
             let gatekeeper = Arc::new(http::Gatekeeper::build(
                 Arc::clone(&server),
                 &settings,
@@ -99,8 +100,10 @@ pub(crate) fn run(global: &GlobalArgs, args: &ServeArgs, process: &Process) -> R
             )
             .await;
         }
-        let server = Server::new(Arc::new(engine), sink, Transport::Stdio, principal).await?;
-        stdio::serve(Arc::new(server), tokio::io::stdin(), tokio::io::stdout()).await
+        let server =
+            Arc::new(Server::new(Arc::new(engine), sink, Transport::Stdio, principal).await?);
+        server.bind_self();
+        stdio::serve(server, tokio::io::stdin(), tokio::io::stdout()).await
     });
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     outcome

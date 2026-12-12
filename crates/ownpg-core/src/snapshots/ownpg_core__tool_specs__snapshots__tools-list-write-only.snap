@@ -1424,6 +1424,10 @@ expression: tools
         "table",
         "rows"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -1669,6 +1673,10 @@ expression: tools
         "table",
         "set"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -1903,6 +1911,10 @@ expression: tools
       "required": [
         "table"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -2162,6 +2174,10 @@ expression: tools
         "rows",
         "match_on"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -2383,6 +2399,10 @@ expression: tools
       "required": [
         "sql"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -2658,6 +2678,10 @@ expression: tools
       "required": [
         "direction"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {
@@ -2808,6 +2832,10 @@ expression: tools
       "required": [
         "operation"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "outputSchema": {

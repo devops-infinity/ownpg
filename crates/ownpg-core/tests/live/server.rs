@@ -107,7 +107,7 @@ impl Rig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_tool_list_is_the_seven_read_tools_in_registry_order() {
+async fn the_default_tool_list_is_the_eight_read_tools_in_registry_order() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -124,7 +124,8 @@ async fn the_default_tool_list_is_the_seven_read_tools_in_registry_order() {
             "pg_count",
             "pg_explain",
             "pg_health",
-            "pg_doctor"
+            "pg_doctor",
+            "pg_triage"
         ]
     );
     assert_eq!(listed.ttl_ms, None);
@@ -741,7 +742,7 @@ async fn health_and_doctor_report_without_secrets() {
     assert_eq!(structured["database"], scratch.database);
     assert_eq!(structured["schema"], "app");
     assert_eq!(structured["mode"], "read-only");
-    assert_eq!(structured["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(structured["tools"].as_array().unwrap().len(), 8);
     assert!(
         structured["audit_path"]
             .as_str()
@@ -839,7 +840,7 @@ async fn a_discover_first_client_and_a_call_first_client_are_answered() {
         let response: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(
             response["result"]["tools"].as_array().unwrap().len(),
-            7,
+            8,
             "{line}"
         );
         assert_eq!(response["result"]["ttlMs"], 60_000, "{line}");

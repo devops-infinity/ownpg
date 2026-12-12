@@ -9,7 +9,9 @@ mod health;
 mod logging;
 mod man;
 mod output;
+mod sbom;
 mod serve;
+mod update;
 
 use std::io::{self, Write};
 use std::process::ExitCode;

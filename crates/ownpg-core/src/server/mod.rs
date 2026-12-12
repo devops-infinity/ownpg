@@ -1,26 +1,31 @@
 pub mod http;
 pub mod metrics;
+pub mod policy;
 pub mod prompts;
 pub mod resources;
 pub mod stdio;
+pub mod tasks;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CompleteRequestParams, CompleteResult,
-    ErrorData, ExtensionCapabilities, GetPromptRequestParams, GetPromptResponse, Implementation,
-    InitializeResult, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig, SubscribeRequestParams,
-    SubscriptionFilter, Tool, UnsubscribeRequestParams,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    CompleteRequestParams, CompleteResult, CreateTaskResult, ErrorData, ExtensionCapabilities,
+    GetPromptRequestParams, GetPromptResponse, GetSkillRequestParams, GetSkillResult,
+    GetTaskParams, GetTaskResult, Implementation, InitializeResult, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ServerCapabilities, ServerConfig, SubscribeRequestParams, SubscriptionFilter, Tool,
+    UnsubscribeRequestParams, UpdateTaskParams,
 };
 use rmcp::service::{
     NotificationContext, Peer, RequestContext, SubscriptionContext, SubscriptionSink,
 };
+use rmcp::task_manager::TaskExit;
 use rmcp::{RoleServer, ServerHandler};
 use tracing::Instrument as _;
 
@@ -34,7 +39,7 @@ use crate::tools::{self, Call, Context, Outcome, Reply, Route};
 static TLS_PROVIDER: OnceLock<()> = OnceLock::new();
 
 #[allow(deprecated)]
-pub(crate) fn ensure_tls_provider() {
+pub fn ensure_tls_provider() {
     TLS_PROVIDER.get_or_init(|| {
         if let Err(error) = rustls::crypto::ring::default_provider().install_default() {
             tracing::warn!(?error, "the ring crypto provider could not be installed");
@@ -115,6 +120,11 @@ pub struct Server {
     parked_invalidations: std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>,
     sweeper: tokio::task::JoinHandle<()>,
     metrics: Option<metrics::Metrics>,
+    counters: metrics::Counters,
+    policy: policy::Policy,
+    run_once: tools::run_once::RunOnce,
+    tasks: tasks::TaskHub,
+    self_ref: OnceLock<Weak<Server>>,
     writer: AuditWriter,
 }
 
@@ -232,6 +242,7 @@ impl Server {
     ) -> Result<Self> {
         let superuser = engine.role().await?.superuser;
         let settings = Arc::clone(engine.settings());
+        let policy = policy::Policy::load(&settings.paths.data_dir.join("callers.json"))?;
         let loaded: Vec<&'static str> = tool_specs::loaded(&settings)
             .iter()
             .map(|spec| spec.name)
@@ -320,6 +331,11 @@ impl Server {
             parked_invalidations: std::sync::Mutex::new(std::collections::VecDeque::new()),
             sweeper,
             metrics,
+            counters: metrics::Counters::default(),
+            policy,
+            run_once: tools::run_once::RunOnce::default(),
+            tasks: tasks::TaskHub::new(),
+            self_ref: OnceLock::new(),
             writer,
         })
     }
@@ -329,8 +345,90 @@ impl Server {
     }
 
     pub fn note_http_rejection(&self, reason: &'static str) {
+        self.counters.record_http_rejection();
         if let Some(metrics) = &self.metrics {
             metrics.record_http_rejection(reason);
+        }
+    }
+
+    pub fn bind_self(self: &Arc<Self>) {
+        let _ = self.self_ref.set(Arc::downgrade(self));
+    }
+
+    #[must_use]
+    pub fn counters(&self) -> &metrics::Counters {
+        &self.counters
+    }
+
+    #[must_use]
+    pub fn policy_permits(&self, caller: &str, tool: &str) -> bool {
+        self.policy.permits(caller, tool)
+    }
+
+    pub fn run_once_check(
+        &self,
+        caller: &str,
+        tool: &str,
+        read_only: bool,
+        arguments: &rmcp::model::JsonObject,
+    ) -> crate::error::Result<Option<serde_json::Value>> {
+        let Some(key) = arguments
+            .get("run_once_key")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Ok(None);
+        };
+        if read_only {
+            return Err(crate::error::Error::ArgumentInvalid {
+                argument: "run_once_key".to_owned(),
+                detail: "only a tool that changes the database takes this key".to_owned(),
+            });
+        }
+        tools::run_once::validate_key(key).map_err(|detail| {
+            crate::error::Error::ArgumentInvalid {
+                argument: "run_once_key".to_owned(),
+                detail,
+            }
+        })?;
+        let digest = tools::run_once::fingerprint(arguments);
+        match self
+            .run_once
+            .begin(caller, tool, key, &digest, Instant::now())
+        {
+            tools::run_once::Claim::Fresh => Ok(None),
+            tools::run_once::Claim::Replay(value) => Ok(Some(value)),
+            tools::run_once::Claim::Running => Err(crate::error::Error::ArgumentInvalid {
+                argument: "run_once_key".to_owned(),
+                detail: "a call with this key is still running; wait for it to finish".to_owned(),
+            }),
+            tools::run_once::Claim::Reused => Err(crate::error::Error::ArgumentInvalid {
+                argument: "run_once_key".to_owned(),
+                detail: "this key was already used with different arguments".to_owned(),
+            }),
+        }
+    }
+
+    pub fn run_once_settle(
+        &self,
+        caller: &str,
+        tool: &str,
+        arguments: &rmcp::model::JsonObject,
+        result: serde_json::Value,
+    ) {
+        if let Some(key) = arguments
+            .get("run_once_key")
+            .and_then(serde_json::Value::as_str)
+        {
+            self.run_once.settle(caller, tool, key, result);
+        }
+    }
+
+    pub fn run_once_abandon(&self, caller: &str, tool: &str, arguments: &rmcp::model::JsonObject) {
+        if let Some(key) = arguments
+            .get("run_once_key")
+            .and_then(serde_json::Value::as_str)
+        {
+            self.run_once.abandon(caller, tool, key);
         }
     }
 
@@ -360,6 +458,16 @@ impl Server {
     #[must_use]
     pub fn tools(&self) -> Vec<Tool> {
         self.routes.iter().map(|route| route.tool.clone()).collect()
+    }
+
+    #[must_use]
+    pub fn routes(&self) -> &[Route] {
+        &self.routes
+    }
+
+    #[must_use]
+    pub fn result_text(&self) -> crate::config::ResultText {
+        self.context.settings().result_text.value
     }
 
     #[must_use]
@@ -476,6 +584,18 @@ impl Server {
             older_peer,
             principal,
         } = round_trip;
+        if let Err(error) = self.policy.check(&principal.name, name, started) {
+            let outcome: Outcome = Err(error.into());
+            self.record_tool_call(
+                name,
+                &outcome,
+                request_id,
+                call_id,
+                started.elapsed(),
+                &principal,
+            );
+            return Some(outcome);
+        }
         if !principal.allows(route.spec.scope) {
             let outcome: Outcome = Err(crate::error::Error::ScopeInsufficient {
                 scope: route.spec.scope.to_owned(),
@@ -515,6 +635,7 @@ impl Server {
             cancel: cancel.clone(),
         };
         let mut work = std::pin::pin!(crate::engine::CALL_ID.scope(call_id, (route.handler)(call)));
+        self.counters.begin();
         let outcome = tokio::select! {
             outcome = &mut work => outcome,
             () = cancel.cancelled() => {
@@ -524,6 +645,7 @@ impl Server {
                 work.await
             }
         };
+        self.counters.end();
         self.context.engine.forget_call(call_id);
         self.record_tool_call(
             name,
@@ -716,6 +838,11 @@ impl Server {
         duration: Duration,
         principal: &Principal,
     ) {
+        let refused = outcome
+            .as_ref()
+            .err()
+            .is_some_and(|failure| failure.decision() == Decision::Refused);
+        self.counters.record_call(refused, outcome.is_err());
         let settings = self.context.settings();
         let deprecated = self
             .route(tool)
@@ -857,6 +984,8 @@ fn build_info(
         .enable_prompts()
         .enable_completions()
         .enable_extensions_with(ExtensionCapabilities::new())
+        .enable_skills()
+        .enable_tasks()
         .build();
     InitializeResult::new(capabilities)
         .with_instructions(instructions)
@@ -902,9 +1031,15 @@ impl ServerHandler for Server {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tools())
+        let principal = self.principal_for(&context);
+        let tools = self
+            .tools()
+            .into_iter()
+            .filter(|tool| self.policy.permits(&principal.name, &tool.name))
+            .collect();
+        Ok(ListToolsResult::with_all_items(tools)
             .with_ttl_ms(LIST_TTL_MS)
             .with_cache_scope(CacheScope::Private))
     }
@@ -923,6 +1058,92 @@ impl ServerHandler for Server {
         let span = tracing::info_span!("tool", tool = ?name, request_id = %request_id);
         async move {
             let arguments = request.arguments.unwrap_or_default();
+            let principal = self.principal_for(&context);
+            let next_arguments = arguments.clone();
+            let read_only = self.route(&name).is_some_and(|route| route.spec.read_only);
+            if tasks::is_task_tool(&name)
+                && context
+                    .client_capabilities()
+                    .is_some_and(|capabilities| capabilities.supports_tasks())
+                && let Some(server) = self.self_ref.get().and_then(Weak::upgrade)
+            {
+                let arguments = next_arguments.clone();
+                let tool = name.clone();
+                let task_principal = principal.clone();
+                let result_text = self.context.settings().result_text.value;
+                let task = self.tasks.start(&principal.name, move |task_context| {
+                    let server = Arc::clone(&server);
+                    let arguments = arguments.clone();
+                    let tool = tool.clone();
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    let task_cancel = cancel.clone();
+                    Box::pin(async move {
+                        task_context.set_status_message(format!("{tool} is running"));
+                        let round_trip = RoundTrip {
+                            request_state: None,
+                            input_responses: None,
+                            can_elicit: false,
+                            progress: None,
+                            older_peer: None,
+                            principal: task_principal,
+                        };
+                        let request_id = format!("task-{}", task_context.task_id());
+                        let mut call = std::pin::pin!(server.call(
+                            &tool,
+                            arguments,
+                            request_id,
+                            task_cancel.clone(),
+                            round_trip,
+                        ));
+                        let outcome = tokio::select! {
+                            outcome = &mut call => outcome,
+                            () = task_context.cancelled() => {
+                                cancel.cancel();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut call).await;
+                                return Err(TaskExit::Cancelled);
+                            }
+                        };
+                        let result = match outcome {
+                            Some(Ok(Reply::Output(output))) => {
+                                output.into_call_result(result_text)
+                            }
+                            Some(Ok(Reply::InputRequired(_))) => {
+                                return Err(TaskExit::Error(ErrorData::internal_error(
+                                    "the call needs input that a task cannot collect",
+                                    None,
+                                )));
+                            }
+                            Some(Err(failure)) => failure.into_call_result(),
+                            None => {
+                                return Err(TaskExit::Error(ErrorData::internal_error(
+                                    "the tool is no longer loaded",
+                                    None,
+                                )));
+                            }
+                        };
+                        task_context.set_status_message("finished");
+                        Ok(result)
+                    })
+                });
+                return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+            }
+            match self.run_once_check(&principal.name, &name, read_only, &next_arguments) {
+                Ok(None) => {}
+                Ok(Some(replay)) => {
+                    let result: CallToolResult =
+                        serde_json::from_value(replay).map_err(|error| {
+                            ErrorData::internal_error(
+                                format!("the stored run-once answer could not be read: {error}"),
+                                None,
+                            )
+                        })?;
+                    return Ok(CallToolResponse::Complete(result));
+                }
+                Err(error) => {
+                    let failure = tools::ToolFailure::from(error);
+                    return Ok(CallToolResponse::Complete(failure.into_call_result()));
+                }
+            }
             let can_elicit = context
                 .protocol_version()
                 .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
@@ -946,7 +1167,7 @@ impl ServerHandler for Server {
                 can_elicit,
                 progress,
                 older_peer,
-                principal: self.principal_for(&context),
+                principal: principal.clone(),
             };
             let outcome = self
                 .call(&name, arguments, request_id, context.ct.clone(), round_trip)
@@ -955,16 +1176,37 @@ impl ServerHandler for Server {
                     ErrorData::invalid_params(format!("tool not found: {name}"), None)
                 })?;
             let response = match outcome {
-                Ok(Reply::Output(output)) => CallToolResponse::Complete(
-                    output.into_call_result(self.context.settings().result_text.value),
-                ),
-                Ok(Reply::InputRequired(result)) => CallToolResponse::InputRequired(result),
+                Ok(Reply::Output(output)) => {
+                    let result = output.into_call_result(self.context.settings().result_text.value);
+                    match serde_json::to_value(&result) {
+                        Ok(value) => {
+                            self.run_once_settle(&principal.name, &name, &next_arguments, value)
+                        }
+                        Err(_) => self.run_once_abandon(&principal.name, &name, &next_arguments),
+                    }
+                    CallToolResponse::Complete(result)
+                }
+                Ok(Reply::InputRequired(result)) => {
+                    self.run_once_abandon(&principal.name, &name, &next_arguments);
+                    CallToolResponse::InputRequired(result)
+                }
                 Err(failure) => {
+                    self.run_once_abandon(&principal.name, &name, &next_arguments);
                     tracing::info!(
                         code = failure.error().id().as_str(),
                         "tool call ended in an error result"
                     );
-                    CallToolResponse::Complete(failure.into_call_result())
+                    let suggestions = self.route(&name).map_or_else(Vec::new, |route| {
+                        tools::recovery::suggestions(
+                            route.spec,
+                            failure.error(),
+                            &next_arguments,
+                            &principal,
+                        )
+                    });
+                    CallToolResponse::Complete(
+                        failure.with_next_calls(suggestions).into_call_result(),
+                    )
                 }
             };
             Ok(response)
@@ -1041,6 +1283,68 @@ impl ServerHandler for Server {
         }
         .instrument(span)
         .await
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListSkillsResult, ErrorData> {
+        Ok(
+            ListSkillsResult::with_all_items(vec![crate::skill::mcp_skill()])
+                .with_ttl_ms(LIST_TTL_MS)
+                .with_cache_scope(CacheScope::Private),
+        )
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<GetSkillResult, ErrorData> {
+        if request.uri != crate::skill::SKILL_URI {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "no skill is served at {}; the only skill is {}",
+                    request.uri,
+                    crate::skill::SKILL_URI
+                ),
+                None,
+            ));
+        }
+        Ok(GetSkillResult::new(crate::skill::mcp_skill())
+            .with_ttl_ms(LIST_TTL_MS)
+            .with_cache_scope(CacheScope::Private))
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<GetTaskResult, ErrorData> {
+        let principal = self.principal_for(&context);
+        self.tasks
+            .get(&principal.name, &request.task_id)
+            .map(GetTaskResult::new)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<(), ErrorData> {
+        let principal = self.principal_for(&context);
+        self.tasks.cancel(&principal.name, &request.task_id)
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<(), ErrorData> {
+        let principal = self.principal_for(&context);
+        self.tasks
+            .update(&principal.name, &request.task_id, request.input_responses)
     }
 
     async fn list_prompts(
