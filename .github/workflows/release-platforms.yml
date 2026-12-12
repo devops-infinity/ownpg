@@ -120,12 +120,16 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
       - name: Install the Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev llvm
+        shell: bash
+      - name: Install minisign
         run: |
-          sudo apt-get update
-          sudo apt-get install -y software-properties-common
-          sudo add-apt-repository -y universe
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev llvm minisign
+          archive="$RUNNER_TEMP/minisign.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz
+          echo "a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/minisign"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/minisign"
+          sudo install -m 0755 "$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign" /usr/local/bin/minisign
         shell: bash
       - name: Point bindgen at libclang
         run: |
