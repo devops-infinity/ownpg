@@ -3,6 +3,9 @@ ARG OWNPG_BUILD_COMMIT=unknown
 ARG SOURCE_DATE_EPOCH=
 ENV OWNPG_BUILD_COMMIT=$OWNPG_BUILD_COMMIT \
     SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
 RUN cargo install --locked cargo-auditable@0.7.6 \
     && cargo install --locked cargo-about@0.9.2 --features cli
 RUN install -d -m 0700 /out/var/lib/ownpg /out/var/lib/ownpg/config /out/var/lib/ownpg/data /out/var/lib/ownpg/state
