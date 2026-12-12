@@ -17,6 +17,7 @@ OwnPG is an MCP server. Connect an AI assistant such as Claude Code, Claude Desk
 - [Configuration](#user-content-configuration)
 - [Security](#user-content-security)
 - [Support](#user-content-support)
+- [Working on OwnPG](#user-content-working-on-ownpg)
 - [Contributing](#user-content-contributing)
 - [License](#user-content-license)
 
@@ -228,6 +229,8 @@ ChatGPT, Claude custom connectors, and any client that cannot start a local proc
 - `--auth bearer`: the client sends `Authorization: Bearer <token>`.
 - `--auth oauth`: the client sends a JSON Web Token (JWT) from an OAuth authorization server, checked against that server's JSON Web Key Set.
 
+The same listener serves a REST view of the tools beside `/mcp`: `GET /v1/tools` lists them, `GET /v1/tools/{name}` describes one, `POST /v1/tools/{name}` calls one with a JSON object body, and `GET /v1/openapi.json`, `GET /v1/capabilities`, and `GET /v1/skill` publish the schema, the version, and the agent skill. A failed call is an RFC 9457 problem body with the same code and remedy the MCP surface returns. The token and the scope rules apply to both surfaces.
+
 Serve with bearer tokens from a file:
 
 ```bash
@@ -296,6 +299,7 @@ The read tools load by default. The write and transaction tools load on their ow
 - Loaded by default
   - `pg_list_objects`: list tables, views, sequences, routines, types, indexes, extensions, publications, event triggers, and schemas.
   - `pg_describe`: describe one object: columns, constraints, indexes, triggers, policies, and size for a table; every overload for a routine.
+  - `pg_triage`: run a bounded set of read-only checks and return one verdict with the evidence behind it, plus typed next calls.
   - `pg_run_query`: run one read statement, with paging for large results.
   - `pg_count`: count rows in a table.
   - `pg_explain`: show a statement's plan.
@@ -330,7 +334,7 @@ The read tools load by default. The write and transaction tools load on their ow
   - `pg_basebackup`: take a physical base backup. The role needs the `REPLICATION` attribute.
   - `pg_upgrade_check`: run `pg_upgrade --check` against two data directories.
 
-The server also offers two resource templates, `postgres://{database}/{schema}` and `postgres://{database}/{schema}/{table}`, and three prompts: `diagnose_slow_query`, `review_indexes`, and `plan_column_change`. Their arguments complete from the catalog.
+The server also offers two resource templates, `postgres://{database}/{schema}` and `postgres://{database}/{schema}/{table}`, and three prompts: `diagnose_slow_query`, `review_indexes`, and `plan_column_change`. Their arguments complete from the catalog. The agent skill at `skill://ownpg/SKILL.md` is served as a resource and through the MCP `skills/list` and `skills/get` methods, and `ownpg skill` prints it on the command line.
 
 ## How tool calls behave
 
@@ -350,6 +354,9 @@ The server also offers two resource templates, `postgres://{database}/{schema}` 
 - `ownpg config`: manage connection profiles and local state (`show`, `path`, `init`, `set-password`, `unset-password`, `set-ssh-passphrase`, `unset-ssh-passphrase`).
 - `ownpg audit verify`: check that every line of an audit log chains to the one before it.
 - `ownpg man`: print a manual page, for the whole tool or one named subcommand.
+- `ownpg skill`: print the agent skill that teaches an AI client the tool choice, the safety rules, and every error remedy.
+- `ownpg sbom`: print a CycloneDX bill of materials for the locked dependencies.
+- `ownpg update`: check the latest release and print the upgrade command. It never upgrades itself.
 - `ownpg completions`: print a shell completion script for bash, elvish, fish, powershell, or zsh.
 
 Run `ownpg man` for the full reference to every command, flag, and environment variable. Exit codes: 0 success, 1 runtime failure, 2 usage or configuration error, 4 refused by policy, 5 external failure, 101 a bug in OwnPG, 130 interrupted.
@@ -394,6 +401,16 @@ To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ow
 ## Support
 
 File an issue at [devops-infinity/ownpg-releases](https://github.com/devops-infinity/ownpg-releases/issues/new).
+
+## Working on OwnPG
+
+These commands run on your machine and need no hosted service.
+
+- `tools/set-up-machine.sh --check` reports every tool the gate needs, with its install line for each one that is missing. Run `tools/set-up-machine.sh` to install the git hooks and write the manual page and the shell completions.
+- `tools/reinstall.sh` builds the release profile from this checkout, proves that the installed copy matches the build, and installs it under `~/.local/bin`. `--skip-gate` installs without the gate, and `--prune-only` only drops stale build data.
+- `tools/smoke.sh http://127.0.0.1:8765` checks a running server: the health routes, the MCP handshake and tool list, the REST tool list and one call, the OpenAPI document, the capabilities, and the agent skill.
+- `tools/rehearse.sh` installs the checkout, starts the server on the default port against the local PostgreSQL, runs the smoke test and the CLI cases, then stops the server and removes its temporary folder.
+- `tools/verify.sh` is the gate: formatting, clippy, tests, doc tests, MSRV, docs, advisories, dependency policy, shell checks, secret scans, and the coverage floor.
 
 ## Contributing
 

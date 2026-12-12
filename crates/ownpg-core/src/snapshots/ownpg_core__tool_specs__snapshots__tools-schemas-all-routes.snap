@@ -1733,6 +1733,10 @@ expression: schemas
         "table",
         "rows"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_insert",
@@ -1969,6 +1973,10 @@ expression: schemas
         "table",
         "set"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_update",
@@ -2194,6 +2202,10 @@ expression: schemas
       "required": [
         "table"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_delete",
@@ -2444,6 +2456,10 @@ expression: schemas
         "rows",
         "match_on"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_merge",
@@ -2656,6 +2672,10 @@ expression: schemas
       "required": [
         "sql"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_run_write",
@@ -2922,6 +2942,10 @@ expression: schemas
       "required": [
         "direction"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_copy",
@@ -3063,6 +3087,10 @@ expression: schemas
       "required": [
         "operation"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_transaction",
@@ -3383,6 +3411,10 @@ expression: schemas
         "operation",
         "name"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_table",
@@ -3782,6 +3814,10 @@ expression: schemas
         "table",
         "column"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_column",
@@ -4151,6 +4187,10 @@ expression: schemas
         "operation",
         "table"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_constraint",
@@ -4458,6 +4498,10 @@ expression: schemas
       "required": [
         "operation"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_index",
@@ -4749,6 +4793,10 @@ expression: schemas
         "operation",
         "name"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_view",
@@ -5042,6 +5090,10 @@ expression: schemas
         "operation",
         "name"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_sequence",
@@ -5416,6 +5468,10 @@ expression: schemas
         "operation",
         "name"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_routine",
@@ -5775,6 +5831,10 @@ expression: schemas
         "operation",
         "name"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_trigger",
@@ -6144,6 +6204,10 @@ expression: schemas
         "operation",
         "name"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_type",
@@ -6385,6 +6449,10 @@ expression: schemas
       "required": [
         "operation"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_extension",
@@ -6694,6 +6762,10 @@ expression: schemas
       "required": [
         "target"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_comment",
@@ -6966,6 +7038,10 @@ expression: schemas
         "operation",
         "name"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_publication",
@@ -7297,6 +7373,10 @@ expression: schemas
         "operation",
         "name"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_role",
@@ -7583,6 +7663,10 @@ expression: schemas
         "privileges",
         "roles"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_grant",
@@ -7862,6 +7946,10 @@ expression: schemas
         "operation",
         "table"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_policy",
@@ -8096,6 +8184,10 @@ expression: schemas
       "required": [
         "operation"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_privileges",
@@ -8548,6 +8640,10 @@ expression: schemas
           "default": "unset"
         }
       },
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_vacuum",
@@ -8768,6 +8864,10 @@ expression: schemas
           "minimum": 0,
           "type": "integer"
         }
+      },
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
       },
       "type": "object"
     },
@@ -8993,6 +9093,10 @@ expression: schemas
           "type": "integer"
         }
       },
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_reindex",
@@ -9209,6 +9313,10 @@ expression: schemas
       "required": [
         "view"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_refresh",
@@ -9556,6 +9664,10 @@ expression: schemas
         "operation",
         "pid"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_backend",
@@ -10106,6 +10218,10 @@ expression: schemas
       "required": [
         "file"
       ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
       "type": "object"
     },
     "name": "pg_restore",
@@ -11807,6 +11923,175 @@ expression: schemas
         "row_count",
         "truncated",
         "cells_cut",
+        "notice"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "input": {
+      "$defs": {
+        "TriageFocus": {
+          "enum": [
+            "overall",
+            "connections",
+            "locks",
+            "bloat",
+            "vacuum",
+            "indexes",
+            "replication"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "focus": {
+          "$ref": "#/$defs/TriageFocus",
+          "default": "overall"
+        },
+        "plan_only": {
+          "default": false,
+          "description": "Return the check plan without running it.",
+          "type": "boolean"
+        },
+        "table": {
+          "default": "",
+          "description": "Limit the table checks to this table in the scoped schema; empty runs no table check.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "pg_triage",
+    "output": {
+      "$defs": {
+        "Check": {
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/CheckStatus"
+            },
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "status",
+            "value",
+            "detail"
+          ],
+          "type": "object"
+        },
+        "CheckStatus": {
+          "enum": [
+            "ok",
+            "warn",
+            "critical",
+            "skipped"
+          ],
+          "type": "string"
+        },
+        "NextCall": {
+          "properties": {
+            "after_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "arguments": true,
+            "reason": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool",
+            "arguments",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "TriageFocus": {
+          "enum": [
+            "overall",
+            "connections",
+            "locks",
+            "bloat",
+            "vacuum",
+            "indexes",
+            "replication"
+          ],
+          "type": "string"
+        },
+        "Verdict": {
+          "enum": [
+            "healthy",
+            "suspect",
+            "critical",
+            "unknown"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/Check"
+          },
+          "type": "array"
+        },
+        "focus": {
+          "$ref": "#/$defs/TriageFocus"
+        },
+        "next_calls": {
+          "items": {
+            "$ref": "#/$defs/NextCall"
+          },
+          "type": "array"
+        },
+        "notice": {
+          "type": "string"
+        },
+        "plan": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reasons": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict"
+        }
+      },
+      "required": [
+        "focus",
+        "verdict",
+        "reasons",
+        "checks",
+        "plan",
+        "next_calls",
         "notice"
       ],
       "type": "object"

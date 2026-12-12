@@ -7,6 +7,7 @@ pub mod error;
 pub mod render;
 pub mod server;
 pub mod shape;
+pub mod skill;
 pub mod tool_specs;
 pub mod tools;
 

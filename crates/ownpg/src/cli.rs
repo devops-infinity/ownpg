@@ -160,6 +160,15 @@ pub(crate) enum Command {
         command: Vec<String>,
     },
 
+    #[command(about = "Print the agent skill to stdout")]
+    Skill,
+
+    #[command(about = "Print a CycloneDX bill of materials for the locked dependencies")]
+    Sbom,
+
+    #[command(about = "Check the latest release; it never upgrades itself")]
+    Update(UpdateArgs),
+
     #[command(about = "Write a shell completion script to stdout")]
     Completions {
         #[arg(value_enum, help = "The shell to generate for")]
@@ -332,6 +341,12 @@ pub(crate) struct ServeArgs {
         help = "How HTTP clients prove who they are [env: OWNPG_AUTH]"
     )]
     pub auth: Option<AuthArg>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct UpdateArgs {
+    #[arg(long, help = "Print JSON instead of text")]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]

@@ -53,10 +53,11 @@ base64 = "0.23.1"
 ring = "0.17.14"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics", "rt-tokio"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client", "internal-logs"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client", "internal-logs", "trace"] }
+tracing-opentelemetry = "0.34.0"
 hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server", "server-auto", "server-graceful", "service"] }
-tower-http = { version = "0.7.1", default-features = false, features = ["timeout"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["cors", "timeout"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 subtle = "2.6.1"
 http = "1.6.0"

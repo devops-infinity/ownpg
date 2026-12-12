@@ -67,6 +67,8 @@ pub enum ErrorId {
     PoolExhausted,
     AuditDegraded,
     ServerNotReady,
+    UpdateCheckFailed,
+    PolicyRefused,
 }
 
 impl ErrorId {
@@ -111,6 +113,8 @@ impl ErrorId {
             Self::PoolExhausted => "pool.exhausted",
             Self::AuditDegraded => "audit.degraded",
             Self::ServerNotReady => "server.not_ready",
+            Self::UpdateCheckFailed => "update.failed",
+            Self::PolicyRefused => "policy.refused",
         }
     }
 }
@@ -300,6 +304,12 @@ pub enum Error {
 
     #[error("the server at {url} is not ready: {detail}")]
     ServerNotReady { url: String, detail: String },
+
+    #[error("the release check failed: {detail}")]
+    UpdateCheckFailed { detail: String },
+
+    #[error("the caller policy refused the call: {reason}")]
+    PolicyRefused { reason: String },
 }
 
 impl Error {
@@ -344,6 +354,8 @@ impl Error {
             Self::PoolExhausted { .. } => ErrorId::PoolExhausted,
             Self::AuditDegraded { .. } => ErrorId::AuditDegraded,
             Self::ServerNotReady { .. } => ErrorId::ServerNotReady,
+            Self::UpdateCheckFailed { .. } => ErrorId::UpdateCheckFailed,
+            Self::PolicyRefused { .. } => ErrorId::PolicyRefused,
         }
     }
 
@@ -379,14 +391,16 @@ impl Error {
             | Self::SshHostKeyUnknown { .. }
             | Self::ConfirmationRequired { .. }
             | Self::ScopeInsufficient { .. }
-            | Self::AuditDegraded { .. } => ExitClass::Refused,
+            | Self::AuditDegraded { .. }
+            | Self::PolicyRefused { .. } => ExitClass::Refused,
             Self::ConnectFailed { .. }
             | Self::TlsFailed { .. }
             | Self::SshFailed { .. }
             | Self::AuditUnwritable { .. }
             | Self::HostBinaryMissing { .. }
             | Self::SubprocessFailed { .. }
-            | Self::PoolExhausted { .. } => ExitClass::External,
+            | Self::PoolExhausted { .. }
+            | Self::UpdateCheckFailed { .. } => ExitClass::External,
             Self::CallCancelled => ExitClass::Interrupted,
         }
     }
@@ -529,6 +543,12 @@ impl Error {
             }
             Self::ServerNotReady { .. } => {
                 "Start `ownpg serve --http`, or point --bind or OWNPG_BIND at the address it listens on; a 503 answer names the part that is not ready.".to_owned()
+            }
+            Self::UpdateCheckFailed { .. } => {
+                "Check the network and the release page, then run `ownpg update` again.".to_owned()
+            }
+            Self::PolicyRefused { .. } => {
+                "Ask the operator to widen the caller policy for this token, or call a tool it allows.".to_owned()
             }
         }
     }
@@ -685,6 +705,12 @@ mod tests {
                 url: "http://127.0.0.1:8765/healthz/ready".to_owned(),
                 detail: "503 not ready: PostgreSQL is not reachable".to_owned(),
             },
+            Error::UpdateCheckFailed {
+                detail: "the request timed out".to_owned(),
+            },
+            Error::PolicyRefused {
+                reason: "the caller policy does not allow this tool".to_owned(),
+            },
         ]
     }
 
@@ -766,14 +792,16 @@ mod tests {
                 | ErrorId::SshHostKeyUnknown
                 | ErrorId::ConfirmationRequired
                 | ErrorId::ScopeInsufficient
-                | ErrorId::AuditDegraded => ExitClass::Refused,
+                | ErrorId::AuditDegraded
+                | ErrorId::PolicyRefused => ExitClass::Refused,
                 ErrorId::ConnectFailed
                 | ErrorId::TlsFailed
                 | ErrorId::SshFailed
                 | ErrorId::AuditUnwritable
                 | ErrorId::HostBinaryMissing
                 | ErrorId::SubprocessFailed
-                | ErrorId::PoolExhausted => ExitClass::External,
+                | ErrorId::PoolExhausted
+                | ErrorId::UpdateCheckFailed => ExitClass::External,
                 ErrorId::CallCancelled => ExitClass::Interrupted,
             };
             assert_eq!(case.exit_class(), expected, "{case:?}");

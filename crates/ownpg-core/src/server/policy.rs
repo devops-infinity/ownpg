@@ -1,0 +1,197 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use crate::error::{Error, Result};
+use crate::tool_specs;
+
+const MINUTE: Duration = Duration::from_secs(60);
+const DAY: Duration = Duration::from_secs(86_400);
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PolicyFile {
+    #[serde(default)]
+    callers: HashMap<String, CallerRule>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CallerRule {
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+    #[serde(default)]
+    calls_per_minute: Option<u32>,
+    #[serde(default)]
+    calls_per_day: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct Usage {
+    minute_start: Option<Instant>,
+    minute_count: u32,
+    day_start: Option<Instant>,
+    day_count: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct Policy {
+    rules: HashMap<String, CallerRule>,
+    usage: Mutex<HashMap<String, Usage>>,
+}
+
+impl Policy {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path).map_err(|source| Error::ConfigUnreadable {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let file: PolicyFile =
+            serde_json::from_str(&text).map_err(|error| Error::ConfigMalformed {
+                path: path.to_path_buf(),
+                line: None,
+                detail: error.to_string(),
+            })?;
+        for rule in file.callers.values() {
+            for tool in rule.tools.iter().flatten() {
+                if tool_specs::spec(tool).is_none() {
+                    return Err(Error::ConfigInvalid {
+                        setting: "callers.tools".to_owned(),
+                        value: tool.clone(),
+                        detail: "no tool has that name".to_owned(),
+                    });
+                }
+            }
+            for (name, cap) in [
+                ("callsPerMinute", rule.calls_per_minute),
+                ("callsPerDay", rule.calls_per_day),
+            ] {
+                if cap == Some(0) {
+                    return Err(Error::ConfigInvalid {
+                        setting: format!("callers.{name}"),
+                        value: "0".to_owned(),
+                        detail: "the budget must be at least 1".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            rules: file.callers,
+            usage: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[must_use]
+    pub fn permits(&self, caller: &str, tool: &str) -> bool {
+        self.rules
+            .get(caller)
+            .and_then(|rule| rule.tools.as_ref())
+            .is_none_or(|tools| tools.iter().any(|allowed| allowed == tool))
+    }
+
+    pub fn check(&self, caller: &str, tool: &str, now: Instant) -> Result<()> {
+        let Some(rule) = self.rules.get(caller) else {
+            return Ok(());
+        };
+        if !self.permits(caller, tool) {
+            return Err(Error::PolicyRefused {
+                reason: format!("the caller policy for {caller} does not allow {tool}"),
+            });
+        }
+        let mut usage = self
+            .usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = usage.entry(caller.to_owned()).or_default();
+        window(
+            &mut entry.minute_start,
+            &mut entry.minute_count,
+            now,
+            MINUTE,
+        );
+        window(&mut entry.day_start, &mut entry.day_count, now, DAY);
+        if let Some(cap) = rule.calls_per_minute
+            && entry.minute_count >= cap
+        {
+            return Err(Error::PolicyRefused {
+                reason: format!("{caller} has used its {cap} calls for this minute"),
+            });
+        }
+        if let Some(cap) = rule.calls_per_day
+            && entry.day_count >= cap
+        {
+            return Err(Error::PolicyRefused {
+                reason: format!("{caller} has used its {cap} calls for this day"),
+            });
+        }
+        entry.minute_count += 1;
+        entry.day_count += 1;
+        Ok(())
+    }
+}
+
+fn window(start: &mut Option<Instant>, count: &mut u32, now: Instant, length: Duration) {
+    if start.is_none_or(|start| now.duration_since(start) >= length) {
+        *start = Some(now);
+        *count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(callers: &str) -> Policy {
+        let file: PolicyFile = serde_json::from_str(callers).expect("valid policy");
+        Policy {
+            rules: file.callers,
+            usage: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn a_rule_limits_the_tools_a_caller_may_use() {
+        let policy = policy(r#"{"callers": {"reader": {"tools": ["pg_health", "pg_run_query"]}}}"#);
+        assert!(policy.permits("reader", "pg_health"));
+        assert!(!policy.permits("reader", "pg_delete"));
+        assert!(policy.permits("other", "pg_delete"));
+    }
+
+    #[test]
+    fn the_minute_budget_refuses_and_then_resets() {
+        let policy = policy(r#"{"callers": {"reader": {"callsPerMinute": 2}}}"#);
+        let start = Instant::now();
+        assert!(policy.check("reader", "pg_health", start).is_ok());
+        assert!(policy.check("reader", "pg_health", start).is_ok());
+        assert!(policy.check("reader", "pg_health", start).is_err());
+        let later = start + MINUTE + Duration::from_secs(1);
+        assert!(policy.check("reader", "pg_health", later).is_ok());
+    }
+
+    #[test]
+    fn the_day_budget_refuses_a_caller_past_its_cap() {
+        let policy = policy(r#"{"callers": {"reader": {"callsPerDay": 1}}}"#);
+        let start = Instant::now();
+        assert!(policy.check("reader", "pg_health", start).is_ok());
+        assert!(policy.check("reader", "pg_health", start).is_err());
+    }
+
+    #[test]
+    fn a_rule_that_names_an_unknown_tool_is_refused_at_load() {
+        let directory = std::env::temp_dir().join(format!("ownpg-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("the temp directory");
+        let path = directory.join("callers.json");
+        std::fs::write(&path, r#"{"callers": {"reader": {"tools": ["pg_nope"]}}}"#)
+            .expect("the policy file");
+        let result = Policy::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&directory);
+        assert!(result.is_err());
+    }
+}

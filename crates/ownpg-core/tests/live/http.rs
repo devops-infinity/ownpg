@@ -334,6 +334,278 @@ async fn the_endpoint_answers_calls_and_enforces_the_transport_rules() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    scratch
+        .client()
+        .await
+        .batch_execute("CREATE SCHEMA app; CREATE TABLE app.t (id int)")
+        .await
+        .unwrap();
+    let remote = remote(&scratch, None, &[("OWNPG_RATE_LIMIT_PER_MINUTE", "60")]).await;
+    let base = &remote.base_url;
+
+    let listed: Value = remote
+        .client
+        .get(format!("{base}/v1/tools"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed["count"].as_u64().unwrap() >= 7, "{listed}");
+    assert!(
+        listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "pg_run_query"),
+        "{listed}"
+    );
+
+    let described: Value = remote
+        .client
+        .get(format!("{base}/v1/tools/pg_run_query"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(described["scope"], "ownpg:read");
+
+    let answered = remote
+        .client
+        .post(format!("{base}/v1/tools/pg_run_query"))
+        .json(&json!({"sql": "SELECT 1 AS one"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), 200);
+    let answered: Value = answered.json().await.unwrap();
+    assert_eq!(answered["structuredContent"]["rows"][0][0], 1);
+
+    let unknown = remote
+        .client
+        .post(format!("{base}/v1/tools/pg_nope"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
+    assert_eq!(
+        unknown.headers().get("content-type").unwrap(),
+        "application/problem+json"
+    );
+    let unknown: Value = unknown.json().await.unwrap();
+    assert_eq!(unknown["code"], "tool.not_found");
+
+    let malformed = remote
+        .client
+        .post(format!("{base}/v1/tools/pg_run_query"))
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400);
+    let malformed: Value = malformed.json().await.unwrap();
+    assert_eq!(malformed["code"], "argument.invalid");
+
+    let skill = remote
+        .client
+        .get(format!("{base}/v1/skill"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(skill.status(), 200);
+    assert!(
+        skill
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/markdown")
+    );
+    assert!(skill.text().await.unwrap().contains("# OwnPG"));
+
+    let openapi: Value = remote
+        .client
+        .get(format!("{base}/v1/openapi.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(openapi["openapi"], "3.1.0");
+    assert!(openapi["paths"].get("/v1/tools/pg_run_query").is_some());
+
+    let capabilities: Value = remote
+        .client
+        .get(format!("{base}/v1/capabilities"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capabilities["name"], "ownpg");
+
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_policy_hides_and_refuses_tools_it_does_not_allow() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let settings = scratch.settings(FlagLayer::default());
+    std::fs::create_dir_all(&settings.paths.data_dir).unwrap();
+    std::fs::write(
+        settings.paths.data_dir.join("callers.json"),
+        r#"{"callers": {"local": {"tools": ["pg_health"]}}}"#,
+    )
+    .unwrap();
+    let remote = remote(&scratch, None, &[]).await;
+
+    let listed: Value = remote
+        .client
+        .get(format!("{}/v1/tools", remote.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names, ["pg_health"], "{listed}");
+
+    let refused = remote
+        .client
+        .post(format!("{}/v1/tools/pg_run_query", remote.base_url))
+        .json(&json!({"sql": "SELECT 1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["code"], "policy.refused");
+
+    let allowed = remote
+        .client
+        .post(format!("{}/v1/tools/pg_health", remote.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200);
+
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_reports_the_calls_it_counted() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let remote = remote(&scratch, None, &[]).await;
+    let (status, body, _) = remote.call_tool("pg_health", None).await;
+    assert_eq!(status, 200, "{body}");
+
+    let metrics: Value = remote
+        .client
+        .get(format!("{}/metrics", remote.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(metrics["calls"].as_u64().unwrap() >= 1, "{metrics}");
+    assert_eq!(metrics["inFlight"], 0);
+
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cors_answers_an_allowed_origin_and_omits_an_unlisted_one() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let remote = remote(
+        &scratch,
+        None,
+        &[("OWNPG_ALLOWED_ORIGINS", "https://dash.example.com")],
+    )
+    .await;
+    let url = format!("{}/v1/tools", remote.base_url);
+
+    let allowed = remote
+        .client
+        .get(&url)
+        .header("Origin", "https://dash.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200);
+    assert_eq!(
+        allowed
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "https://dash.example.com"
+    );
+
+    let unlisted = remote
+        .client
+        .get(&url)
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        unlisted
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    let preflight = remote
+        .client
+        .request(reqwest::Method::OPTIONS, &url)
+        .header("Origin", "https://dash.example.com")
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", "content-type")
+        .send()
+        .await
+        .unwrap();
+    assert!(preflight.status().is_success());
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "https://dash.example.com"
+    );
+
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn older_client_sessions_are_accepted_instead_of_refused() {
     let Some(scratch) = support::scratch().await else {
         return;

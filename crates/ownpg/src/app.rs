@@ -3,7 +3,7 @@ use ownpg_core::{Error, ExitClass, Result};
 
 use crate::cli::{Cli, Command, ServeArgs, ShellArg};
 use crate::output::{emit, report_error, stdout_error};
-use crate::{audit_cmd, config_cmd, context, doctor, health, logging, serve};
+use crate::{audit_cmd, config_cmd, context, doctor, health, logging, serve, update};
 
 pub(crate) fn run(args: Cli) -> ExitClass {
     let outcome = dispatch(args);
@@ -19,6 +19,8 @@ pub(crate) fn run(args: Cli) -> ExitClass {
 fn dispatch(args: Cli) -> Result<ExitClass> {
     match &args.command {
         Some(Command::Man { command }) => return show_manual(command),
+        Some(Command::Skill) => return show_skill(),
+        Some(Command::Sbom) => return show_sbom(),
         Some(Command::Completions { shell }) => return show_completions(*shell),
         _ => {}
     }
@@ -44,7 +46,10 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
         Some(Command::Health(health_args)) => health::run(&health_args, &process),
         Some(Command::Config(config)) => config_cmd::run(&args.global, &config, &process),
         Some(Command::Audit(crate::cli::AuditCommand::Verify { path })) => audit_cmd::verify(&path),
-        Some(Command::Man { .. } | Command::Completions { .. }) => Ok(ExitClass::Success),
+        Some(Command::Update(update_args)) => update::run(&update_args),
+        Some(
+            Command::Man { .. } | Command::Completions { .. } | Command::Skill | Command::Sbom,
+        ) => Ok(ExitClass::Success),
     }
 }
 
@@ -79,6 +84,16 @@ fn show_manual(path: &[String]) -> Result<ExitClass> {
     let mut rendered = Vec::new();
     crate::man::render(&page, &mut rendered).map_err(stdout_error)?;
     emit(|out| out.write_all(&rendered)).map_err(stdout_error)?;
+    Ok(ExitClass::Success)
+}
+
+fn show_sbom() -> Result<ExitClass> {
+    crate::sbom::print().map_err(stdout_error)?;
+    Ok(ExitClass::Success)
+}
+
+fn show_skill() -> Result<ExitClass> {
+    emit(|out| out.write_all(ownpg_core::skill::markdown().as_bytes())).map_err(stdout_error)?;
     Ok(ExitClass::Success)
 }
 

@@ -428,16 +428,16 @@ INSTALLED_SUM="$(checksum "$INSTALL_DIR/$BIN")"
 say SUCCESS "installed copy matches the build"
 
 REMOVED=0
-for CANDIDATE in /usr/local/bin/"$BIN" "$HOME/.cargo/bin/$BIN"; do
+for CANDIDATE in /usr/local/bin/"$BIN" /opt/homebrew/bin/"$BIN" "$HOME/.cargo/bin/$BIN"; do
 	if [[ ! -e "$CANDIDATE" || "$CANDIDATE" -ef "$INSTALL_DIR/$BIN" ]]; then
 		continue
 	fi
 	if rm -f "$CANDIDATE"; then
 		say INFO "removed $CANDIDATE"
+		REMOVED=$((REMOVED + 1))
 	else
 		say WARNING "could not remove $CANDIDATE"
 	fi
-	REMOVED=$((REMOVED + 1))
 done
 if [[ "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin" -ef "$INSTALL_DIR" ]]; then
 	say INFO "left cargo's record of $BIN alone, since $INSTALL_DIR is cargo's own bin directory"

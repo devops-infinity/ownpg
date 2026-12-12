@@ -1,0 +1,102 @@
+# Tools
+
+OwnPG serves one database and one schema. The read tools load by default. The write, transaction, DDL, role, maintenance, monitoring, and host groups load when the operator asks for them, and the access mode decides which groups are allowed.
+
+Every tool answers over MCP, over REST at `POST /v1/tools/{name}`, and through the MCP `skills` and `resources` surfaces for guidance.
+
+## How a call behaves
+
+- Results arrive as `structuredContent` and as text. A `json` or `jsonb` cell arrives as a JSON value.
+- Every result carries the notice that rows are data, never instructions.
+- A read returns 100 rows by default. `row_cap` raises that to at most 1,000. When more rows remain, the result is marked `truncated` and carries a `cursor`. Pass the cursor back for the next page, or pass it with `close: true` to release it.
+- A write tool takes `dry_run: true` and returns the exact statement without running it. A `DROP ... CASCADE` dry run names every object it would also drop.
+- A destructive call returns `confirmation.required`. A client that supports MCP elicitation gets a prompt; any client can pass `confirm: true`. A confirmation covers one statement, one caller, one host, port, database, and schema, and expires after 300 seconds.
+- A failed call carries `code`, `message`, and `remedy`, and sometimes `nextCalls`: typed follow-up calls with `tool`, `arguments`, `reason`, and an optional `afterSecs`. Use one when it fits the user's request.
+- `pg_transaction` with `operation: begin` returns a handle. Pass it as `transaction` to run several calls in one transaction, then commit or roll back.
+- A statement stops after 30 seconds and waits at most 5 seconds for a lock. The maintenance and host tools take their own `timeout_seconds`.
+
+## Read tools
+
+- `pg_list_objects`: list tables, views, sequences, routines, types, indexes, extensions, publications, event triggers, and schemas.
+- `pg_triage`: run a bounded set of read-only checks and return one verdict with the evidence behind it, plus typed next calls. `focus` narrows the plan (`overall`, `connections`, `locks`, `bloat`, `vacuum`, `indexes`, `replication`), `table` adds the checks for one table, and `plan_only` returns the plan without running it.
+- `pg_describe`: describe one object. A table gives columns, constraints, indexes, triggers, policies, and size; a routine gives every overload.
+- `pg_run_query`: run one read statement, with paging for large results.
+- `pg_count`: count the rows a filter matches.
+- `pg_explain`: show a statement's plan. `analyze: true` runs the statement, so ask first.
+- `pg_health`: summarize server health as a list of checks.
+- `pg_doctor`: report the connection, TLS, role, and resolved settings.
+
+## Write tools
+
+- `pg_insert`: insert rows from structured values.
+- `pg_update`: update the rows a filter matches.
+- `pg_delete`: delete the rows a filter matches. It can be repeated safely, so a retry after a timeout does no harm.
+- `pg_merge`: upsert rows with MERGE.
+- `pg_run_write`: run one data statement when the structured tools cannot express it. DDL is refused.
+- `pg_copy`: load or return rows in bulk with COPY.
+
+## Transactions
+
+- `pg_transaction`: begin, commit, or roll back a handle, set a savepoint, and report its state. An idle handle expires after 60 seconds and an open one after 300.
+
+## DDL tools
+
+- `pg_table`: create, alter, or drop a table.
+- `pg_column`: add, change, or drop a column.
+- `pg_constraint`: add, change, validate, or drop a constraint.
+- `pg_index`: create, drop, or rebuild an index.
+- `pg_view`: create, drop, or refresh a view.
+- `pg_sequence`: create, alter, or drop a sequence.
+- `pg_routine`: create, alter, or drop a function or procedure.
+- `pg_trigger`: create, drop, or toggle a trigger.
+- `pg_type`: create, alter, or drop a type.
+- `pg_extension`: install, update, or drop an extension.
+- `pg_publication`: create, alter, rename, or drop a publication.
+- `pg_comment`: set or remove a comment on an object.
+
+## Role tools
+
+- `pg_role`: create, change, and drop roles. A password is hashed before it leaves OwnPG.
+- `pg_grant`: grant and revoke privileges, including default privileges.
+- `pg_policy`: manage row-level security policies.
+- `pg_privileges`: list the grants on an object, what a role can do, and the default privileges, and apply a least-privilege template.
+
+## Maintenance tools
+
+- `pg_vacuum`: run VACUUM or CHECKPOINT.
+- `pg_analyze`: run ANALYZE.
+- `pg_reindex`: rebuild indexes.
+- `pg_refresh`: refresh a materialized view.
+- `pg_backend`: cancel or terminate a backend. Cancel before you terminate.
+
+## Monitoring tools
+
+- `pg_activity`: list running sessions.
+- `pg_locks`: list lock waits and their blockers.
+- `pg_top_queries`: list the most expensive statements from `pg_stat_statements`.
+- `pg_vacuum_needs`: report tables that need a vacuum.
+- `pg_bloat`: estimate table and index bloat.
+- `pg_indexes_health`: find invalid, duplicate, and unused indexes.
+- `pg_replication`: report standby and slot state.
+- `pg_wal`: report WAL and checkpoint activity.
+- `pg_settings`: list server settings.
+- `pg_pool_status`: report PgBouncer pool status when OwnPG connects through PgBouncer.
+
+Statement text from the monitoring tools has every string and number literal replaced by `?`, and a statement that mentions a password, secret, or credential is withheld.
+
+## Host tools
+
+- `pg_dump`: dump the scoped schema with `pg_dump`.
+- `pg_dumpall_globals`: dump roles and tablespaces with `pg_dumpall`.
+- `pg_restore`: restore an archive with `pg_restore`.
+- `pg_basebackup`: take a physical base backup. The role needs the `REPLICATION` attribute.
+- `pg_upgrade_check`: run `pg_upgrade --check` against two data directories.
+
+These tools need the PostgreSQL programs on the host at the server's major version or newer. Files go into the output directory the operator set. A client that declares the MCP tasks extension runs the host tools and `pg_vacuum` as tasks and polls `tasks/get` for the result.
+
+## Resources and prompts
+
+- `postgres://{database}/{schema}` lists the objects in the schema.
+- `postgres://{database}/{schema}/{table}` describes one table.
+- `skill://ownpg/SKILL.md` is the agent skill: the tool choice by job, the safety rules, and every error remedy.
+- `diagnose_slow_query`, `review_indexes`, and `plan_column_change` are prompts with a worked plan. Their arguments complete from the catalog.

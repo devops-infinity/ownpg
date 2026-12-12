@@ -187,6 +187,7 @@ impl Server {
         };
         let mut items = Vec::new();
         if after.is_none() {
+            items.extend(crate::skill::resources());
             items.push(
                 Resource::new(self.schema_resource_uri(), schema.clone())
                     .with_title(format!("Schema {schema}"))
@@ -243,6 +244,9 @@ impl Server {
         principal: &super::Principal,
     ) -> Result<ReadResourceResult, ErrorData> {
         let settings = self.context.settings();
+        if uri == crate::skill::SKILL_URI {
+            return crate::skill::read(uri);
+        }
         let target = parse_uri(uri, &settings.database.value, &settings.schema.value)?;
         let call = self.resource_call(principal);
         let outcome = match &target {

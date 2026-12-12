@@ -9,8 +9,11 @@ pub mod monitoring;
 pub mod objects;
 pub mod pooler;
 pub mod read;
+pub mod recovery;
 pub mod roles;
+pub mod run_once;
 pub mod transaction;
+pub mod triage;
 pub mod write;
 
 use std::sync::Arc;
@@ -75,6 +78,15 @@ impl Call {
     #[must_use]
     pub fn engine(&self) -> &Arc<Engine> {
         &self.context.engine
+    }
+
+    #[must_use]
+    pub fn principal(&self) -> crate::server::Principal {
+        crate::server::Principal {
+            name: self.principal.clone(),
+            kind: crate::audit::PrincipalKind::Local,
+            scopes: self.scopes.clone(),
+        }
     }
 
     #[must_use]
@@ -248,6 +260,7 @@ pub struct ToolFailure(Box<FailureParts>);
 pub struct FailureParts {
     pub error: Error,
     pub facts: AuditFacts,
+    pub next_calls: Vec<serde_json::Value>,
 }
 
 impl ToolFailure {
@@ -264,6 +277,12 @@ impl ToolFailure {
     #[must_use]
     pub fn with_facts(mut self, facts: AuditFacts) -> Self {
         self.0.facts = facts;
+        self
+    }
+
+    #[must_use]
+    pub fn with_next_calls(mut self, calls: Vec<serde_json::Value>) -> Self {
+        self.0.next_calls = calls;
         self
     }
 
@@ -343,6 +362,12 @@ impl ToolFailure {
             "remedy".to_owned(),
             serde_json::Value::String(remedy.clone()),
         );
+        if !self.0.next_calls.is_empty() {
+            structured.insert(
+                "nextCalls".to_owned(),
+                serde_json::Value::Array(self.0.next_calls.clone()),
+            );
+        }
         let text = format!("error: {message}\ntry: {remedy}\ncode: {code}");
         let mut result = CallToolResult::structured_error(serde_json::Value::Object(structured));
         result.content = vec![ContentBlock::text(text)];
@@ -355,6 +380,7 @@ impl From<Error> for ToolFailure {
         Self(Box::new(FailureParts {
             error,
             facts: AuditFacts::default(),
+            next_calls: Vec::new(),
         }))
     }
 }
@@ -400,9 +426,20 @@ where
     O: JsonSchema + 'static,
     F: Fn(Call, P) -> BoxFuture<'static, Outcome> + Send + Sync + 'static,
 {
-    let input_schema = schema_for_input::<P>().map_err(|reason| Error::ProtocolFailed {
+    let mut input_schema = schema_for_input::<P>().map_err(|reason| Error::ProtocolFailed {
         detail: format!("the input schema of {} is invalid: {reason}", spec.name),
     })?;
+    if !spec.read_only {
+        let mut object = (*input_schema).clone();
+        object.insert(
+            "run_once_key".to_owned(),
+            serde_json::json!({
+                "type": "string",
+                "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer."
+            }),
+        );
+        input_schema = Arc::new(object);
+    }
     let tool = Tool::new(spec.name, spec.description(description), input_schema)
         .with_title(spec.title)
         .with_raw_output_schema(schema_for_output::<O>())
@@ -411,15 +448,15 @@ where
     let parsing_handler: Handler = Arc::new(move |call: Call| {
         let handler = Arc::clone(&handler);
         Box::pin(async move {
-            let parsed: P = serde_json::from_value(serde_json::Value::Object(
-                call.arguments.clone(),
-            ))
-            .map_err(|error| {
-                ToolFailure::from(Error::ArgumentInvalid {
-                    argument: "arguments".to_owned(),
-                    detail: error.to_string(),
-                })
-            })?;
+            let mut arguments = call.arguments.clone();
+            arguments.remove("run_once_key");
+            let parsed: P =
+                serde_json::from_value(serde_json::Value::Object(arguments)).map_err(|error| {
+                    ToolFailure::from(Error::ArgumentInvalid {
+                        argument: "arguments".to_owned(),
+                        detail: error.to_string(),
+                    })
+                })?;
             handler(call, parsed).await
         })
     });
@@ -442,6 +479,7 @@ pub fn all_routes() -> Result<Vec<Route>, Error> {
     routes.extend(host::routes()?);
     routes.extend(monitoring::routes()?);
     routes.extend(pooler::routes()?);
+    routes.extend(triage::routes()?);
     Ok(routes)
 }
 

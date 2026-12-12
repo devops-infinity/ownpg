@@ -17,6 +17,9 @@ Commands:
   config       Manage connection profiles and local state
   audit        Work with the audit log
   man          Write the manual page to stdout
+  skill        Print the agent skill to stdout
+  sbom         Print a CycloneDX bill of materials for the locked dependencies
+  update       Check the latest release; it never upgrades itself
   completions  Write a shell completion script to stdout
 
 Options:
@@ -819,6 +822,117 @@ Arguments:
           as in `config show`
 
 Options:
+  -v, --verbose...
+          More log detail on stderr; repeat for trace. Composes with RUST_LOG
+
+  -q, --quiet
+          Only errors on stderr
+
+      --no-input
+          Never prompt; fail instead. Implied by CI=true [env: OWNPG_NO_INPUT]
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr
+          
+          [default: text]
+          [possible values: text, json]
+
+      --log-file <PATH>
+          Also write logs to this file, rotated daily with the newest eight files kept. A bare name
+          lands under the log directory (see `config path`)
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory
+          
+          [env: OWNPG_CONFIG]
+
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version
+
+===== ownpg skill =====
+Print the agent skill to stdout
+
+Usage: ownpg skill [OPTIONS]
+
+Options:
+  -v, --verbose...
+          More log detail on stderr; repeat for trace. Composes with RUST_LOG
+
+  -q, --quiet
+          Only errors on stderr
+
+      --no-input
+          Never prompt; fail instead. Implied by CI=true [env: OWNPG_NO_INPUT]
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr
+          
+          [default: text]
+          [possible values: text, json]
+
+      --log-file <PATH>
+          Also write logs to this file, rotated daily with the newest eight files kept. A bare name
+          lands under the log directory (see `config path`)
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory
+          
+          [env: OWNPG_CONFIG]
+
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version
+
+===== ownpg sbom =====
+Print a CycloneDX bill of materials for the locked dependencies
+
+Usage: ownpg sbom [OPTIONS]
+
+Options:
+  -v, --verbose...
+          More log detail on stderr; repeat for trace. Composes with RUST_LOG
+
+  -q, --quiet
+          Only errors on stderr
+
+      --no-input
+          Never prompt; fail instead. Implied by CI=true [env: OWNPG_NO_INPUT]
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr
+          
+          [default: text]
+          [possible values: text, json]
+
+      --log-file <PATH>
+          Also write logs to this file, rotated daily with the newest eight files kept. A bare name
+          lands under the log directory (see `config path`)
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory
+          
+          [env: OWNPG_CONFIG]
+
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version
+
+===== ownpg update =====
+Check the latest release; it never upgrades itself
+
+Usage: ownpg update [OPTIONS]
+
+Options:
+      --json
+          Print JSON instead of text
+
   -v, --verbose...
           More log detail on stderr; repeat for trace. Composes with RUST_LOG
 

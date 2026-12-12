@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod jwks;
 pub mod limit;
+pub mod rest;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use crate::config::{AuthMode, MCP_PATH, Settings};
 use crate::error::{Error, ExitClass, Result};
 
 pub const LIVE_PATH: &str = "/healthz/live";
+pub const METRICS_PATH: &str = "/metrics";
 pub const READY_PATH: &str = "/healthz/ready";
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -385,14 +387,17 @@ pub async fn guard(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    let allowed = if gatekeeper.older_client_sessions {
-        matches!(
-            *request.method(),
-            Method::POST | Method::GET | Method::DELETE
-        )
-    } else {
-        *request.method() == Method::POST
-    };
+    let is_rest =
+        request.uri().path().starts_with(rest::REST_PREFIX) || request.uri().path() == METRICS_PATH;
+    let allowed = is_rest
+        || if gatekeeper.older_client_sessions {
+            matches!(
+                *request.method(),
+                Method::POST | Method::GET | Method::DELETE
+            )
+        } else {
+            *request.method() == Method::POST
+        };
     if !allowed {
         tracing::debug!(method = %request.method(), "a request used a method the MCP endpoint does not accept");
         gatekeeper.server.note_http_rejection("method_not_allowed");
@@ -417,39 +422,51 @@ pub async fn guard(
             return gatekeeper.challenge(&rejection, client);
         }
     };
-    let method_header = request
-        .headers()
-        .get(HEADER_MCP_METHOD)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    if method_header == "tools/call"
-        && let Some(name) = request
+    if is_rest {
+        if *request.method() == Method::POST
+            && let Some(name) = rest::tool_name(request.uri().path())
+            && let Some(route) = gatekeeper.server.route(name)
+            && !principal.allows(route.spec.scope)
+        {
+            return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client);
+        }
+    } else {
+        let method_header = request
             .headers()
-            .get(HEADER_MCP_NAME)
+            .get(HEADER_MCP_METHOD)
             .and_then(|value| value.to_str().ok())
-        && let Some(route) = gatekeeper.server.route(name)
-        && !principal.allows(route.spec.scope)
-    {
-        return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client);
-    }
-    if matches!(
-        method_header.as_str(),
-        "resources/list"
-            | "resources/read"
-            | "resources/templates/list"
-            | "resources/subscribe"
-            | "resources/unsubscribe"
-            | "subscriptions/listen"
-            | "prompts/list"
-            | "prompts/get"
-            | "completion/complete"
-    ) && !principal.allows(crate::tool_specs::SCOPE_READ)
-    {
-        return gatekeeper.challenge(
-            &Rejection::insufficient(crate::tool_specs::SCOPE_READ),
-            client,
-        );
+            .unwrap_or_default()
+            .to_owned();
+        if method_header == "tools/call"
+            && let Some(name) = request
+                .headers()
+                .get(HEADER_MCP_NAME)
+                .and_then(|value| value.to_str().ok())
+            && let Some(route) = gatekeeper.server.route(name)
+            && !principal.allows(route.spec.scope)
+        {
+            return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client);
+        }
+        if matches!(
+            method_header.as_str(),
+            "resources/list"
+                | "resources/read"
+                | "resources/templates/list"
+                | "resources/subscribe"
+                | "resources/unsubscribe"
+                | "subscriptions/listen"
+                | "prompts/list"
+                | "prompts/get"
+                | "completion/complete"
+                | "skills/list"
+                | "skills/get"
+        ) && !principal.allows(crate::tool_specs::SCOPE_READ)
+        {
+            return gatekeeper.challenge(
+                &Rejection::insufficient(crate::tool_specs::SCOPE_READ),
+                client,
+            );
+        }
     }
     let owner = principal_key(&principal);
     let bucket = if gatekeeper.authenticator.requires_token() {
@@ -466,6 +483,7 @@ pub async fn guard(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     if gatekeeper.older_client_sessions
+        && !is_rest
         && let Some(id) = &session
         && gatekeeper.session_owner(id).as_deref() != Some(owner.as_str())
     {
@@ -476,7 +494,7 @@ pub async fn guard(
     let closing = *request.method() == Method::DELETE;
     request.extensions_mut().insert(principal);
     let mut response = next.run(request).await;
-    if gatekeeper.older_client_sessions {
+    if gatekeeper.older_client_sessions && !is_rest {
         match &session {
             None => {
                 if let Some(created) = response
@@ -502,6 +520,12 @@ pub async fn guard(
 
 async fn live() -> Response {
     (StatusCode::OK, "live").into_response()
+}
+
+async fn metrics_snapshot(
+    State(gatekeeper): State<Arc<Gatekeeper>>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(gatekeeper.server.counters().snapshot())
 }
 
 async fn ready(
@@ -569,20 +593,47 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
         config,
     );
     let body_timeout = gatekeeper.body_timeout;
-    Router::new()
+    let mut app = Router::new()
         .route_service(MCP_PATH, mcp)
+        .route(rest::TOOLS_PATH, get(rest::list_tools))
+        .route(rest::TOOL_PATH, get(rest::get_tool).post(rest::call_tool))
+        .route(rest::OPENAPI_PATH, get(rest::openapi))
+        .route(rest::CAPABILITIES_PATH, get(rest::capabilities))
+        .route(rest::SKILL_PATH, get(rest::skill))
+        .route(METRICS_PATH, get(metrics_snapshot))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&gatekeeper),
             guard,
-        ))
-        .route(LIVE_PATH, get(live))
+        ));
+    if let Some(cors) = cors_layer(&http.allowed_origins.value) {
+        app = app.layer(cors);
+    }
+    app.route(LIVE_PATH, get(live))
         .route(READY_PATH, get(ready))
         .route(METADATA_PATH, get(metadata))
         .route(&format!("{METADATA_PATH}{MCP_PATH}"), get(metadata))
+        .layer(axum::extract::DefaultBodyLimit::max(http.body_cap.value))
         .layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
             body_timeout,
         ))
         .with_state(gatekeeper)
+}
+
+fn cors_layer(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
+    let allowed: Vec<HeaderValue> = origins
+        .iter()
+        .filter_map(|origin| origin.parse().ok())
+        .collect();
+    if allowed.is_empty() {
+        return None;
+    }
+    Some(
+        tower_http::cors::CorsLayer::new()
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers([header::ACCEPT, header::AUTHORIZATION, header::CONTENT_TYPE])
+            .allow_origin(tower_http::cors::AllowOrigin::list(allowed))
+            .max_age(Duration::from_secs(600)),
+    )
 }
 
 pub async fn shutdown_signal() -> StopReason {

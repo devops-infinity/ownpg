@@ -37,12 +37,13 @@ bash -n "${SHELL_FILES[@]}" || die "a shell script has a syntax error"
 say SUCCESS "syntax"
 
 command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH"
-for tool in shellcheck shfmt bats gitleaks python3; do
+for tool in shellcheck shfmt bats gitleaks python3 jq; do
 	command -v "$tool" >/dev/null 2>&1 && continue
 	case "$tool" in
 	bats) die "bats is not installed; install it with: brew install bats-core" ;;
 	gitleaks) die "gitleaks is not installed; install it with: brew install gitleaks" ;;
 	python3) die "python3 is not installed; install it with: brew install python3" ;;
+	jq) die "jq is not installed; install it with: brew install jq" ;;
 	*) die "$tool is not installed; install it with: brew install $tool" ;;
 	esac
 done
