@@ -977,7 +977,7 @@ changelog_section_problem() {
 		printf '%s headings for [%s], expected exactly one' "$heading_count" "$VERSION"
 		return 0
 	fi
-	if ! changelog_section | grep -q '[^[:space:]]'; then
+	if ! grep -q '[^[:space:]]' < <(changelog_section); then
 		printf 'the [%s] section is empty' "$VERSION"
 		return 0
 	fi

@@ -73,7 +73,7 @@ fi
 run_check "doc tests" "doc tests failed; run: cargo test --workspace --all-features --doc" \
 	cargo test --workspace --all-features --locked --doc
 say SUCCESS "doc tests"
-if rustup toolchain list 2>/dev/null | grep -q '^1\.89'; then
+if grep -q '^1\.89' < <(rustup toolchain list 2>/dev/null); then
 	run_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" \
 		cargo +1.89.0 check --workspace --all-targets --all-features --locked --color=never
 	say SUCCESS "msrv"
