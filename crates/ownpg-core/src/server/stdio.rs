@@ -119,10 +119,15 @@ where
 {
     let capped = LineCapReader::new(stdin, STDIN_LINE_CAP);
     let cancel = CancellationToken::new();
-    let running = match Arc::clone(&server)
-        .serve_with_ct((capped, stdout), cancel.clone())
-        .await
-    {
+    let mut signal = std::pin::pin!(shutdown_signal());
+    let running = match tokio::select! {
+        result = Arc::clone(&server).serve_with_ct((capped, stdout), cancel.clone()) => result,
+        reason = &mut signal => {
+            cancel.cancel();
+            server.shutdown().await;
+            return Ok(exit_for(reason));
+        }
+    } {
         Ok(running) => running,
         Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => {
             tracing::info!("stdin closed before the first request");
@@ -137,7 +142,6 @@ where
         }
     };
     let stop = {
-        let mut signal = std::pin::pin!(shutdown_signal());
         let mut waiting = std::pin::pin!(running.waiting());
         tokio::select! {
             quit = &mut waiting => {
