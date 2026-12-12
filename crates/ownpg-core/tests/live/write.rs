@@ -64,11 +64,21 @@ async fn seed_schema(scratch: &support::Scratch) {
 }
 
 async fn engine_and_audit(scratch: &support::Scratch, mode: Mode) -> (Arc<Engine>, Arc<Sink>) {
-    let settings = Arc::new(scratch.settings(FlagLayer {
-        schema: Some("app".to_owned()),
-        mode: Some(mode),
-        ..FlagLayer::default()
-    }));
+    static AUDIT_SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let sequence = AUDIT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let settings = Arc::new(
+        scratch.settings(FlagLayer {
+            schema: Some("app".to_owned()),
+            mode: Some(mode),
+            audit_path: Some(
+                scratch
+                    .paths
+                    .data_dir
+                    .join(format!("audit-rig-{sequence}.jsonl")),
+            ),
+            ..FlagLayer::default()
+        }),
+    );
     let audit = Arc::new(
         Sink::open(&settings.audit, &settings.paths.data_dir, None).expect("the audit sink opens"),
     );
