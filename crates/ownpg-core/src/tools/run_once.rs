@@ -125,8 +125,8 @@ fn canonical(value: &Value) -> String {
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
-        Value::Array(items) => {
-            let parts: Vec<String> = items.iter().map(canonical).collect();
+        Value::Array(elements) => {
+            let parts: Vec<String> = elements.iter().map(canonical).collect();
             format!("[{}]", parts.join(","))
         }
         other => serde_json::to_string(other).unwrap_or_default(),

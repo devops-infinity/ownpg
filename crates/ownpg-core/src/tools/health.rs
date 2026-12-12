@@ -87,7 +87,7 @@ pub async fn public_schema_grants_create(engine: &Engine) -> Result<bool> {
 }
 
 pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
-    let info = engine.info().await;
+    let details = engine.details().await;
     let scoped = engine.settings().schema.value.clone();
     let mut checks = Vec::new();
 
@@ -283,17 +283,17 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         )
         .await?;
     if let Some(row) = rows.first() {
-        let wasted: i64 = catalog::read_column(row, 0)?;
-        let real: i64 = catalog::read_column(row, 1)?;
-        let uncertain: bool = catalog::read_column(row, 2)?;
-        let ratio = if real == 0 {
+        let wasted_bytes: i64 = catalog::read_column(row, 0)?;
+        let total_bytes: i64 = catalog::read_column(row, 1)?;
+        let is_uncertain: bool = catalog::read_column(row, 2)?;
+        let ratio = if total_bytes == 0 {
             0.0
         } else {
-            wasted as f64 / real as f64
+            wasted_bytes as f64 / total_bytes as f64
         };
-        let status = if ratio >= 0.50 && wasted >= 1024 * 1024 * 1024 {
+        let status = if ratio >= 0.50 && wasted_bytes >= 1024 * 1024 * 1024 {
             Status::Critical
-        } else if ratio >= 0.20 && wasted >= 64 * 1024 * 1024 {
+        } else if ratio >= 0.20 && wasted_bytes >= 64 * 1024 * 1024 {
             Status::Warning
         } else {
             Status::Ok
@@ -301,10 +301,10 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks.push(Check {
             name: "bloat".to_owned(),
             status,
-            value: format!("{wasted} of {real} bytes"),
+            value: format!("{wasted_bytes} of {total_bytes} bytes"),
             detail: format!(
                 "estimated wasted space across tables and B-tree indexes in schema {scoped} from pg_class and pg_stats{}; pg_bloat lists each relation",
-                if uncertain {
+                if is_uncertain {
                     " (some relations could not be estimated and are left out of the totals)"
                 } else {
                     ""
@@ -327,16 +327,16 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         )
         .await?;
     if let Some(row) = rows.first() {
-        let in_recovery: bool = catalog::read_column(row, 0)?;
+        let is_in_recovery: bool = catalog::read_column(row, 0)?;
         let replay_lag: i64 = catalog::read_column(row, 1)?;
         let replay_age: f64 = catalog::read_column(row, 2)?;
         let standbys: i64 = catalog::read_column(row, 3)?;
         let standby_lag: i64 = catalog::read_column(row, 4)?;
         let inactive_slots: i64 = catalog::read_column(row, 5)?;
-        let retained: i64 = catalog::read_column(row, 6)?;
+        let kept_wal_bytes: i64 = catalog::read_column(row, 6)?;
         const WARN_BYTES: i64 = 64 * 1024 * 1024;
         const CRITICAL_BYTES: i64 = 1024 * 1024 * 1024;
-        let (status, value, detail) = if in_recovery {
+        let (status, value, detail) = if is_in_recovery {
             let status = if replay_lag >= CRITICAL_BYTES || replay_age >= 300.0 {
                 Status::Critical
             } else if replay_lag >= WARN_BYTES || replay_age >= 60.0 {
@@ -352,7 +352,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
                 ),
             )
         } else {
-            let status = if standby_lag >= CRITICAL_BYTES || retained >= CRITICAL_BYTES {
+            let status = if standby_lag >= CRITICAL_BYTES || kept_wal_bytes >= CRITICAL_BYTES {
                 Status::Critical
             } else if inactive_slots > 0 || standby_lag >= WARN_BYTES {
                 Status::Warning
@@ -363,7 +363,7 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
                 status,
                 format!("primary, {standbys} standbys"),
                 format!(
-                    "{standbys} connected standbys with at most {standby_lag} bytes sent but not replayed; {inactive_slots} inactive replication slots holding {retained} bytes of WAL; pg_replication lists each one"
+                    "{standbys} connected standbys with at most {standby_lag} bytes sent but not replayed; {inactive_slots} inactive replication slots holding {kept_wal_bytes} bytes of WAL; pg_replication lists each one"
                 ),
             )
         };
@@ -382,19 +382,19 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         )
         .await?;
     if let Some(row) = rows.first() {
-        let size: i64 = catalog::read_column(row, 0)?;
+        let size_bytes: i64 = catalog::read_column(row, 0)?;
         checks.push(Check {
             name: "database_size".to_owned(),
             status: Status::Ok,
-            value: format!("{size} bytes"),
+            value: format!("{size_bytes} bytes"),
             detail: "total on-disk size of the connected database".to_owned(),
         });
     }
 
     Ok(HealthReport {
-        server_warning: engine.features().version_warning(&info.server_version),
-        database: info.database,
-        server_version: info.server_version,
+        server_warning: engine.features().version_warning(&details.server_version),
+        database: details.database,
+        server_version: details.server_version,
         status: worst(&checks),
         checks,
         notice: UNTRUSTED_NOTICE,
@@ -465,7 +465,7 @@ pub struct DoctorReport {
     pub audit_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_warning: Option<String>,
-    pub open_cursors: usize,
+    pub open_cursor_count: usize,
     pub features: BTreeMap<String, bool>,
     pub host_programs: Vec<super::host::HostProgram>,
     pub version: String,
@@ -476,7 +476,7 @@ pub async fn doctor_report(
     audit_path: Option<&std::path::Path>,
     audit_warning: Option<String>,
 ) -> Result<DoctorReport> {
-    let info = engine.info().await;
+    let details = engine.details().await;
     let settings = engine.settings();
     let role = engine.role().await?;
     let mut attributes = Vec::new();
@@ -502,7 +502,7 @@ pub async fn doctor_report(
         attributes.push(format!("member of {membership}"));
     }
     let setting_lines = describe(settings);
-    let attempts = info
+    let attempts = details
         .attempts
         .iter()
         .map(|attempt| AttemptLine {
@@ -514,25 +514,25 @@ pub async fn doctor_report(
             },
         })
         .collect();
-    let tls = match (&info.tls, info.tls_used) {
+    let tls = match (&details.tls, details.is_tls_used) {
         (None, _) => "not applicable (socket)".to_owned(),
         (Some(plan), Some(true)) => format!("encrypted, {}", plan.describe()),
         (Some(plan), _) => format!("not encrypted, {}", plan.describe()),
     };
     Ok(DoctorReport {
-        target: info.target.clone(),
-        via: info.via.as_str().to_owned(),
+        target: details.target.clone(),
+        via: details.via.as_str().to_owned(),
         tls,
-        tls_warning: info.tls_warning(),
-        server_version: info.server_version.clone(),
-        server_warning: engine.features().version_warning(&info.server_version),
+        tls_warning: details.tls_warning(),
+        server_version: details.server_version.clone(),
+        server_warning: engine.features().version_warning(&details.server_version),
         role: role.name.clone(),
         role_attributes: attributes,
         role_warning: role.warning(),
-        database: info.database.clone(),
+        database: details.database.clone(),
         schema: settings.schema.value.clone(),
-        search_path: info.search_path.clone(),
-        pooled: info.pooled,
+        search_path: details.search_path.clone(),
+        pooled: details.pooled,
         mode: settings.mode.value.to_string(),
         loaded_groups: settings
             .loaded_groups()
@@ -547,7 +547,7 @@ pub async fn doctor_report(
         attempts,
         audit_path: audit_path.map(|path| path.display().to_string()),
         audit_warning,
-        open_cursors: engine.open_cursors().await.len(),
+        open_cursor_count: engine.open_cursors().await.len(),
         features: engine
             .features()
             .as_map()
@@ -659,7 +659,7 @@ pub fn render_doctor(report: &DoctorReport) -> String {
     if let Some(warning) = &report.audit_warning {
         text.push_str(&format!("warning: {warning}\n"));
     }
-    text.push_str(&format!("open cursors: {}\n", report.open_cursors));
+    text.push_str(&format!("open cursors: {}\n", report.open_cursor_count));
     let features: Vec<String> = report
         .features
         .iter()
@@ -725,7 +725,7 @@ mod tests {
             attempts: Vec::new(),
             audit_path: Some("/tmp/audit.jsonl".to_owned()),
             audit_warning,
-            open_cursors: 0,
+            open_cursor_count: 0,
             features: BTreeMap::new(),
             host_programs: Vec::new(),
             version: "0.1.0".to_owned(),

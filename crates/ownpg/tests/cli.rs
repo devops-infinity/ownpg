@@ -374,7 +374,7 @@ fn a_port_of_zero_is_a_usage_error() {
 
 #[cfg(unix)]
 #[test]
-fn a_closed_stdout_pipe_ends_the_manual_quietly() {
+fn a_closed_stdout_pipe_ends_the_manual_without_an_error() {
     use std::io::Read;
     use std::process::Stdio;
     let binary = assert_cmd::cargo::cargo_bin("ownpg");
@@ -477,7 +477,10 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
     let audit = data
         .flatten()
         .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
         .expect("an audit file");
     let content = std::fs::read_to_string(audit).unwrap();
     assert!(content.contains("\"tool\":\"pg_run_query\""));
@@ -620,7 +623,7 @@ fn health_exits_one_when_no_server_answers() {
             "health",
             "--bind",
             &format!("127.0.0.1:{port}"),
-            "--timeout",
+            "--timeout-seconds",
             "2",
         ])
         .assert()
@@ -657,7 +660,7 @@ fn health_reports_a_running_http_server_as_ready() {
         let mut health = ownpg();
         home.apply(&mut health);
         health
-            .args(["health", "--bind", &bind, "--timeout", "2"])
+            .args(["health", "--bind", &bind, "--timeout-seconds", "2"])
             .args(extra)
             .output()
             .unwrap()

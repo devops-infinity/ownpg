@@ -222,7 +222,7 @@ expression: schemas
     "name": "pg_describe",
     "output": {
       "$defs": {
-        "ColumnInfo": {
+        "CatalogColumn": {
           "properties": {
             "comment": {
               "type": [
@@ -265,7 +265,7 @@ expression: schemas
           ],
           "type": "object"
         },
-        "ConstraintInfo": {
+        "CatalogConstraint": {
           "properties": {
             "definition": {
               "type": "string"
@@ -288,36 +288,7 @@ expression: schemas
           ],
           "type": "object"
         },
-        "ExtensionDescription": {
-          "properties": {
-            "comment": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "name": {
-              "type": "string"
-            },
-            "relocatable": {
-              "type": "boolean"
-            },
-            "schema": {
-              "type": "string"
-            },
-            "version": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "version",
-            "schema",
-            "relocatable"
-          ],
-          "type": "object"
-        },
-        "IndexInfo": {
+        "CatalogIndex": {
           "properties": {
             "definition": {
               "type": "string"
@@ -349,24 +320,7 @@ expression: schemas
           ],
           "type": "object"
         },
-        "ObjectType": {
-          "enum": [
-            "schema",
-            "table",
-            "view",
-            "materialized_view",
-            "sequence",
-            "function",
-            "procedure",
-            "type",
-            "index",
-            "extension",
-            "publication",
-            "event_trigger"
-          ],
-          "type": "string"
-        },
-        "PartitionInfo": {
+        "CatalogPartition": {
           "properties": {
             "bound": {
               "type": [
@@ -383,7 +337,7 @@ expression: schemas
           ],
           "type": "object"
         },
-        "PolicyInfo": {
+        "CatalogPolicy": {
           "properties": {
             "command": {
               "type": "string"
@@ -420,6 +374,71 @@ expression: schemas
             "roles"
           ],
           "type": "object"
+        },
+        "CatalogTrigger": {
+          "properties": {
+            "definition": {
+              "type": "string"
+            },
+            "enable_mode": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "definition",
+            "enable_mode"
+          ],
+          "type": "object"
+        },
+        "ExtensionDescription": {
+          "properties": {
+            "comment": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "relocatable": {
+              "type": "boolean"
+            },
+            "schema": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "schema",
+            "relocatable"
+          ],
+          "type": "object"
+        },
+        "ObjectType": {
+          "enum": [
+            "schema",
+            "table",
+            "view",
+            "materialized_view",
+            "sequence",
+            "function",
+            "procedure",
+            "type",
+            "index",
+            "extension",
+            "publication",
+            "event_trigger"
+          ],
+          "type": "string"
         },
         "PrivilegeRow": {
           "properties": {
@@ -471,7 +490,7 @@ expression: schemas
             "inherit": {
               "type": "boolean"
             },
-            "member_of": {
+            "member_roles": {
               "items": {
                 "type": "string"
               },
@@ -503,7 +522,7 @@ expression: schemas
             "replication",
             "bypass_rls",
             "connection_limit",
-            "member_of",
+            "member_roles",
             "config"
           ],
           "type": "object"
@@ -633,7 +652,7 @@ expression: schemas
           "properties": {
             "columns": {
               "items": {
-                "$ref": "#/$defs/ColumnInfo"
+                "$ref": "#/$defs/CatalogColumn"
               },
               "type": "array"
             },
@@ -645,7 +664,7 @@ expression: schemas
             },
             "constraints": {
               "items": {
-                "$ref": "#/$defs/ConstraintInfo"
+                "$ref": "#/$defs/CatalogConstraint"
               },
               "type": "array"
             },
@@ -658,7 +677,7 @@ expression: schemas
             },
             "indexes": {
               "items": {
-                "$ref": "#/$defs/IndexInfo"
+                "$ref": "#/$defs/CatalogIndex"
               },
               "type": "array"
             },
@@ -676,7 +695,7 @@ expression: schemas
             },
             "partitions": {
               "items": {
-                "$ref": "#/$defs/PartitionInfo"
+                "$ref": "#/$defs/CatalogPartition"
               },
               "type": "array"
             },
@@ -685,7 +704,7 @@ expression: schemas
             },
             "policies": {
               "items": {
-                "$ref": "#/$defs/PolicyInfo"
+                "$ref": "#/$defs/CatalogPolicy"
               },
               "type": "array"
             },
@@ -711,7 +730,7 @@ expression: schemas
             },
             "triggers": {
               "items": {
-                "$ref": "#/$defs/TriggerInfo"
+                "$ref": "#/$defs/CatalogTrigger"
               },
               "type": "array"
             },
@@ -739,30 +758,11 @@ expression: schemas
           ],
           "type": "object"
         },
-        "TriggerInfo": {
-          "properties": {
-            "definition": {
-              "type": "string"
-            },
-            "enable_mode": {
-              "type": "string"
-            },
-            "name": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "definition",
-            "enable_mode"
-          ],
-          "type": "object"
-        },
         "TypeDescription": {
           "properties": {
             "attributes": {
               "items": {
-                "$ref": "#/$defs/ColumnInfo"
+                "$ref": "#/$defs/CatalogColumn"
               },
               "type": "array"
             },
@@ -1569,7 +1569,7 @@ expression: schemas
         "mode": {
           "type": "string"
         },
-        "open_cursors": {
+        "open_cursor_count": {
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -1654,7 +1654,7 @@ expression: schemas
         "tools",
         "settings",
         "attempts",
-        "open_cursors",
+        "open_cursor_count",
         "features",
         "host_programs",
         "version"
@@ -1778,7 +1778,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -1787,7 +1787,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2018,7 +2018,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -2027,7 +2027,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2247,7 +2247,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -2256,7 +2256,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2501,7 +2501,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -2510,7 +2510,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2717,7 +2717,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -2726,7 +2726,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -2995,7 +2995,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -3004,7 +3004,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -3096,7 +3096,17 @@ expression: schemas
     "name": "pg_transaction",
     "output": {
       "$defs": {
-        "HandleInfo": {
+        "HandleState": {
+          "enum": [
+            "open",
+            "expired",
+            "committed",
+            "rolled_back",
+            "lost"
+          ],
+          "type": "string"
+        },
+        "HandleStatus": {
           "properties": {
             "expires_in_seconds": {
               "format": "uint64",
@@ -3118,7 +3128,7 @@ expression: schemas
             "state": {
               "$ref": "#/$defs/HandleState"
             },
-            "statements": {
+            "statement_count": {
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -3129,20 +3139,10 @@ expression: schemas
             "state",
             "principal",
             "savepoints",
-            "statements",
+            "statement_count",
             "expires_in_seconds"
           ],
           "type": "object"
-        },
-        "HandleState": {
-          "enum": [
-            "open",
-            "expired",
-            "committed",
-            "rolled_back",
-            "lost"
-          ],
-          "type": "string"
         },
         "Operation": {
           "enum": [
@@ -3159,7 +3159,7 @@ expression: schemas
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "handle": {
-          "$ref": "#/$defs/HandleInfo"
+          "$ref": "#/$defs/HandleStatus"
         },
         "operation": {
           "$ref": "#/$defs/Operation"
@@ -3456,7 +3456,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -3465,7 +3465,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -3859,7 +3859,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -3868,7 +3868,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -4232,7 +4232,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -4241,7 +4241,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -4441,7 +4441,7 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
-        "include": {
+        "include_columns": {
           "default": [],
           "description": "create: non-key columns to include.",
           "items": {
@@ -4543,7 +4543,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -4552,7 +4552,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -4838,7 +4838,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -4847,7 +4847,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -5135,7 +5135,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -5144,7 +5144,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -5513,7 +5513,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -5522,7 +5522,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -5876,7 +5876,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -5885,7 +5885,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -6249,7 +6249,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -6258,7 +6258,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -6549,7 +6549,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -6558,7 +6558,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -6807,7 +6807,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -6816,7 +6816,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -7083,7 +7083,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -7092,7 +7092,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -7418,7 +7418,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -7427,7 +7427,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -7708,7 +7708,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -7717,7 +7717,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -7991,7 +7991,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -8000,7 +8000,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -8290,7 +8290,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -8299,7 +8299,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -8487,7 +8487,7 @@ expression: schemas
             "has_schema_usage": {
               "type": "boolean"
             },
-            "member_of": {
+            "member_roles": {
               "items": {
                 "type": "string"
               },
@@ -8509,7 +8509,7 @@ expression: schemas
           "required": [
             "role",
             "has_schema_usage",
-            "member_of",
+            "member_roles",
             "tables",
             "notice"
           ],
@@ -8685,7 +8685,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -8694,7 +8694,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -8910,7 +8910,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -8919,7 +8919,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -9138,7 +9138,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -9147,7 +9147,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -9358,7 +9358,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -9367,7 +9367,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -9709,7 +9709,7 @@ expression: schemas
         },
         "DryRun": {
           "properties": {
-            "cascades_to": {
+            "cascade_targets": {
               "items": {
                 "type": "string"
               },
@@ -9718,7 +9718,7 @@ expression: schemas
             "class": {
               "type": "string"
             },
-            "destructive": {
+            "destructive_reason": {
               "type": [
                 "string",
                 "null"
@@ -12069,7 +12069,7 @@ expression: schemas
         "notice": {
           "type": "string"
         },
-        "plan": {
+        "plan_steps": {
           "items": {
             "type": "string"
           },
@@ -12090,7 +12090,7 @@ expression: schemas
         "verdict",
         "reasons",
         "checks",
-        "plan",
+        "plan_steps",
         "next_calls",
         "notice"
       ],

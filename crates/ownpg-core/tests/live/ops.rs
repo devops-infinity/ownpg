@@ -326,9 +326,9 @@ async fn triage_returns_a_bounded_verdict_and_a_next_step() {
     let planned = rig.ok("pg_triage", json!({"plan_only": true})).await;
     assert_eq!(planned["verdict"], "unknown");
     assert!(
-        planned["plan"]
+        planned["plan_steps"]
             .as_array()
-            .is_some_and(|plan| !plan.is_empty())
+            .is_some_and(|steps| !steps.is_empty())
     );
     assert_eq!(planned["next_calls"][0]["tool"], "pg_triage");
 

@@ -200,11 +200,11 @@ async fn a_tunnel_through_an_in_process_bastion_reaches_postgresql() {
     );
     let connector = Connector::new(Arc::new(settings)).with_ssh_hints(Hints::default());
     let session = connector.connect().await.expect("the tunnel connects");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     assert!(
-        session.info.target.contains("via deploy@127.0.0.1"),
+        session.details.target.contains("via deploy@127.0.0.1"),
         "{}",
-        session.info.target
+        session.details.target
     );
     let one: i32 = session
         .client
@@ -213,7 +213,7 @@ async fn a_tunnel_through_an_in_process_bastion_reaches_postgresql() {
         .unwrap()
         .get(0);
     assert_eq!(one, 1);
-    assert_eq!(session.info.database, scratch.database);
+    assert_eq!(session.details.database, scratch.database);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -251,7 +251,7 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
         .connect()
         .await
         .expect("trust-on-first-use connects");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     let recorded = std::fs::read_to_string(&known_hosts).unwrap();
     assert!(
         recorded.contains(&format!("[127.0.0.1]:{}", bastion.port)),
@@ -308,11 +308,11 @@ async fn a_jump_host_chain_reaches_the_bastion_and_then_postgresql() {
         .connect()
         .await
         .expect("the two-hop tunnel connects");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     assert!(
-        session.info.target.contains(" -> "),
+        session.details.target.contains(" -> "),
         "{}",
-        session.info.target
+        session.details.target
     );
     let one: i32 = session
         .client
@@ -414,7 +414,7 @@ async fn an_ssh_agent_holding_the_key_authenticates_the_tunnel() {
         .connect()
         .await
         .expect("the agent key opens the tunnel");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     let one: i32 = session
         .client
         .query_one("SELECT 1", &[])
@@ -473,11 +473,11 @@ async fn an_ssh_config_alias_supplies_the_host_port_user_and_key() {
         .connect()
         .await
         .expect("the alias resolves through the ssh config");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     assert!(
-        session.info.target.contains("deploy@127.0.0.1"),
+        session.details.target.contains("deploy@127.0.0.1"),
         "{}",
-        session.info.target
+        session.details.target
     );
     let one: i32 = session
         .client

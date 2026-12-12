@@ -765,7 +765,7 @@ async fn cascade_lists_its_dependents_and_refuses_to_reach_outside_the_schema() 
             json!({"operation": "drop", "name": "t", "cascade": true, "dry_run": true}),
         )
         .await;
-    let listed: Vec<&str> = dry["cascades_to"]
+    let listed: Vec<&str> = dry["cascade_targets"]
         .as_array()
         .unwrap()
         .iter()

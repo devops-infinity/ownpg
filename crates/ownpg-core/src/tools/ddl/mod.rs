@@ -23,8 +23,8 @@ impl Missing {
         Self::default()
     }
 
-    pub fn need(&mut self, field: &str, present: bool) -> &mut Self {
-        if !present {
+    pub fn need(&mut self, field: &str, is_present: bool) -> &mut Self {
+        if !is_present {
             self.fields.push(field.to_owned());
         }
         self

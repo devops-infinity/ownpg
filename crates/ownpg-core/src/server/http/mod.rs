@@ -82,7 +82,7 @@ pub struct Gatekeeper {
     pub limiter: Limiter,
     pub readiness_limiter: Limiter,
     pub anonymous: Principal,
-    pub older_client_sessions: bool,
+    pub allow_older_client_sessions: bool,
     pub metadata_url: String,
     pub public_url: String,
     pub authorization_server: Option<String>,
@@ -99,7 +99,10 @@ impl std::fmt::Debug for Gatekeeper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gatekeeper")
             .field("public_url", &self.public_url)
-            .field("older_client_sessions", &self.older_client_sessions)
+            .field(
+                "allow_older_client_sessions",
+                &self.allow_older_client_sessions,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -214,7 +217,7 @@ impl Gatekeeper {
     pub fn build(
         server: Arc<Server>,
         settings: &Settings,
-        environment_tokens: Option<&str>,
+        environment_token_text: Option<&str>,
         anonymous: Principal,
     ) -> Result<Self> {
         let http = &settings.http;
@@ -227,7 +230,7 @@ impl Gatekeeper {
                         .to_owned(),
             });
         }
-        let authenticator = Authenticator::build(settings, environment_tokens)?;
+        let authenticator = Authenticator::build(settings, environment_token_text)?;
         let authorization_server = match &http.auth {
             crate::config::AuthSettings::Oauth(oauth) => Some(oauth.issuer.value.clone()),
             _ => None,
@@ -238,7 +241,7 @@ impl Gatekeeper {
             limiter: Limiter::new(http.rate_limit_per_minute.value),
             readiness_limiter: Limiter::new(READINESS_CALLS_PER_MINUTE),
             anonymous,
-            older_client_sessions: http.older_client_sessions.value,
+            allow_older_client_sessions: http.allow_older_client_sessions.value,
             metadata_url: http.metadata_url(),
             public_url: http.public_url.value.clone(),
             authorization_server,
@@ -317,9 +320,9 @@ fn too_many_requests(wait: Duration) -> Response {
 
 fn header_text(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            if c.is_ascii_graphic() && c != '"' && c != '\\' {
-                c
+        .map(|character| {
+            if character.is_ascii_graphic() && character != '"' && character != '\\' {
+                character
             } else {
                 ' '
             }
@@ -331,8 +334,8 @@ fn principal_key(principal: &Principal) -> String {
     format!("{:?}:{}", principal.kind, principal.name)
 }
 
-fn method_not_allowed(older_client_sessions: bool) -> Response {
-    let (allowed, text) = if older_client_sessions {
+fn method_not_allowed(allow_older_client_sessions: bool) -> Response {
+    let (allowed, text) = if allow_older_client_sessions {
         (
             "GET, POST, DELETE",
             "only GET, POST, and DELETE are accepted on the MCP endpoint",
@@ -390,7 +393,7 @@ pub async fn guard(
     let is_rest =
         request.uri().path().starts_with(rest::REST_PREFIX) || request.uri().path() == METRICS_PATH;
     let allowed = is_rest
-        || if gatekeeper.older_client_sessions {
+        || if gatekeeper.allow_older_client_sessions {
             matches!(
                 *request.method(),
                 Method::POST | Method::GET | Method::DELETE
@@ -401,7 +404,7 @@ pub async fn guard(
     if !allowed {
         tracing::debug!(method = %request.method(), "a request used a method the MCP endpoint does not accept");
         gatekeeper.server.note_http_rejection("method_not_allowed");
-        return method_not_allowed(gatekeeper.older_client_sessions);
+        return method_not_allowed(gatekeeper.allow_older_client_sessions);
     }
     let client = client_address(peer, request.headers(), &gatekeeper.trusted_proxies);
     let authorization = request
@@ -482,7 +485,7 @@ pub async fn guard(
         .get(HEADER_MCP_SESSION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    if gatekeeper.older_client_sessions
+    if gatekeeper.allow_older_client_sessions
         && !is_rest
         && let Some(id) = &session
         && gatekeeper.session_owner(id).as_deref() != Some(owner.as_str())
@@ -491,10 +494,10 @@ pub async fn guard(
         gatekeeper.server.note_http_rejection("session_not_found");
         return session_not_found();
     }
-    let closing = *request.method() == Method::DELETE;
+    let is_closing = *request.method() == Method::DELETE;
     request.extensions_mut().insert(principal);
     let mut response = next.run(request).await;
-    if gatekeeper.older_client_sessions && !is_rest {
+    if gatekeeper.allow_older_client_sessions && !is_rest {
         match &session {
             None => {
                 if let Some(created) = response
@@ -505,7 +508,7 @@ pub async fn guard(
                     gatekeeper.bind_session(created, &owner).await;
                 }
             }
-            Some(id) if closing && response.status().is_success() => {
+            Some(id) if is_closing && response.status().is_success() => {
                 gatekeeper.unbind_session(id);
             }
             Some(_) => {}
@@ -581,7 +584,7 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
     let server = Arc::clone(&gatekeeper.server);
     let http = &settings.http;
     let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(http.older_client_sessions.value)
+        .with_legacy_session_mode(http.allow_older_client_sessions.value)
         .with_json_response(true)
         .with_cancellation_token(gatekeeper.cancel.clone())
         .with_allowed_hosts(http.allowed_hosts.value.clone())
@@ -620,18 +623,18 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
 }
 
 fn cors_layer(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
-    let allowed: Vec<HeaderValue> = origins
+    let allowed_origins: Vec<HeaderValue> = origins
         .iter()
         .filter_map(|origin| origin.parse().ok())
         .collect();
-    if allowed.is_empty() {
+    if allowed_origins.is_empty() {
         return None;
     }
     Some(
         tower_http::cors::CorsLayer::new()
             .allow_methods([Method::GET, Method::POST])
             .allow_headers([header::ACCEPT, header::AUTHORIZATION, header::CONTENT_TYPE])
-            .allow_origin(tower_http::cors::AllowOrigin::list(allowed))
+            .allow_origin(tower_http::cors::AllowOrigin::list(allowed_origins))
             .max_age(Duration::from_secs(600)),
     )
 }
@@ -768,15 +771,15 @@ pub async fn serve(
     stop.cancel();
     limiter_sweeper.abort();
     drop(listener);
-    let mut second_signal = false;
+    let mut saw_second_signal = false;
     let drained = tokio::select! {
         drained = tokio::time::timeout(deadline, graceful.shutdown()) => drained.is_ok(),
         _ = shutdown_signal() => {
-            second_signal = true;
+            saw_second_signal = true;
             false
         }
     };
-    if second_signal {
+    if saw_second_signal {
         tracing::warn!("a second signal arrived; releasing handles and flushing the audit log now");
     } else if !drained {
         tracing::warn!(
@@ -785,7 +788,7 @@ pub async fn serve(
         );
     }
     gatekeeper.cancel.cancel();
-    let teardown = if second_signal {
+    let teardown = if saw_second_signal {
         Duration::from_secs(2)
     } else {
         Duration::from_secs(10)
@@ -885,9 +888,9 @@ mod tests {
         assert_eq!(retry_after_seconds(Duration::ZERO), 1);
     }
 
-    fn headers(forwarded: &[&str]) -> axum::http::HeaderMap {
+    fn headers(forwarded_headers: &[&str]) -> axum::http::HeaderMap {
         let mut map = axum::http::HeaderMap::new();
-        for value in forwarded {
+        for value in forwarded_headers {
             map.append("x-forwarded-for", HeaderValue::from_str(value).unwrap());
         }
         map

@@ -8,9 +8,13 @@ use ownpg_core::server::{Principal, Server, audit_sink, http, stdio};
 use ownpg_core::{Error, ExitClass, Result};
 
 use crate::cli::{GlobalArgs, ServeArgs};
-use crate::context::{self, Process};
+use crate::context::{self, ProcessContext};
 
-pub(crate) fn run(global: &GlobalArgs, args: &ServeArgs, process: &Process) -> Result<ExitClass> {
+pub(crate) fn run(
+    global: &GlobalArgs,
+    args: &ServeArgs,
+    process: &ProcessContext,
+) -> Result<ExitClass> {
     let flags = context::flag_layer(&args.connection, global, Some(args))?;
     let lookup = context::keychain_lookup;
     let (settings, warnings) = resolve(
@@ -39,7 +43,7 @@ pub(crate) fn run(global: &GlobalArgs, args: &ServeArgs, process: &Process) -> R
     .map_err(|error| Error::ProtocolFailed {
         detail: format!("the runtime could not start: {error}"),
     })?;
-    let environment_tokens = process.env.var("OWNPG_BEARER_TOKENS").map(str::to_owned);
+    let environment_token_text = process.env.var("OWNPG_BEARER_TOKENS").map(str::to_owned);
     let over_http = args.http;
     if !over_http && let Some(notice) = stdio::terminal_notice() {
         let mut stderr = std::io::stderr().lock();
@@ -51,16 +55,16 @@ pub(crate) fn run(global: &GlobalArgs, args: &ServeArgs, process: &Process) -> R
         } else {
             Engine::start(Arc::clone(&settings), ssh_hints).await?
         };
-        let info = engine.info().await;
-        if let Some(warning) = info.tls_warning() {
+        let details = engine.details().await;
+        if let Some(warning) = details.tls_warning() {
             tracing::warn!("{warning}");
         }
         if let Some(warning) = engine.role().await?.warning() {
             tracing::warn!("{warning}");
         }
         tracing::info!(
-            target = %info.target,
-            database = %info.database,
+            target = %details.target,
+            database = %details.database,
             schema = %settings.schema.value,
             mode = %settings.mode.value,
             "connected"
@@ -80,7 +84,7 @@ pub(crate) fn run(global: &GlobalArgs, args: &ServeArgs, process: &Process) -> R
             let gatekeeper = Arc::new(http::Gatekeeper::build(
                 Arc::clone(&server),
                 &settings,
-                environment_tokens.as_deref(),
+                environment_token_text.as_deref(),
                 Principal::local(None),
             )?);
             let router = http::router(Arc::clone(&gatekeeper), &settings);

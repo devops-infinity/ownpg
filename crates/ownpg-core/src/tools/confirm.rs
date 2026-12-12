@@ -19,7 +19,8 @@ const TARGET_DIGEST_HEX_CHARS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pending {
-    pub v: u32,
+    #[serde(rename = "v")]
+    pub format_version: u32,
     pub tool: String,
     pub sql_sha256: String,
     pub principal: String,
@@ -99,7 +100,7 @@ impl Gate {
         let refusal = |detail: &str| Error::ConfirmationRequired {
             operation: format!("{detail}; confirm again"),
         };
-        if pending.v != PENDING_FORMAT {
+        if pending.format_version != PENDING_FORMAT {
             return Err(refusal(
                 "the confirmation was issued by another version of OwnPG",
             ));
@@ -183,7 +184,7 @@ impl Gate {
         rule: &str,
     ) -> Result<Verdict, ToolFailure> {
         let sealed = self.seal(&Pending {
-            v: PENDING_FORMAT,
+            format_version: PENDING_FORMAT,
             tool: tool.to_owned(),
             sql_sha256: classification.sql_sha256.clone(),
             principal: call.principal.clone(),
@@ -332,7 +333,7 @@ mod tests {
 
     fn pending() -> Pending {
         Pending {
-            v: PENDING_FORMAT,
+            format_version: PENDING_FORMAT,
             tool: "pg_delete".to_owned(),
             sql_sha256: "abc".to_owned(),
             principal: "tester".to_owned(),
@@ -371,7 +372,10 @@ mod tests {
             "{}",
             refused.remedy()
         );
-        let older_format = Pending { v: 0, ..pending() };
+        let older_format = Pending {
+            format_version: 0,
+            ..pending()
+        };
         assert!(
             gate.matches(&older_format, "pg_delete", "abc", "tester", "t1")
                 .is_err()

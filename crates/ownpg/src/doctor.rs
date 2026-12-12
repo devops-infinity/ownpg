@@ -9,8 +9,8 @@ use ownpg_core::tools::health::{
 use ownpg_core::{Error, ExitClass, Result};
 use serde::Serialize;
 
-use crate::cli::{DoctorArgs, GlobalArgs, OutputFormatArg};
-use crate::context::{self, Process};
+use crate::cli::{DoctorArgs, GlobalArgs, OutputFormatOption};
+use crate::context::{self, ProcessContext};
 use crate::output::{emit, stdout_error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -35,7 +35,7 @@ impl CheckStatus {
 pub(crate) struct Check {
     pub name: &'static str,
     pub status: CheckStatus,
-    pub required: bool,
+    pub is_required: bool,
     pub detail: String,
 }
 
@@ -55,7 +55,7 @@ impl Verdict {
     fn overall(checks: &[Check]) -> CheckStatus {
         if checks
             .iter()
-            .any(|check| check.required && check.status == CheckStatus::Failed)
+            .any(|check| check.is_required && check.status == CheckStatus::Failed)
         {
             CheckStatus::Failed
         } else if checks.iter().any(|check| check.status != CheckStatus::Ok) {
@@ -77,28 +77,32 @@ impl Verdict {
 fn check(
     name: &'static str,
     status: CheckStatus,
-    required: bool,
+    is_required: bool,
     detail: impl Into<String>,
 ) -> Check {
     Check {
         name,
         status,
-        required,
+        is_required,
         detail: detail.into(),
     }
 }
 
-pub(crate) fn run(global: &GlobalArgs, args: &DoctorArgs, process: &Process) -> Result<ExitClass> {
+pub(crate) fn run(
+    global: &GlobalArgs,
+    args: &DoctorArgs,
+    process: &ProcessContext,
+) -> Result<ExitClass> {
     let verdict = examine(global, args, process);
     match args.format {
-        OutputFormatArg::Json => {
+        OutputFormatOption::Json => {
             let rendered =
                 serde_json::to_string_pretty(&verdict).map_err(|error| Error::ProtocolFailed {
                     detail: format!("the report could not be serialized: {error}"),
                 })?;
             emit(|out| writeln!(out, "{rendered}")).map_err(stdout_error)?;
         }
-        OutputFormatArg::Text => {
+        OutputFormatOption::Text => {
             emit(|out| {
                 if let Some(report) = &verdict.report {
                     out.write_all(render_doctor(report).as_bytes())?;
@@ -109,7 +113,7 @@ pub(crate) fn run(global: &GlobalArgs, args: &DoctorArgs, process: &Process) -> 
                         "check {} [{}]{}: {}",
                         check.name,
                         check.status.as_str(),
-                        if check.required { "" } else { " (optional)" },
+                        if check.is_required { "" } else { " (optional)" },
                         check.detail
                     )?;
                 }
@@ -121,7 +125,7 @@ pub(crate) fn run(global: &GlobalArgs, args: &DoctorArgs, process: &Process) -> 
     Ok(verdict.exit_class())
 }
 
-fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &Process) -> Verdict {
+fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> Verdict {
     let mut checks = Vec::new();
     let config_file = &process.paths.config_file;
     checks.push(if config_file.exists() {
@@ -258,33 +262,38 @@ async fn run_connected_checks(
     settings: &Settings,
     checks: &mut Vec<Check>,
 ) -> Option<DoctorReport> {
-    let info = engine.info().await;
+    let details = engine.details().await;
     checks.push(check(
         "connection",
         CheckStatus::Ok,
         true,
-        format!("{} via {} as {}", info.target, info.via.as_str(), info.role),
+        format!(
+            "{} via {} as {}",
+            details.target,
+            details.via.as_str(),
+            details.role
+        ),
     ));
-    checks.push(match info.tls_warning() {
+    checks.push(match details.tls_warning() {
         Some(warning) => check("tls", CheckStatus::Warning, false, warning),
         None => check(
             "tls",
             CheckStatus::Ok,
             false,
-            match info.tls_used {
+            match details.is_tls_used {
                 Some(true) => "encrypted and verified as configured".to_owned(),
                 Some(false) => "not encrypted, as configured".to_owned(),
                 None => "not applicable on a Unix socket".to_owned(),
             },
         ),
     });
-    let features = ownpg_core::engine::Features::from_version(info.server_version_num);
-    checks.push(match features.version_warning(&info.server_version) {
+    let features = ownpg_core::engine::Features::from_version(details.server_version_num);
+    checks.push(match features.version_warning(&details.server_version) {
         None => check(
             "server_version",
             CheckStatus::Ok,
             false,
-            format!("PostgreSQL {}", info.server_version),
+            format!("PostgreSQL {}", details.server_version),
         ),
         Some(warning) => check("server_version", CheckStatus::Warning, false, warning),
     });
@@ -304,10 +313,10 @@ async fn run_connected_checks(
         "search_path",
         CheckStatus::Ok,
         false,
-        if info.pooled {
+        if details.pooled {
             "empty; the connection is pooled and every name must be qualified".to_owned()
         } else {
-            info.search_path.clone()
+            details.search_path.clone()
         },
     ));
     checks.push(match public_schema_grants_create(engine).await {

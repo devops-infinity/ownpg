@@ -9,7 +9,9 @@ use crate::audit::Decision;
 use crate::classify::{self, Classification, SchemaScope, StatementClass};
 use crate::config::Mode;
 use crate::error::Error;
-use crate::render::{QualifiedName, expression, ident_list, quote_ident, quote_literal, verify};
+use crate::render::{
+    QualifiedName, expression, identifier_list, quote_identifier, quote_literal, verify,
+};
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
@@ -240,9 +242,9 @@ pub struct DryRun {
     pub kind: String,
     pub class: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub destructive: Option<String>,
+    pub destructive_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cascades_to: Vec<String>,
+    pub cascade_targets: Vec<String>,
     pub fingerprint: String,
     pub notice: &'static str,
 }
@@ -287,10 +289,10 @@ pub fn returning_prefixed(columns: &[String], prefix: &str) -> Result<String, Er
     if columns.len() == 1 && columns.first().is_some_and(|column| column == "*") {
         return Ok(format!(" RETURNING {prefix}*"));
     }
-    ident_list("returning", columns)?;
+    identifier_list("returning", columns)?;
     let listed: Vec<String> = columns
         .iter()
-        .map(|column| format!("{prefix}{}", quote_ident(column)))
+        .map(|column| format!("{prefix}{}", quote_identifier(column)))
         .collect();
     Ok(format!(" RETURNING {}", listed.join(", ")))
 }
@@ -309,9 +311,9 @@ fn exact_numbers(field: &str, value: &serde_json::Value) -> Result<(), Error> {
             }
             Ok(())
         }
-        serde_json::Value::Array(items) => {
-            items.iter().try_for_each(|item| exact_numbers(field, item))
-        }
+        serde_json::Value::Array(elements) => elements
+            .iter()
+            .try_for_each(|element| exact_numbers(field, element)),
         serde_json::Value::Object(map) => {
             map.values().try_for_each(|item| exact_numbers(field, item))
         }
@@ -345,7 +347,7 @@ fn update_targets(
             .cloned()
             .collect());
     }
-    ident_list("update_columns", update_columns)?;
+    identifier_list("update_columns", update_columns)?;
     if let Some(unset) = update_columns
         .iter()
         .find(|column| !columns.contains(column))
@@ -385,7 +387,7 @@ fn column_union(rows: &[serde_json::Map<String, serde_json::Value>]) -> Result<V
             detail: "at least one row with one column is required".to_owned(),
         });
     }
-    ident_list("rows", &columns)?;
+    identifier_list("rows", &columns)?;
     Ok(columns)
 }
 
@@ -396,29 +398,32 @@ pub fn dry_run_reply(sql: &str, classification: &Classification) -> Outcome {
 fn dry_run_listing(
     sql: &str,
     classification: &Classification,
-    cascades_to: Vec<String>,
+    cascade_targets: Vec<String>,
 ) -> Outcome {
     let result = DryRun {
         dry_run: true,
         sql: sql.to_owned(),
         kind: classification.kind.clone(),
         class: classification.class.as_str().to_owned(),
-        destructive: classification.destructive_reason.clone(),
-        cascades_to,
+        destructive_reason: classification.destructive_reason.clone(),
+        cascade_targets,
         fingerprint: classification.fingerprint.clone(),
         notice: UNTRUSTED_NOTICE,
     };
-    let cascade_text = if result.cascades_to.is_empty() {
+    let cascade_text = if result.cascade_targets.is_empty() {
         String::new()
     } else {
-        format!("\nCASCADE also drops: {}", result.cascades_to.join(", "))
+        format!(
+            "\nCASCADE also drops: {}",
+            result.cascade_targets.join(", ")
+        )
     };
     let text = format!(
         "dry run: {} ({}){}{cascade_text}\n{}\n",
         result.kind,
         result.class,
         result
-            .destructive
+            .destructive_reason
             .as_ref()
             .map_or(String::new(), |rule| format!(", destructive: {rule}")),
         sql
@@ -440,22 +445,22 @@ pub async fn execute(
     transaction: &str,
 ) -> Outcome {
     let settings = call.settings();
-    let pooled = call.engine().info().await.pooled;
+    let pooled = call.engine().details().await.pooled;
     let scope = SchemaScope {
         schema: &settings.schema.value,
         require_qualified_names: pooled,
     };
     classify::authorize(classification, settings.mode.value, &scope)
         .map_err(|error| ToolFailure::from(error).with_facts(facts_for(classification)))?;
-    let cascades_to = cascade_listing(call, classification)
+    let cascade_targets = cascade_listing(call, classification)
         .await
         .map_err(|error| error.with_facts(facts_for(classification)))?;
     if dry_run {
-        return dry_run_listing(sql, classification, cascades_to);
+        return dry_run_listing(sql, classification, cascade_targets);
     }
     let mut checked = classification.clone();
-    if !cascades_to.is_empty() {
-        let also = format!("CASCADE also drops {}", cascades_to.join(", "));
+    if !cascade_targets.is_empty() {
+        let also = format!("CASCADE also drops {}", cascade_targets.join(", "));
         checked.destructive_reason = Some(match &classification.destructive_reason {
             Some(reason) => format!("{reason}; {also}"),
             None => also,
@@ -467,15 +472,15 @@ pub async fn execute(
     };
     let mut facts = facts_for(classification);
     facts.decision = Some(decision);
-    let handle = (!transaction.trim().is_empty()).then(|| transaction.trim());
-    facts.handle_id = handle.map(str::to_owned);
+    let handle_id = (!transaction.trim().is_empty()).then(|| transaction.trim());
+    facts.handle_id = handle_id.map(str::to_owned);
     let result = call
         .engine()
         .run_write(
             sql,
             call.caps(0),
             &call.principal,
-            handle,
+            handle_id,
             classification.runs_outside_transaction,
         )
         .await
@@ -492,12 +497,12 @@ async fn cascade_listing(
     }
     let dependents = super::cascade::dependents(call.engine(), classification).await?;
     let served = &call.settings().schema.value;
-    let outside: Vec<&super::cascade::Dependent> = dependents
+    let outside_dependents: Vec<&super::cascade::Dependent> = dependents
         .iter()
         .filter(|dependent| dependent.schema.as_deref() != Some(served.as_str()))
         .collect();
-    if !outside.is_empty() {
-        let named: Vec<String> = outside
+    if !outside_dependents.is_empty() {
+        let named_columns: Vec<String> = outside_dependents
             .iter()
             .take(super::cascade::LISTED_DEPENDENTS)
             .map(|dependent| dependent.label())
@@ -505,7 +510,7 @@ async fn cascade_listing(
         return Err(Error::StatementRefused {
             rule: format!(
                 "CASCADE would also drop objects outside the served schema `{served}`: {}; remove those dependencies first",
-                named.join(", ")
+                named_columns.join(", ")
             ),
             mode: call.settings().mode.value.to_string(),
         }
@@ -534,10 +539,10 @@ pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
             .into());
         }
         let columns = column_union(&args.rows)?;
-        let column_sql = ident_list("rows", &columns)?;
+        let column_sql = identifier_list("rows", &columns)?;
         let source_columns: Vec<String> = columns
             .iter()
-            .map(|column| format!("source.{}", quote_ident(column)))
+            .map(|column| format!("source.{}", quote_identifier(column)))
             .collect();
         let mut sql = format!(
             "INSERT INTO {} ({column_sql}) SELECT {} FROM jsonb_populate_recordset(NULL::{}, {}) AS source",
@@ -554,12 +559,12 @@ pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
                 } else {
                     sql.push_str(&format!(
                         " ON CONFLICT ({}) DO NOTHING",
-                        ident_list("conflict_columns", &args.conflict_columns)?
+                        identifier_list("conflict_columns", &args.conflict_columns)?
                     ));
                 }
             }
             OnConflict::Update => {
-                let targets = ident_list("conflict_columns", &args.conflict_columns)?;
+                let targets = identifier_list("conflict_columns", &args.conflict_columns)?;
                 if let Some(partial) = args.rows.iter().position(|row| row.len() != columns.len()) {
                     return Err(Error::ArgumentInvalid {
                         argument: "rows".to_owned(),
@@ -575,7 +580,7 @@ pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
                 let assignments: Vec<String> = updates
                     .iter()
                     .map(|column| {
-                        let quoted = quote_ident(column);
+                        let quoted = quote_identifier(column);
                         format!("{quoted} = EXCLUDED.{quoted}")
                     })
                     .collect();
@@ -612,10 +617,10 @@ pub fn update(call: Call, args: UpdateArgs) -> BoxFuture<'static, Outcome> {
             .into());
         }
         let columns: Vec<String> = args.set.keys().cloned().collect();
-        let column_sql = ident_list("set", &columns)?;
+        let column_sql = identifier_list("set", &columns)?;
         let source_columns: Vec<String> = columns
             .iter()
-            .map(|column| format!("source.{}", quote_ident(column)))
+            .map(|column| format!("source.{}", quote_identifier(column)))
             .collect();
         let mut sql = format!(
             "UPDATE {} SET ({column_sql}) = (SELECT {} FROM jsonb_populate_record(NULL::{}, {}) AS source)",
@@ -640,7 +645,7 @@ pub fn update(call: Call, args: UpdateArgs) -> BoxFuture<'static, Outcome> {
             } else if args.returning.first().is_some_and(|column| column == "*") {
                 ", *".to_owned()
             } else {
-                format!(", {}", ident_list("returning", &args.returning)?)
+                format!(", {}", identifier_list("returning", &args.returning)?)
             };
             sql.push_str(&format!(
                 " RETURNING WITH (OLD AS old_row, NEW AS new_row) to_jsonb(old_row) AS old_row, to_jsonb(new_row) AS new_row{extra}"
@@ -712,7 +717,7 @@ pub fn merge(call: Call, args: MergeArgs) -> BoxFuture<'static, Outcome> {
             .into());
         }
         let columns = column_union(&args.rows)?;
-        ident_list("match_on", &args.match_on)?;
+        identifier_list("match_on", &args.match_on)?;
         for key in &args.match_on {
             if !columns.contains(key) {
                 return Err(Error::ArgumentInvalid {
@@ -724,23 +729,23 @@ pub fn merge(call: Call, args: MergeArgs) -> BoxFuture<'static, Outcome> {
         }
         let updates = update_targets(&columns, &args.match_on, &args.update_columns)?;
         let given = unused_alias(&columns, "ownpg_given");
-        let selected: Vec<String> = columns
+        let selected_columns: Vec<String> = columns
             .iter()
-            .map(|column| format!("populated.{}", quote_ident(column)))
+            .map(|column| format!("populated.{}", quote_identifier(column)))
             .collect();
         let joins: Vec<String> = args
             .match_on
             .iter()
             .map(|column| {
-                let quoted = quote_ident(column);
+                let quoted = quote_identifier(column);
                 format!("target.{quoted} = source.{quoted}")
             })
             .collect();
         let mut sql = format!(
             "MERGE INTO {} AS target USING (SELECT given.item AS {}, {} FROM jsonb_array_elements({}) AS given(item), jsonb_populate_record(NULL::{}, given.item) AS populated) AS source ON {}",
             table.sql(),
-            quote_ident(&given),
-            selected.join(", "),
+            quote_identifier(&given),
+            selected_columns.join(", "),
             json_literal("rows", &rows_value(&args.rows))?,
             table.sql(),
             joins.join(" AND ")
@@ -751,10 +756,10 @@ pub fn merge(call: Call, args: MergeArgs) -> BoxFuture<'static, Outcome> {
             let assignments: Vec<String> = updates
                 .iter()
                 .map(|column| {
-                    let quoted = quote_ident(column);
+                    let quoted = quote_identifier(column);
                     format!(
                         "{quoted} = CASE WHEN source.{} ? {} THEN source.{quoted} ELSE target.{quoted} END",
-                        quote_ident(&given),
+                        quote_identifier(&given),
                         quote_literal(column)
                     )
                 })
@@ -767,11 +772,11 @@ pub fn merge(call: Call, args: MergeArgs) -> BoxFuture<'static, Outcome> {
         if args.insert_unmatched {
             let source_columns: Vec<String> = columns
                 .iter()
-                .map(|column| format!("source.{}", quote_ident(column)))
+                .map(|column| format!("source.{}", quote_identifier(column)))
                 .collect();
             sql.push_str(&format!(
                 " WHEN NOT MATCHED THEN INSERT ({}) VALUES ({})",
-                ident_list("rows", &columns)?,
+                identifier_list("rows", &columns)?,
                 source_columns.join(", ")
             ));
         }
@@ -867,11 +872,11 @@ fn unparsed_reply(sql: &str, args: &RunWriteArgs, failure: ToolFailure) -> Outco
             sql: sql.to_owned(),
             kind: "unparsed".to_owned(),
             class: "unknown".to_owned(),
-            destructive: Some(
+            destructive_reason: Some(
                 "the parser could not read this statement, so its class and effect are unknown"
                     .to_owned(),
             ),
-            cascades_to: Vec::new(),
+            cascade_targets: Vec::new(),
             fingerprint,
             notice: UNTRUSTED_NOTICE,
         };
@@ -923,7 +928,7 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
         let column_sql = if args.columns.is_empty() {
             String::new()
         } else {
-            format!(" ({})", ident_list("columns", &args.columns)?)
+            format!(" ({})", identifier_list("columns", &args.columns)?)
         };
         match args.direction {
             CopyDirection::In => {
@@ -951,11 +956,12 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     .into());
                 }
                 let mut facts = facts_for(&classification);
-                let handle = (!args.transaction.trim().is_empty()).then(|| args.transaction.trim());
-                facts.handle_id = handle.map(str::to_owned);
+                let handle_id =
+                    (!args.transaction.trim().is_empty()).then(|| args.transaction.trim());
+                facts.handle_id = handle_id.map(str::to_owned);
                 let loaded = call
                     .engine()
-                    .copy_in(&sql, args.data.as_bytes(), &call.principal, handle)
+                    .copy_in(&sql, args.data.as_bytes(), &call.principal, handle_id)
                     .await
                     .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
                 facts.row_count = Some(loaded);

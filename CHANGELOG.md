@@ -16,6 +16,7 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 - `tools/release.sh` pushes the container image to `ghcr.io/devops-infinity/ownpg` under the version and `latest`, as `linux/amd64`, beside the crates, npm, Homebrew, and GitHub release steps. `OWNPG_SKIP_CONTAINER=1` skips it on a host without docker or without a `ghcr.io` login.
 - `tools/verify.sh` gains the steps it was missing: the MSRV check against Rust 1.89, the suppression recheck dates, the manifest versions against `Cargo.toml`, the 80 percent coverage floor, and a secret scan of the tree and of the commit history.
+- Breaking: several names now say what the thing holds. A tool result reports `cascade_targets`, `destructive_reason`, `statement_count`, `open_cursor_count`, `member_roles`, and `plan_steps`; `pg_index` takes `include_columns`; `/v1/tools` reports `isReadOnly` and `isDestructive`; the profile keys are `http.allow_older_client_sessions` and `audit_keep_file_count`; `ownpg health` takes `--timeout-seconds`; and the library exports `CatalogColumn`, `CatalogConstraint`, `CatalogIndex`, `CatalogTrigger`, `CatalogPolicy`, `CatalogPartition`, `SessionDetails`, `HandleStatus`, `SessionFactory`, and `ProcessContext`. A client or caller that used an old name moves to the new one.
 
 ## [0.1.2] - 2026-09-24
 

@@ -19,9 +19,9 @@ pub struct ToolSpec {
     pub group: Option<ToolGroup>,
     pub modes: &'static [Mode],
     pub scope: &'static str,
-    pub read_only: bool,
-    pub destructive: bool,
-    pub idempotent: bool,
+    pub is_read_only: bool,
+    pub is_destructive: bool,
+    pub is_repeat_safe: bool,
     pub program: Option<&'static str>,
     pub deprecated: Option<Deprecation>,
 }
@@ -74,9 +74,9 @@ impl ToolSpec {
     #[must_use]
     pub fn annotations(&self) -> ToolAnnotations {
         ToolAnnotations::with_title(self.title)
-            .read_only(self.read_only)
-            .destructive(self.destructive)
-            .idempotent(self.idempotent)
+            .read_only(self.is_read_only)
+            .destructive(self.is_destructive)
+            .idempotent(self.is_repeat_safe)
             .open_world(false)
     }
 
@@ -111,9 +111,9 @@ const fn read_tool(name: &'static str, title: &'static str, modes: &'static [Mod
         group: None,
         modes,
         scope: SCOPE_READ,
-        read_only: true,
-        destructive: false,
-        idempotent: true,
+        is_read_only: true,
+        is_destructive: false,
+        is_repeat_safe: true,
         program: None,
         deprecated: None,
     }
@@ -123,8 +123,8 @@ const fn write_tool(
     name: &'static str,
     title: &'static str,
     group: ToolGroup,
-    destructive: bool,
-    idempotent: bool,
+    is_destructive: bool,
+    is_repeat_safe: bool,
 ) -> ToolSpec {
     ToolSpec {
         name,
@@ -132,9 +132,9 @@ const fn write_tool(
         group: Some(group),
         modes: WRITE_MODES,
         scope: scope_for(Some(group)),
-        read_only: false,
-        destructive,
-        idempotent,
+        is_read_only: false,
+        is_destructive,
+        is_repeat_safe,
         program: None,
         deprecated: None,
     }
@@ -255,8 +255,12 @@ pub const PG_PRIVILEGES: ToolSpec = write_tool(
     true,
 );
 
-const fn maintenance_tool(name: &'static str, title: &'static str, destructive: bool) -> ToolSpec {
-    write_tool(name, title, ToolGroup::Maintenance, destructive, true)
+const fn maintenance_tool(
+    name: &'static str,
+    title: &'static str,
+    is_destructive: bool,
+) -> ToolSpec {
+    write_tool(name, title, ToolGroup::Maintenance, is_destructive, true)
 }
 
 const fn monitoring_tool(name: &'static str, title: &'static str) -> ToolSpec {
@@ -266,9 +270,9 @@ const fn monitoring_tool(name: &'static str, title: &'static str) -> ToolSpec {
         group: Some(ToolGroup::Monitoring),
         modes: READ_MODES,
         scope: SCOPE_READ,
-        read_only: true,
-        destructive: false,
-        idempotent: true,
+        is_read_only: true,
+        is_destructive: false,
+        is_repeat_safe: true,
         program: None,
         deprecated: None,
     }
@@ -303,8 +307,8 @@ const fn host_tool(
     title: &'static str,
     program: &'static str,
     modes: &'static [Mode],
-    read_only: bool,
-    destructive: bool,
+    is_read_only: bool,
+    is_destructive: bool,
 ) -> ToolSpec {
     ToolSpec {
         name,
@@ -312,9 +316,9 @@ const fn host_tool(
         group: Some(ToolGroup::Host),
         modes,
         scope: SCOPE_HOST,
-        read_only,
-        destructive,
-        idempotent: !destructive,
+        is_read_only,
+        is_destructive,
+        is_repeat_safe: !is_destructive,
         program: Some(program),
         deprecated: None,
     }
@@ -447,7 +451,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_deprecated_tool_names_its_replacement_and_removal_version_first() {
+    fn a_removed_tool_names_its_replacement_and_removal_version_first() {
         let retired = ToolSpec {
             deprecated: Some(Deprecation {
                 replacement: "pg_run_query",
@@ -520,12 +524,12 @@ mod tests {
                 )
             })
             .collect();
-        let expected: Vec<(String, String)> = TOOLS
+        let expected_pairs: Vec<(String, String)> = TOOLS
             .iter()
             .filter(|tool| tool.group.is_none())
             .map(|tool| (tool.name.to_owned(), tool.title.to_owned()))
             .collect();
-        assert_eq!(listed, expected);
+        assert_eq!(listed, expected_pairs);
         let prompts: Vec<&str> = manifest["prompts"]
             .as_array()
             .expect("prompts is an array")

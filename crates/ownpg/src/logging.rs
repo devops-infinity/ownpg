@@ -10,7 +10,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
-use crate::cli::{GlobalArgs, LogFormatArg};
+use crate::cli::{GlobalArgs, LogFormatOption};
 
 #[derive(Debug)]
 pub(crate) struct LogGuard {
@@ -78,34 +78,40 @@ impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for EscapedFields {
 
 fn escape_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
+    for character in text.chars() {
+        match character {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            '\t' => out.push(c),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:04x}}}", u32::from(c))),
-            c => out.push(c),
+            '\t' => out.push(character),
+            character if character.is_control() => {
+                out.push_str(&format!("\\u{{{:04x}}}", u32::from(character)))
+            }
+            character => out.push(character),
         }
     }
     out
 }
 
-pub(crate) fn init(global: &GlobalArgs, paths: &AppPaths, human_output: bool) -> Result<LogGuard> {
+pub(crate) fn init(
+    global: &GlobalArgs,
+    paths: &AppPaths,
+    is_human_output: bool,
+) -> Result<LogGuard> {
     let rust_log = std::env::var("RUST_LOG").ok();
     let env_filter = log_filter(global, rust_log.as_deref());
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_target(false)
         .with_writer(io::stderr);
-    let plain = human_output && global.verbose == 0 && !global.quiet;
-    let stderr_layer = match (global.log_format, plain) {
-        (LogFormatArg::Text, true) => stderr_layer
+    let is_plain = is_human_output && global.verbose == 0 && !global.quiet;
+    let stderr_layer = match (global.log_format, is_plain) {
+        (LogFormatOption::Text, true) => stderr_layer
             .fmt_fields(EscapedFields::default())
             .without_time()
             .with_level(false)
             .boxed(),
-        (LogFormatArg::Text, false) => stderr_layer.fmt_fields(EscapedFields::default()).boxed(),
-        (LogFormatArg::Json, _) => stderr_layer.json().flatten_event(true).boxed(),
+        (LogFormatOption::Text, false) => stderr_layer.fmt_fields(EscapedFields::default()).boxed(),
+        (LogFormatOption::Json, _) => stderr_layer.json().flatten_event(true).boxed(),
     };
     let (file_layer, worker) = match &global.log_file {
         Some(path) => {
@@ -137,8 +143,8 @@ pub(crate) fn init(global: &GlobalArgs, paths: &AppPaths, human_output: bool) ->
                 .with_ansi(false)
                 .with_writer(writer);
             let layer = match global.log_format {
-                LogFormatArg::Text => layer.fmt_fields(EscapedFields::default()).boxed(),
-                LogFormatArg::Json => layer.json().flatten_event(true).boxed(),
+                LogFormatOption::Text => layer.fmt_fields(EscapedFields::default()).boxed(),
+                LogFormatOption::Json => layer.json().flatten_event(true).boxed(),
             };
             (Some((layer, directory.to_path_buf())), Some(guard))
         }
@@ -292,7 +298,7 @@ mod tests {
             verbose,
             quiet,
             no_input: false,
-            log_format: LogFormatArg::Text,
+            log_format: LogFormatOption::Text,
             log_file: None,
             config: None,
         }

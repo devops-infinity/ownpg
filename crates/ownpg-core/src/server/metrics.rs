@@ -270,12 +270,12 @@ pub struct Counters {
 }
 
 impl Counters {
-    pub fn record_call(&self, refused: bool, failed: bool) {
+    pub fn record_call(&self, was_refused: bool, did_fail: bool) {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        if refused {
+        if was_refused {
             self.refusals.fetch_add(1, Ordering::Relaxed);
         }
-        if failed {
+        if did_fail {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
     }

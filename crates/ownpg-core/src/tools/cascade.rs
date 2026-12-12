@@ -1,7 +1,7 @@
 use crate::classify::{CascadeTarget, Classification};
 use crate::engine::Engine;
 use crate::error::Result;
-use crate::render::{quote_ident, quote_literal};
+use crate::render::{quote_identifier, quote_literal};
 
 use super::catalog::read_column;
 
@@ -21,19 +21,22 @@ impl Dependent {
     }
 }
 
-fn text_array(items: &[String]) -> String {
-    let quoted: Vec<String> = items.iter().map(|item| quote_literal(item)).collect();
-    format!("ARRAY[{}]::text[]", quoted.join(", "))
+fn text_array(values: &[String]) -> String {
+    let quoted_values: Vec<String> = values.iter().map(|value| quote_literal(value)).collect();
+    format!("ARRAY[{}]::text[]", quoted_values.join(", "))
 }
 
 fn address_sql(target: &CascadeTarget) -> String {
     match (&target.args, target.kind) {
         (None, "function" | "procedure" | "routine" | "aggregate") => {
-            let qualified: Vec<String> =
-                target.names.iter().map(|part| quote_ident(part)).collect();
+            let qualified_names: Vec<String> = target
+                .names
+                .iter()
+                .map(|part| quote_identifier(part))
+                .collect();
             format!(
                 "SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass::oid, pg_catalog.to_regproc({})::oid, 0::int4",
-                quote_literal(&qualified.join("."))
+                quote_literal(&qualified_names.join("."))
             )
         }
         (args, kind) => format!(
@@ -150,14 +153,14 @@ mod tests {
 
     #[test]
     fn a_long_list_is_cut_with_a_count() {
-        let many: Vec<Dependent> = (0..LISTED_DEPENDENTS + 3)
+        let dependents: Vec<Dependent> = (0..LISTED_DEPENDENTS + 3)
             .map(|index| Dependent {
                 kind: "view".to_owned(),
                 identity: format!("app.v{index}"),
                 schema: Some("app".to_owned()),
             })
             .collect();
-        let labels = listed(&many);
+        let labels = listed(&dependents);
         assert_eq!(labels.len(), LISTED_DEPENDENTS + 1);
         assert_eq!(labels.last().map(String::as_str), Some("and 3 more"));
     }

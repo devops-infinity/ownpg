@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Toggle, if_exists_clause, run_ddl, scoped_name};
 use crate::error::{Error, Result};
-use crate::render::{quote_ident, quote_literal, validate_ident};
+use crate::render::{quote_identifier, quote_literal, validate_identifier};
 use crate::tool_specs;
 use crate::tools::{Call, Outcome, Route, route};
 
@@ -68,7 +68,7 @@ pub struct PublicationArgs {
 
 fn publish_value(text: &str) -> Result<String> {
     const ALLOWED: [&str; 4] = ["insert", "update", "delete", "truncate"];
-    let mut seen = Vec::new();
+    let mut seen_tables = Vec::new();
     for token in text.split(',') {
         let token = token.trim().to_ascii_lowercase();
         if token.is_empty() {
@@ -80,15 +80,15 @@ fn publish_value(text: &str) -> Result<String> {
                 detail: format!("`{token}` is not insert, update, delete, or truncate"),
             });
         }
-        seen.push(token);
+        seen_tables.push(token);
     }
-    if seen.is_empty() {
+    if seen_tables.is_empty() {
         return Err(Error::ArgumentInvalid {
             argument: "publish".to_owned(),
             detail: "publish needs at least one of insert, update, delete, truncate".to_owned(),
         });
     }
-    Ok(seen.join(", "))
+    Ok(seen_tables.join(", "))
 }
 
 fn table_list(call: &Call, tables: &[String]) -> Result<String> {
@@ -98,17 +98,17 @@ fn table_list(call: &Call, tables: &[String]) -> Result<String> {
             detail: "at least one table is required".to_owned(),
         });
     }
-    let mut rendered = Vec::with_capacity(tables.len());
+    let mut rendered_tables = Vec::with_capacity(tables.len());
     for table in tables {
-        rendered.push(scoped_name(call, "tables", table)?.sql());
+        rendered_tables.push(scoped_name(call, "tables", table)?.sql());
     }
-    Ok(rendered.join(", "))
+    Ok(rendered_tables.join(", "))
 }
 
 pub fn publication(call: Call, args: PublicationArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        validate_ident("name", &args.name)?;
-        let name = quote_ident(&args.name);
+        validate_identifier("name", &args.name)?;
+        let name = quote_identifier(&args.name);
         let (sql, kinds): (String, &[&str]) = match args.operation {
             PublicationOperation::Create => {
                 if args.for_all_tables && !args.tables.is_empty() {
@@ -171,21 +171,21 @@ pub fn publication(call: Call, args: PublicationArgs) -> BoxFuture<'static, Outc
                 &["AlterPublicationStmt"],
             ),
             PublicationOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER PUBLICATION {name} RENAME TO {}",
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
             }
             PublicationOperation::SetOwner => {
-                validate_ident("owner", &args.owner)?;
+                validate_identifier("owner", &args.owner)?;
                 (
                     format!(
                         "ALTER PUBLICATION {name} OWNER TO {}",
-                        quote_ident(&args.owner)
+                        quote_identifier(&args.owner)
                     ),
                     &["AlterOwnerStmt"],
                 )

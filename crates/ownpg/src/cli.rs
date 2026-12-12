@@ -63,10 +63,10 @@ pub(crate) struct GlobalArgs {
         global = true,
         value_enum,
         value_name = "FORMAT",
-        default_value_t = LogFormatArg::Text,
+        default_value_t = LogFormatOption::Text,
         help = "Shape of the log lines on stderr"
     )]
-    pub log_format: LogFormatArg,
+    pub log_format: LogFormatOption,
 
     #[arg(
         long,
@@ -172,7 +172,7 @@ pub(crate) enum Command {
     #[command(about = "Write a shell completion script to stdout")]
     Completions {
         #[arg(value_enum, help = "The shell to generate for")]
-        shell: ShellArg,
+        shell: ShellOption,
     },
 }
 
@@ -193,7 +193,7 @@ pub(crate) struct ConnectionArgs {
         value_name = "MODE",
         help = "Access mode for this run [env: OWNPG_MODE]"
     )]
-    pub mode: Option<ModeArg>,
+    pub mode: Option<ModeOption>,
 
     #[arg(
         short = 'd',
@@ -241,7 +241,7 @@ pub(crate) struct ConnectionArgs {
         value_name = "MODE",
         help = "TLS requirement, with the libpq meaning of each value [env: OWNPG_SSLMODE]"
     )]
-    pub sslmode: Option<SslModeArg>,
+    pub sslmode: Option<SslModeOption>,
 
     #[arg(
         long,
@@ -278,7 +278,7 @@ pub(crate) struct ConnectionArgs {
         value_name = "TRANSPORT",
         help = "SSH client: the built-in one, or the system ssh command [env: OWNPG_SSH_TRANSPORT]"
     )]
-    pub ssh_transport: Option<SshTransportArg>,
+    pub ssh_transport: Option<SshTransportOption>,
 
     #[arg(
         long,
@@ -340,7 +340,7 @@ pub(crate) struct ServeArgs {
         value_name = "MODE",
         help = "How HTTP clients prove who they are [env: OWNPG_AUTH]"
     )]
-    pub auth: Option<AuthArg>,
+    pub auth: Option<AuthOption>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -371,7 +371,7 @@ pub(crate) struct HealthArgs {
         value_parser = clap::value_parser!(u64).range(1..=60),
         help = "Give up after this many seconds"
     )]
-    pub timeout: u64,
+    pub timeout_seconds: u64,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -383,10 +383,10 @@ pub(crate) struct DoctorArgs {
         long,
         value_enum,
         value_name = "FORMAT",
-        default_value_t = OutputFormatArg::Text,
+        default_value_t = OutputFormatOption::Text,
         help = "Report shape"
     )]
-    pub format: OutputFormatArg,
+    pub format: OutputFormatOption,
 }
 
 #[derive(Debug, Subcommand)]
@@ -400,10 +400,10 @@ pub(crate) enum ConfigCommand {
             long,
             value_enum,
             value_name = "FORMAT",
-            default_value_t = OutputFormatArg::Text,
+            default_value_t = OutputFormatOption::Text,
             help = "Report shape"
         )]
-        format: OutputFormatArg,
+        format: OutputFormatOption,
     },
 
     #[command(about = "Print the profile file path and the data and log directories")]
@@ -412,10 +412,10 @@ pub(crate) enum ConfigCommand {
             long,
             value_enum,
             value_name = "FORMAT",
-            default_value_t = OutputFormatArg::Text,
+            default_value_t = OutputFormatOption::Text,
             help = "Report shape"
         )]
-        format: OutputFormatArg,
+        format: OutputFormatOption,
     },
 
     #[command(about = "Write an example profile file")]
@@ -497,7 +497,7 @@ pub(crate) enum AuditCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ModeArg {
+pub(crate) enum ModeOption {
     #[value(name = "read-only", aliases = ["ro", "readonly"])]
     ReadOnly,
     #[value(name = "write-only", aliases = ["wo", "writeonly"])]
@@ -507,7 +507,7 @@ pub(crate) enum ModeArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum SslModeArg {
+pub(crate) enum SslModeOption {
     Disable,
     Allow,
     Prefer,
@@ -519,33 +519,33 @@ pub(crate) enum SslModeArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum SshTransportArg {
+pub(crate) enum SshTransportOption {
     #[value(name = "in-process")]
     InProcess,
     System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum AuthArg {
+pub(crate) enum AuthOption {
     None,
     Bearer,
     Oauth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum LogFormatArg {
+pub(crate) enum LogFormatOption {
     Text,
     Json,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum OutputFormatArg {
+pub(crate) enum OutputFormatOption {
     Text,
     Json,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ShellArg {
+pub(crate) enum ShellOption {
     Bash,
     Elvish,
     Fish,
@@ -616,13 +616,13 @@ mod tests {
     #[test]
     fn every_subcommand_has_a_help_line() {
         fn check(command: &clap::Command) {
-            for sub in command.get_subcommands() {
+            for subcommand in command.get_subcommands() {
                 assert!(
-                    sub.get_about().is_some(),
+                    subcommand.get_about().is_some(),
                     "{} has no help line",
-                    sub.get_name()
+                    subcommand.get_name()
                 );
-                check(sub);
+                check(subcommand);
             }
         }
         check(&Cli::command());
@@ -664,7 +664,7 @@ mod tests {
         let Some(Command::Serve(args)) = served.command else {
             panic!("serve was expected");
         };
-        assert_eq!(args.connection.mode, Some(ModeArg::ReadWrite));
+        assert_eq!(args.connection.mode, Some(ModeOption::ReadWrite));
         assert_eq!(args.connection.database.as_deref(), Some("app"));
         assert_eq!(args.connection.schema.as_deref(), Some("sales"));
         assert_eq!(args.connection.tools, ["ddl", "roles"]);
@@ -723,8 +723,8 @@ mod tests {
             };
             let help = command.render_long_help().to_string();
             pages.push((name.clone(), help));
-            for sub in command.get_subcommands_mut() {
-                collect_pages(sub, &name, pages);
+            for subcommand in command.get_subcommands_mut() {
+                collect_pages(subcommand, &name, pages);
             }
         }
         let mut root = Cli::command();
@@ -753,12 +753,12 @@ mod tests {
     fn the_global_flags_parse_before_and_after_the_command() {
         let before = parse(&["-vv", "--log-format", "json", "doctor"]).unwrap();
         assert_eq!(before.global.verbose, 2);
-        assert_eq!(before.global.log_format, LogFormatArg::Json);
+        assert_eq!(before.global.log_format, LogFormatOption::Json);
         let after = parse(&["doctor", "--format", "json", "--no-input"]).unwrap();
         assert!(after.global.no_input);
         let Some(Command::Doctor(args)) = after.command else {
             panic!("doctor was expected");
         };
-        assert_eq!(args.format, OutputFormatArg::Json);
+        assert_eq!(args.format, OutputFormatOption::Json);
     }
 }

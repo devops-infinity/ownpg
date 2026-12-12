@@ -58,7 +58,7 @@ async fn remote(
         .await
         .expect("the server builds"),
     );
-    let environment_tokens = extra
+    let environment_token_text = extra
         .iter()
         .find(|(name, _)| *name == "OWNPG_BEARER_TOKENS")
         .map(|(_, value)| (*value).to_owned());
@@ -66,7 +66,7 @@ async fn remote(
         http::Gatekeeper::build(
             Arc::clone(&server),
             &settings,
-            environment_tokens.as_deref(),
+            environment_token_text.as_deref(),
             Principal::local(None),
         )
         .expect("the gatekeeper builds"),
@@ -606,7 +606,7 @@ async fn cors_answers_an_allowed_origin_and_omits_an_unlisted_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn older_client_sessions_are_accepted_instead_of_refused() {
+async fn an_older_client_session_is_accepted_when_allowed() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -628,7 +628,7 @@ async fn older_client_sessions_are_accepted_instead_of_refused() {
     assert_ne!(
         get.status(),
         405,
-        "a GET must not be refused once older_client_sessions is on"
+        "a GET must not be refused once allow_older_client_sessions is on"
     );
     let delete = remote
         .client
@@ -639,7 +639,7 @@ async fn older_client_sessions_are_accepted_instead_of_refused() {
     assert_ne!(
         delete.status(),
         405,
-        "a DELETE must not be refused once older_client_sessions is on"
+        "a DELETE must not be refused once allow_older_client_sessions is on"
     );
 
     let (status, body, _) = remote.call_tool("pg_health", None).await;

@@ -397,7 +397,10 @@ async fn destructive_statements_need_confirm_without_elicitation_and_are_prompte
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
         .unwrap();
     let content = std::fs::read_to_string(audit_file).unwrap();
     assert!(
@@ -639,7 +642,10 @@ async fn an_unparsed_statement_is_reported_by_a_dry_run_and_never_runs_in_any_mo
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
         .unwrap();
     let content = std::fs::read_to_string(audit_file).unwrap();
     assert!(content.contains("\"operation\":\"unparsed\""), "{content}");

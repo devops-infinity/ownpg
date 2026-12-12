@@ -302,7 +302,7 @@ Options:
       --no-input
           Never prompt; fail instead. Implied by CI=true [env: OWNPG_NO_INPUT]
 
-      --timeout <SECONDS>
+      --timeout-seconds <SECONDS>
           Give up after this many seconds
           
           [default: 5]

@@ -199,7 +199,7 @@ impl Server {
         let schema = settings.schema.value.clone();
         let database = settings.database.value.clone();
         let ArgumentInfo { name, value, .. } = &request.argument;
-        let values = match &request.r#ref {
+        let completions = match &request.r#ref {
             Reference::Prompt(prompt) => match (prompt.name.as_str(), name.as_str()) {
                 (REVIEW_INDEXES | PLAN_COLUMN_CHANGE, "table") => {
                     self.complete_tables(&schema, value).await?
@@ -231,7 +231,7 @@ impl Server {
             }
             _ => Vec::new(),
         };
-        Ok(CompleteResult::new(capped(values)))
+        Ok(CompleteResult::new(capped(completions)))
     }
 
     async fn complete_tables(&self, schema: &str, prefix: &str) -> Result<Vec<String>, ErrorData> {
@@ -278,17 +278,17 @@ fn matching_prefix(candidate: &str, prefix: &str) -> Vec<String> {
     }
 }
 
-fn capped(mut values: Vec<String>) -> CompletionInfo {
-    let has_more = values.len() > COMPLETION_CAP;
-    values.truncate(COMPLETION_CAP);
-    let total = if has_more {
+fn capped(mut completions: Vec<String>) -> CompletionInfo {
+    let has_more = completions.len() > COMPLETION_CAP;
+    completions.truncate(COMPLETION_CAP);
+    let total_count = if has_more {
         None
     } else {
-        u32::try_from(values.len()).ok()
+        u32::try_from(completions.len()).ok()
     };
     let mut info = CompletionInfo::default();
-    info.values = values;
-    info.total = total;
+    info.values = completions;
+    info.total = total_count;
     info.has_more = Some(has_more);
     info
 }
@@ -309,7 +309,7 @@ mod tests {
             names,
             [DIAGNOSE_SLOW_QUERY, REVIEW_INDEXES, PLAN_COLUMN_CHANGE]
         );
-        let required: Vec<Vec<&str>> = prompts
+        let required_prompts: Vec<Vec<&str>> = prompts
             .iter()
             .map(|prompt| {
                 prompt
@@ -323,7 +323,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            required,
+            required_prompts,
             [
                 vec!["sql"],
                 vec!["table"],
@@ -337,8 +337,8 @@ mod tests {
 
     #[test]
     fn completion_values_are_capped_at_one_hundred() {
-        let values: Vec<String> = (0..150).map(|index| format!("t{index:03}")).collect();
-        let info = capped(values);
+        let completions: Vec<String> = (0..150).map(|index| format!("t{index:03}")).collect();
+        let info = capped(completions);
         assert_eq!(info.values.len(), COMPLETION_CAP);
         assert_eq!(info.has_more, Some(true));
         assert_eq!(info.total, None);

@@ -91,18 +91,18 @@ fi
 cd "$REPO"
 
 INSTALL_TMP=""
-cleanup_tmp() {
+remove_install_temp() {
 	if [[ -n "$INSTALL_TMP" && -e "$INSTALL_TMP" ]]; then
 		rm -f "$INSTALL_TMP"
 	fi
 }
 on_signal() {
 	say FAILED "interrupted"
-	cleanup_tmp
+	remove_install_temp
 	trap - "$1"
 	kill -s "$1" "$$"
 }
-trap cleanup_tmp EXIT
+trap remove_install_temp EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
@@ -147,7 +147,7 @@ dir_kb() {
 }
 
 resolve_build_dir() {
-	local target="$REPO/target" repo_real
+	local target="$REPO/target" repository_path
 	if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
 		say INFO "CARGO_TARGET_DIR is set, so target/ is left alone"
 		return 1
@@ -157,10 +157,10 @@ resolve_build_dir() {
 		say WARNING "target is a link, so it is left alone"
 		return 1
 	fi
-	repo_real="$(cd -- "$REPO" && pwd -P)" || return 1
+	repository_path="$(cd -- "$REPO" && pwd -P)" || return 1
 	BUILD_DIR="$(cd -- "$target" && pwd -P)" || return 1
 	case "$BUILD_DIR" in
-	"$repo_real"/*) return 0 ;;
+	"$repository_path"/*) return 0 ;;
 	esac
 	say WARNING "the build directory sits outside $REPO, so it is left alone"
 	BUILD_DIR=""

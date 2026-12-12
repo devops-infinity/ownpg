@@ -183,8 +183,8 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
         &settings.audit.max_bytes,
     ));
     lines.push(SettingLine::resolved(
-        "audit_keep_files",
-        &settings.audit.keep_files,
+        "audit_keep_file_count",
+        &settings.audit.keep_file_count,
     ));
     lines.push(SettingLine::resolved(
         "audit_keep_days",
@@ -219,8 +219,8 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
         &http.rate_limit_per_minute,
     ));
     lines.push(SettingLine::resolved(
-        "http.older_client_sessions",
-        &http.older_client_sessions,
+        "http.allow_older_client_sessions",
+        &http.allow_older_client_sessions,
     ));
     lines.push(SettingLine::duration("http.shutdown", &http.shutdown));
     lines.push(SettingLine::resolved("http.pool_size", &http.pool_size));
@@ -232,12 +232,12 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
     match &http.auth {
         crate::config::AuthSettings::Bearer {
             tokens_file,
-            tokens_from_environment,
+            has_environment_tokens,
         } => {
             lines.push(SettingLine::path("http.tokens_file", tokens_file.as_ref()));
             lines.push(SettingLine::new(
                 "http.tokens_from_environment",
-                tokens_from_environment.to_string(),
+                has_environment_tokens.to_string(),
                 Origin::Environment,
             ));
         }

@@ -103,7 +103,7 @@ impl VerifyingKey {
         )
     }
 
-    pub fn verify(&self, algorithm: Algorithm, message: &[u8], sig: &[u8]) -> bool {
+    pub fn verify(&self, algorithm: Algorithm, message: &[u8], signature_bytes: &[u8]) -> bool {
         if !self.accepts(algorithm) {
             return false;
         }
@@ -119,7 +119,7 @@ impl VerifyingKey {
                     _ => return false,
                 };
                 signature::RsaPublicKeyComponents { n, e }
-                    .verify(params, message, sig)
+                    .verify(params, message, signature_bytes)
                     .is_ok()
             }
             Self::Ec { curve, point } => {
@@ -128,11 +128,11 @@ impl VerifyingKey {
                     Curve::P384 => &signature::ECDSA_P384_SHA384_FIXED,
                 };
                 signature::UnparsedPublicKey::new(algorithm, point)
-                    .verify(message, sig)
+                    .verify(message, signature_bytes)
                     .is_ok()
             }
             Self::Ed25519(public) => signature::UnparsedPublicKey::new(&signature::ED25519, public)
-                .verify(message, sig)
+                .verify(message, signature_bytes)
                 .is_ok(),
         }
     }
@@ -196,11 +196,14 @@ fn key_from_jwk(jwk: &Jwk) -> Option<VerifyingKey> {
             if x.len() != width || y.len() != width {
                 return None;
             }
-            let mut point = Vec::with_capacity(1 + width * 2);
-            point.push(0x04);
-            point.extend_from_slice(&x);
-            point.extend_from_slice(&y);
-            Some(VerifyingKey::Ec { curve, point })
+            let mut point_bytes = Vec::with_capacity(1 + width * 2);
+            point_bytes.push(0x04);
+            point_bytes.extend_from_slice(&x);
+            point_bytes.extend_from_slice(&y);
+            Some(VerifyingKey::Ec {
+                curve,
+                point: point_bytes,
+            })
         }
         "OKP" => {
             if jwk.crv.as_deref()? != "Ed25519" {
@@ -490,12 +493,12 @@ mod tests {
         assert!(rsa.accepts(Algorithm::Rs256));
         assert!(rsa.accepts(Algorithm::Ps512));
         assert!(!rsa.accepts(Algorithm::Es256));
-        let ec = VerifyingKey::Ec {
+        let ec_key = VerifyingKey::Ec {
             curve: Curve::P256,
             point: vec![4],
         };
-        assert!(ec.accepts(Algorithm::Es256));
-        assert!(!ec.accepts(Algorithm::Es384));
+        assert!(ec_key.accepts(Algorithm::Es256));
+        assert!(!ec_key.accepts(Algorithm::Es384));
         assert!(VerifyingKey::Ed25519(vec![0; 32]).accepts(Algorithm::EdDsa));
         assert_eq!(Algorithm::parse("HS256"), None);
         assert_eq!(Algorithm::parse("none"), None);

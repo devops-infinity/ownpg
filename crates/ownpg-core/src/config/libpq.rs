@@ -29,7 +29,7 @@ pub struct LibpqLayer {
     pub application_name: Option<String>,
     pub options: Option<String>,
     pub sslnegotiation: Option<SslNegotiation>,
-    pub ignored: Vec<String>,
+    pub ignored_keys: Vec<String>,
 }
 
 const ENVIRONMENT_KEYWORDS: [(&str, &str); 36] = [
@@ -193,7 +193,7 @@ impl LibpqLayer {
                 }
                 "gssencmode" if value == "require" => return Err(cannot_honor(key, value)),
                 "gssencmode" | "sslcertmode" if value == "disable" || value == "allow" => {}
-                "gssencmode" => layer.ignored.push(key.clone()),
+                "gssencmode" => layer.ignored_keys.push(key.clone()),
                 "ssl_min_protocol_version" if matches!(value, "TLSv1" | "TLSv1.1" | "TLSv1.2") => {}
                 "min_protocol_version" | "max_protocol_version"
                     if value == "3.0" || (key == "max_protocol_version" && value == "latest") => {}
@@ -203,8 +203,8 @@ impl LibpqLayer {
                 | "max_protocol_version"
                 | "scram_server_key" => return Err(cannot_honor(key, value)),
                 other if IGNORED_KEYWORDS.contains(&other) => {
-                    if !layer.ignored.iter().any(|seen| seen == other) {
-                        layer.ignored.push(other.to_owned());
+                    if !layer.ignored_keys.iter().any(|seen| seen == other) {
+                        layer.ignored_keys.push(other.to_owned());
                     }
                 }
                 other if REFUSED_KEYWORDS.contains(&other) => {
@@ -242,14 +242,14 @@ impl LibpqLayer {
             application_name: self.application_name.or(lower.application_name),
             options: self.options.or(lower.options),
             sslnegotiation: self.sslnegotiation.or(lower.sslnegotiation),
-            ignored: {
-                let mut ignored = self.ignored;
-                for keyword in lower.ignored {
-                    if !ignored.contains(&keyword) {
-                        ignored.push(keyword);
+            ignored_keys: {
+                let mut merged_keys = self.ignored_keys;
+                for keyword in lower.ignored_keys {
+                    if !merged_keys.contains(&keyword) {
+                        merged_keys.push(keyword);
                     }
                 }
-                ignored
+                merged_keys
             },
         }
     }
@@ -368,7 +368,10 @@ fn parse_key_values(text: &str) -> Result<LibpqLayer> {
     let mut pairs: BTreeMap<String, String> = BTreeMap::new();
     let mut chars = text.chars().peekable();
     loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        while chars
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
             chars.next();
         }
         if chars.peek().is_none() {
@@ -382,13 +385,19 @@ fn parse_key_values(text: &str) -> Result<LibpqLayer> {
             key.push(c);
             chars.next();
         }
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        while chars
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
             chars.next();
         }
         if chars.next() != Some('=') {
             return Err(invalid("expected `key=value` pairs separated by spaces"));
         }
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        while chars
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
             chars.next();
         }
         let mut value = String::new();
@@ -432,7 +441,7 @@ fn parse_key_values(text: &str) -> Result<LibpqLayer> {
 
 fn percent_decode(text: &str) -> Result<String> {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut unescaped = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes.get(index).copied().unwrap_or(0);
@@ -444,14 +453,14 @@ fn percent_decode(text: &str) -> Result<String> {
                 .ok_or_else(|| Error::DsnInvalid {
                     detail: "a percent escape needs two hex digits".to_owned(),
                 })?;
-            out.push(pair);
+            unescaped.push(pair);
             index += 3;
         } else {
-            out.push(byte);
+            unescaped.push(byte);
             index += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| Error::DsnInvalid {
+    String::from_utf8(unescaped).map_err(|_| Error::DsnInvalid {
         detail: "a percent escape produced text that is not UTF-8".to_owned(),
     })
 }
@@ -486,9 +495,9 @@ pub fn service_section(env: &Environment, name: &str) -> Result<Option<LibpqLaye
 }
 
 fn section_of(text: &str, wanted: &str) -> Option<BTreeMap<String, String>> {
-    let mut inside = false;
+    let mut is_inside = false;
     let mut pairs = BTreeMap::new();
-    let mut found = false;
+    let mut is_found = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -498,18 +507,18 @@ fn section_of(text: &str, wanted: &str) -> Option<BTreeMap<String, String>> {
             .strip_prefix('[')
             .and_then(|rest| rest.strip_suffix(']'))
         {
-            if inside {
+            if is_inside {
                 break;
             }
-            inside = name.trim() == wanted;
-            found |= inside;
+            is_inside = name.trim() == wanted;
+            is_found |= is_inside;
             continue;
         }
-        if inside && let Some((key, value)) = line.split_once('=') {
+        if is_inside && let Some((key, value)) = line.split_once('=') {
             pairs.insert(key.trim().to_owned(), value.trim().to_owned());
         }
     }
-    found.then_some(pairs)
+    is_found.then_some(pairs)
 }
 
 pub fn password_file_path(env: &Environment, layer_passfile: Option<&Path>) -> Option<PathBuf> {
@@ -564,16 +573,16 @@ pub fn password_from_file(
         if fields.len() < 5 {
             continue;
         }
-        let matches = |field: &str, want: &str| field == "*" || field == want;
+        let field_matches = |field: &str, want: &str| field == "*" || field == want;
         let (Some(host_field), Some(port_field), Some(database_field), Some(user_field)) =
             (fields.first(), fields.get(1), fields.get(2), fields.get(3))
         else {
             continue;
         };
-        if matches(host_field, host_key)
-            && matches(port_field, &port_text)
-            && matches(database_field, database)
-            && matches(user_field, user)
+        if field_matches(host_field, host_key)
+            && field_matches(port_field, &port_text)
+            && field_matches(database_field, database)
+            && field_matches(user_field, user)
         {
             let password = fields
                 .get(4..)
@@ -657,7 +666,7 @@ mod tests {
         .unwrap();
         assert_eq!(layer.sslnegotiation, Some(SslNegotiation::Direct));
         assert_eq!(layer.application_name.as_deref(), Some("tool"));
-        assert_eq!(layer.ignored, ["client_encoding", "keepalives"]);
+        assert_eq!(layer.ignored_keys, ["client_encoding", "keepalives"]);
         for refused in [
             "host=db require_auth=scram-sha-256",
             "host=db sslcrl=/etc/crl.pem",
