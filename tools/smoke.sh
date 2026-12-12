@@ -2,19 +2,68 @@
 set -Eeuo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-BASE="${1:-http://127.0.0.1:8765}"
 source "$REPO/tools/lib.sh"
 require_bash 4.4 "$REPO/tools/smoke.sh" "$@"
 shopt -s inherit_errexit
+
+usage() {
+	cat <<'USAGE'
+Usage: tools/smoke.sh [--help] [BASE_URL]
+Call a running OwnPG server (default http://127.0.0.1:8765) and check its
+health routes, the MCP handshake and tool list, the REST tool list and one
+tool, the OpenAPI document, the capabilities, and the agent skill. It starts
+no server and changes nothing in the database.
+Environment:
+  OWNPG_BEARER_TOKENS    the server's own value: entries separated by a semicolon,
+                         each holding the token, then the grant, then a name;
+                         the token of the first entry is sent
+  OWNPG_PROTOCOL_VERSION the MCP revision to negotiate (default 2025-11-25)
+Exit codes:
+  0  every check passed
+  1  a check failed
+  2  the command line was wrong
+USAGE
+}
+
+BASE=""
+usage_error() {
+	usage >&2
+	say FAILED "$1"
+	exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	-*)
+		usage_error "unknown option: $1"
+		;;
+	*)
+		[[ -z "$BASE" ]] || usage_error "give at most one base URL"
+		BASE="$1"
+		shift
+		;;
+	esac
+done
+BASE="${BASE:-http://127.0.0.1:8765}"
 
 command -v curl >/dev/null 2>&1 || die "curl is not installed; install it with: brew install curl"
 command -v python3 >/dev/null 2>&1 || die "python3 is not installed; install it with: brew install python3"
 
 TOKEN_HEADER=()
 if [[ -n "${OWNPG_BEARER_TOKENS:-}" ]]; then
-	TOKEN_HEADER=(-H "Authorization: Bearer ${OWNPG_BEARER_TOKENS%%,*}")
+	token_entry="${OWNPG_BEARER_TOKENS%%;*}"
+	token_entry="${token_entry#"${token_entry%%[![:space:]]*}"}"
+	token="${token_entry%%[[:space:]]*}"
+	[[ -z "$token" ]] || TOKEN_HEADER=(-H "Authorization: Bearer $token")
 fi
 PROTOCOL_VERSION="${OWNPG_PROTOCOL_VERSION:-2025-11-25}"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
 
 check() {
 	local name="$1"
@@ -29,16 +78,12 @@ check() {
 check "healthz" curl -fsS "$BASE/healthz/live"
 check "readyz" curl -fsS "$BASE/healthz/ready"
 
-initialize_body="$(mktemp)"
-tools_body="$(mktemp)"
-trap 'rm -f "$initialize_body" "$tools_body"' EXIT
-
 curl -fsS -X POST "$BASE/mcp" \
 	"${TOKEN_HEADER[@]}" \
 	-H 'content-type: application/json' \
 	-H 'accept: application/json, text/event-stream' \
 	-d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$PROTOCOL_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ownpg-smoke\",\"version\":\"0\"}}}" \
-	>"$initialize_body"
+	>"$WORK/initialize.json"
 
 curl -fsS -X POST "$BASE/mcp" \
 	"${TOKEN_HEADER[@]}" \
@@ -46,24 +91,78 @@ curl -fsS -X POST "$BASE/mcp" \
 	-H 'accept: application/json, text/event-stream' \
 	-H "MCP-Protocol-Version: $PROTOCOL_VERSION" \
 	-d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-	>"$tools_body"
+	>"$WORK/tools.json"
 
-python3 - "$initialize_body" "$tools_body" <<'PYJSON'
+curl -fsS "${TOKEN_HEADER[@]}" "$BASE/v1/tools" >"$WORK/rest-tools.json"
+curl -fsS "${TOKEN_HEADER[@]}" "$BASE/v1/tools/pg_health" >"$WORK/rest-tool.json"
+curl -fsS "${TOKEN_HEADER[@]}" "$BASE/v1/openapi.json" >"$WORK/openapi.json"
+curl -fsS "${TOKEN_HEADER[@]}" "$BASE/v1/capabilities" >"$WORK/capabilities.json"
+curl -fsS "${TOKEN_HEADER[@]}" "$BASE/v1/skill" >"$WORK/skill.md"
+curl -fsS -X POST "${TOKEN_HEADER[@]}" \
+	-H 'content-type: application/json' \
+	-d '{}' "$BASE/v1/tools/pg_health" >"$WORK/rest-call.json"
+curl -fsS "${TOKEN_HEADER[@]}" "$BASE/metrics" >"$WORK/metrics.json"
+
+python3 - "$WORK" <<'PYJSON'
 import json
+import pathlib
 import sys
 
-with open(sys.argv[1]) as handle:
-    handshake = json.load(handle)
+root = pathlib.Path(sys.argv[1])
+
+
+def load(name):
+    with (root / name).open() as handle:
+        return json.load(handle)
+
+
+handshake = load("initialize.json")
 server = handshake.get("result", {}).get("serverInfo", {})
 if not server.get("version"):
     raise SystemExit("initialize answered without a server version")
 
-with open(sys.argv[2]) as handle:
-    listing = json.load(handle)
+listing = load("tools.json")
 tools = listing.get("result", {}).get("tools", [])
 if not tools:
     raise SystemExit("tools/list answered with no tools")
-print(f"server {server['version']}, {len(tools)} tools")
+
+rest = load("rest-tools.json")
+if rest.get("count", 0) < 1 or not rest.get("tools"):
+    raise SystemExit("GET /v1/tools answered with no tools")
+names = {tool.get("name") for tool in rest["tools"]}
+if "pg_health" not in names:
+    raise SystemExit("GET /v1/tools does not list pg_health")
+
+one = load("rest-tool.json")
+if one.get("name") != "pg_health":
+    raise SystemExit("GET /v1/tools/pg_health did not describe pg_health")
+
+openapi = load("openapi.json")
+if openapi.get("openapi") != "3.1.0":
+    raise SystemExit("GET /v1/openapi.json is not OpenAPI 3.1")
+if "/v1/tools/pg_health" not in openapi.get("paths", {}):
+    raise SystemExit("the OpenAPI document has no pg_health path")
+
+capabilities = load("capabilities.json")
+if capabilities.get("name") != "ownpg":
+    raise SystemExit("GET /v1/capabilities does not name ownpg")
+
+skill = (root / "skill.md").read_text()
+if "# OwnPG" not in skill:
+    raise SystemExit("GET /v1/skill did not return the agent skill")
+
+metrics = load("metrics.json")
+if metrics.get("calls", 0) < 1:
+    raise SystemExit("GET /metrics counted no calls")
+
+call = load("rest-call.json")
+if call.get("isError") is True:
+    raise SystemExit(f"POST /v1/tools/pg_health failed: {call}")
+if "structuredContent" not in call:
+    raise SystemExit("POST /v1/tools/pg_health returned no structuredContent")
+
+print(f"server {server['version']}, {len(tools)} MCP tools, {rest['count']} REST tools")
 PYJSON
 say SUCCESS "mcp handshake and tools/list"
+say SUCCESS "rest tools, openapi, capabilities, skill, and one call"
 say SUCCESS "smoke test passed against $BASE"
