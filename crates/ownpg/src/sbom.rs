@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::output::emit;
 
-const LOCKFILE: &str = include_str!("../../../Cargo.lock");
+const LOCKFILE: &str = include_str!(concat!(env!("OUT_DIR"), "/Cargo.lock"));
 
 #[derive(Debug, Default)]
 struct Locked {
