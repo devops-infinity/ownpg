@@ -640,6 +640,8 @@ xwin_compiler_for() {
 skip_reason() {
 	if grep -qF 'tools are required to run this task, but are missing' "$1"; then
 		printf 'missing cross-compile tool'
+	elif grep -qE 'Cross-compilation from .* is not supported' "$1"; then
+		printf 'cross-compilation is not supported'
 	elif grep -qE 'linker .* not found|error: linking with .* failed|error: toolchain .* does not support|no such file or directory.*(gcc|cc1|link\.exe)' "$1"; then
 		printf 'missing linker'
 	else
