@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo::rerun-if-env-changed=OWNPG_BUILD_COMMIT");
@@ -13,6 +13,27 @@ fn main() {
     }
     println!("cargo::rustc-env=OWNPG_BUILD_COMMIT={}", commit_hash());
     println!("cargo::rustc-env=OWNPG_BUILD_DATE={}", build_date());
+    copy_lockfile()?;
+    Ok(())
+}
+
+fn copy_lockfile() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| std::io::Error::other("CARGO_MANIFEST_DIR is not set"))?;
+    let lock = [
+        manifest_dir.join("../../Cargo.lock"),
+        manifest_dir.join("Cargo.lock"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+    .ok_or_else(|| std::io::Error::other("no Cargo.lock was found to embed"))?;
+    println!("cargo::rerun-if-changed={}", lock.display());
+    let out_dir = env::var_os("OUT_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| std::io::Error::other("OUT_DIR is not set"))?;
+    fs::copy(&lock, out_dir.join("Cargo.lock"))?;
+    Ok(())
 }
 
 fn workspace_root() -> Option<PathBuf> {
