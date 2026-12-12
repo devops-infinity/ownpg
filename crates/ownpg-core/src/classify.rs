@@ -246,14 +246,14 @@ pub fn classify(sql: &str) -> Result<Classification> {
     if count > 1 {
         return Err(Error::StatementMultiple { count });
     }
-    let parsed = pg_query::parse(sql).map_err(|error| Error::StatementUnparsable {
+    let parsed = pg_query::parse(sql, 0).map_err(|error| Error::StatementUnparsable {
         reason: error.to_string(),
     })?;
     let tree =
         serde_json::to_value(&parsed.protobuf).map_err(|error| Error::StatementUnparsable {
             reason: format!("the parse tree could not be read: {error}"),
         })?;
-    let fingerprint = pg_query::fingerprint(sql)
+    let fingerprint = pg_query::fingerprint(sql, 0, 0)
         .map(|value| value.hex)
         .unwrap_or_default();
     let sql_sha256 = crate::audit::sha256_hex(sql.trim().as_bytes());
@@ -445,7 +445,7 @@ pub fn authorize(
 }
 
 pub(crate) fn select_shape(sql: &str) -> Option<(usize, Value)> {
-    let parsed = pg_query::parse(sql).ok()?;
+    let parsed = pg_query::parse(sql, 0).ok()?;
     let tree = serde_json::to_value(&parsed.protobuf).ok()?;
     if tree.get("stmts").and_then(Value::as_array)?.len() != 1 {
         return None;
@@ -477,9 +477,14 @@ fn strip_locations(value: &mut Value) {
     }
 }
 
-const DROP_CASCADE: i64 = 2;
-const ALTER_DROP_COLUMN: i64 = 15;
-const ALTER_DROP_CONSTRAINT: i64 = 24;
+const DROP_CASCADE: i64 = pg_query::protobuf::DropBehavior::DropCascade as i64;
+const ALTER_DROP_COLUMN: i64 = pg_query::protobuf::AlterTableType::AtDropColumn as i64;
+const ALTER_DROP_CONSTRAINT: i64 = pg_query::protobuf::AlterTableType::AtDropConstraint as i64;
+const ALTER_COLUMN_TYPE: i64 = pg_query::protobuf::AlterTableType::AtAlterColumnType as i64;
+const ALTER_SET_UNLOGGED: i64 = pg_query::protobuf::AlterTableType::AtSetUnLogged as i64;
+const ALTER_DETACH_PARTITION: i64 = pg_query::protobuf::AlterTableType::AtDetachPartition as i64;
+const ALTER_DETACH_PARTITION_FINALIZE: i64 =
+    pg_query::protobuf::AlterTableType::AtDetachPartitionFinalize as i64;
 
 fn object_address_type(remove_type: i64) -> Option<&'static str> {
     Some(match remove_type {
@@ -993,7 +998,11 @@ fn walk(value: &Value, found: &mut Findings) {
                 if key.ends_with("Stmt") && child.is_object() {
                     found.statement_kinds.push(key.clone());
                 }
-                if key == "returning_list" && child.as_array().is_some_and(|list| !list.is_empty())
+                if key == "returning_clause"
+                    && child
+                        .get("exprs")
+                        .and_then(Value::as_array)
+                        .is_some_and(|list| !list.is_empty())
                 {
                     found.returning = true;
                 }
@@ -1142,14 +1151,16 @@ fn is_constant_expression(node: &Value) -> bool {
 fn destructive_alter(command: &Value) -> Option<&'static str> {
     let subtype = command.get("subtype").and_then(Value::as_i64)?;
     match subtype {
-        15 => Some("ALTER TABLE ... DROP COLUMN removes a column and its data"),
-        24 => Some("ALTER TABLE ... DROP CONSTRAINT removes a constraint"),
-        26 => command
+        ALTER_DROP_COLUMN => Some("ALTER TABLE ... DROP COLUMN removes a column and its data"),
+        ALTER_DROP_CONSTRAINT => Some("ALTER TABLE ... DROP CONSTRAINT removes a constraint"),
+        ALTER_COLUMN_TYPE => command
             .pointer("/def/node/ColumnDef/raw_default")
             .filter(|using| !using.is_null())
             .map(|_| "ALTER TABLE ... TYPE ... USING rewrites a column's data"),
-        32 => Some("ALTER TABLE ... SET UNLOGGED drops crash safety for the table"),
-        62 | 63 => Some("ALTER TABLE ... DETACH PARTITION removes a partition from the table"),
+        ALTER_SET_UNLOGGED => Some("ALTER TABLE ... SET UNLOGGED drops crash safety for the table"),
+        ALTER_DETACH_PARTITION | ALTER_DETACH_PARTITION_FINALIZE => {
+            Some("ALTER TABLE ... DETACH PARTITION removes a partition from the table")
+        }
         _ => None,
     }
 }

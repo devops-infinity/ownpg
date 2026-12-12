@@ -33,6 +33,7 @@ use crate::tools::{self, Call, Context, Outcome, Reply, Route};
 
 static TLS_PROVIDER: OnceLock<()> = OnceLock::new();
 
+#[allow(deprecated)]
 pub(crate) fn ensure_tls_provider() {
     TLS_PROVIDER.get_or_init(|| {
         if let Err(error) = rustls::crypto::ring::default_provider().install_default() {

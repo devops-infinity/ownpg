@@ -45,7 +45,7 @@ pub(crate) fn run(global: &GlobalArgs, args: &ServeArgs, process: &Process) -> R
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "{notice}");
     }
-    runtime.block_on(async move {
+    let outcome = runtime.block_on(async move {
         let engine = if over_http {
             Engine::start_pooled(Arc::clone(&settings), ssh_hints).await?
         } else {
@@ -101,5 +101,7 @@ pub(crate) fn run(global: &GlobalArgs, args: &ServeArgs, process: &Process) -> R
         }
         let server = Server::new(Arc::new(engine), sink, Transport::Stdio, principal).await?;
         stdio::serve(Arc::new(server), tokio::io::stdin(), tokio::io::stdout()).await
-    })
+    });
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    outcome
 }
