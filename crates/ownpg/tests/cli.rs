@@ -483,6 +483,60 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
     assert!(content.contains("\"tool\":\"pg_run_query\""));
 }
 
+#[cfg(unix)]
+#[test]
+fn serve_stops_on_sigint_while_stdin_stays_open() {
+    use std::io::{BufRead, BufReader, Write};
+    let Some(live) = live() else {
+        return;
+    };
+    let home = Home::new();
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ownpg"));
+    command.env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        command.env("PATH", path);
+    }
+    home.apply_std(&mut command);
+    command.envs(live.vars());
+    command.args(["serve", "--mode", "read-only"]);
+    command.stdin(std::process::Stdio::piped());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("the server starts");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut reply = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut reply)
+        .expect("the handshake reply is readable");
+    assert!(reply.contains("\"result\""), "{reply}");
+    let signalled = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(signalled.success());
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child state is readable") {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            child.kill().ok();
+            panic!("the server did not stop within 5s of SIGINT while stdin stayed open");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status:?}");
+    drop(stdin);
+}
+
 #[test]
 fn a_missing_shell_name_is_a_usage_error() {
     ownpg()
