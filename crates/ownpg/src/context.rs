@@ -8,17 +8,19 @@ use ownpg_core::config::{
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::{Error, Result};
 
-use crate::cli::{ConnectionArgs, GlobalArgs, ModeArg, ServeArgs, SshTransportArg, SslModeArg};
+use crate::cli::{
+    ConnectionArgs, GlobalArgs, ModeOption, ServeArgs, SshTransportOption, SslModeOption,
+};
 
 pub(crate) const KEYCHAIN_SERVICE: &str = "ownpg";
 
 #[derive(Debug, Clone)]
-pub(crate) struct Process {
+pub(crate) struct ProcessContext {
     pub env: Environment,
     pub paths: AppPaths,
 }
 
-pub(crate) fn detect(global: &GlobalArgs) -> Result<Process> {
+pub(crate) fn detect(global: &GlobalArgs) -> Result<ProcessContext> {
     let vars: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
@@ -60,7 +62,7 @@ pub(crate) fn detect(global: &GlobalArgs) -> Result<Process> {
     if let Some(config) = &global.config {
         paths = paths.with_config_file(config.clone());
     }
-    Ok(Process { env, paths })
+    Ok(ProcessContext { env, paths })
 }
 
 pub(crate) fn keychain_entry(account: &str) -> Result<keyring::Entry> {
@@ -115,8 +117,8 @@ pub(crate) fn flag_layer(
         strict_role: connection.strict_role.then_some(true),
         ssh: connection.ssh.clone(),
         ssh_transport: connection.ssh_transport.map(|mode| match mode {
-            SshTransportArg::InProcess => SshTransport::InProcess,
-            SshTransportArg::System => SshTransport::System,
+            SshTransportOption::InProcess => SshTransport::InProcess,
+            SshTransportOption::System => SshTransport::System,
         }),
         ssh_trust_new_host: connection.ssh_trust_new_host.then_some(true),
         no_input: global.no_input.then_some(true),
@@ -132,30 +134,30 @@ pub(crate) fn flag_layer(
     })
 }
 
-pub(crate) const fn auth_of(auth: crate::cli::AuthArg) -> ownpg_core::config::AuthMode {
+pub(crate) const fn auth_of(auth: crate::cli::AuthOption) -> ownpg_core::config::AuthMode {
     match auth {
-        crate::cli::AuthArg::None => ownpg_core::config::AuthMode::None,
-        crate::cli::AuthArg::Bearer => ownpg_core::config::AuthMode::Bearer,
-        crate::cli::AuthArg::Oauth => ownpg_core::config::AuthMode::Oauth,
+        crate::cli::AuthOption::None => ownpg_core::config::AuthMode::None,
+        crate::cli::AuthOption::Bearer => ownpg_core::config::AuthMode::Bearer,
+        crate::cli::AuthOption::Oauth => ownpg_core::config::AuthMode::Oauth,
     }
 }
 
-pub(crate) const fn mode_of(mode: ModeArg) -> Mode {
+pub(crate) const fn mode_of(mode: ModeOption) -> Mode {
     match mode {
-        ModeArg::ReadOnly => Mode::ReadOnly,
-        ModeArg::WriteOnly => Mode::WriteOnly,
-        ModeArg::ReadWrite => Mode::ReadWrite,
+        ModeOption::ReadOnly => Mode::ReadOnly,
+        ModeOption::WriteOnly => Mode::WriteOnly,
+        ModeOption::ReadWrite => Mode::ReadWrite,
     }
 }
 
-pub(crate) const fn sslmode_of(mode: SslModeArg) -> SslMode {
+pub(crate) const fn sslmode_of(mode: SslModeOption) -> SslMode {
     match mode {
-        SslModeArg::Disable => SslMode::Disable,
-        SslModeArg::Allow => SslMode::Allow,
-        SslModeArg::Prefer => SslMode::Prefer,
-        SslModeArg::Require => SslMode::Require,
-        SslModeArg::VerifyCa => SslMode::VerifyCa,
-        SslModeArg::VerifyFull => SslMode::VerifyFull,
+        SslModeOption::Disable => SslMode::Disable,
+        SslModeOption::Allow => SslMode::Allow,
+        SslModeOption::Prefer => SslMode::Prefer,
+        SslModeOption::Require => SslMode::Require,
+        SslModeOption::VerifyCa => SslMode::VerifyCa,
+        SslModeOption::VerifyFull => SslMode::VerifyFull,
     }
 }
 
@@ -168,7 +170,7 @@ mod tests {
             verbose: 0,
             quiet: false,
             no_input: false,
-            log_format: crate::cli::LogFormatArg::Text,
+            log_format: crate::cli::LogFormatOption::Text,
             log_file: None,
             config: None,
         }
@@ -184,7 +186,7 @@ mod tests {
         assert_eq!(plain.no_input, None);
         let ssh = flag_layer(
             &ConnectionArgs {
-                ssh_transport: Some(SshTransportArg::System),
+                ssh_transport: Some(SshTransportOption::System),
                 ssh_trust_new_host: true,
                 ..ConnectionArgs::default()
             },
@@ -204,7 +206,7 @@ mod tests {
         let layer = flag_layer(
             &ConnectionArgs {
                 tools: vec!["ddl".to_owned(), "roles".to_owned()],
-                mode: Some(ModeArg::WriteOnly),
+                mode: Some(ModeOption::WriteOnly),
                 ..ConnectionArgs::default()
             },
             &global(),
@@ -213,6 +215,6 @@ mod tests {
         .unwrap();
         assert_eq!(layer.mode, Some(Mode::WriteOnly));
         assert_eq!(layer.tools.map(|groups| groups.len()), Some(2));
-        assert_eq!(sslmode_of(SslModeArg::VerifyFull), SslMode::VerifyFull);
+        assert_eq!(sslmode_of(SslModeOption::VerifyFull), SslMode::VerifyFull);
     }
 }

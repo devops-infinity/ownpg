@@ -142,7 +142,7 @@ impl Verdict {
 pub struct Check {
     pub name: String,
     pub status: CheckStatus,
-    pub value: Option<String>,
+    pub measured: Option<String>,
     pub detail: String,
 }
 
@@ -161,7 +161,7 @@ pub struct TriageOutput {
     pub verdict: Verdict,
     pub reasons: Vec<String>,
     pub checks: Vec<Check>,
-    pub plan: Vec<String>,
+    pub plan_steps: Vec<String>,
     pub next_calls: Vec<NextCall>,
     pub notice: &'static str,
 }
@@ -228,7 +228,7 @@ fn plan_for(focus: TriageFocus) -> Vec<CheckKind> {
 
 pub(crate) async fn triage(call: Call, args: TriageArgs) -> Outcome {
     let schema = call.settings().schema.value.clone();
-    let plan = plan_for(args.focus);
+    let steps = plan_for(args.focus);
     if args.plan_only {
         let arguments = json!({
             "focus": args.focus,
@@ -241,27 +241,27 @@ pub(crate) async fn triage(call: Call, args: TriageArgs) -> Outcome {
             reason: "run the bounded check plan now".to_owned(),
             after_secs: None,
         }];
-        let output = TriageOutput {
+        let triage_output = TriageOutput {
             focus: args.focus,
             verdict: Verdict::Unknown,
             reasons: vec![
                 "the plan was not run; call again with plan_only set to false".to_owned(),
             ],
             checks: Vec::new(),
-            plan: plan.iter().map(|kind| kind.name().to_owned()).collect(),
+            plan_steps: steps.iter().map(|kind| kind.name().to_owned()).collect(),
             next_calls,
             notice: NOTICE,
         };
-        let text = render(&output);
-        return Ok(ToolOutput::structured(&output, text)?.into());
+        let text = render(&triage_output);
+        return Ok(ToolOutput::structured(&triage_output, text)?.into());
     }
     let mut checks = Vec::new();
-    for kind in plan {
+    for kind in steps {
         let check = match kind {
             CheckKind::Table if args.table.is_empty() => Check {
                 name: kind.name().to_owned(),
                 status: CheckStatus::Skipped,
-                value: None,
+                measured: None,
                 detail: "name a table to run the table check".to_owned(),
             },
             CheckKind::Table => table_check(&call, &schema, &args.table).await,
@@ -271,21 +271,21 @@ pub(crate) async fn triage(call: Call, args: TriageArgs) -> Outcome {
     }
     let (verdict, reasons) = verdict_of(&checks);
     let next_calls = next_calls(&checks, verdict, &args, &call.principal());
-    let output = TriageOutput {
+    let triage_output = TriageOutput {
         focus: args.focus,
         verdict,
         reasons,
         checks,
-        plan: Vec::new(),
+        plan_steps: Vec::new(),
         next_calls,
         notice: NOTICE,
     };
-    let text = render(&output);
-    Ok(ToolOutput::structured(&output, text)?.into())
+    let text = render(&triage_output);
+    Ok(ToolOutput::structured(&triage_output, text)?.into())
 }
 
 async fn single_check(call: &Call, kind: CheckKind, schema: &str) -> Check {
-    let result = match kind {
+    let check = match kind {
         CheckKind::Connections => connections(call).await,
         CheckKind::LongTransactions => long_transactions(call).await,
         CheckKind::Blockers => blockers(call).await,
@@ -298,12 +298,12 @@ async fn single_check(call: &Call, kind: CheckKind, schema: &str) -> Check {
         CheckKind::CacheHit => cache_hit(call).await,
         CheckKind::Table => Err("name a table to run the table check".to_owned()),
     };
-    match result {
+    match check {
         Ok(check) => check,
         Err(detail) => Check {
             name: kind.name().to_owned(),
             status: CheckStatus::Skipped,
-            value: None,
+            measured: None,
             detail,
         },
     }
@@ -344,7 +344,7 @@ async fn connections(call: &Call) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::Connections.name().to_owned(),
         status,
-        value: Some(format!("{used}/{max}")),
+        measured: Some(format!("{used}/{max}")),
         detail: format!("{used} client connections open against a limit of {max}"),
     })
 }
@@ -352,11 +352,11 @@ async fn connections(call: &Call) -> Result<Check, String> {
 async fn long_transactions(call: &Call) -> Result<Check, String> {
     let rows = run_rows(call, LONG_TRANSACTIONS_SQL, &[]).await?;
     let row = rows.first().ok_or("the check returned no row")?;
-    let count = column_i64(row, 0)?;
+    let row_count = column_i64(row, 0)?;
     let longest = column_i64(row, 1)?;
     let status = if longest >= 3600 {
         CheckStatus::Critical
-    } else if count > 0 {
+    } else if row_count > 0 {
         CheckStatus::Warn
     } else {
         CheckStatus::Ok
@@ -364,19 +364,19 @@ async fn long_transactions(call: &Call) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::LongTransactions.name().to_owned(),
         status,
-        value: Some(count.to_string()),
-        detail: format!("{count} transactions open longer than 5 minutes, longest {longest}s"),
+        measured: Some(row_count.to_string()),
+        detail: format!("{row_count} transactions open longer than 5 minutes, longest {longest}s"),
     })
 }
 
 async fn blockers(call: &Call) -> Result<Check, String> {
     let rows = run_rows(call, BLOCKERS_SQL, &[]).await?;
     let row = rows.first().ok_or("the check returned no row")?;
-    let count = column_i64(row, 0)?;
+    let row_count = column_i64(row, 0)?;
     let longest = column_i64(row, 1)?;
     let status = if longest >= 60 {
         CheckStatus::Critical
-    } else if count > 0 {
+    } else if row_count > 0 {
         CheckStatus::Warn
     } else {
         CheckStatus::Ok
@@ -384,8 +384,8 @@ async fn blockers(call: &Call) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::Blockers.name().to_owned(),
         status,
-        value: Some(count.to_string()),
-        detail: format!("{count} backends wait on a lock, longest wait {longest}s"),
+        measured: Some(row_count.to_string()),
+        detail: format!("{row_count} backends wait on a lock, longest wait {longest}s"),
     })
 }
 
@@ -404,7 +404,7 @@ async fn dead_tuples(call: &Call, schema: &str) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::DeadTuples.name().to_owned(),
         status,
-        value: Some(format!("{dead}")),
+        measured: Some(format!("{dead}")),
         detail: format!(
             "{dead} dead rows, worst table at {:.1}% dead",
             ratio * 100.0
@@ -424,7 +424,7 @@ async fn vacuum_age(call: &Call, schema: &str) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::VacuumAge.name().to_owned(),
         status,
-        value: Some(stale.to_string()),
+        measured: Some(stale.to_string()),
         detail: format!("{stale} tables hold dead rows and have not been vacuumed in a day"),
     })
 }
@@ -441,7 +441,7 @@ async fn invalid_indexes(call: &Call, schema: &str) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::InvalidIndexes.name().to_owned(),
         status,
-        value: Some(invalid.to_string()),
+        measured: Some(invalid.to_string()),
         detail: format!("{invalid} invalid indexes in the scoped schema"),
     })
 }
@@ -458,7 +458,7 @@ async fn unused_indexes(call: &Call, schema: &str) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::UnusedIndexes.name().to_owned(),
         status,
-        value: Some(unused.to_string()),
+        measured: Some(unused.to_string()),
         detail: format!(
             "{unused} non-unique indexes have not been scanned since the statistics reset"
         ),
@@ -480,7 +480,7 @@ async fn replication_lag(call: &Call) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::ReplicationLag.name().to_owned(),
         status,
-        value: Some(format!("{lag}s")),
+        measured: Some(format!("{lag}s")),
         detail: format!("{standbys} standbys connected, worst replay lag {lag}s"),
     })
 }
@@ -499,7 +499,7 @@ async fn xid_age(call: &Call) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::XidAge.name().to_owned(),
         status,
-        value: Some(age.to_string()),
+        measured: Some(age.to_string()),
         detail: format!("oldest transaction id age is {age}"),
     })
 }
@@ -518,13 +518,13 @@ async fn cache_hit(call: &Call) -> Result<Check, String> {
     Ok(Check {
         name: CheckKind::CacheHit.name().to_owned(),
         status,
-        value: Some(format!("{percent:.2}%")),
+        measured: Some(format!("{percent:.2}%")),
         detail: format!("buffer cache hit ratio is {percent:.2}%"),
     })
 }
 
 async fn table_check(call: &Call, schema: &str, table: &str) -> Check {
-    let result = async {
+    let check_result = async {
         let rows = run_rows(call, TABLE_SQL, &[&schema, &table]).await?;
         let row = rows
             .first()
@@ -544,7 +544,7 @@ async fn table_check(call: &Call, schema: &str, table: &str) -> Check {
         Ok::<Check, String>(Check {
             name: CheckKind::Table.name().to_owned(),
             status,
-            value: Some(format!("{dead}")),
+            measured: Some(format!("{dead}")),
             detail: format!(
                 "{table}: {live} live rows, {dead} dead rows, {:.1}% dead",
                 ratio * 100.0
@@ -552,12 +552,12 @@ async fn table_check(call: &Call, schema: &str, table: &str) -> Check {
         })
     }
     .await;
-    match result {
+    match check_result {
         Ok(check) => check,
         Err(detail) => Check {
             name: CheckKind::Table.name().to_owned(),
             status: CheckStatus::Skipped,
-            value: None,
+            measured: None,
             detail,
         },
     }
@@ -566,27 +566,27 @@ async fn table_check(call: &Call, schema: &str, table: &str) -> Check {
 fn verdict_of(checks: &[Check]) -> (Verdict, Vec<String>) {
     let mut verdict = Verdict::Healthy;
     let mut reasons = Vec::new();
-    let mut ran = false;
+    let mut did_run = false;
     for check in checks {
         match check.status {
             CheckStatus::Critical => {
                 verdict = Verdict::Critical;
-                ran = true;
+                did_run = true;
             }
             CheckStatus::Warn => {
                 if verdict != Verdict::Critical {
                     verdict = Verdict::Suspect;
                 }
-                ran = true;
+                did_run = true;
             }
-            CheckStatus::Ok => ran = true,
+            CheckStatus::Ok => did_run = true,
             CheckStatus::Skipped => {}
         }
         if check.status != CheckStatus::Ok {
             reasons.push(format!("{}: {}", check.name, check.detail));
         }
     }
-    if !ran {
+    if !did_run {
         return (Verdict::Unknown, reasons);
     }
     (verdict, reasons)
@@ -714,12 +714,12 @@ fn offer_call(
     });
 }
 
-fn render(output: &TriageOutput) -> String {
-    let mut lines = vec![format!("verdict: {}", output.verdict.as_str())];
-    for reason in &output.reasons {
+fn render(triage_output: &TriageOutput) -> String {
+    let mut lines = vec![format!("verdict: {}", triage_output.verdict.as_str())];
+    for reason in &triage_output.reasons {
         lines.push(format!("- {reason}"));
     }
-    for check in &output.checks {
+    for check in &triage_output.checks {
         lines.push(format!(
             "{}: {} {}",
             check.name,
@@ -727,9 +727,9 @@ fn render(output: &TriageOutput) -> String {
             check.detail
         ));
     }
-    if !output.next_calls.is_empty() {
+    if !triage_output.next_calls.is_empty() {
         lines.push("next calls:".to_owned());
-        for call in &output.next_calls {
+        for call in &triage_output.next_calls {
             lines.push(format!("- {}: {}", call.tool, call.reason));
         }
     }
@@ -744,7 +744,7 @@ mod tests {
         Check {
             name: name.to_owned(),
             status,
-            value: None,
+            measured: None,
             detail: "detail".to_owned(),
         }
     }

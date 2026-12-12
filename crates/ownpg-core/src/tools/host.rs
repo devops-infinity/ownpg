@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::confirm::Verdict;
-use super::ddl::{Toggle, number, scoped_name};
+use super::ddl::{Toggle, parse_integer, scoped_name};
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::{Decision, sha256_hex};
 use crate::classify::{Classification, StatementClass};
@@ -17,7 +17,7 @@ use crate::config::Settings;
 use crate::config::programs::find_program;
 use crate::connect::{Endpoint, Via};
 use crate::error::{Error, Result};
-use crate::render::quote_ident;
+use crate::render::quote_identifier;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -83,10 +83,10 @@ fn base_command(program: &Path) -> tokio::process::Command {
 }
 
 pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
-    let mut report = Vec::new();
+    let mut report_lines = Vec::new();
     for name in PROGRAMS {
         let Some(path) = find_program(settings, name) else {
-            report.push(HostProgram {
+            report_lines.push(HostProgram {
                 name: name.to_owned(),
                 path: None,
                 version: None,
@@ -106,13 +106,13 @@ pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
                 .map(str::to_owned),
             _ => None,
         };
-        report.push(HostProgram {
+        report_lines.push(HostProgram {
             name: name.to_owned(),
             path: Some(path.display().to_string()),
             version,
         });
     }
-    report
+    report_lines
 }
 
 struct ConnectionEnv {
@@ -120,18 +120,18 @@ struct ConnectionEnv {
     _passfile: Option<tempfile::NamedTempFile>,
 }
 
-fn pgpass_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace(':', "\\:")
+fn pgpass_escape(password: &str) -> String {
+    password.replace('\\', "\\\\").replace(':', "\\:")
 }
 
 async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
     let settings = call.settings();
-    let info = call.engine().info().await;
-    let endpoint = match (info.via, info.endpoint) {
+    let details = call.engine().details().await;
+    let endpoint = match (details.via, details.endpoint) {
         (Via::Ssh, _) | (_, None) => {
             return Err(Error::ConfigInvalid {
                 setting: "ssh".to_owned(),
-                value: info.target,
+                value: details.target,
                 detail: "host programs cannot use the in-process SSH tunnel; connect directly, or run the program on the far host".to_owned(),
             });
         }
@@ -172,7 +172,7 @@ async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
             }
         }
     }
-    vars.push(("PGUSER".to_owned(), info.user.clone()));
+    vars.push(("PGUSER".to_owned(), details.user.clone()));
     vars.push(("PGDATABASE".to_owned(), settings.database.value.clone()));
     vars.push((
         "PGCONNECT_TIMEOUT".to_owned(),
@@ -211,7 +211,7 @@ async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
             &mut file,
             format!(
                 "*:*:*:{}:{}\n",
-                pgpass_escape(&info.user),
+                pgpass_escape(&details.user),
                 pgpass_escape(password.value.expose())
             )
             .as_bytes(),
@@ -235,21 +235,21 @@ const PASSFILE_PREFIX: &str = "ownpg-pgpass-";
 const STALE_PASSFILE_AGE: Duration = Duration::from_secs(86_400);
 
 pub fn sweep_stale_passfiles(data_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(data_dir) else {
+    let Ok(directory_entries) = std::fs::read_dir(data_dir) else {
         return;
     };
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let name = entry.file_name();
+    for directory_entry in directory_entries.filter_map(|candidate| candidate.ok()) {
+        let name = directory_entry.file_name();
         if !name.to_string_lossy().starts_with(PASSFILE_PREFIX) {
             continue;
         }
-        let stale = entry
+        let stale = directory_entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= STALE_PASSFILE_AGE);
-        if stale && let Err(error) = std::fs::remove_file(entry.path()) {
+        if stale && let Err(error) = std::fs::remove_file(directory_entry.path()) {
             tracing::debug!(%error, "a stale password file could not be removed");
         }
     }
@@ -342,23 +342,23 @@ const RESERVED_WINDOWS_STEMS: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-fn output_name(argument: &str, value: &str) -> Result<String> {
-    let name = value.trim();
+fn output_name(argument: &str, value_text: &str) -> Result<String> {
+    let name = value_text.trim();
     let stem = name
         .split('.')
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let valid = !name.is_empty()
+    let is_valid = !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
         && !name.ends_with('.')
         && !RESERVED_WINDOWS_STEMS.contains(&stem.as_str())
         && !name.ends_with(PARTIAL_SUFFIX)
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !valid {
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+        });
+    if !is_valid {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
             detail: "use a plain file name of letters, digits, dots, underscores, and hyphens that does not start or end with a dot and is not a reserved device name; it lands inside output_dir".to_owned(),
@@ -453,18 +453,18 @@ impl Drop for StagingGuard {
 const STALE_PARTIAL_AGE: Duration = Duration::from_secs(90_000);
 
 fn sweep_stale_partials(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(directory_entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.filter_map(std::result::Result::ok) {
-        if !entry
+    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
+        if !directory_entry
             .file_name()
             .to_string_lossy()
             .ends_with(PARTIAL_SUFFIX)
         {
             continue;
         }
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
             continue;
         };
         let stale = metadata
@@ -473,8 +473,8 @@ fn sweep_stale_partials(dir: &Path) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= STALE_PARTIAL_AGE);
         if stale && !metadata.file_type().is_symlink() {
-            tracing::info!(path = %entry.path().display(), "removing a partial output left by an earlier run");
-            discard_staging(&entry.path(), metadata.is_dir());
+            tracing::info!(path = %directory_entry.path().display(), "removing a partial output left by an earlier run");
+            discard_staging(&directory_entry.path(), metadata.is_dir());
         }
     }
 }
@@ -492,8 +492,8 @@ fn discard_staging(staging: &Path, is_directory: bool) {
     }
 }
 
-fn absolute_directory(argument: &str, value: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(value.trim());
+fn absolute_directory(argument: &str, directory_text: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(directory_text.trim());
     if !path.is_absolute() || !path.is_dir() {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
@@ -503,21 +503,22 @@ fn absolute_directory(argument: &str, value: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn compress_spec(value: &str) -> Result<Option<String>> {
-    let spec = value.trim();
+fn compress_spec(compression: &str) -> Result<Option<String>> {
+    let spec = compression.trim();
     if spec.is_empty() {
         return Ok(None);
     }
     let (method, level) = spec.split_once(':').unwrap_or((spec, ""));
-    let method_ok = method.is_empty()
-        || method.chars().all(|c| c.is_ascii_digit())
+    let is_method_allowed = method.is_empty()
+        || method.chars().all(|character| character.is_ascii_digit())
         || matches!(method, "gzip" | "lz4" | "zstd" | "none");
-    let level_ok = level.is_empty()
-        || level.chars().all(|c| c.is_ascii_digit())
-        || level
-            .split(',')
-            .all(|part| part.chars().all(|c| c.is_ascii_alphanumeric() || c == '='));
-    if !method_ok || !level_ok {
+    let is_level_allowed = level.is_empty()
+        || level.chars().all(|character| character.is_ascii_digit())
+        || level.split(',').all(|part| {
+            part.chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '=')
+        });
+    if !is_method_allowed || !is_level_allowed {
         return Err(Error::ArgumentInvalid {
             argument: "compress".to_owned(),
             detail: "use a level such as 6, or a method such as gzip, lz4, zstd, or none with an optional :level".to_owned(),
@@ -526,15 +527,15 @@ fn compress_spec(value: &str) -> Result<Option<String>> {
     Ok(Some(spec.to_owned()))
 }
 
-fn plain_text(argument: &str, value: &str, max: usize) -> Result<Option<String>> {
-    let text = value.trim();
+fn plain_text(argument: &str, text: &str, max: usize) -> Result<Option<String>> {
+    let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
     if text.len() > max
         || text
             .chars()
-            .any(|c| c.is_control() || matches!(c, '\'' | '"' | '\\'))
+            .any(|character| character.is_control() || matches!(character, '\'' | '"' | '\\'))
     {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
@@ -563,7 +564,7 @@ pub struct HostRun {
     pub path: String,
     pub arguments: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
+    pub output_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -595,9 +596,9 @@ impl HostRun {
                 .map_or("signal".to_owned(), |code| code.to_string()),
             self.duration_ms
         ));
-        if let Some(output) = &self.output {
+        if let Some(output_path) = &self.output_path {
             text.push_str(&format!(
-                "output: {output} ({} bytes{})\n",
+                "output: {output_path} ({} bytes{})\n",
                 self.output_bytes.unwrap_or(0),
                 self.output_sha256
                     .as_ref()
@@ -693,7 +694,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
             program: job.program.to_owned(),
             path: path.display().to_string(),
             arguments: job.arguments,
-            output: output_text,
+            output_path: output_text,
             output_bytes: None,
             output_sha256: None,
             dry_run: true,
@@ -741,7 +742,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     let progress = call.progress.clone();
     let mut sent = 0usize;
     let mut out_reader = stdout.map(|pipe| BufReader::new(pipe).lines());
-    let mut err_reader = stderr.map(|pipe| BufReader::new(pipe).lines());
+    let mut stderr_reader = stderr.map(|pipe| BufReader::new(pipe).lines());
     let deadline = tokio::time::sleep(Duration::from_secs(job.timeout_seconds.clamp(1, 86_400)));
     tokio::pin!(deadline);
     let status = loop {
@@ -756,7 +757,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
                 _ => out_reader = None,
             },
             line = async {
-                match err_reader.as_mut() {
+                match stderr_reader.as_mut() {
                     Some(reader) => reader.next_line().await,
                     None => std::future::pending().await,
                 }
@@ -770,9 +771,9 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
                     }
                     push_tail(&mut stderr_lines, line);
                 }
-                _ => err_reader = None,
+                _ => stderr_reader = None,
             },
-            status = child.wait(), if out_reader.is_none() && err_reader.is_none() => {
+            status = child.wait(), if out_reader.is_none() && stderr_reader.is_none() => {
                 break status.map_err(|error| Error::SubprocessFailed {
                     program: job.program.to_owned(),
                     status: format!("could not be waited for: {error}"),
@@ -856,7 +857,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         program: job.program.to_owned(),
         path: path.display().to_string(),
         arguments: job.arguments,
-        output: output_text,
+        output_path: output_text,
         output_bytes,
         output_sha256,
         dry_run: false,
@@ -893,21 +894,21 @@ fn file_sha256(path: &Path) -> Option<String> {
 }
 
 fn directory_size(path: &Path) -> Option<u64> {
-    let mut total = 0;
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let entries = std::fs::read_dir(&dir).ok()?;
-        for entry in entries {
-            let entry = entry.ok()?;
-            let metadata = entry.metadata().ok()?;
+    let mut total_bytes = 0;
+    let mut pending_directories = vec![path.to_path_buf()];
+    while let Some(dir) = pending_directories.pop() {
+        let directory_entries = std::fs::read_dir(&dir).ok()?;
+        for directory_entry in directory_entries {
+            let directory_entry = directory_entry.ok()?;
+            let metadata = directory_entry.metadata().ok()?;
             if metadata.is_dir() {
-                pending.push(entry.path());
+                pending_directories.push(directory_entry.path());
             } else {
-                total += metadata.len();
+                total_bytes += metadata.len();
             }
         }
     }
-    Some(total)
+    Some(total_bytes)
 }
 
 const fn default_true() -> bool {
@@ -993,7 +994,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         let settings = call.settings();
         let mut arguments = vec![
             format!("--dbname={}", settings.database.value),
-            format!("--schema={}", quote_ident(&settings.schema.value)),
+            format!("--schema={}", quote_identifier(&settings.schema.value)),
             format!("--format={}", args.format.flag()),
             "--no-password".to_owned(),
         ];
@@ -1018,7 +1019,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         if let Some(compress) = compress_spec(&args.compress)? {
             arguments.push(format!("--compress={compress}"));
         }
-        if let Some(jobs) = number("jobs", &args.jobs)? {
+        if let Some(jobs) = parse_integer("jobs", &args.jobs)? {
             if args.format != DumpFormat::Directory {
                 return Err(Error::ArgumentInvalid {
                     argument: "jobs".to_owned(),
@@ -1187,11 +1188,11 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             }
             .into());
         }
-        let jobs = number("jobs", &args.jobs)?;
-        let transaction_size = number("transaction_size", &args.transaction_size)?;
-        let batched = jobs.is_some() || transaction_size.is_some();
-        let single_transaction = args.single_transaction.as_bool().unwrap_or(!batched);
-        if single_transaction && batched {
+        let jobs = parse_integer("jobs", &args.jobs)?;
+        let transaction_size = parse_integer("transaction_size", &args.transaction_size)?;
+        let is_batched = jobs.is_some() || transaction_size.is_some();
+        let single_transaction = args.single_transaction.as_bool().unwrap_or(!is_batched);
+        if single_transaction && is_batched {
             return Err(Error::ArgumentInvalid {
                 argument: if jobs.is_some() { "jobs" } else { "transaction_size" }.to_owned(),
                 detail: "parallel jobs and transaction_size cannot run inside a single transaction; leave single_transaction unset or false".to_owned(),
@@ -1206,10 +1207,11 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             .into());
         }
         let if_exists = args.clean && args.if_exists.as_bool().unwrap_or(true);
-        let exit_on_error = !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
+        let should_exit_on_error =
+            !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
         let dir = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
-        let input = existing_input(&dir, &name)?;
+        let existing = existing_input(&dir, &name)?;
         let settings = call.settings();
         let mut arguments = vec![
             format!("--dbname={}", settings.database.value),
@@ -1220,7 +1222,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             let qualified = scoped_name(&call, "tables", table)?;
             arguments.push(format!("--table={}", qualified.name));
         }
-        for (flag, set) in [
+        for (flag_name, is_set) in [
             ("--data-only", args.data_only),
             ("--schema-only", args.schema_only),
             ("--clean", args.clean),
@@ -1228,10 +1230,10 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             ("--no-owner", args.no_owner),
             ("--no-privileges", args.no_privileges),
             ("--single-transaction", single_transaction),
-            ("--exit-on-error", exit_on_error),
+            ("--exit-on-error", should_exit_on_error),
         ] {
-            if set {
-                arguments.push(flag.to_owned());
+            if is_set {
+                arguments.push(flag_name.to_owned());
             }
         }
         if let Some(jobs) = jobs {
@@ -1244,7 +1246,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             arguments.push("--verbose".to_owned());
         }
         arguments.push("--".to_owned());
-        arguments.push(input.display().to_string());
+        arguments.push(existing.display().to_string());
         run_program(
             &call,
             Job {
@@ -1446,28 +1448,28 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
         } else {
             absolute_directory("new_bindir", &args.new_bindir)?
         };
-        let info = call.engine().info().await;
+        let details = call.engine().details().await;
         let mut arguments = vec![
             "--check".to_owned(),
             format!("--old-bindir={}", old_bindir.display()),
             format!("--new-bindir={}", new_bindir.display()),
             format!("--old-datadir={}", old_datadir.display()),
             format!("--new-datadir={}", new_datadir.display()),
-            format!("--username={}", info.user),
+            format!("--username={}", details.user),
         ];
-        for (flag, value) in [
+        for (flag_name, flag_value) in [
             ("--old-port", &args.old_port),
             ("--new-port", &args.new_port),
         ] {
-            if let Some(port) = number(flag.trim_start_matches("--"), value)? {
+            if let Some(port) = parse_integer(flag_name.trim_start_matches("--"), flag_value)? {
                 if !(1..=65_535).contains(&port) {
                     return Err(Error::ArgumentInvalid {
-                        argument: flag.trim_start_matches("--").to_owned(),
+                        argument: flag_name.trim_start_matches("--").to_owned(),
                         detail: "a port between 1 and 65535 is required".to_owned(),
                     }
                     .into());
                 }
-                arguments.push(format!("{flag}={port}"));
+                arguments.push(format!("{flag_name}={port}"));
             }
         }
         match args.method {
@@ -1475,7 +1477,7 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
             TransferMethod::Link => arguments.push("--link".to_owned()),
             TransferMethod::Clone => arguments.push("--clone".to_owned()),
         }
-        if let Some(jobs) = number("jobs", &args.jobs)? {
+        if let Some(jobs) = parse_integer("jobs", &args.jobs)? {
             arguments.push(format!("--jobs={}", jobs.clamp(1, 64)));
         }
         if call.progress.is_some() {

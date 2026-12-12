@@ -64,23 +64,23 @@ async fn rig(scratch: &support::Scratch, output_dir: Option<PathBuf>) -> Rig {
 
 impl Rig {
     async fn call(&self, tool: &str, arguments: Value) -> CallToolResult {
-        let object = arguments.as_object().cloned().unwrap_or_default();
+        let argument_map = arguments.as_object().cloned().unwrap_or_default();
         self.client
-            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(object))
+            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(argument_map))
             .await
             .expect("the call returns a result")
     }
 
     async fn ok(&self, tool: &str, arguments: Value) -> Value {
-        let result = self.call(tool, arguments).await;
-        assert_ne!(result.is_error, Some(true), "{tool}: {result:?}");
-        result.structured_content.unwrap_or(Value::Null)
+        let reply = self.call(tool, arguments).await;
+        assert_ne!(reply.is_error, Some(true), "{tool}: {reply:?}");
+        reply.structured_content.unwrap_or(Value::Null)
     }
 
     async fn failed(&self, tool: &str, arguments: Value) -> Value {
-        let result = self.call(tool, arguments).await;
-        assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
-        result.structured_content.unwrap_or(Value::Null)
+        let reply = self.call(tool, arguments).await;
+        assert_eq!(reply.is_error, Some(true), "{tool}: {reply:?}");
+        reply.structured_content.unwrap_or(Value::Null)
     }
 
     async fn names(&self) -> Vec<String> {
@@ -104,11 +104,11 @@ impl Rig {
 }
 
 fn program_major(path: &str) -> Option<u32> {
-    let output = std::process::Command::new(path)
+    let command_output = std::process::Command::new(path)
         .arg("--version")
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&command_output.stdout);
     text.split_whitespace()
         .find_map(|token| token.split('.').next().and_then(|major| major.parse().ok()))
 }
@@ -189,7 +189,7 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|value| value.as_str().unwrap())
+        .map(|field_value| field_value.as_str().unwrap())
         .collect();
     assert!(arguments.contains(&format!("--dbname={}", rig.database).as_str()));
     assert!(arguments.contains(&"--schema=\"app\""), "{arguments:?}");
@@ -251,7 +251,7 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|value| value.as_str().unwrap())
+        .map(|field_value| field_value.as_str().unwrap())
         .collect();
     assert_eq!(arguments[0], "--check");
     assert!(arguments.contains(&"--old-port=5433"));
@@ -274,7 +274,7 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
     assert_eq!(dumped["exit_code"], 0, "{dumped}");
     let dump_file = rig.output_dir.join("app.dump");
     assert!(dumped["output_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(dumped["output"], dump_file.display().to_string());
+    assert_eq!(dumped["output_path"], dump_file.display().to_string());
     assert_eq!(
         dumped["output_sha256"],
         ownpg_core::audit::sha256_hex(&std::fs::read(&dump_file).unwrap())
@@ -298,7 +298,7 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|value| value.as_str().unwrap())
+        .map(|field_value| field_value.as_str().unwrap())
         .collect();
     assert!(
         restore_arguments.contains(&"--table=items"),
@@ -385,10 +385,10 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
     client.batch_execute("DROP TABLE app.items").await.unwrap();
     let restored = rig.ok("pg_restore", json!({"file": "app.dump"})).await;
     assert_eq!(restored["exit_code"], 0, "{restored}");
-    let count = rig
+    let row_count = rig
         .ok("pg_run_query", json!({"sql": "SELECT count(*) FROM items"}))
         .await;
-    assert_eq!(count["rows"][0][0], 3);
+    assert_eq!(row_count["rows"][0][0], 3);
 
     let needs_confirm = rig
         .failed("pg_restore", json!({"file": "app.dump", "clean": true}))

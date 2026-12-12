@@ -1,8 +1,8 @@
 # Tools
 
-OwnPG serves one database and one schema. The read tools load by default. The write, transaction, DDL, role, maintenance, monitoring, and host groups load when the operator asks for them, and the access mode decides which groups are allowed.
+OwnPG serves one database and one schema. The read tools load by default. The write and transaction tools load on their own in a write-only or read-write mode. `--tools` adds the DDL, role, maintenance, monitoring, and host groups, and the access mode decides which groups are allowed.
 
-Every tool answers over MCP, over REST at `POST /v1/tools/{name}`, and through the MCP `skills` and `resources` surfaces for guidance.
+Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `skills` and `resources` surfaces carry guidance for the client.
 
 ## How a call behaves
 

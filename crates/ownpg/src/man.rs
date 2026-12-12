@@ -98,7 +98,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_AUDIT_KEEP_DAYS, OWNPG_AUDIT_KEEP_FILES",
-        "how long closed audit files of this profile are kept: files older than keep_days (366 by default) are removed, and keep_files, when above 0, caps how many are kept; 0 turns each limit off, and every removal is recorded in the chain",
+        "how long closed audit files of this profile are kept: files older than keep_days (366 by default) are removed, and keep_file_count, when above 0, caps how many are kept; 0 turns each limit off, and every removal is recorded in the chain",
     ),
     (
         "OWNPG_AUDIT_ON_FAILURE",
@@ -106,7 +106,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_PG_BINDIR, OWNPG_OUTPUT_DIR",
-        "where the PostgreSQL host programs live and where their output goes",
+        "where the PostgreSQL host programs live and where their writer goes",
     ),
     (
         "OWNPG_SSH, OWNPG_SSH_TRANSPORT, OWNPG_SSH_TRUST_NEW_HOST",
@@ -129,32 +129,32 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
         "RUST_LOG",
         "extra log directives that compose with -v and -q",
     ),
-    ("NO_COLOR", "honored; OwnPG never colors its output"),
+    ("NO_COLOR", "honored; OwnPG never colors its writer"),
 ];
 
-pub(crate) fn render(command: &clap::Command, output: &mut dyn Write) -> std::io::Result<()> {
+pub(crate) fn render(command: &clap::Command, writer: &mut dyn Write) -> std::io::Result<()> {
     let page = Man::new(command.clone());
-    page.render_title(output)?;
-    page.render_name_section(output)?;
-    page.render_synopsis_section(output)?;
-    page.render_description_section(output)?;
+    page.render_title(writer)?;
+    page.render_name_section(writer)?;
+    page.render_synopsis_section(writer)?;
+    page.render_description_section(writer)?;
     if command
         .get_arguments()
         .any(|argument| !argument.is_hide_set())
     {
-        page.render_options_section(output)?;
+        page.render_options_section(writer)?;
     }
     if command.has_subcommands() {
-        page.render_subcommands_section(output)?;
+        page.render_subcommands_section(writer)?;
     }
-    render_exit_status(output)?;
-    render_environment(output)?;
-    render_profile_file(output)?;
-    page.render_version_section(output)?;
-    render_bug_reporting(output)
+    render_exit_status(writer)?;
+    render_environment(writer)?;
+    render_profile_file(writer)?;
+    page.render_version_section(writer)?;
+    render_bug_reporting(writer)
 }
 
-fn render_exit_status(output: &mut dyn Write) -> std::io::Result<()> {
+fn render_exit_status(writer: &mut dyn Write) -> std::io::Result<()> {
     let mut roff = Roff::default();
     roff.control("SH", ["EXIT STATUS"]);
     for (code, meaning) in EXIT_STATUS {
@@ -162,10 +162,10 @@ fn render_exit_status(output: &mut dyn Write) -> std::io::Result<()> {
         roff.text([bold(code.to_string())]);
         roff.text([roman(*meaning)]);
     }
-    roff.to_writer(output)
+    roff.to_writer(writer)
 }
 
-fn render_environment(output: &mut dyn Write) -> std::io::Result<()> {
+fn render_environment(writer: &mut dyn Write) -> std::io::Result<()> {
     let mut roff = Roff::default();
     roff.control("SH", ["ENVIRONMENT"]);
     roff.text([roman(
@@ -176,10 +176,10 @@ fn render_environment(output: &mut dyn Write) -> std::io::Result<()> {
         roff.text([bold(*names)]);
         roff.text([roman(*meaning)]);
     }
-    roff.to_writer(output)
+    roff.to_writer(writer)
 }
 
-fn render_profile_file(output: &mut dyn Write) -> std::io::Result<()> {
+fn render_profile_file(writer: &mut dyn Write) -> std::io::Result<()> {
     let mut roff = Roff::default();
     roff.control("SH", ["PROFILE FILE"]);
     roff.text([roman(
@@ -190,17 +190,17 @@ fn render_profile_file(output: &mut dyn Write) -> std::io::Result<()> {
         roff.text([bold(format!("[{}]", table.table))]);
         roff.text([roman(table.keys.join(", "))]);
     }
-    roff.to_writer(output)
+    roff.to_writer(writer)
 }
 
-fn render_bug_reporting(output: &mut dyn Write) -> std::io::Result<()> {
+fn render_bug_reporting(writer: &mut dyn Write) -> std::io::Result<()> {
     let mut roff = Roff::default();
     roff.control("SH", ["REPORTING BUGS"]);
     roff.text([roman(format!(
-        "Open an issue at {} and attach the output of `ownpg --version` and `ownpg doctor --format json`; secrets are shown as `set` in that report.",
+        "Open an issue at {} and attach the writer of `ownpg --version` and `ownpg doctor --format json`; secrets are shown as `set` in that report.",
         crate::build_info::ISSUES_URL
     ))]);
-    roff.to_writer(output)
+    roff.to_writer(writer)
 }
 
 #[cfg(test)]
@@ -209,13 +209,13 @@ mod tests {
 
     #[test]
     fn the_root_page_carries_the_exit_status_and_environment_sections() {
-        let mut rendered = Vec::new();
+        let mut rendered_pages = Vec::new();
         render(
             &<crate::cli::Cli as clap::CommandFactory>::command(),
-            &mut rendered,
+            &mut rendered_pages,
         )
         .unwrap();
-        let text = String::from_utf8(rendered).unwrap();
+        let text = String::from_utf8(rendered_pages).unwrap();
         for heading in [
             "\"EXIT STATUS\"",
             "ENVIRONMENT",
@@ -231,7 +231,7 @@ mod tests {
         }
         assert!(text.contains("130"));
         assert!(text.contains("OWNPG_DATABASE"));
-        assert!(text.contains("audit_keep_files"));
+        assert!(text.contains("audit_keep_file_count"));
         assert!(text.contains("[profiles.<name>.ssh]"));
     }
 

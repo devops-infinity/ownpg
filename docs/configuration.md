@@ -33,7 +33,7 @@ A profile covers the mode, the database, the schema, the connection string, TLS,
 
 ## Tool groups
 
-The read tools load by default. `--tools` (or `OWNPG_TOOLS`) adds `write`, `transactions`, `ddl`, `roles`, `maintenance`, `monitoring`, and `host`. A group the access mode does not allow is refused at startup.
+The read tools load by default. The write and transaction tools load on their own in a write-only or read-write mode. `--tools` (or `OWNPG_TOOLS`) adds the DDL, role, maintenance, monitoring, and host groups. A group the access mode does not allow is refused at startup.
 
 ## Limits
 

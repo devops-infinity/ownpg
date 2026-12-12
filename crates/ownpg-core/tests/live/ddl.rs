@@ -59,17 +59,17 @@ async fn rig(scratch: &support::Scratch) -> Rig {
 
 impl Rig {
     async fn call(&self, tool: &str, arguments: Value) -> CallToolResult {
-        let object = arguments.as_object().cloned().unwrap_or_default();
+        let argument_map = arguments.as_object().cloned().unwrap_or_default();
         self.client
-            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(object))
+            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(argument_map))
             .await
             .expect("the call returns a result")
     }
 
     async fn ok(&self, tool: &str, arguments: Value) -> Value {
-        let result = self.call(tool, arguments).await;
-        assert_ne!(result.is_error, Some(true), "{tool}: {result:?}");
-        result.structured_content.unwrap_or(Value::Null)
+        let reply = self.call(tool, arguments).await;
+        assert_ne!(reply.is_error, Some(true), "{tool}: {reply:?}");
+        reply.structured_content.unwrap_or(Value::Null)
     }
 
     async fn dry_run_sql(&self, tool: &str, mut arguments: Value) -> String {
@@ -79,9 +79,9 @@ impl Rig {
     }
 
     async fn failed(&self, tool: &str, arguments: Value) -> Value {
-        let result = self.call(tool, arguments).await;
-        assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
-        result.structured_content.unwrap_or(Value::Null)
+        let reply = self.call(tool, arguments).await;
+        assert_eq!(reply.is_error, Some(true), "{tool}: {reply:?}");
+        reply.structured_content.unwrap_or(Value::Null)
     }
 
     async fn finish(self) {
@@ -99,8 +99,12 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
         return;
     };
     let rig = rig(&scratch).await;
-    let listed = rig.client.list_tools(None).await.unwrap();
-    let names: Vec<&str> = listed.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    let listed_targets = rig.client.list_tools(None).await.unwrap();
+    let names: Vec<&str> = listed_targets
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .collect();
     for expected in [
         "pg_table",
         "pg_column",
@@ -366,7 +370,7 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
         }),
     )
     .await;
-    let pinned: Vec<String> = scratch
+    let pinned_names: Vec<String> = scratch
         .client()
         .await
         .query_one(
@@ -376,7 +380,7 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(pinned, ["search_path=app, pg_temp"]);
+    assert_eq!(pinned_names, ["search_path=app, pg_temp"]);
     let shadowed = rig
         .failed(
             "pg_routine",
@@ -410,12 +414,12 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
     .await;
     rig.ok(
         "pg_type",
-        json!({"operation": "add_value", "name": "order_state", "value": "cancelled", "after": "paid"}),
+        json!({"operation": "add_value", "name": "order_state", "label": "cancelled", "after": "paid"}),
     )
     .await;
     rig.ok(
         "pg_type",
-        json!({"operation": "rename_value", "name": "order_state", "value": "cancelled", "new_value": "canceled"}),
+        json!({"operation": "rename_value", "name": "order_state", "label": "cancelled", "new_label": "canceled"}),
     )
     .await;
     rig.ok(
@@ -765,13 +769,13 @@ async fn cascade_lists_its_dependents_and_refuses_to_reach_outside_the_schema() 
             json!({"operation": "drop", "name": "t", "cascade": true, "dry_run": true}),
         )
         .await;
-    let listed: Vec<&str> = dry["cascades_to"]
+    let listed_targets: Vec<&str> = dry["cascade_targets"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|item| item.as_str().unwrap())
+        .map(|target| target.as_str().unwrap())
         .collect();
-    assert_eq!(listed, ["view app.v", "view app.vv"], "{dry}");
+    assert_eq!(listed_targets, ["view app.v", "view app.vv"], "{dry}");
     rig.ok(
         "pg_table",
         json!({"operation": "drop", "name": "t", "cascade": true, "confirm": true}),

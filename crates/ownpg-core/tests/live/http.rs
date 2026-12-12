@@ -58,7 +58,7 @@ async fn remote(
         .await
         .expect("the server builds"),
     );
-    let environment_tokens = extra
+    let environment_token_text = extra
         .iter()
         .find(|(name, _)| *name == "OWNPG_BEARER_TOKENS")
         .map(|(_, value)| (*value).to_owned());
@@ -66,7 +66,7 @@ async fn remote(
         http::Gatekeeper::build(
             Arc::clone(&server),
             &settings,
-            environment_tokens.as_deref(),
+            environment_token_text.as_deref(),
             Principal::local(None),
         )
         .expect("the gatekeeper builds"),
@@ -135,12 +135,12 @@ impl HttpRig {
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.unwrap();
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        let text = response.text().await.unwrap();
-        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
-        (status, value, headers)
+        let http_response = request.send().await.unwrap();
+        let status = http_response.status().as_u16();
+        let headers = http_response.headers().clone();
+        let text = http_response.text().await.unwrap();
+        let body_json = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        (status, body_json, headers)
     }
 
     async fn finish(mut self) {
@@ -152,8 +152,8 @@ impl HttpRig {
     }
 }
 
-fn result_of(value: &Value) -> &Value {
-    &value["result"]
+fn result_of(body: &Value) -> &Value {
+    &body["result"]
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -200,7 +200,7 @@ async fn the_endpoint_answers_calls_and_enforces_the_transport_rules() {
         "no"
     );
 
-    let list = json!({
+    let request = json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/list",
@@ -211,9 +211,9 @@ async fn the_endpoint_answers_calls_and_enforces_the_transport_rules() {
             }
         }
     });
-    let response = remote.post(&list).send().await.unwrap();
-    let status = response.status();
-    let text = response.text().await.unwrap();
+    let http_response = remote.post(&request).send().await.unwrap();
+    let status = http_response.status();
+    let text = http_response.text().await.unwrap();
     assert_eq!(status, 200, "{text}");
     let listed: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(result_of(&listed)["ttlMs"], 60_000);
@@ -230,9 +230,9 @@ async fn the_endpoint_answers_calls_and_enforces_the_transport_rules() {
             }
         }
     });
-    let response = remote.post(&mismatch).send().await.unwrap();
-    assert_eq!(response.status(), 400);
-    let error: Value = response.json().await.unwrap();
+    let http_response = remote.post(&mismatch).send().await.unwrap();
+    assert_eq!(http_response.status(), 400);
+    let error: Value = http_response.json().await.unwrap();
     assert_eq!(error["error"]["code"], -32020, "{error}");
 
     let get = remote
@@ -316,8 +316,8 @@ async fn the_endpoint_answers_calls_and_enforces_the_transport_rules() {
         if status == 429 {
             retry_after = headers
                 .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok());
+                .and_then(|header| header.to_str().ok())
+                .and_then(|header| header.parse::<u64>().ok());
             throttled = body;
             break;
         }
@@ -356,7 +356,7 @@ async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
         .json()
         .await
         .unwrap();
-    assert!(listed["count"].as_u64().unwrap() >= 7, "{listed}");
+    assert!(listed["tool_count"].as_u64().unwrap() >= 7, "{listed}");
     assert!(
         listed["tools"]
             .as_array()
@@ -606,7 +606,7 @@ async fn cors_answers_an_allowed_origin_and_omits_an_unlisted_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn older_client_sessions_are_accepted_instead_of_refused() {
+async fn an_older_client_session_is_accepted_when_allowed() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -628,7 +628,7 @@ async fn older_client_sessions_are_accepted_instead_of_refused() {
     assert_ne!(
         get.status(),
         405,
-        "a GET must not be refused once older_client_sessions is on"
+        "a GET must not be refused once allow_older_client_sessions is on"
     );
     let delete = remote
         .client
@@ -639,7 +639,7 @@ async fn older_client_sessions_are_accepted_instead_of_refused() {
     assert_ne!(
         delete.status(),
         405,
-        "a DELETE must not be refused once older_client_sessions is on"
+        "a DELETE must not be refused once allow_older_client_sessions is on"
     );
 
     let (status, body, _) = remote.call_tool("pg_health", None).await;
@@ -698,7 +698,7 @@ async fn an_older_client_session_belongs_to_the_caller_that_opened_it() {
         .to_str()
         .unwrap()
         .to_owned();
-    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let request = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
     let send = |token: &'static str| {
         remote
             .client
@@ -708,7 +708,7 @@ async fn an_older_client_session_belongs_to_the_caller_that_opened_it() {
             .header("MCP-Protocol-Version", "2025-06-18")
             .header("Mcp-Session-Id", session.as_str())
             .bearer_auth(token)
-            .body(list.to_string())
+            .body(request.to_string())
     };
     let borrowed = send(TOKEN_WRITE).send().await.unwrap();
     assert_eq!(borrowed.status(), 404);
@@ -820,7 +820,7 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
         "method": "tools/call",
         "params": {"name": "pg_run_write", "arguments": {"sql": "DELETE FROM t"}}
     });
-    let response = remote
+    let http_response = remote
         .client
         .post(format!("{}/mcp", remote.base_url))
         .header("MCP-Protocol-Version", "2025-11-25")
@@ -831,8 +831,8 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
         .send()
         .await
         .unwrap();
-    let status = response.status();
-    let text = response.text().await.unwrap();
+    let status = http_response.status();
+    let text = http_response.text().await.unwrap();
     assert_eq!(status, 200, "{text}");
     let answer: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(result_of(&answer)["isError"], true, "{answer}");
@@ -842,20 +842,20 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
     );
 
     let body = remote.call_body("pg_run_write", json!({"sql": "DELETE FROM t WHERE id = 1"}));
-    let response = remote
+    let http_response = remote
         .post(&body)
         .header("Mcp-Name", "pg_run_write")
         .bearer_auth(TOKEN_WRITE)
         .send()
         .await
         .unwrap();
-    let status = response.status();
-    let text = response.text().await.unwrap();
+    let status = http_response.status();
+    let text = http_response.text().await.unwrap();
     assert_eq!(status, 200, "{text}");
     let answer: Value = serde_json::from_str(&text).unwrap();
     assert_ne!(result_of(&answer)["isError"], true, "{answer}");
 
-    let list = json!({
+    let request = json!({
         "jsonrpc": "2.0",
         "id": 4,
         "method": "resources/list",
@@ -866,25 +866,25 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
             }
         }
     });
-    let response = remote
-        .post(&list)
+    let http_response = remote
+        .post(&request)
         .bearer_auth(TOKEN_WRITE_ONLY)
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 403);
-    let refused: Value = response.json().await.unwrap();
+    assert_eq!(http_response.status(), 403);
+    let refused: Value = http_response.json().await.unwrap();
     assert_eq!(refused["error"], "insufficient_scope");
-    let response = remote
-        .post(&list)
+    let http_response = remote
+        .post(&request)
         .bearer_auth(TOKEN_READ)
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(http_response.status(), 200);
 
     let older_list = json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list", "params": {}});
-    let response = remote
+    let http_response = remote
         .client
         .post(format!("{}/mcp", remote.base_url))
         .header("MCP-Protocol-Version", "2025-11-25")
@@ -895,8 +895,8 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
         .send()
         .await
         .unwrap();
-    let status = response.status();
-    let text = response.text().await.unwrap();
+    let status = http_response.status();
+    let text = http_response.text().await.unwrap();
     assert_eq!(status, 200, "{text}");
     let answer: Value = serde_json::from_str(&text).unwrap();
     assert!(
@@ -919,14 +919,14 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
             "notifications": {"resourcesListChanged": true}
         }
     });
-    let response = remote
+    let http_response = remote
         .post(&listen)
         .bearer_auth(TOKEN_WRITE_ONLY)
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 403);
-    let refused: Value = response.json().await.unwrap();
+    assert_eq!(http_response.status(), 403);
+    let refused: Value = http_response.json().await.unwrap();
     assert_eq!(refused["error"], "insufficient_scope");
     assert!(
         refused["error_description"]
@@ -976,15 +976,15 @@ async fn a_read_scoped_token_cannot_use_explain_analyze_to_run_a_write() {
         "pg_explain",
         json!({"sql": "UPDATE app.t SET id = 0", "analyze": true}),
     );
-    let response = remote
+    let http_response = remote
         .post(&body)
         .header("Mcp-Name", "pg_explain")
         .bearer_auth(TOKEN_READ)
         .send()
         .await
         .unwrap();
-    let status = response.status();
-    let text = response.text().await.unwrap();
+    let status = http_response.status();
+    let text = http_response.text().await.unwrap();
     assert_eq!(status, 200, "{text}");
     let answer: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(result_of(&answer)["isError"], true, "{answer}");
@@ -998,15 +998,15 @@ async fn a_read_scoped_token_cannot_use_explain_analyze_to_run_a_write() {
         "pg_explain",
         json!({"sql": "UPDATE app.t SET id = 0", "analyze": true}),
     );
-    let response = remote
+    let http_response = remote
         .post(&body)
         .header("Mcp-Name", "pg_explain")
         .bearer_auth(TOKEN_WRITE)
         .send()
         .await
         .unwrap();
-    let status = response.status();
-    let text = response.text().await.unwrap();
+    let status = http_response.status();
+    let text = http_response.text().await.unwrap();
     assert_eq!(status, 200, "{text}");
     let answer: Value = serde_json::from_str(&text).unwrap();
     assert_ne!(result_of(&answer)["isError"], true, "{answer}");
@@ -1024,7 +1024,7 @@ async fn guess_until_throttled(remote: &HttpRig, forwarded: &str) -> (u16, u16) 
     let mut first = None;
     let mut last = 401;
     for _ in 0..70 {
-        let response = remote
+        let http_response = remote
             .post(&body)
             .header("Mcp-Name", "pg_health")
             .header("X-Forwarded-For", forwarded)
@@ -1032,7 +1032,7 @@ async fn guess_until_throttled(remote: &HttpRig, forwarded: &str) -> (u16, u16) 
             .send()
             .await
             .unwrap();
-        last = response.status().as_u16();
+        last = http_response.status().as_u16();
         first.get_or_insert(last);
         if last == 429 {
             break;
@@ -1090,7 +1090,7 @@ async fn forwarded_addresses_count_only_behind_a_trusted_proxy() {
         (401, 429)
     );
     let body = exposed.call_body("pg_health", json!({}));
-    let response = exposed
+    let http_response = exposed
         .post(&body)
         .header("Mcp-Name", "pg_health")
         .header("X-Forwarded-For", "203.0.113.2")
@@ -1099,7 +1099,7 @@ async fn forwarded_addresses_count_only_behind_a_trusted_proxy() {
         .await
         .unwrap();
     assert_eq!(
-        response.status().as_u16(),
+        http_response.status().as_u16(),
         429,
         "a forged forwarded address must not open a fresh bucket"
     );
@@ -1147,8 +1147,8 @@ async fn issuer() -> Issuer {
 impl Issuer {
     fn token(&self, kid: &str, claims: Value) -> String {
         let header = json!({"alg": "EdDSA", "typ": "JWT", "kid": kid});
-        let encode = |value: &Value| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        let encode = |json_value: &Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json_value.to_string())
         };
         let signing_input = format!("{}.{}", encode(&header), encode(&claims));
         let signature = self.key.sign(signing_input.as_bytes());

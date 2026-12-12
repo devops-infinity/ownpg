@@ -5,10 +5,10 @@ use ownpg_core::server::http::{LIVE_PATH, READY_PATH, probe};
 use ownpg_core::{Error, ExitClass, Result};
 
 use crate::cli::HealthArgs;
-use crate::context::Process;
+use crate::context::ProcessContext;
 use crate::output::{emit, report_error, stdout_error};
 
-pub(crate) fn run(args: &HealthArgs, process: &Process) -> Result<ExitClass> {
+pub(crate) fn run(args: &HealthArgs, process: &ProcessContext) -> Result<ExitClass> {
     match check(args, process) {
         Ok(answer) => {
             emit(|out| writeln!(out, "{answer}")).map_err(stdout_error)?;
@@ -21,8 +21,8 @@ pub(crate) fn run(args: &HealthArgs, process: &Process) -> Result<ExitClass> {
     }
 }
 
-fn check(args: &HealthArgs, process: &Process) -> Result<String> {
-    let flags = FlagLayer {
+fn check(args: &HealthArgs, process: &ProcessContext) -> Result<String> {
+    let flag_layer = FlagLayer {
         http: HttpFlags {
             enabled: true,
             bind: args.bind.clone(),
@@ -31,7 +31,7 @@ fn check(args: &HealthArgs, process: &Process) -> Result<String> {
         ..FlagLayer::default()
     };
     let bind = resolve_bind(
-        &flags,
+        &flag_layer,
         &Sources {
             env: &process.env,
             paths: process.paths.clone(),
@@ -45,5 +45,5 @@ fn check(args: &HealthArgs, process: &Process) -> Result<String> {
         .map_err(|error| Error::ProtocolFailed {
             detail: format!("the runtime could not start: {error}"),
         })?;
-    runtime.block_on(probe(bind, path, Duration::from_secs(args.timeout)))
+    runtime.block_on(probe(bind, path, Duration::from_secs(args.timeout_seconds)))
 }

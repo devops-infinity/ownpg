@@ -10,7 +10,7 @@ pub(crate) const PGBOUNCER_DSN_VARIABLE: &str = "OWNPG_TEST_PGBOUNCER_DSN";
 pub(crate) fn pgbouncer_admin_dsn() -> Option<String> {
     std::env::var(PGBOUNCER_DSN_VARIABLE)
         .ok()
-        .filter(|value| !value.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
 }
 
 pub(crate) struct Scratch {
@@ -26,7 +26,7 @@ pub(crate) struct Scratch {
 pub(crate) fn maintenance_dsn() -> Option<String> {
     std::env::var(DSN_VARIABLE)
         .ok()
-        .filter(|value| !value.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
 }
 
 pub(crate) async fn scratch() -> Option<Scratch> {
@@ -85,10 +85,10 @@ impl Scratch {
         Environment::new(vars, None, Some(self.user.clone()))
     }
 
-    pub(crate) fn settings(&self, flags: FlagLayer) -> Settings {
+    pub(crate) fn settings(&self, flag_layer: FlagLayer) -> Settings {
         let env = self.environment();
         resolve(
-            flags,
+            flag_layer,
             Sources {
                 env: &env,
                 paths: self.paths.clone(),
@@ -99,13 +99,17 @@ impl Scratch {
         .0
     }
 
-    pub(crate) fn settings_with(&self, flags: FlagLayer, extra: &[(&str, &str)]) -> Settings {
+    pub(crate) fn settings_with(
+        &self,
+        flag_layer: FlagLayer,
+        environment_pairs: &[(&str, &str)],
+    ) -> Settings {
         let mut env = self.environment();
-        for (name, value) in extra {
-            env = env.with_var(name, value);
+        for (name, env_value) in environment_pairs {
+            env = env.with_var(name, env_value);
         }
         resolve(
-            flags,
+            flag_layer,
             Sources {
                 env: &env,
                 paths: self.paths.clone(),

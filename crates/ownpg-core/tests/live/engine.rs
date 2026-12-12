@@ -126,16 +126,16 @@ async fn a_small_select_leaves_no_cursor_and_the_transaction_ends() {
         byte_cap: 1_000_000,
         cell_cap: ownpg_core::shape::CELL_CAP_BYTES,
     };
-    let result = engine
+    let outcome = engine
         .run_read_paged("SELECT count(*) FROM big", true, caps, "tester")
         .await
         .unwrap();
-    assert_eq!(result.row_count, 1);
+    assert_eq!(outcome.row_count, 1);
     assert_eq!(
-        result.rows[0][0].as_ref().map(Cell::text).as_deref(),
+        outcome.rows[0][0].as_ref().map(Cell::text).as_deref(),
         Some("5")
     );
-    assert!(result.cursor.is_none());
+    assert!(outcome.cursor.is_none());
     assert!(engine.open_cursors().await.is_empty());
     let state = engine
         .run_read("SHOW transaction_read_only", caps)
@@ -187,7 +187,7 @@ async fn a_lost_connection_is_reconnected_once_and_cursors_are_gone() {
         .await
         .unwrap();
     let cursor = first.cursor.clone().unwrap();
-    let info = engine.info().await;
+    let details = engine.details().await;
     let killer = scratch.client().await;
     killer
         .execute(
@@ -207,7 +207,7 @@ async fn a_lost_connection_is_reconnected_once_and_cursors_are_gone() {
     );
     let gone = engine.fetch(&cursor, caps, "tester").await.unwrap_err();
     assert_eq!(gone.id(), ErrorId::HandleState);
-    assert_eq!(info.database, scratch.database);
+    assert_eq!(details.database, scratch.database);
 }
 
 #[tokio::test]
@@ -377,7 +377,7 @@ async fn pooled_mode_pins_every_setting_per_transaction_with_set_local() {
     let engine = Engine::start(Arc::new(settings), Hints::default())
         .await
         .unwrap();
-    assert!(engine.info().await.pooled);
+    assert!(engine.details().await.pooled);
     let caps = Caps {
         row_cap: 10,
         byte_cap: 100_000,
@@ -514,7 +514,7 @@ async fn pooled_handles_give_each_principal_its_own_connection() {
     assert_eq!(saved.savepoints, ["s1"]);
     engine.rollback_to(&alice.id, "alice", "s1").await.unwrap();
     let committed = engine.commit(&alice.id, "alice").await.unwrap();
-    assert_eq!(committed.statements, 1);
+    assert_eq!(committed.statement_count, 1);
     let rolled = engine.rollback(&bob.id, "bob").await.unwrap();
     assert_eq!(rolled.state.as_str(), "rolled_back");
     assert_eq!(engine.open_transaction_count().await, 0);
@@ -543,7 +543,7 @@ async fn the_second_local_connection_closes_with_the_handle() {
         cell_cap: ownpg_core::shape::CELL_CAP_BYTES,
     };
     let watcher = scratch.client().await;
-    let count = || async {
+    let row_count = || async {
         let row = watcher
             .query_one(
                 "SELECT count(*)::int4 FROM pg_stat_activity WHERE datname = current_database() AND application_name LIKE 'ownpg/%'",
@@ -553,7 +553,7 @@ async fn the_second_local_connection_closes_with_the_handle() {
             .unwrap();
         row.get::<_, i32>(0)
     };
-    assert_eq!(count().await, 1);
+    assert_eq!(row_count().await, 1);
     let handle = engine.begin_transaction("tester").await.unwrap();
     let read = engine
         .run_read("SELECT count(*) FROM big", caps)
@@ -563,23 +563,27 @@ async fn the_second_local_connection_closes_with_the_handle() {
         read.rows[0][0].as_ref().map(Cell::text).as_deref(),
         Some("5")
     );
-    assert_eq!(count().await, 2, "the read opened the second connection");
+    assert_eq!(
+        row_count().await,
+        2,
+        "the read opened the second connection"
+    );
     engine.commit(&handle.id, "tester").await.unwrap();
     for _ in 0..50 {
-        if count().await == 1 {
+        if row_count().await == 1 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(
-        count().await,
+        row_count().await,
         1,
         "the second connection closes with the handle"
     );
 }
 
 #[tokio::test]
-async fn pooled_mode_runs_vacuum_outside_the_transaction_wrapper() {
+async fn pooled_mode_runs_vacuum_outside_the_transaction_block() {
     let Some(scratch) = support::scratch().await else {
         return;
     };

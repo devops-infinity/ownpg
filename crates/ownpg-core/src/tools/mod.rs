@@ -51,11 +51,12 @@ pub struct Progress {
 }
 
 impl Progress {
-    pub async fn report(&self, progress: f64, total: Option<f64>, message: String) {
-        let mut param = rmcp::model::ProgressNotificationParam::new(self.token.clone(), progress);
-        param.total = total;
-        param.message = Some(message);
-        if let Err(error) = self.peer.notify_progress(param).await {
+    pub async fn report(&self, progress: f64, total_units: Option<f64>, message: String) {
+        let mut progress_param =
+            rmcp::model::ProgressNotificationParam::new(self.token.clone(), progress);
+        progress_param.total = total_units;
+        progress_param.message = Some(message);
+        if let Err(error) = self.peer.notify_progress(progress_param).await {
             tracing::debug!(%error, "a progress notification was not delivered");
         }
     }
@@ -146,12 +147,12 @@ pub struct AuditFacts {
 
 impl AuditFacts {
     #[must_use]
-    pub fn with_result(mut self, result: &ResultSet) -> Self {
-        self.row_count = Some(result.row_count as u64);
-        self.rows_affected = result.rows_affected;
-        self.truncated = result.truncated;
-        if result.cursor.is_some() {
-            self.cursor_id.clone_from(&result.cursor);
+    pub fn with_result(mut self, result_set: &ResultSet) -> Self {
+        self.row_count = Some(result_set.row_count as u64);
+        self.rows_affected = result_set.rows_affected;
+        self.truncated = result_set.truncated;
+        if result_set.cursor.is_some() {
+            self.cursor_id.clone_from(&result_set.cursor);
         }
         self
     }
@@ -164,22 +165,22 @@ pub struct ToolOutput {
     pub facts: AuditFacts,
 }
 
-fn sanitize_strings(value: &mut serde_json::Value) {
-    match value {
+fn sanitize_strings(node: &mut serde_json::Value) {
+    match node {
         serde_json::Value::String(text) => {
             if text.chars().any(crate::shape::is_invisible) {
                 *text = crate::shape::sanitize(text);
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(sanitize_strings),
+        serde_json::Value::Array(elements) => elements.iter_mut().for_each(sanitize_strings),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(sanitize_strings),
         _ => {}
     }
 }
 
 impl ToolOutput {
-    pub fn structured<T: Serialize>(value: &T, text: String) -> Result<Self, ToolFailure> {
-        let mut structured = serde_json::to_value(value).map_err(|error| {
+    pub fn structured<T: Serialize>(payload: &T, text: String) -> Result<Self, ToolFailure> {
+        let mut structured = serde_json::to_value(payload).map_err(|error| {
             ToolFailure::from(Error::ProtocolFailed {
                 detail: format!("the result could not be serialized: {error}"),
             })
@@ -204,9 +205,9 @@ impl ToolOutput {
             ResultText::Full => self.text,
             ResultText::Summary => summary_text(&self.structured, self.text),
         };
-        let mut result = CallToolResult::structured(self.structured);
-        result.content = vec![ContentBlock::text(text)];
-        result
+        let mut call_result = CallToolResult::structured(self.structured);
+        call_result.content = vec![ContentBlock::text(text)];
+        call_result
     }
 }
 
@@ -369,9 +370,10 @@ impl ToolFailure {
             );
         }
         let text = format!("error: {message}\ntry: {remedy}\ncode: {code}");
-        let mut result = CallToolResult::structured_error(serde_json::Value::Object(structured));
-        result.content = vec![ContentBlock::text(text)];
-        result
+        let mut call_result =
+            CallToolResult::structured_error(serde_json::Value::Object(structured));
+        call_result.content = vec![ContentBlock::text(text)];
+        call_result
     }
 }
 
@@ -392,8 +394,8 @@ pub enum Reply {
 }
 
 impl From<ToolOutput> for Reply {
-    fn from(output: ToolOutput) -> Self {
-        Self::Output(output)
+    fn from(tool_output: ToolOutput) -> Self {
+        Self::Output(tool_output)
     }
 }
 
@@ -429,16 +431,16 @@ where
     let mut input_schema = schema_for_input::<P>().map_err(|reason| Error::ProtocolFailed {
         detail: format!("the input schema of {} is invalid: {reason}", spec.name),
     })?;
-    if !spec.read_only {
-        let mut object = (*input_schema).clone();
-        object.insert(
+    if !spec.is_read_only {
+        let mut schema = (*input_schema).clone();
+        schema.insert(
             "run_once_key".to_owned(),
             serde_json::json!({
                 "type": "string",
                 "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer."
             }),
         );
-        input_schema = Arc::new(object);
+        input_schema = Arc::new(schema);
     }
     let tool = Tool::new(spec.name, spec.description(description), input_schema)
         .with_title(spec.title)
@@ -514,7 +516,7 @@ pub fn text_rows(
 mod tests {
     use super::*;
 
-    fn output(rows: usize, cursor: Option<&str>) -> ToolOutput {
+    fn tool_output(rows: usize, cursor: Option<&str>) -> ToolOutput {
         let text = "id\tname\n".to_owned() + &"1\tsome name\n".repeat(rows);
         ToolOutput {
             text,
@@ -525,8 +527,8 @@ mod tests {
         }
     }
 
-    fn text_of(result: &CallToolResult) -> String {
-        result
+    fn text_of(call_result: &CallToolResult) -> String {
+        call_result
             .content
             .first()
             .and_then(|block| block.as_text())
@@ -536,15 +538,15 @@ mod tests {
 
     #[test]
     fn full_text_repeats_the_rows_and_summary_text_points_at_the_structured_result() {
-        let full = output(100, Some("c1")).into_call_result(ResultText::Full);
+        let full = tool_output(100, Some("c1")).into_call_result(ResultText::Full);
         assert!(text_of(&full).starts_with("id\tname\n1\tsome name"));
-        let summary = output(100, Some("c1")).into_call_result(ResultText::Summary);
+        let summary = tool_output(100, Some("c1")).into_call_result(ResultText::Summary);
         assert_eq!(
             text_of(&summary),
             "100 rows, more remain, next page cursor c1. The full result is not in this text; structuredContent holds this page only."
         );
         assert_eq!(summary.structured_content.unwrap()["row_count"], 100);
-        let cut = output(60, None);
+        let cut = tool_output(60, None);
         let cut = ToolOutput {
             structured: serde_json::json!({"row_count": 60, "truncated": true}),
             ..cut
@@ -554,7 +556,7 @@ mod tests {
             text_of(&cut),
             "60 rows, more remain. The full result is not in this text; structuredContent holds this page only."
         );
-        let one = output(60, None);
+        let one = tool_output(60, None);
         let one = ToolOutput {
             structured: serde_json::json!({"row_count": 1, "truncated": false}),
             ..one
@@ -568,7 +570,7 @@ mod tests {
 
     #[test]
     fn summary_text_keeps_a_short_text_as_it_is() {
-        let short = output(2, None).into_call_result(ResultText::Summary);
+        let short = tool_output(2, None).into_call_result(ResultText::Summary);
         assert_eq!(text_of(&short), "id\tname\n1\tsome name\n1\tsome name\n");
     }
 
@@ -579,9 +581,9 @@ mod tests {
             mode: "read-only".to_owned(),
         });
         assert_eq!(failure.decision(), Decision::Refused);
-        let result = failure.into_call_result();
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.unwrap();
+        let call_result = failure.into_call_result();
+        assert_eq!(call_result.is_error, Some(true));
+        let structured = call_result.structured_content.unwrap();
         assert_eq!(structured["code"], "statement.refused");
         assert!(structured["rule"].as_str().unwrap().contains("InsertStmt"));
         assert!(structured["remedy"].as_str().unwrap().contains("mode"));
@@ -607,7 +609,7 @@ mod tests {
         for route in &routes {
             assert_eq!(route.tool.name, route.spec.name);
             assert!(
-                route.tool.description.as_ref().map_or(0, |d| d.len()) < 2_048,
+                route.tool.description.as_ref().map_or(0, |text| text.len()) < 2_048,
                 "{} has a description over 2 KiB",
                 route.spec.name
             );

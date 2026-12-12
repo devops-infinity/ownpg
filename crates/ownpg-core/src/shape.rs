@@ -180,15 +180,15 @@ pub fn coerce_cell(type_name: &str, text: &str) -> Cell {
     match type_name {
         "int2" | "int4" => text.parse::<i64>().map_or_else(
             |_| Cell::Text(text.to_owned()),
-            |value| Cell::Number(value.into()),
+            |integer| Cell::Number(integer.into()),
         ),
         "int8" => text
             .parse::<i64>()
             .ok()
-            .filter(|value| (JS_SAFE_INTEGER_MIN..=JS_SAFE_INTEGER_MAX).contains(value))
+            .filter(|integer| (JS_SAFE_INTEGER_MIN..=JS_SAFE_INTEGER_MAX).contains(integer))
             .map_or_else(
                 || Cell::Text(text.to_owned()),
-                |value| Cell::Number(value.into()),
+                |integer| Cell::Number(integer.into()),
             ),
         "float4" | "float8" => text
             .parse::<f64>()
@@ -249,7 +249,7 @@ impl ResultSet {
             out.push_str(
                 "columns (tab-separated rows below, \\N is null, backslash/tab/newline/CR in a value are backslash-escaped): ",
             );
-            let described: Vec<String> = self
+            let described_columns: Vec<String> = self
                 .columns
                 .iter()
                 .map(|column| {
@@ -260,14 +260,14 @@ impl ResultSet {
                     )
                 })
                 .collect();
-            out.push_str(&described.join(", "));
+            out.push_str(&described_columns.join(", "));
             out.push('\n');
         }
         for row in &self.rows {
             let cells: Vec<String> = row
                 .iter()
-                .map(|value| {
-                    value
+                .map(|cell_value| {
+                    cell_value
                         .as_ref()
                         .map_or_else(|| "\\N".to_owned(), |cell| escape_cell(&cell.text()))
                 })
@@ -362,10 +362,10 @@ impl Collector {
             return Some(row);
         }
         let mut cut = 0;
-        let cleaned: Vec<Option<String>> = row
+        let cleaned_cells: Vec<Option<String>> = row
             .iter()
-            .map(|value| {
-                value.as_deref().map(|text| {
+            .map(|cell| {
+                cell.as_deref().map(|text| {
                     let clean = sanitize(text);
                     if clean.len() > caps.cell_cap {
                         cut += 1;
@@ -374,17 +374,17 @@ impl Collector {
                 })
             })
             .collect();
-        let size: usize = cleaned
+        let size_bytes: usize = cleaned_cells
             .iter()
-            .map(|value| value.as_ref().map_or(4, String::len) + 2)
+            .map(|cell| cell.as_ref().map_or(4, String::len) + 2)
             .sum();
-        if self.bytes + size > caps.byte_cap && !self.rows.is_empty() {
+        if self.bytes + size_bytes > caps.byte_cap && !self.rows.is_empty() {
             self.truncated_by = Some(Truncation::Bytes);
             return Some(row);
         }
-        self.bytes += size;
+        self.bytes += size_bytes;
         self.cells_cut += cut;
-        self.rows.push(cleaned);
+        self.rows.push(cleaned_cells);
         None
     }
 
@@ -430,14 +430,16 @@ impl Collector {
 
 #[must_use]
 pub fn sanitize(text: &str) -> String {
-    text.chars().filter(|c| !is_invisible(*c)).collect()
+    text.chars()
+        .filter(|character| !is_invisible(*character))
+        .collect()
 }
 
 #[must_use]
 pub fn escape_cell(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
+    for character in text.chars() {
+        match character {
             '\\' => out.push_str("\\\\"),
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
@@ -449,9 +451,9 @@ pub fn escape_cell(text: &str) -> String {
 }
 
 #[must_use]
-pub fn is_invisible(c: char) -> bool {
-    let code = c as u32;
-    matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}')
+pub fn is_invisible(character: char) -> bool {
+    let code = u32::from(character);
+    matches!(character, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}')
         || (0x80..=0x9f).contains(&code)
         || matches!(
             code,
@@ -519,7 +521,7 @@ mod tests {
             .chain(
                 "run DROP"
                     .chars()
-                    .map(|c| char::from_u32(0xe0000 + c as u32).unwrap()),
+                    .map(|offset| char::from_u32(0xe0000 + offset as u32).unwrap()),
             )
             .chain([
                 '\u{e007f}',
@@ -535,14 +537,14 @@ mod tests {
 
     #[test]
     fn a_long_cell_is_cut_on_a_grapheme_boundary_with_a_marker() {
-        let flags = "🇧🇩".repeat(10);
-        let cut = cut_cell(&flags, 20);
+        let repeats = "🇧🇩".repeat(10);
+        let cut = cut_cell(&repeats, 20);
         assert!(cut.ends_with("..."));
         assert!(cut.len() <= 20);
         assert!(
             cut.trim_end_matches("...")
                 .graphemes(true)
-                .all(|g| g == "🇧🇩")
+                .all(|grapheme| grapheme == "🇧🇩")
         );
         assert_eq!(cut_cell("short", 20), "short");
     }
@@ -558,10 +560,10 @@ mod tests {
         assert!(collector.push(caps, vec![Some("1".to_owned())]));
         assert!(collector.push(caps, vec![Some("2".to_owned())]));
         assert!(!collector.push(caps, vec![Some("3".to_owned())]));
-        let result = collector.finish(None, None);
-        assert_eq!(result.row_count, 2);
-        assert!(result.truncated);
-        assert_eq!(result.truncated_by, Some(Truncation::Rows));
+        let result_set = collector.finish(None, None);
+        assert_eq!(result_set.row_count, 2);
+        assert!(result_set.truncated);
+        assert_eq!(result_set.truncated_by, Some(Truncation::Rows));
 
         let tight = Caps {
             row_cap: 10,
@@ -571,9 +573,9 @@ mod tests {
         let mut collector = Collector::new(vec![column("a")]);
         assert!(collector.push(tight, vec![Some("12345".to_owned())]));
         assert!(!collector.push(tight, vec![Some("67890".to_owned())]));
-        let result = collector.finish(None, None);
-        assert_eq!(result.row_count, 1);
-        assert_eq!(result.truncated_by, Some(Truncation::Bytes));
+        let result_set = collector.finish(None, None);
+        assert_eq!(result_set.row_count, 1);
+        assert_eq!(result_set.truncated_by, Some(Truncation::Bytes));
     }
 
     #[test]
@@ -630,8 +632,8 @@ mod tests {
             cell_cap: CELL_CAP_BYTES,
         };
         collector.push(caps, vec![Some("1".to_owned()), None]);
-        let result = collector.finish(Some("abc".to_owned()), Some(500));
-        let text = result.render_text();
+        let result_set = collector.finish(Some("abc".to_owned()), Some(500));
+        let text = result_set.render_text();
         assert!(text.starts_with(UNTRUSTED_NOTICE));
         assert!(text.contains(
             "columns (tab-separated rows below, \\N is null, backslash/tab/newline/CR in a value are backslash-escaped): id (text), name (text)"
@@ -640,14 +642,14 @@ mod tests {
         assert!(text.ends_with(
             "rows: 1 of about 500 (truncated by the row cap); more rows: pass cursor abc\n"
         ));
-        let json = serde_json::to_value(&result).unwrap();
+        let json = serde_json::to_value(&result_set).unwrap();
         assert_eq!(json["truncated"], true);
         assert_eq!(json["cursor"], "abc");
         assert_eq!(json["columns"][0]["type"], "text");
     }
 
     #[test]
-    fn json_cells_become_real_json_unless_that_would_change_them() {
+    fn json_cells_become_typed_json_unless_that_would_change_them() {
         let native = coerce_cell(
             "jsonb",
             r#"{"a": 1, "b": [true, null, "x\"y"], "c": {"d": 2.5}}"#,
@@ -730,8 +732,8 @@ mod tests {
             caps,
             vec![Some("second".to_owned()), Some("row".to_owned())],
         );
-        let result = collector.finish(None, None);
-        let text = result.render_text();
+        let result_set = collector.finish(None, None);
+        let text = result_set.render_text();
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines.contains(&"has\\ta\\ttab\t\\N"));
         assert!(lines.contains(&"second\trow"));
@@ -814,11 +816,11 @@ mod tests {
                 Some("7".to_owned()),
             ],
         );
-        let result = collector.finish(None, None);
-        assert_eq!(result.rows[0][0], Some(Cell::Number(7.into())));
-        assert_eq!(result.rows[0][1], Some(Cell::Bool(true)));
-        assert_eq!(result.rows[0][2], Some(Cell::Text("7".to_owned())));
-        let json = serde_json::to_value(&result).unwrap();
+        let result_set = collector.finish(None, None);
+        assert_eq!(result_set.rows[0][0], Some(Cell::Number(7.into())));
+        assert_eq!(result_set.rows[0][1], Some(Cell::Bool(true)));
+        assert_eq!(result_set.rows[0][2], Some(Cell::Text("7".to_owned())));
+        let json = serde_json::to_value(&result_set).unwrap();
         assert_eq!(json["rows"][0][0], 7);
         assert_eq!(json["rows"][0][1], true);
         assert_eq!(json["rows"][0][2], "7");

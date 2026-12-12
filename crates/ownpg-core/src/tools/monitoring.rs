@@ -13,7 +13,7 @@ const ACTIVITY_DESCRIPTION: &str = "List client backends from pg_stat_activity: 
 
 const LOCKS_DESCRIPTION: &str = "List lock waits and the blocking chain behind them: for every backend waiting on a lock, the pids blocking it (pg_blocking_pids), the lock type, the relation, the mode, how long it has waited, and the statements on both sides. Sorted by wait duration, longest first, then pid.";
 
-const REPLICATION_DESCRIPTION: &str = "Report replication: whether this server is in recovery, the connected standbys from pg_stat_replication with their state, sync state, and lag in bytes, the replication slots with their type, activity, and retained WAL, and this database's publications with the actions they publish (state) and what they cover (detail): all tables, whole schemas, and the tables in the scoped schema with their column lists and row filters. Rows are sorted by kind, then name.";
+const REPLICATION_DESCRIPTION: &str = "Report replication: whether this server is in recovery, the connected standbys from pg_stat_replication with their state, sync state, and lag in bytes, the replication slots with their type, activity, and the WAL each one holds, and this database's publications with the actions they publish (state) and what they cover (detail): all tables, whole schemas, and the tables in the scoped schema with their column lists and row filters. Rows are sorted by kind, then name.";
 
 const WAL_DESCRIPTION: &str = "Report WAL and checkpoint activity: the current WAL position, wal records, full page images, and bytes from pg_stat_wal, checkpoint counts and timing from pg_stat_checkpointer (PostgreSQL 17 and later) or pg_stat_bgwriter, and I/O totals from pg_stat_io (PostgreSQL 16 and later). One row per source, sorted by source.";
 
@@ -29,14 +29,14 @@ async fn run_catalog(call: &Call, operation: &str, sql: &str, row_cap: u32) -> O
     let classification = verify(sql, &["SelectStmt"])?;
     let mut facts = facts_for(&classification);
     facts.operation = Some(operation.to_owned());
-    let result = call
+    let outcome = call
         .engine()
         .run_read(sql, call.caps(row_cap))
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    let facts = facts.with_result(&result);
-    let text = result.render_text();
-    Ok(ToolOutput::structured(&result, text)?
+    let facts = facts.with_result(&outcome);
+    let text = outcome.render_text();
+    Ok(ToolOutput::structured(&outcome, text)?
         .with_facts(facts)
         .into())
 }
@@ -344,7 +344,7 @@ fn version_at_least(installed: &str, needed: (u32, u32)) -> bool {
 const STAT_STATEMENTS_NEEDED: &str = "1.8";
 
 fn exact_bloat_sql(extension_schema: &str, table: &crate::render::QualifiedName) -> String {
-    let extension = crate::render::quote_ident(extension_schema);
+    let extension = crate::render::quote_identifier(extension_schema);
     let relation = quote_literal(&table.sql());
     let name = quote_literal(&table.name);
     format!(
@@ -542,7 +542,7 @@ fn top_queries_sql(extension_schema: &str, order_by: TopQueriesOrder) -> String 
          GROUP BY queryid \
          ORDER BY {order}, queryid",
         redacted_query_sql("query", 500),
-        crate::render::quote_ident(extension_schema)
+        crate::render::quote_identifier(extension_schema)
     )
 }
 
@@ -563,14 +563,14 @@ pub fn top_queries(call: Call, args: TopQueriesArgs) -> BoxFuture<'static, Outco
         classification.relations.clear();
         let mut facts = facts_for(&classification);
         facts.operation = Some("top_queries".to_owned());
-        let result = call
+        let outcome = call
             .engine()
             .run_read(&sql, call.caps(args.row_cap))
             .await
             .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        let facts = facts.with_result(&result);
-        let text = result.render_text();
-        Ok(ToolOutput::structured(&result, text)?
+        let facts = facts.with_result(&outcome);
+        let text = outcome.render_text();
+        Ok(ToolOutput::structured(&outcome, text)?
             .with_facts(facts)
             .into())
     })
@@ -647,15 +647,15 @@ mod tests {
             row_cap: 0,
         });
         assert!(changed.contains("name LIKE 'work_%'"));
-        let old = wal_sql(crate::engine::Features::from_version(150_000));
+        let older_server = wal_sql(crate::engine::Features::from_version(150_000));
         let new = wal_sql(crate::engine::Features::from_version(180_000));
-        assert!(old.contains("pg_stat_bgwriter"));
+        assert!(older_server.contains("pg_stat_bgwriter"));
         assert!(new.contains("pg_stat_checkpointer"));
         assert!(new.contains("pg_stat_io"));
         for statement in [
             activity,
             changed,
-            old,
+            older_server,
             new,
             locks_sql(),
             replication_sql(crate::engine::Features::from_version(140_000), "app"),
@@ -695,7 +695,7 @@ mod tests {
     async fn literals_are_masked_in_live_query_text_before_it_is_cut() {
         let Some(dsn) = std::env::var("OWNPG_TEST_DSN")
             .ok()
-            .filter(|value| !value.trim().is_empty())
+            .filter(|text| !text.trim().is_empty())
         else {
             return;
         };
@@ -729,16 +729,16 @@ mod tests {
                 "SELECT * FROM t1 WHERE a = $1 AND b = ? AND c = ? AND d = ? LIMIT ?",
             ),
         ];
-        for (input, expected) in cases {
+        for (case_input, case_expected) in cases {
             let masked: String = client
                 .query_one(
                     &format!("SELECT {}", masked_literals_sql("$1::text")),
-                    &[&input],
+                    &[&case_input],
                 )
                 .await
                 .unwrap()
                 .get(0);
-            assert_eq!(masked, expected, "{input}");
+            assert_eq!(masked, case_expected, "{case_input}");
         }
     }
 }

@@ -8,7 +8,7 @@ use crate::audit::short_statement;
 use crate::classify::{self, Classification, SchemaScope, StatementClass};
 use crate::config::Mode;
 use crate::error::Error;
-use crate::render::quote_ident;
+use crate::render::quote_identifier;
 use crate::shape::{Cell, ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
@@ -52,7 +52,7 @@ pub async fn classify_checked(call: &Call, sql: &str) -> Result<Classification, 
         })??;
     let facts = facts_for(&classification);
     let settings = call.settings();
-    let pooled = call.engine().info().await.pooled;
+    let pooled = call.engine().details().await.pooled;
     let scope = SchemaScope {
         schema: &settings.schema.value,
         require_qualified_names: pooled,
@@ -136,12 +136,12 @@ pub fn run_query(call: Call, args: RunQueryArgs) -> BoxFuture<'static, Outcome> 
                 cursor_id: Some(args.cursor.clone()),
                 ..AuditFacts::default()
             };
-            let result = context
+            let fetched = context
                 .engine
                 .fetch(&args.cursor, caps, &call.principal)
                 .await
                 .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-            return rows_reply(result, facts);
+            return rows_reply(fetched, facts);
         }
         if args.close {
             return Err(Error::ArgumentInvalid {
@@ -160,20 +160,20 @@ pub fn run_query(call: Call, args: RunQueryArgs) -> BoxFuture<'static, Outcome> 
         let classification = classify_checked(&call, &args.sql).await?;
         refuse_non_read(&classification, context.settings().mode.value)?;
         let facts = facts_for(&classification);
-        let page_with_cursor = classification.kind == "SelectStmt";
-        let result = context
+        let keep_cursor = classification.kind == "SelectStmt";
+        let paged = context
             .engine
-            .run_read_paged(&args.sql, page_with_cursor, caps, &call.principal)
+            .run_read_paged(&args.sql, keep_cursor, caps, &call.principal)
             .await
             .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        rows_reply(result, facts)
+        rows_reply(paged, facts)
     })
 }
 
-fn rows_reply(result: ResultSet, facts: AuditFacts) -> Outcome {
-    let facts = facts.with_result(&result);
-    let text = result.render_text();
-    Ok(ToolOutput::structured(&result, text)?
+fn rows_reply(rows: ResultSet, facts: AuditFacts) -> Outcome {
+    let facts = facts.with_result(&rows);
+    let text = rows.render_text();
+    Ok(ToolOutput::structured(&rows, text)?
         .with_facts(facts)
         .into())
 }
@@ -196,7 +196,7 @@ pub struct CountArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct CountResult {
     pub table: String,
-    pub count: i64,
+    pub row_count: i64,
     pub exact: bool,
     pub method: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,14 +204,14 @@ pub struct CountResult {
     pub notice: &'static str,
 }
 
-pub fn count(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
+pub fn count_rows(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let context = call.context.clone();
         let relation = catalog::resolve_relation(&context.engine, args.table.trim()).await?;
         let qualified = format!(
             "{}.{}",
-            quote_ident(&relation.schema),
-            quote_ident(&relation.name)
+            quote_identifier(&relation.schema),
+            quote_identifier(&relation.name)
         );
         let filter = args.filter.trim();
         let where_clause = if filter.is_empty() {
@@ -223,16 +223,16 @@ pub fn count(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
             operation: Some(if args.exact { "count" } else { "estimate" }.to_owned()),
             ..AuditFacts::default()
         };
-        let (count, method, facts) = if args.exact {
+        let (row_total, method, facts) = if args.exact {
             let sql = format!("SELECT count(*) FROM {qualified}{where_clause}");
             let classification = classify_checked(&call, &sql).await?;
             let facts = facts_for(&classification);
-            let result = context
+            let rows = context
                 .engine
                 .run_read(&sql, context.caps(1))
                 .await
                 .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-            let value = result
+            let count_value = rows
                 .rows
                 .first()
                 .and_then(|row| row.first())
@@ -244,7 +244,7 @@ pub fn count(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
                     })
                     .with_facts(facts.clone())
                 })?;
-            (value, "count", facts)
+            (count_value, "count", facts)
         } else if filter.is_empty() {
             let rows = context
                 .engine
@@ -272,9 +272,9 @@ pub fn count(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
                 .map_err(|error| error.with_facts(facts.clone()))?;
             (estimate, "explain", facts)
         };
-        let result = CountResult {
+        let count_result = CountResult {
             table: format!("{}.{}", relation.schema, relation.name),
-            count,
+            row_count: row_total,
             exact: args.exact,
             method,
             filter: if filter.is_empty() {
@@ -286,9 +286,9 @@ pub fn count(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
         };
         let text = format!(
             "{}\n{} rows in {} ({})\n",
-            UNTRUSTED_NOTICE, result.count, result.table, result.method
+            UNTRUSTED_NOTICE, count_result.row_count, count_result.table, count_result.method
         );
-        Ok(ToolOutput::structured(&result, text)?
+        Ok(ToolOutput::structured(&count_result, text)?
             .with_facts(AuditFacts {
                 row_count: Some(1),
                 ..facts
@@ -299,11 +299,11 @@ pub fn count(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
 
 async fn explain_estimate(context: &Context, sql: &str) -> Result<i64, ToolFailure> {
     let explain_sql = format!("EXPLAIN (FORMAT JSON) {sql}");
-    let result = context
+    let explain_rows = context
         .engine
         .run_read(&explain_sql, context.caps(1_000).without_cell_cap())
         .await?;
-    let text: String = result
+    let text: String = explain_rows
         .rows
         .iter()
         .filter_map(|row| row.first().and_then(|cell| cell.as_ref().map(Cell::text)))
@@ -473,8 +473,8 @@ pub fn explain(call: Call, args: ExplainArgs) -> BoxFuture<'static, Outcome> {
         let classification = classify_checked(&call, &statement).await?;
         let facts = facts_for(&classification);
         let caps = context.caps(1_000).without_cell_cap();
-        let writes = classification.class != StatementClass::Read;
-        if writes {
+        let does_write = classification.class != StatementClass::Read;
+        if does_write {
             let required_scope = scope_for_class(classification.class);
             if !call.allows(required_scope) {
                 return Err(ToolFailure::from(Error::ScopeInsufficient {
@@ -483,13 +483,13 @@ pub fn explain(call: Call, args: ExplainArgs) -> BoxFuture<'static, Outcome> {
                 .with_facts(facts));
             }
         }
-        let result = if writes {
+        let outcome = if does_write {
             context.engine.run_and_rollback(&statement, caps).await
         } else {
             context.engine.run_read(&statement, caps).await
         }
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        let lines: Vec<String> = result
+        let lines: Vec<String> = outcome
             .rows
             .iter()
             .filter_map(|row| row.first().and_then(|cell| cell.as_ref().map(Cell::text)))
@@ -514,15 +514,15 @@ pub fn explain(call: Call, args: ExplainArgs) -> BoxFuture<'static, Outcome> {
         let explained = ExplainResult {
             format: args.format,
             analyzed: args.analyze,
-            rolled_back: writes,
-            truncated: result.truncated,
+            rolled_back: does_write,
+            truncated: outcome.truncated,
             plan_text,
             plan_json,
             notice: UNTRUSTED_NOTICE,
         };
         Ok(ToolOutput::structured(&explained, text)?
             .with_facts(AuditFacts {
-                row_count: Some(result.row_count as u64),
+                row_count: Some(outcome.row_count as u64),
                 ..facts
             })
             .into())
@@ -536,7 +536,7 @@ pub fn routes() -> Result<Vec<Route>, Error> {
             RUN_QUERY_DESCRIPTION,
             run_query,
         )?,
-        route::<CountArgs, CountResult, _>(&tool_specs::PG_COUNT, COUNT_DESCRIPTION, count)?,
+        route::<CountArgs, CountResult, _>(&tool_specs::PG_COUNT, COUNT_DESCRIPTION, count_rows)?,
         route::<ExplainArgs, ExplainResult, _>(
             &tool_specs::PG_EXPLAIN,
             EXPLAIN_DESCRIPTION,
@@ -555,10 +555,13 @@ mod tests {
 
     #[test]
     fn explain_options_are_gated_by_server_version() {
-        let mut generic = args();
-        generic.generic_plan = true;
-        assert!(explain_options(&generic, 150_000).is_err());
-        assert_eq!(explain_options(&generic, 160_000).unwrap(), "GENERIC_PLAN");
+        let mut plain_args = args();
+        plain_args.generic_plan = true;
+        assert!(explain_options(&plain_args, 150_000).is_err());
+        assert_eq!(
+            explain_options(&plain_args, 160_000).unwrap(),
+            "GENERIC_PLAN"
+        );
         let mut memory = args();
         memory.memory = true;
         memory.analyze = true;

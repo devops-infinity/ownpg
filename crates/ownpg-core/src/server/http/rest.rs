@@ -50,7 +50,7 @@ pub async fn list_tools(
         })
         .filter_map(tool_entry)
         .collect();
-    Json(json!({ "count": tools.len(), "tools": tools }))
+    Json(json!({ "tool_count": tools.len(), "tools": tools }))
 }
 
 pub async fn get_tool(
@@ -132,7 +132,7 @@ pub async fn call_tool(
     match gatekeeper.server.run_once_check(
         &principal.name,
         &name,
-        route.spec.read_only,
+        route.spec.is_read_only,
         &next_arguments,
     ) {
         Ok(None) => {}
@@ -332,19 +332,19 @@ pub async fn openapi(State(gatekeeper): State<Arc<Gatekeeper>>) -> Json<Value> {
 }
 
 fn tool_entry(route: &Route) -> Option<Value> {
-    let mut value = serde_json::to_value(&route.tool).ok()?;
-    let object = value.as_object_mut()?;
-    object.insert(
+    let mut tool_value = serde_json::to_value(&route.tool).ok()?;
+    let tool_object = tool_value.as_object_mut()?;
+    tool_object.insert(
         "group".to_owned(),
         route
             .spec
             .group
             .map_or(Value::Null, |group| json!(group.as_str())),
     );
-    object.insert("scope".to_owned(), json!(route.spec.scope));
-    object.insert("readOnly".to_owned(), json!(route.spec.read_only));
-    object.insert("destructive".to_owned(), json!(route.spec.destructive));
-    object.insert(
+    tool_object.insert("scope".to_owned(), json!(route.spec.scope));
+    tool_object.insert("isReadOnly".to_owned(), json!(route.spec.is_read_only));
+    tool_object.insert("isDestructive".to_owned(), json!(route.spec.is_destructive));
+    tool_object.insert(
         "modes".to_owned(),
         json!(
             route
@@ -355,11 +355,11 @@ fn tool_entry(route: &Route) -> Option<Value> {
                 .collect::<Vec<_>>()
         ),
     );
-    object.insert(
+    tool_object.insert(
         "rest".to_owned(),
         json!(format!("{TOOLS_PATH}/{}", route.spec.name)),
     );
-    Some(value)
+    Some(tool_value)
 }
 
 fn failure_problem(failure: ToolFailure, next_calls: Vec<Value>) -> Response {

@@ -19,7 +19,8 @@ const TARGET_DIGEST_HEX_CHARS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pending {
-    pub v: u32,
+    #[serde(rename = "v")]
+    pub format_version: u32,
     pub tool: String,
     pub sql_sha256: String,
     pub principal: String,
@@ -99,7 +100,7 @@ impl Gate {
         let refusal = |detail: &str| Error::ConfirmationRequired {
             operation: format!("{detail}; confirm again"),
         };
-        if pending.v != PENDING_FORMAT {
+        if pending.format_version != PENDING_FORMAT {
             return Err(refusal(
                 "the confirmation was issued by another version of OwnPG",
             ));
@@ -183,7 +184,7 @@ impl Gate {
         rule: &str,
     ) -> Result<Verdict, ToolFailure> {
         let sealed = self.seal(&Pending {
-            v: PENDING_FORMAT,
+            format_version: PENDING_FORMAT,
             tool: tool.to_owned(),
             sql_sha256: classification.sql_sha256.clone(),
             principal: call.principal.clone(),
@@ -280,10 +281,10 @@ enum Answer {
 }
 
 fn answer(responses: Option<&rmcp::model::InputResponses>) -> Answer {
-    let Some(value) = responses.and_then(|map| map.get(REQUEST_KEY)) else {
+    let Some(input_reply) = responses.and_then(|response_map| response_map.get(REQUEST_KEY)) else {
         return Answer::Missing;
     };
-    let action = value
+    let action = input_reply
         .get("action")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
@@ -293,7 +294,7 @@ fn answer(responses: Option<&rmcp::model::InputResponses>) -> Answer {
     if !accepted {
         return Answer::Declined;
     }
-    let proceed = value
+    let proceed = input_reply
         .pointer("/content/proceed")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
@@ -311,8 +312,8 @@ fn short_statement(statement: &str) -> String {
 }
 
 #[must_use]
-pub fn ask(result: InputRequiredResult) -> Reply {
-    Reply::InputRequired(result)
+pub fn ask(input_required: InputRequiredResult) -> Reply {
+    Reply::InputRequired(input_required)
 }
 
 #[cfg(test)]
@@ -332,7 +333,7 @@ mod tests {
 
     fn pending() -> Pending {
         Pending {
-            v: PENDING_FORMAT,
+            format_version: PENDING_FORMAT,
             tool: "pg_delete".to_owned(),
             sql_sha256: "abc".to_owned(),
             principal: "tester".to_owned(),
@@ -371,7 +372,10 @@ mod tests {
             "{}",
             refused.remedy()
         );
-        let older_format = Pending { v: 0, ..pending() };
+        let older_format = Pending {
+            format_version: 0,
+            ..pending()
+        };
         assert!(
             gate.matches(&older_format, "pg_delete", "abc", "tester", "t1")
                 .is_err()

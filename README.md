@@ -1,25 +1,28 @@
 # OwnPG
 
-PostgreSQL DBA tools for AI clients over the Model Context Protocol, scoped to one database and one schema.
+OwnPG serves PostgreSQL DBA tools to AI clients over the Model Context Protocol, one database and one schema per run
 
 OwnPG is an MCP server. Connect an AI assistant such as Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, or ChatGPT, and it gets tools for one PostgreSQL database: reading the catalog, running queries, changing data and schema, managing roles, maintenance, monitoring, and dumps and restores. It's built for developers and database administrators who want an assistant to work on a real database with guard rails in place.
 
-- [Status](#user-content-status)
-- [How it keeps the database safe](#user-content-how-it-keeps-the-database-safe)
-- [Prerequisites](#user-content-prerequisites)
-- [Install](#user-content-install)
-- [Quick start](#user-content-quick-start)
-- [Connecting a client](#user-content-connecting-a-client)
-- [Serving over HTTP](#user-content-serving-over-http)
-- [Tools](#user-content-tools)
-- [How tool calls behave](#user-content-how-tool-calls-behave)
-- [Commands](#user-content-commands)
-- [Configuration](#user-content-configuration)
-- [Security](#user-content-security)
-- [Support](#user-content-support)
-- [Working on OwnPG](#user-content-working-on-ownpg)
-- [Contributing](#user-content-contributing)
-- [License](#user-content-license)
+[Install](#install) it, then follow [Quick start](#quick-start).
+
+- [Status](#status)
+- [How it keeps the database safe](#how-it-keeps-the-database-safe)
+- [Prerequisites](#prerequisites)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Connecting a client](#connecting-a-client)
+- [Serving over HTTP](#serving-over-http)
+- [Tools](#tools)
+- [How tool calls behave](#how-tool-calls-behave)
+- [Commands](#commands)
+- [Configuration](#configuration)
+- [Documentation](#documentation)
+- [Security](#security)
+- [Support](#support)
+- [Working on OwnPG](#working-on-ownpg)
+- [Contributing](#contributing)
+- [License](#license)
 
 ## Status
 
@@ -76,11 +79,13 @@ cd ownpg
 cargo install --path crates/ownpg --locked
 ```
 
-Or build the container image, which serves Streamable HTTP by default:
+Or build the container image, which serves Streamable HTTP on `0.0.0.0:8765`:
 
 ```bash
 docker build -t ownpg .
 ```
+
+The image refuses to start without authentication on that address, so run it from `docker-compose.yml` in the repository root. That deployment runs PostgreSQL on an internal network, mounts the database password and the bearer tokens as Docker secrets, and serves read-only. [Serving over HTTP](#serving-over-http) covers the listener and the compose file.
 
 ## Quick start
 
@@ -90,7 +95,7 @@ Check that OwnPG can reach the database. `doctor` reports every connection attem
 ownpg doctor --database app --user app_reader
 ```
 
-Then register OwnPG with your MCP client (see [Connecting a client](#user-content-connecting-a-client)). The client starts `ownpg serve` when a session needs it and stops it afterward. To watch the server start by hand:
+Then register OwnPG with your MCP client (see [Connecting a client](#connecting-a-client)). The client starts `ownpg serve` when a session needs it and stops it afterward. To watch the server start by hand:
 
 ```bash
 ownpg serve --database app --user app_reader
@@ -145,10 +150,10 @@ What each part does:
 
 - `--database` and `--user` pick the database and the role. With no `--host` (or `OWNPG_HOST`), OwnPG tries the local Unix socket directories first, then `127.0.0.1`. On Windows it goes straight to `127.0.0.1`, and a socket directory as `--host` is refused, since Unix sockets need macOS or Linux. `--port` defaults to 5432.
 - `--mode read-write` loads the write and transaction tools on top of the read tools. `ro`, `wo`, and `rw` are accepted as short forms.
-- `--tools` adds optional groups; [Tools](#user-content-tools) lists what each one holds. The write and transaction groups load on their own in a write mode, so naming them in `--tools` changes nothing.
+- `--tools` adds optional groups; [Tools](#tools) lists what each one holds. The write and transaction groups load on their own in a write mode, so naming them in `--tools` changes nothing.
 - `--output-dir` is the absolute path where `pg_dump`, `pg_dumpall_globals`, and `pg_basebackup` write, and where `pg_restore` reads. OwnPG creates it with owner-only access on first use. Without it, those tools refuse to run.
 - `PGAPPNAME` sets the application name the session shows in `pg_stat_activity`, which tells two projects apart when they share a server.
-- A password goes in `OWNPG_PASSWORD` in `env`, in a `.pgpass` file, or in the OS keychain through a profile (see [Configuration](#user-content-configuration)). A local server that uses trust or peer authentication needs none.
+- A password goes in `OWNPG_PASSWORD` in `env`, in a `.pgpass` file, or in the OS keychain through a profile (see [Configuration](#configuration)). A local server that uses trust or peer authentication needs none.
 
 ### Claude Code
 
@@ -219,7 +224,7 @@ Zed reads MCP servers from the `context_servers` key of its `settings.json`, wit
 
 ### Remote clients
 
-ChatGPT, Claude custom connectors, and any client that cannot start a local process connect to a running `ownpg serve --http` instead. See [Serving over HTTP](#user-content-serving-over-http).
+ChatGPT, Claude custom connectors, and any client that cannot start a local process connect to a running `ownpg serve --http` instead. See [Serving over HTTP](#serving-over-http).
 
 ## Serving over HTTP
 
@@ -275,7 +280,7 @@ Point the client at the `/mcp` URL and send the credential. A Claude Code `.mcp.
   "mcpServers": {
     "ownpg": {
       "type": "http",
-      "url": "https://db.example.com/mcp",
+      "url": "https://db.internal/mcp",
       "headers": { "Authorization": "Bearer ${OWNPG_TOKEN}" }
     }
   }
@@ -284,10 +289,10 @@ Point the client at the `/mcp` URL and send the credential. A Claude Code `.mcp.
 
 The same connection in the other clients:
 
-- Claude Code from the command line: `claude mcp add --transport http ownpg https://db.example.com/mcp --header "Authorization: Bearer <token>"`.
+- Claude Code from the command line: `claude mcp add --transport http ownpg https://db.internal/mcp --header "Authorization: Bearer <token>"`.
 - Cursor: `url` and `headers` in `mcp.json`, with `${env:OWNPG_TOKEN}` for the token.
 - VS Code: `"type": "http"`, `url`, and `headers` in `.vscode/mcp.json`.
-- Codex: `url` and `bearer_token_env_var = "OWNPG_TOKEN"` in `[mcp_servers.ownpg]`, or `codex mcp add ownpg --url https://db.example.com/mcp --bearer-token-env-var OWNPG_TOKEN`.
+- Codex: `url` and `bearer_token_env_var = "OWNPG_TOKEN"` in `[mcp_servers.ownpg]`, or `codex mcp add ownpg --url https://db.internal/mcp --bearer-token-env-var OWNPG_TOKEN`.
 - Gemini CLI: `url`, `"type": "http"`, and `headers` in `settings.json`.
 - ChatGPT: turn on developer mode under Settings, Security and login, then add the URL as an app at chatgpt.com/plugins. ChatGPT connects from OpenAI's servers and signs in with OAuth, so serve it with `--auth oauth` on a public address, or reach a local `ownpg serve` through OpenAI's Secure MCP Tunnel.
 - Claude custom connectors, in Claude Desktop and on claude.ai: add the URL under Settings, Connectors. Anthropic's servers make the connection, so the address must be reachable from the internet, and the connector signs in with OAuth or sends the bearer token as a request header where the account offers that option.
@@ -296,43 +301,15 @@ The same connection in the other clients:
 
 The read tools load by default. The write and transaction tools load on their own in `write-only` and `read-write` modes. `--tools` (or `OWNPG_TOOLS`) adds the other groups, and a group the access mode does not allow is refused at startup.
 
-- Loaded by default
-  - `pg_list_objects`: list tables, views, sequences, routines, types, indexes, extensions, publications, event triggers, and schemas.
-  - `pg_describe`: describe one object: columns, constraints, indexes, triggers, policies, and size for a table; every overload for a routine.
-  - `pg_triage`: run a bounded set of read-only checks and return one verdict with the evidence behind it, plus typed next calls.
-  - `pg_run_query`: run one read statement, with paging for large results.
-  - `pg_count`: count rows in a table.
-  - `pg_explain`: show a statement's plan.
-  - `pg_health` and `pg_doctor`: summarize server health, and report the connection and its settings.
-- `write` (write modes)
-  - `pg_insert`, `pg_update`, `pg_delete`, and `pg_merge`: change rows from structured arguments.
-  - `pg_run_write`: run one write statement.
-  - `pg_copy`: load or return rows in bulk with `COPY`.
-- `transactions` (write modes)
-  - `pg_transaction`: begin, commit, or roll back a transaction handle, set savepoints, and check its state.
-- `ddl` (write modes)
-  - `pg_table`, `pg_column`, `pg_constraint`, `pg_index`, `pg_view`, `pg_sequence`, `pg_routine`, `pg_trigger`, `pg_type`, `pg_extension`, and `pg_publication`: create, change, and drop schema objects.
-  - `pg_comment`: set or remove a comment on an object.
-- `roles` (write modes)
-  - `pg_role`: create, change, and drop roles. Passwords are hashed before they leave OwnPG.
-  - `pg_grant`: grant and revoke privileges, including default privileges.
-  - `pg_policy`: manage row-level security policies.
-  - `pg_privileges`: list the grants on an object, what a role can do, or the default privileges, and apply a least-privilege template.
-- `maintenance` (write modes)
-  - `pg_vacuum`, `pg_analyze`, `pg_reindex`, and `pg_refresh`: run `VACUUM` or `CHECKPOINT`, `ANALYZE`, `REINDEX`, and `REFRESH MATERIALIZED VIEW`.
-  - `pg_backend`: cancel or terminate a backend.
-- `monitoring` (read modes)
-  - `pg_activity` and `pg_locks`: running sessions, lock waits, and blockers.
-  - `pg_top_queries`: the most expensive statements, from the `pg_stat_statements` extension.
-  - In the statement text these three show, every string and number literal appears as `?`, and a statement that mentions a password, secret, or credential is withheld.
-  - `pg_vacuum_needs`, `pg_bloat`, and `pg_indexes_health`: tables due for a vacuum, estimated bloat, and invalid, duplicate, or unused indexes.
-  - `pg_replication` and `pg_wal`: standbys, replication slots, publications, WAL, and checkpoints.
-  - `pg_settings`: server settings.
-  - `pg_pool_status`: PgBouncer pool status, when OwnPG connects through PgBouncer.
-- `host` (every mode; `pg_restore` needs a write mode)
-  - `pg_dump`, `pg_dumpall_globals`, and `pg_restore`: dump the scoped schema, dump roles and tablespaces, and restore an archive, through the PostgreSQL programs on the host.
-  - `pg_basebackup`: take a physical base backup. The role needs the `REPLICATION` attribute.
-  - `pg_upgrade_check`: run `pg_upgrade --check` against two data directories.
+- Read: `pg_list_objects`, `pg_describe`, `pg_triage`, `pg_run_query`, `pg_count`, `pg_explain`, `pg_health`, and `pg_doctor`. The health and doctor tools report the server and the connection; the rest read the catalog or run one bounded statement.
+- Write and transactions: `pg_insert`, `pg_update`, `pg_delete`, `pg_merge`, `pg_run_write`, `pg_copy`, and `pg_transaction`. A role password is hashed before it leaves OwnPG.
+- DDL: `pg_table`, `pg_column`, `pg_constraint`, `pg_index`, `pg_view`, `pg_sequence`, `pg_routine`, `pg_trigger`, `pg_type`, `pg_extension`, `pg_publication`, and `pg_comment`.
+- Roles: `pg_role`, `pg_grant`, `pg_policy`, and `pg_privileges`. `pg_privileges` also applies a least-privilege template.
+- Maintenance: `pg_vacuum`, `pg_analyze`, `pg_reindex`, `pg_refresh`, and `pg_backend`.
+- Monitoring: `pg_activity`, `pg_locks`, `pg_top_queries`, `pg_vacuum_needs`, `pg_bloat`, `pg_indexes_health`, `pg_replication`, `pg_wal`, `pg_settings`, and `pg_pool_status`. In the statement text they show, every string and number literal appears as `?`, and a statement that mentions a password, secret, or credential is withheld.
+- Host: `pg_dump`, `pg_dumpall_globals`, `pg_restore`, `pg_basebackup`, and `pg_upgrade_check`. They run the PostgreSQL programs on the host; `pg_basebackup` needs the `REPLICATION` attribute, and `pg_restore` needs a write mode.
+
+`docs/tools.md` describes every tool, its arguments, and what it returns.
 
 The server also offers two resource templates, `postgres://{database}/{schema}` and `postgres://{database}/{schema}/{table}`, and three prompts: `diagnose_slow_query`, `review_indexes`, and `plan_column_change`. Their arguments complete from the catalog. The agent skill at `skill://ownpg/SKILL.md` is served as a resource and through the MCP `skills/list` and `skills/get` methods, and `ownpg skill` prints it on the command line.
 
@@ -350,13 +327,13 @@ The server also offers two resource templates, `postgres://{database}/{schema}` 
 
 - `ownpg serve`: serve the MCP protocol. It is the default command when no subcommand is given.
 - `ownpg doctor`: check the connection and report the result as text or JSON.
-- `ownpg health`: ask a running `ownpg serve --http` whether it is ready. It exits 0 when it is and 1 when it isn't; `--live` only checks that the process answers.
+- `ownpg health`: ask a running `ownpg serve --http` whether it is ready. It exits 0 when it is and 1 when it isn't; `--live` only checks that the process answers, and `--timeout-seconds` (5 by default) bounds the wait.
 - `ownpg config`: manage connection profiles and local state (`show`, `path`, `init`, `set-password`, `unset-password`, `set-ssh-passphrase`, `unset-ssh-passphrase`).
 - `ownpg audit verify`: check that every line of an audit log chains to the one before it.
 - `ownpg man`: print a manual page, for the whole tool or one named subcommand.
 - `ownpg skill`: print the agent skill that teaches an AI client the tool choice, the safety rules, and every error remedy.
 - `ownpg sbom`: print a CycloneDX bill of materials for the locked dependencies.
-- `ownpg update`: check the latest release and print the upgrade command. It never upgrades itself.
+- `ownpg update`: check for a release newer than the running one and print the upgrade command. It never upgrades itself.
 - `ownpg completions`: print a shell completion script for bash, elvish, fish, powershell, or zsh.
 
 Run `ownpg man` for the full reference to every command, flag, and environment variable. Exit codes: 0 success, 1 runtime failure, 2 usage or configuration error, 4 refused by policy, 5 external failure, 101 a bug in OwnPG, 130 interrupted.
@@ -375,7 +352,7 @@ The `serve` options, grouped:
 - Host programs: `--pg-bindir` names the folder holding `pg_dump` and the other programs, when they are not on `PATH`, and `--output-dir` is where their files go.
 - Audit log: `--no-audit` and `--audit-path`.
 - Safety: `--strict-role` refuses to start as a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`. It is on by default with `--http`.
-- HTTP: `--http`, `--bind`, and `--auth`, covered in [Serving over HTTP](#user-content-serving-over-http).
+- HTTP: `--http`, `--bind`, and `--auth`, covered in [Serving over HTTP](#serving-over-http).
 - Logging: `-v` (repeat for more), `-q`, `--log-format text|json`, and `--log-file`.
 
 Limits, each as an environment variable in seconds or a count:
@@ -388,15 +365,24 @@ A libpq connection string can use any libpq keyword. OwnPG applies the ones it s
 
 A connection profile is a TOML file with one `[profiles.<name>]` table per named connection. It covers the mode, database, schema, connection string, TLS, timeouts, row and byte caps, the strict-role check, the extra tool groups, the audit log, and SSH. `ownpg config init` writes a starter file, and `ownpg config set-password <name>` stores the profile's password in the OS keychain. A keychain entry belongs to the profile file and to the user, host, and port it was saved for; `keychain_scope = "target"` shares one entry across profile files that point at the same server. Run `ownpg config init --dry-run` or `ownpg man` for every profile key and environment variable.
 
-Each tool result carries its data twice by default: once as `structuredContent` and once as text, as the MCP specification asks. Gemini CLI and Cursor read only the text, so they need it. OpenAI's documentation says ChatGPT reads both, so it gets every row twice. On a server whose clients all read `structuredContent`, set `result_text = "summary"` (or `OWNPG_RESULT_TEXT=summary`) and the text shrinks to one line naming the row count and the next-page cursor. A text of 400 bytes or less is sent as it is either way.
+Each tool result carries its data twice by default: once as `structuredContent` and once as text, as the MCP specification asks. Gemini CLI and Cursor read only the text, so they need it. On a server whose clients all read `structuredContent`, set `result_text = "summary"` (or `OWNPG_RESULT_TEXT=summary`) and the text shrinks to one line naming the row count and the next-page cursor. A text of 400 bytes or less is sent as it is either way.
 
-The audit log is on by default and lives in the data directory that `ownpg config path` prints. While it can't be written, OwnPG refuses the tools that can change the database and keeps reads working; `audit_on_failure` set to `refuse-all` or `continue` changes that. A closed audit file is removed 366 days after it closes; `audit_keep_days` sets another number of days, and `0` keeps every file.
+The audit log is on by default and lives in the data directory that `ownpg config path` prints. While it can't be written, OwnPG refuses the tools that can change the database and keeps reads working; `audit_on_failure` set to `refuse-all` or `continue` changes that. A closed audit file is removed 366 days after it closes, and the count cap `audit_keep_file_count` removes the oldest beyond a set number; `audit_keep_days` sets another number of days, and `0` turns each limit off.
 
 To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ownpg config unset-ssh-passphrase <name>` for each profile that stored a secret, then delete the binary and the profile file, data directory, and log directory that `ownpg config path` prints. The data directory holds the audit logs, so copy them elsewhere first to keep them.
 
+## Documentation
+
+- [docs/README.md](docs/README.md): the documentation index.
+- [docs/tools.md](docs/tools.md): every tool, its arguments, and what it returns.
+- [docs/configuration.md](docs/configuration.md): every setting, its flag, and its environment variable.
+- [docs/operations.md](docs/operations.md): the audit log, metrics, the caller policy, and the container deployment.
+- [docs/troubleshooting.md](docs/troubleshooting.md): every error code and its remedy.
+- [ARCHITECTURE.md](ARCHITECTURE.md): how the crates and modules fit together.
+
 ## Security
 
-[How it keeps the database safe](#user-content-how-it-keeps-the-database-safe) covers the guard rails on every call. To report a vulnerability, and for the data OwnPG handles, see [SECURITY.md](https://github.com/devops-infinity/ownpg/blob/main/SECURITY.md).
+[How it keeps the database safe](#how-it-keeps-the-database-safe) covers the guard rails on every call. To report a vulnerability, and for the data OwnPG handles, see [SECURITY.md](https://github.com/devops-infinity/ownpg/blob/main/SECURITY.md).
 
 ## Support
 
@@ -418,4 +404,4 @@ File an issue at [devops-infinity/ownpg-releases](https://github.com/devops-infi
 
 ## License
 
-OwnPG is dual-licensed under the MIT license ([LICENSE-MIT](https://github.com/devops-infinity/ownpg/blob/main/LICENSE-MIT)) and the Apache License 2.0 ([LICENSE-APACHE](https://github.com/devops-infinity/ownpg/blob/main/LICENSE-APACHE)). You may choose either.
+OwnPG is dual-licensed under the MIT license ([LICENSE-MIT](https://github.com/devops-infinity/ownpg/blob/main/LICENSE-MIT)) and the Apache License 2.0 ([LICENSE-APACHE](https://github.com/devops-infinity/ownpg/blob/main/LICENSE-APACHE)). You may use either of these licenses, at your option.

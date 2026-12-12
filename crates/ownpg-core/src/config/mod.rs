@@ -550,7 +550,7 @@ pub struct AuditSettings {
     pub enabled: Resolved<bool>,
     pub path: Option<Resolved<PathBuf>>,
     pub max_bytes: Resolved<u64>,
-    pub keep_files: Resolved<u32>,
+    pub keep_file_count: Resolved<u32>,
     pub keep_days: Resolved<u32>,
     pub on_failure: Resolved<AuditFailure>,
 }

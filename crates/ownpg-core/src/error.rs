@@ -129,7 +129,10 @@ impl fmt::Display for ErrorId {
 #[non_exhaustive]
 pub enum Error {
     #[error("`{name}` is not a command")]
-    CommandUnknown { name: String, known: Vec<String> },
+    CommandUnknown {
+        name: String,
+        known_names: Vec<String>,
+    },
 
     #[error("output could not be written to {target}")]
     OutputUnwritable {
@@ -202,7 +205,7 @@ pub enum Error {
     ProfileUnknown {
         name: String,
         path: PathBuf,
-        known: Vec<String>,
+        known_names: Vec<String>,
     },
 
     #[error("no database was named")]
@@ -213,7 +216,7 @@ pub enum Error {
 
     #[error("PostgreSQL could not be reached")]
     ConnectFailed {
-        tried: Vec<String>,
+        tried_addresses: Vec<String>,
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
@@ -408,11 +411,11 @@ impl Error {
     #[must_use]
     pub fn remedy(&self) -> String {
         match self {
-            Self::CommandUnknown { known, .. } => {
-                if known.is_empty() {
+            Self::CommandUnknown { known_names, .. } => {
+                if known_names.is_empty() {
                     "Run `ownpg --help` to see every command.".to_owned()
                 } else {
-                    format!("Use one of: {}.", known.join(", "))
+                    format!("Use one of: {}.", known_names.join(", "))
                 }
             }
             Self::OutputUnwritable { .. } => {
@@ -458,11 +461,11 @@ impl Error {
             Self::ConfigUnwritable { .. } => {
                 "Check that the directory exists and that you can write to it.".to_owned()
             }
-            Self::ProfileUnknown { known, .. } => {
-                if known.is_empty() {
+            Self::ProfileUnknown { known_names, .. } => {
+                if known_names.is_empty() {
                     "Run `ownpg config init` to write a first profile.".to_owned()
                 } else {
-                    format!("Use one of: {}.", known.join(", "))
+                    format!("Use one of: {}.", known_names.join(", "))
                 }
             }
             Self::DatabaseMissing => {
@@ -472,11 +475,11 @@ impl Error {
             Self::DsnInvalid { .. } => {
                 "Use the `postgresql://user@host:port/database` form or `key=value` pairs.".to_owned()
             }
-            Self::ConnectFailed { tried, .. } => {
-                if tried.is_empty() {
+            Self::ConnectFailed { tried_addresses, .. } => {
+                if tried_addresses.is_empty() {
                     "Run `ownpg doctor` to see what was tried.".to_owned()
                 } else {
-                    format!("Tried: {}. Run `ownpg doctor` for the details.", tried.join(", "))
+                    format!("Tried: {}. Run `ownpg doctor` for the details.", tried_addresses.join(", "))
                 }
             }
             Self::TlsFailed { .. } => {
@@ -568,7 +571,7 @@ mod tests {
         vec![
             Error::CommandUnknown {
                 name: "nope".to_owned(),
-                known: vec!["man".to_owned()],
+                known_names: vec!["man".to_owned()],
             },
             Error::OutputUnwritable {
                 target: "stdout".to_owned(),
@@ -624,14 +627,14 @@ mod tests {
             Error::ProfileUnknown {
                 name: "x".to_owned(),
                 path: "/tmp/p".into(),
-                known: vec![],
+                known_names: vec![],
             },
             Error::DatabaseMissing,
             Error::DsnInvalid {
                 detail: "x".to_owned(),
             },
             Error::ConnectFailed {
-                tried: vec!["/tmp".to_owned()],
+                tried_addresses: vec!["/tmp".to_owned()],
                 source: "refused".into(),
             },
             Error::TlsFailed {

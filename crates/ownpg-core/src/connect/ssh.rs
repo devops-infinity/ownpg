@@ -35,9 +35,9 @@ pub struct Hints {
 
 pub struct Tunnel {
     pub stream: TunnelStream,
-    pub route: Vec<String>,
+    pub hops: Vec<String>,
     reopen: Reopen,
-    kept_alive: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    lifetime_guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 pub struct Reopen {
@@ -120,9 +120,7 @@ impl Reopen {
 
 impl std::fmt::Debug for Tunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tunnel")
-            .field("route", &self.route)
-            .finish()
+        f.debug_struct("Tunnel").field("hops", &self.hops).finish()
     }
 }
 
@@ -135,7 +133,7 @@ impl Tunnel {
         Reopen,
         Vec<Box<dyn std::any::Any + Send + Sync>>,
     ) {
-        (self.stream, self.route, self.reopen, self.kept_alive)
+        (self.stream, self.hops, self.reopen, self.lifetime_guards)
     }
 }
 
@@ -219,7 +217,7 @@ fn ssh_error(host: &str, detail: impl Into<String>) -> Error {
 }
 
 pub fn plan_route(settings: &SshSettings, hints: &Hints) -> Result<Vec<Hop>> {
-    let mut hops = Vec::new();
+    let mut hops: Vec<Hop> = Vec::new();
     let mut specs: Vec<(Option<String>, String, Option<u16>)> = Vec::new();
     for jump in &settings.jump.value {
         let target = parse_ssh_target(jump)?;
@@ -349,7 +347,7 @@ async fn open_in_process(
         keepalive_max: 3,
         ..client::Config::default()
     });
-    let mut route = Vec::new();
+    let mut hop_names: Vec<String> = Vec::new();
     let mut handles: Vec<Handle<HostKeyHandler>> = Vec::new();
     let last_hop = hops.len().saturating_sub(1);
     for (index, hop) in hops.iter().enumerate() {
@@ -404,18 +402,18 @@ async fn open_in_process(
                 ));
             }
         };
-        let offer_password = index == last_hop;
+        let should_offer_password = index == last_hop;
         authenticate(
             &mut handle,
             hop,
             settings,
-            offer_password,
+            should_offer_password,
             hints,
             &keys,
             timeout,
         )
         .await?;
-        route.push(format!("{}@{}:{}", hop.user, hop.host, hop.port));
+        hop_names.push(format!("{}@{}:{}", hop.user, hop.host, hop.port));
         handles.push(handle);
     }
     let last = handles
@@ -444,13 +442,13 @@ async fn open_in_process(
     let handles = Arc::new(handles);
     Ok(Tunnel {
         stream,
-        route,
+        hops: hop_names,
         reopen: Reopen {
             path: ReopenPath::Channel(Arc::clone(&handles)),
             target_host: target_host.to_owned(),
             target_port,
         },
-        kept_alive: vec![Box::new(handles)],
+        lifetime_guards: vec![Box::new(handles)],
     })
 }
 
@@ -496,7 +494,7 @@ async fn load_keys(hops: &[Hop], settings: &SshSettings) -> Result<LoadedKeys> {
     let passphrase = settings
         .password
         .as_ref()
-        .map(|value| value.value.expose().to_owned());
+        .map(|resolved_secret| resolved_secret.value.expose().to_owned());
     let host = settings.host.value.clone();
     tokio::task::spawn_blocking(move || {
         files
@@ -544,7 +542,7 @@ async fn authenticate(
     handle: &mut Handle<HostKeyHandler>,
     hop: &Hop,
     settings: &SshSettings,
-    offer_password: bool,
+    should_offer_password: bool,
     hints: &Hints,
     keys: &LoadedKeys,
     timeout: Duration,
@@ -554,7 +552,7 @@ async fn authenticate(
         .map_err(|_| ssh_error(&hop.host, "no answer while negotiating authentication"))?
         .map_err(|error| ssh_error(&hop.host, format!("authentication setup failed: {error}")))?
         .flatten();
-    let mut tried = Vec::new();
+    let mut tried_addresses = Vec::new();
 
     if settings.agent.value
         && let Some(socket) = &hints.agent_socket
@@ -579,10 +577,10 @@ async fn authenticate(
                         match outcome {
                             Ok(Ok(AuthResult::Success)) => return Ok(()),
                             Ok(Ok(AuthResult::Failure { .. })) => {
-                                tried.push(format!("agent key {comment}"));
+                                tried_addresses.push(format!("agent key {comment}"));
                             }
                             Ok(Err(error)) => {
-                                tried.push(format!("agent key {comment} ({error})"));
+                                tried_addresses.push(format!("agent key {comment} ({error})"));
                             }
                             Err(_) => {
                                 return Err(ssh_error(
@@ -593,9 +591,9 @@ async fn authenticate(
                         }
                     }
                 }
-                Err(error) => tried.push(format!("agent ({error})")),
+                Err(error) => tried_addresses.push(format!("agent ({error})")),
             },
-            Err(error) => tried.push(format!("agent socket ({error})")),
+            Err(error) => tried_addresses.push(format!("agent socket ({error})")),
         }
     }
 
@@ -603,11 +601,11 @@ async fn authenticate(
         let key = match keys.get(key_file) {
             Some(Ok(key)) => Arc::clone(key),
             Some(Err(error)) => {
-                tried.push(format!("{} ({error})", key_file.display()));
+                tried_addresses.push(format!("{} ({error})", key_file.display()));
                 continue;
             }
             None => {
-                tried.push(format!("{} (not loaded)", key_file.display()));
+                tried_addresses.push(format!("{} (not loaded)", key_file.display()));
                 continue;
             }
         };
@@ -621,13 +619,15 @@ async fn authenticate(
         .await;
         match outcome {
             Ok(Ok(AuthResult::Success)) => return Ok(()),
-            Ok(Ok(AuthResult::Failure { .. })) => tried.push(key_file.display().to_string()),
-            Ok(Err(error)) => tried.push(format!("{} ({error})", key_file.display())),
+            Ok(Ok(AuthResult::Failure { .. })) => {
+                tried_addresses.push(key_file.display().to_string())
+            }
+            Ok(Err(error)) => tried_addresses.push(format!("{} ({error})", key_file.display())),
             Err(_) => return Err(ssh_error(&hop.host, "no answer during key authentication")),
         }
     }
 
-    if let Some(password) = settings.password.as_ref().filter(|_| offer_password) {
+    if let Some(password) = settings.password.as_ref().filter(|_| should_offer_password) {
         let outcome = tokio::time::timeout(
             timeout,
             handle.authenticate_password(hop.user.clone(), password.value.expose().to_owned()),
@@ -635,8 +635,8 @@ async fn authenticate(
         .await;
         match outcome {
             Ok(Ok(AuthResult::Success)) => return Ok(()),
-            Ok(Ok(AuthResult::Failure { .. })) => tried.push("password".to_owned()),
-            Ok(Err(error)) => tried.push(format!("password ({error})")),
+            Ok(Ok(AuthResult::Failure { .. })) => tried_addresses.push("password".to_owned()),
+            Ok(Err(error)) => tried_addresses.push(format!("password ({error})")),
             Err(_) => {
                 return Err(ssh_error(
                     &hop.host,
@@ -648,13 +648,13 @@ async fn authenticate(
 
     Err(ssh_error(
         &hop.host,
-        if tried.is_empty() {
+        if tried_addresses.is_empty() {
             format!("no authentication method is configured for {}", hop.user)
         } else {
             format!(
                 "every authentication method was refused for {}: {}",
                 hop.user,
-                tried.join(", ")
+                tried_addresses.join(", ")
             )
         },
     ))
@@ -778,20 +778,20 @@ async fn open_system(
                 format!("the forward socket did not answer: {error}"),
             )
         })?;
-    let mut route = jumps;
-    route.push(format!(
+    let mut hop_names = jumps;
+    hop_names.push(format!(
         "{}@{}:{} (system ssh)",
         bastion.user, bastion.host, bastion.port
     ));
     Ok(Tunnel {
         stream: TunnelStream::Unix { inner: stream },
-        route,
+        hops: hop_names,
         reopen: Reopen {
             path: ReopenPath::Unix(socket_path),
             target_host: target_host.to_owned(),
             target_port,
         },
-        kept_alive: vec![Box::new(session), Box::new(socket_dir)],
+        lifetime_guards: vec![Box::new(session), Box::new(socket_dir)],
     })
 }
 
@@ -805,15 +805,15 @@ fn sweep_stale_socket_dirs(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
-    for entry in entries.filter_map(std::result::Result::ok) {
-        if !entry
+    for directory_entry in entries.filter_map(std::result::Result::ok) {
+        if !directory_entry
             .file_name()
             .to_string_lossy()
             .starts_with(SOCKET_DIR_PREFIX)
         {
             continue;
         }
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
             continue;
         };
         let stale = metadata
@@ -822,13 +822,14 @@ fn sweep_stale_socket_dirs(parent: &Path) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= STALE_SOCKET_DIR_AGE);
         let live =
-            std::os::unix::net::UnixStream::connect(entry.path().join("forward.sock")).is_ok();
+            std::os::unix::net::UnixStream::connect(directory_entry.path().join("forward.sock"))
+                .is_ok();
         if stale
             && !live
             && metadata.is_dir()
-            && let Err(error) = std::fs::remove_dir_all(entry.path())
+            && let Err(error) = std::fs::remove_dir_all(directory_entry.path())
         {
-            tracing::debug!(%error, path = %entry.path().display(), "a stale ssh socket directory could not be removed");
+            tracing::debug!(%error, path = %directory_entry.path().display(), "a stale ssh socket directory could not be removed");
         }
     }
 }
@@ -846,9 +847,9 @@ async fn open_system(
     ))
 }
 
-pub fn agent_socket_from(value: Option<&str>) -> Option<PathBuf> {
-    let explicit = value
-        .filter(|value| !value.trim().is_empty())
+pub fn agent_socket_from(socket_text: Option<&str>) -> Option<PathBuf> {
+    let explicit = socket_text
+        .filter(|socket_text| !socket_text.trim().is_empty())
         .map(PathBuf::from);
     if cfg!(windows) {
         return explicit.or_else(|| Some(PathBuf::from(r"\\.\pipe\openssh-ssh-agent")));
@@ -864,24 +865,24 @@ mod tests {
     #[test]
     fn only_old_socket_directories_without_a_listener_are_swept() {
         let parent = tempfile::tempdir().unwrap();
-        let old = parent.path().join(format!("{SOCKET_DIR_PREFIX}old"));
+        let previous = parent.path().join(format!("{SOCKET_DIR_PREFIX}old"));
         let live = parent.path().join(format!("{SOCKET_DIR_PREFIX}live"));
         let fresh = parent.path().join(format!("{SOCKET_DIR_PREFIX}fresh"));
         let other = parent.path().join("someone-else");
-        for dir in [&old, &live, &fresh, &other] {
+        for dir in [&previous, &live, &fresh, &other] {
             std::fs::create_dir(dir).unwrap();
         }
         let listener = std::os::unix::net::UnixListener::bind(live.join("forward.sock")).unwrap();
         let long_ago =
             std::time::SystemTime::now() - STALE_SOCKET_DIR_AGE - Duration::from_secs(60);
-        for dir in [&old, &live, &other] {
+        for dir in [&previous, &live, &other] {
             std::fs::File::open(dir)
                 .unwrap()
                 .set_modified(long_ago)
                 .unwrap();
         }
         sweep_stale_socket_dirs(parent.path());
-        assert!(!old.exists());
+        assert!(!previous.exists());
         assert!(live.exists());
         assert!(fresh.exists());
         assert!(other.exists());

@@ -60,8 +60,8 @@ impl RoleProfile {
         }
     }
 
-    pub fn enforce(&self, strict: bool) -> Result<()> {
-        match (strict, self.elevated_attribute()) {
+    pub fn enforce(&self, is_strict: bool) -> Result<()> {
+        match (is_strict, self.elevated_attribute()) {
             (true, Some(attribute)) => Err(Error::RoleRefused {
                 role: self.name.clone(),
                 attribute: attribute.to_owned(),
@@ -85,7 +85,7 @@ impl RoleProfile {
 mod tests {
     use super::*;
 
-    fn role(superuser: bool, bypass_rls: bool, rds: bool) -> RoleProfile {
+    fn role(superuser: bool, bypass_rls: bool, is_rds: bool) -> RoleProfile {
         RoleProfile {
             name: "app".to_owned(),
             superuser,
@@ -93,7 +93,7 @@ mod tests {
             create_db: false,
             create_role: false,
             replication: false,
-            rds_superuser: rds,
+            rds_superuser: is_rds,
             memberships: Vec::new(),
         }
     }

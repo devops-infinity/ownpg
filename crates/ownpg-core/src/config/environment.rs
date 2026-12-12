@@ -21,7 +21,7 @@ const SECRET_NAME_ENDINGS: &[&str] = &[
 impl std::fmt::Debug for Environment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut vars = f.debug_map();
-        for (name, value) in &self.vars {
+        for (name, env_value) in &self.vars {
             let upper = name.to_ascii_uppercase();
             if SECRET_NAME_ENDINGS
                 .iter()
@@ -29,7 +29,7 @@ impl std::fmt::Debug for Environment {
             {
                 vars.entry(name, &"<redacted>");
             } else {
-                vars.entry(name, value);
+                vars.entry(name, env_value);
             }
         }
         vars.finish()?;
@@ -59,7 +59,7 @@ impl Environment {
         self.vars
             .get(name)
             .map(String::as_str)
-            .filter(|value| !value.trim().is_empty())
+            .filter(|env_value| !env_value.trim().is_empty())
     }
 
     #[must_use]
@@ -78,8 +78,8 @@ impl Environment {
     }
 
     #[must_use]
-    pub fn with_var(mut self, name: &str, value: &str) -> Self {
-        self.vars.insert(name.to_owned(), value.to_owned());
+    pub fn with_var(mut self, name: &str, env_value: &str) -> Self {
+        self.vars.insert(name.to_owned(), env_value.to_owned());
         self
     }
 

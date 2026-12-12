@@ -29,7 +29,7 @@ pub struct LibpqLayer {
     pub application_name: Option<String>,
     pub options: Option<String>,
     pub sslnegotiation: Option<SslNegotiation>,
-    pub ignored: Vec<String>,
+    pub ignored_keys: Vec<String>,
 }
 
 const ENVIRONMENT_KEYWORDS: [(&str, &str); 36] = [
@@ -131,89 +131,95 @@ impl LibpqLayer {
 
     pub fn from_pairs(pairs: &BTreeMap<String, String>) -> Result<Self> {
         let mut layer = Self::default();
-        for (key, value) in pairs {
-            let value = value.trim();
-            if value.is_empty() {
+        for (key, keyword_value) in pairs {
+            let keyword_value = keyword_value.trim();
+            if keyword_value.is_empty() {
                 continue;
             }
             match key.as_str() {
-                "host" => layer.host = Some(single_host(value)?),
-                "hostaddr" => layer.hostaddr = Some(single_host(value)?),
-                "port" => layer.port = Some(parse_port(value)?),
-                "dbname" => layer.dbname = Some(value.to_owned()),
-                "user" => layer.user = Some(value.to_owned()),
-                "password" => layer.password = Some(Secret::new(value.to_owned())),
-                "passfile" => layer.passfile = Some(PathBuf::from(value)),
-                "service" => layer.service = Some(value.to_owned()),
+                "host" => layer.host = Some(single_host(keyword_value)?),
+                "hostaddr" => layer.hostaddr = Some(single_host(keyword_value)?),
+                "port" => layer.port = Some(parse_port(keyword_value)?),
+                "dbname" => layer.dbname = Some(keyword_value.to_owned()),
+                "user" => layer.user = Some(keyword_value.to_owned()),
+                "password" => layer.password = Some(Secret::new(keyword_value.to_owned())),
+                "passfile" => layer.passfile = Some(PathBuf::from(keyword_value)),
+                "service" => layer.service = Some(keyword_value.to_owned()),
                 "sslmode" => {
-                    layer.sslmode = Some(SslMode::parse(value).ok_or_else(|| {
+                    layer.sslmode = Some(SslMode::parse(keyword_value).ok_or_else(|| {
                         Error::ConfigInvalid {
                             setting: "sslmode".to_owned(),
-                            value: value.to_owned(),
+                            value: keyword_value.to_owned(),
                             detail: "expected disable, allow, prefer, require, verify-ca, or verify-full".to_owned(),
                         }
                     })?);
                 }
-                "sslrootcert" => layer.sslrootcert = Some(PathBuf::from(value)),
-                "sslcert" => layer.sslcert = Some(PathBuf::from(value)),
-                "sslkey" => layer.sslkey = Some(PathBuf::from(value)),
+                "sslrootcert" => layer.sslrootcert = Some(PathBuf::from(keyword_value)),
+                "sslcert" => layer.sslcert = Some(PathBuf::from(keyword_value)),
+                "sslkey" => layer.sslkey = Some(PathBuf::from(keyword_value)),
                 "connect_timeout" => {
-                    let seconds: u64 = value.parse().map_err(|_| Error::ConfigInvalid {
+                    let seconds: u64 = keyword_value.parse().map_err(|_| Error::ConfigInvalid {
                         setting: "connect_timeout".to_owned(),
-                        value: value.to_owned(),
+                        value: keyword_value.to_owned(),
                         detail: "expected a whole number of seconds".to_owned(),
                     })?;
                     layer.connect_timeout = Some(Duration::from_secs(seconds));
                 }
                 "channel_binding" => {
-                    layer.channel_binding = Some(ChannelBinding::parse(value).ok_or_else(
-                        || Error::ConfigInvalid {
-                            setting: "channel_binding".to_owned(),
-                            value: value.to_owned(),
-                            detail: "expected disable, prefer, or require".to_owned(),
-                        },
-                    )?);
+                    layer.channel_binding =
+                        Some(ChannelBinding::parse(keyword_value).ok_or_else(|| {
+                            Error::ConfigInvalid {
+                                setting: "channel_binding".to_owned(),
+                                value: keyword_value.to_owned(),
+                                detail: "expected disable, prefer, or require".to_owned(),
+                            }
+                        })?);
                 }
-                "application_name" => layer.application_name = Some(value.to_owned()),
+                "application_name" => layer.application_name = Some(keyword_value.to_owned()),
                 "fallback_application_name" => {
                     if layer.application_name.is_none() {
-                        layer.application_name = Some(value.to_owned());
+                        layer.application_name = Some(keyword_value.to_owned());
                     }
                 }
-                "options" => layer.options = Some(value.to_owned()),
+                "options" => layer.options = Some(keyword_value.to_owned()),
                 "sslnegotiation" => {
                     layer.sslnegotiation =
-                        Some(
-                            SslNegotiation::parse(value).ok_or_else(|| Error::ConfigInvalid {
+                        Some(SslNegotiation::parse(keyword_value).ok_or_else(|| {
+                            Error::ConfigInvalid {
                                 setting: "sslnegotiation".to_owned(),
-                                value: value.to_owned(),
+                                value: keyword_value.to_owned(),
                                 detail: "expected postgres or direct".to_owned(),
-                            })?,
-                        );
+                            }
+                        })?);
                 }
-                "gssencmode" if value == "require" => return Err(cannot_honor(key, value)),
-                "gssencmode" | "sslcertmode" if value == "disable" || value == "allow" => {}
-                "gssencmode" => layer.ignored.push(key.clone()),
-                "ssl_min_protocol_version" if matches!(value, "TLSv1" | "TLSv1.1" | "TLSv1.2") => {}
+                "gssencmode" if keyword_value == "require" => {
+                    return Err(cannot_honor(key, keyword_value));
+                }
+                "gssencmode" | "sslcertmode"
+                    if keyword_value == "disable" || keyword_value == "allow" => {}
+                "gssencmode" => layer.ignored_keys.push(key.clone()),
+                "ssl_min_protocol_version"
+                    if matches!(keyword_value, "TLSv1" | "TLSv1.1" | "TLSv1.2") => {}
                 "min_protocol_version" | "max_protocol_version"
-                    if value == "3.0" || (key == "max_protocol_version" && value == "latest") => {}
+                    if keyword_value == "3.0"
+                        || (key == "max_protocol_version" && keyword_value == "latest") => {}
                 "sslcertmode"
                 | "ssl_min_protocol_version"
                 | "min_protocol_version"
                 | "max_protocol_version"
-                | "scram_server_key" => return Err(cannot_honor(key, value)),
+                | "scram_server_key" => return Err(cannot_honor(key, keyword_value)),
                 other if IGNORED_KEYWORDS.contains(&other) => {
-                    if !layer.ignored.iter().any(|seen| seen == other) {
-                        layer.ignored.push(other.to_owned());
+                    if !layer.ignored_keys.iter().any(|seen| seen == other) {
+                        layer.ignored_keys.push(other.to_owned());
                     }
                 }
                 other if REFUSED_KEYWORDS.contains(&other) => {
-                    return Err(cannot_honor(other, value));
+                    return Err(cannot_honor(other, keyword_value));
                 }
                 other => {
                     return Err(Error::ConfigInvalid {
                         setting: other.to_owned(),
-                        value: value.to_owned(),
+                        value: keyword_value.to_owned(),
                         detail: "not a libpq connection keyword".to_owned(),
                     });
                 }
@@ -242,46 +248,46 @@ impl LibpqLayer {
             application_name: self.application_name.or(lower.application_name),
             options: self.options.or(lower.options),
             sslnegotiation: self.sslnegotiation.or(lower.sslnegotiation),
-            ignored: {
-                let mut ignored = self.ignored;
-                for keyword in lower.ignored {
-                    if !ignored.contains(&keyword) {
-                        ignored.push(keyword);
+            ignored_keys: {
+                let mut merged_keys = self.ignored_keys;
+                for keyword in lower.ignored_keys {
+                    if !merged_keys.contains(&keyword) {
+                        merged_keys.push(keyword);
                     }
                 }
-                ignored
+                merged_keys
             },
         }
     }
 }
 
-fn cannot_honor(keyword: &str, value: &str) -> Error {
+fn cannot_honor(keyword: &str, keyword_value: &str) -> Error {
     Error::ConfigInvalid {
         setting: keyword.to_owned(),
-        value: value.to_owned(),
+        value: keyword_value.to_owned(),
         detail: "OwnPG cannot honor this libpq setting, so it refuses to connect without it; remove it or connect with a client that supports it".to_owned(),
     }
 }
 
-fn single_host(value: &str) -> Result<String> {
-    if value.contains(',') {
+fn single_host(host: &str) -> Result<String> {
+    if host.contains(',') {
         return Err(Error::ConfigInvalid {
             setting: "host".to_owned(),
-            value: value.to_owned(),
+            value: host.to_owned(),
             detail: "one host per profile; a comma-separated list is not supported".to_owned(),
         });
     }
-    Ok(value.to_owned())
+    Ok(host.to_owned())
 }
 
-fn parse_port(value: &str) -> Result<u16> {
-    value
+fn parse_port(port_text: &str) -> Result<u16> {
+    port_text
         .parse::<u16>()
         .ok()
         .filter(|port| *port != 0)
         .ok_or_else(|| Error::ConfigInvalid {
             setting: "port".to_owned(),
-            value: value.to_owned(),
+            value: port_text.to_owned(),
             detail: "expected a number from 1 to 65535".to_owned(),
         })
 }
@@ -368,7 +374,10 @@ fn parse_key_values(text: &str) -> Result<LibpqLayer> {
     let mut pairs: BTreeMap<String, String> = BTreeMap::new();
     let mut chars = text.chars().peekable();
     loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        while chars
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
             chars.next();
         }
         if chars.peek().is_none() {
@@ -382,26 +391,32 @@ fn parse_key_values(text: &str) -> Result<LibpqLayer> {
             key.push(c);
             chars.next();
         }
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        while chars
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
             chars.next();
         }
         if chars.next() != Some('=') {
             return Err(invalid("expected `key=value` pairs separated by spaces"));
         }
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        while chars
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
             chars.next();
         }
-        let mut value = String::new();
+        let mut unescaped = String::new();
         if chars.peek() == Some(&'\'') {
             chars.next();
             loop {
                 match chars.next() {
                     Some('\\') => match chars.next() {
-                        Some(escaped) => value.push(escaped),
+                        Some(escaped) => unescaped.push(escaped),
                         None => return Err(invalid("a quoted value ended inside an escape")),
                     },
                     Some('\'') => break,
-                    Some(c) => value.push(c),
+                    Some(c) => unescaped.push(c),
                     None => return Err(invalid("a quoted value has no closing quote")),
                 }
             }
@@ -413,26 +428,26 @@ fn parse_key_values(text: &str) -> Result<LibpqLayer> {
                 if c == '\\' {
                     chars.next();
                     match chars.next() {
-                        Some(escaped) => value.push(escaped),
+                        Some(escaped) => unescaped.push(escaped),
                         None => return Err(invalid("a value ended inside an escape")),
                     }
                     continue;
                 }
-                value.push(c);
+                unescaped.push(c);
                 chars.next();
             }
         }
         if key.is_empty() {
             return Err(invalid("a pair has an empty key"));
         }
-        pairs.insert(key, value);
+        pairs.insert(key, unescaped);
     }
     LibpqLayer::from_pairs(&pairs)
 }
 
 fn percent_decode(text: &str) -> Result<String> {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut unescaped = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes.get(index).copied().unwrap_or(0);
@@ -444,14 +459,14 @@ fn percent_decode(text: &str) -> Result<String> {
                 .ok_or_else(|| Error::DsnInvalid {
                     detail: "a percent escape needs two hex digits".to_owned(),
                 })?;
-            out.push(pair);
+            unescaped.push(pair);
             index += 3;
         } else {
-            out.push(byte);
+            unescaped.push(byte);
             index += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| Error::DsnInvalid {
+    String::from_utf8(unescaped).map_err(|_| Error::DsnInvalid {
         detail: "a percent escape produced text that is not UTF-8".to_owned(),
     })
 }
@@ -486,9 +501,9 @@ pub fn service_section(env: &Environment, name: &str) -> Result<Option<LibpqLaye
 }
 
 fn section_of(text: &str, wanted: &str) -> Option<BTreeMap<String, String>> {
-    let mut inside = false;
+    let mut is_inside = false;
     let mut pairs = BTreeMap::new();
-    let mut found = false;
+    let mut is_found = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -498,18 +513,18 @@ fn section_of(text: &str, wanted: &str) -> Option<BTreeMap<String, String>> {
             .strip_prefix('[')
             .and_then(|rest| rest.strip_suffix(']'))
         {
-            if inside {
+            if is_inside {
                 break;
             }
-            inside = name.trim() == wanted;
-            found |= inside;
+            is_inside = name.trim() == wanted;
+            is_found |= is_inside;
             continue;
         }
-        if inside && let Some((key, value)) = line.split_once('=') {
+        if is_inside && let Some((key, value)) = line.split_once('=') {
             pairs.insert(key.trim().to_owned(), value.trim().to_owned());
         }
     }
-    found.then_some(pairs)
+    is_found.then_some(pairs)
 }
 
 pub fn password_file_path(env: &Environment, layer_passfile: Option<&Path>) -> Option<PathBuf> {
@@ -564,16 +579,16 @@ pub fn password_from_file(
         if fields.len() < 5 {
             continue;
         }
-        let matches = |field: &str, want: &str| field == "*" || field == want;
+        let field_matches = |field: &str, want: &str| field == "*" || field == want;
         let (Some(host_field), Some(port_field), Some(database_field), Some(user_field)) =
             (fields.first(), fields.get(1), fields.get(2), fields.get(3))
         else {
             continue;
         };
-        if matches(host_field, host_key)
-            && matches(port_field, &port_text)
-            && matches(database_field, database)
-            && matches(user_field, user)
+        if field_matches(host_field, host_key)
+            && field_matches(port_field, &port_text)
+            && field_matches(database_field, database)
+            && field_matches(user_field, user)
         {
             let password = fields
                 .get(4..)
@@ -657,7 +672,7 @@ mod tests {
         .unwrap();
         assert_eq!(layer.sslnegotiation, Some(SslNegotiation::Direct));
         assert_eq!(layer.application_name.as_deref(), Some("tool"));
-        assert_eq!(layer.ignored, ["client_encoding", "keepalives"]);
+        assert_eq!(layer.ignored_keys, ["client_encoding", "keepalives"]);
         for refused in [
             "host=db require_auth=scram-sha-256",
             "host=db sslcrl=/etc/crl.pem",

@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use super::catalog;
 use super::confirm::{Verdict, ask};
-use super::ddl::{Toggle, number, scoped_name};
+use super::ddl::{Toggle, parse_integer, scoped_name};
 use super::read::facts_for;
 use super::write::dry_run_reply;
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route, text_rows};
 use crate::error::{Error, Result};
-use crate::render::{QualifiedName, ident_list, quote_ident, verify};
+use crate::render::{QualifiedName, identifier_list, quote_identifier, verify};
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
@@ -99,15 +99,15 @@ async fn scoped_tables(call: &Call) -> Result<Vec<QualifiedName>> {
             &[&scoped],
         )
         .await?;
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for row in &rows {
         let name: String = catalog::read_column(row, 0)?;
-        out.push(QualifiedName {
+        buffer.push(QualifiedName {
             schema: scoped.clone(),
             name,
         });
     }
-    Ok(out)
+    Ok(buffer)
 }
 
 async fn table_list(call: &Call, names: &[String]) -> Result<Vec<QualifiedName>> {
@@ -181,7 +181,7 @@ async fn run_maintenance(call: &Call, job: Job) -> Outcome {
             )
             .await
     };
-    let result = match (call.progress.clone(), progress_sql) {
+    let statement = match (call.progress.clone(), progress_sql) {
         (Some(progress), Some(progress_sql)) => {
             progress.report(0.0, None, "starting".to_owned()).await;
             let mut work = std::pin::pin!(work);
@@ -203,10 +203,10 @@ async fn run_maintenance(call: &Call, job: Job) -> Outcome {
                             |row| row.try_get::<_, String>(0).unwrap_or_else(|_| "running".to_owned()),
                         );
                         let done = rows.first().and_then(|row| row.try_get::<_, f64>(1).ok());
-                        let total = rows.first().and_then(|row| row.try_get::<_, f64>(2).ok());
-                        match (done, total) {
-                            (Some(done), Some(total)) if total > 0.0 => {
-                                progress.report(done, Some(total), message).await;
+                        let total_bytes = rows.first().and_then(|row| row.try_get::<_, f64>(2).ok());
+                        match (done, total_bytes) {
+                            (Some(done), Some(total_bytes)) if total_bytes > 0.0 => {
+                                progress.report(done, Some(total_bytes), message).await;
                             }
                             _ => progress.report(ticks, None, message).await,
                         }
@@ -218,10 +218,11 @@ async fn run_maintenance(call: &Call, job: Job) -> Outcome {
         }
         _ => work.await,
     };
-    let result = result.map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    let facts = facts.with_result(&result);
-    let text = result.render_text();
-    Ok(ToolOutput::structured(&result, text)?
+    let statement =
+        statement.map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+    let facts = facts.with_result(&statement);
+    let text = statement.render_text();
+    Ok(ToolOutput::structured(&statement, text)?
         .with_facts(facts)
         .into())
 }
@@ -279,7 +280,7 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
         if let Some(truncate) = args.truncate.as_bool() {
             options.push(format!("TRUNCATE {}", if truncate { "ON" } else { "OFF" }));
         }
-        if let Some(workers) = number("parallel", &args.parallel)? {
+        if let Some(workers) = parse_integer("parallel", &args.parallel)? {
             options.push(format!("PARALLEL {}", workers.clamp(0, 1_024)));
         }
         if !args.buffer_usage_limit.trim().is_empty() {
@@ -291,7 +292,10 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
                 .into());
             }
             let limit = args.buffer_usage_limit.trim();
-            if !limit.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+            if !limit
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == ' ')
+            {
                 return Err(Error::ArgumentInvalid {
                     argument: "buffer_usage_limit".to_owned(),
                     detail: "use a size such as 256MB or 0".to_owned(),
@@ -364,7 +368,10 @@ pub fn analyze(call: Call, args: AnalyzeArgs) -> BoxFuture<'static, Outcome> {
         if !args.columns.is_empty()
             && let Some(first) = names.first_mut()
         {
-            first.push_str(&format!(" ({})", ident_list("columns", &args.columns)?));
+            first.push_str(&format!(
+                " ({})",
+                identifier_list("columns", &args.columns)?
+            ));
         }
         let options = if args.skip_locked {
             " (SKIP_LOCKED)"
@@ -433,7 +440,7 @@ pub fn reindex(call: Call, args: ReindexArgs) -> BoxFuture<'static, Outcome> {
             ),
             ReindexScope::Schema => format!(
                 "REINDEX SCHEMA{concurrently} {}",
-                quote_ident(&call.settings().schema.value)
+                quote_identifier(&call.settings().schema.value)
             ),
         };
         run_maintenance(
@@ -601,9 +608,9 @@ pub fn vacuum_needs(call: Call, _args: super::health::NoArgs) -> BoxFuture<'stat
             .catalog_rows(&vacuum_needs_sql(call.engine().features()), &[&scoped])
             .await?;
         let truncated = rows.len() > VACUUM_NEEDS_CAP;
-        let mut needs = Vec::new();
+        let mut missing_fields = Vec::new();
         for row in rows.iter().take(VACUUM_NEEDS_CAP) {
-            needs.push(VacuumNeed {
+            missing_fields.push(VacuumNeed {
                 table: catalog::read_column(row, 0)?,
                 live_rows: catalog::read_column(row, 1)?,
                 dead_rows: catalog::read_column(row, 2)?,
@@ -631,7 +638,7 @@ pub fn vacuum_needs(call: Call, _args: super::health::NoArgs) -> BoxFuture<'stat
                 ("needs_analyze", "bool"),
                 ("last_autovacuum", "text"),
             ],
-            needs
+            missing_fields
                 .iter()
                 .map(|need| {
                     vec![
@@ -648,17 +655,17 @@ pub fn vacuum_needs(call: Call, _args: super::health::NoArgs) -> BoxFuture<'stat
             None,
             None,
         );
-        let result = VacuumNeeds {
-            row_count: needs.len(),
+        let needs = VacuumNeeds {
+            row_count: missing_fields.len(),
             truncated,
-            rows: needs,
+            rows: missing_fields,
             order: "dead_rows desc, table",
             notice: UNTRUSTED_NOTICE,
         };
-        Ok(ToolOutput::structured(&result, text)?
+        Ok(ToolOutput::structured(&needs, text)?
             .with_facts(AuditFacts {
                 operation: Some("vacuum_needs".to_owned()),
-                row_count: Some(result.row_count as u64),
+                row_count: Some(needs.row_count as u64),
                 ..AuditFacts::default()
             })
             .into())
@@ -722,14 +729,14 @@ pub fn backend(call: Call, args: BackendArgs) -> BoxFuture<'static, Outcome> {
             };
         let mut facts = facts_for(&classification);
         facts.decision = Some(decision);
-        let result: ResultSet = call
+        let rows: ResultSet = call
             .engine()
             .run_write(&sql, call.caps(1), &call.principal, None, false)
             .await
             .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        let facts = facts.with_result(&result);
-        let text = result.render_text();
-        Ok(ToolOutput::structured(&result, text)?
+        let facts = facts.with_result(&rows);
+        let text = rows.render_text();
+        Ok(ToolOutput::structured(&rows, text)?
             .with_facts(facts)
             .into())
     })

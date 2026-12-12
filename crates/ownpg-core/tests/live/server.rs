@@ -44,14 +44,18 @@ async fn rig(scratch: &support::Scratch, mode: Mode) -> Rig {
     rig_with(scratch, mode, &[]).await
 }
 
-async fn rig_with(scratch: &support::Scratch, mode: Mode, extra: &[(&str, &str)]) -> Rig {
+async fn rig_with(
+    scratch: &support::Scratch,
+    mode: Mode,
+    environment_pairs: &[(&str, &str)],
+) -> Rig {
     let settings = scratch.settings_with(
         FlagLayer {
             schema: Some("app".to_owned()),
             mode: Some(mode),
             ..FlagLayer::default()
         },
-        extra,
+        environment_pairs,
     );
     let settings = Arc::new(settings);
     let audit = Arc::new(
@@ -87,9 +91,9 @@ async fn rig_with(scratch: &support::Scratch, mode: Mode, extra: &[(&str, &str)]
 
 impl Rig {
     async fn call(&self, tool: &str, arguments: Value) -> CallToolResult {
-        let object = arguments.as_object().cloned().unwrap_or_default();
+        let argument_map = arguments.as_object().cloned().unwrap_or_default();
         self.client
-            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(object))
+            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(argument_map))
             .await
             .expect("the call returns a result")
     }
@@ -289,11 +293,11 @@ async fn run_query_pages_sanitizes_and_refuses_writes_with_structured_errors() {
     rig.finish().await;
     let line_count = verify_chain(&audit_file_path(&scratch)).expect("the audit chain verifies");
     assert!(line_count >= 8, "{line_count} audit lines");
-    let content = std::fs::read_to_string(audit_file_path(&scratch)).unwrap();
-    assert!(content.contains("\"decision\":\"refused\""));
-    assert!(content.contains("\"outcome\":\"25006\""));
+    let log_text = std::fs::read_to_string(audit_file_path(&scratch)).unwrap();
+    assert!(log_text.contains("\"decision\":\"refused\""));
+    assert!(log_text.contains("\"outcome\":\"25006\""));
     assert!(
-        !content.contains("customer 1"),
+        !log_text.contains("customer 1"),
         "row data never reaches the audit log"
     );
 }
@@ -401,14 +405,14 @@ async fn summary_result_text_sends_one_line_beside_the_structured_rows() {
         &[("OWNPG_RESULT_TEXT", "summary")],
     )
     .await;
-    let result = rig
+    let reply = rig
         .call(
             "pg_run_query",
             json!({"sql": "SELECT id, customer FROM orders ORDER BY id"}),
         )
         .await;
-    assert_ne!(result.is_error, Some(true), "{result:?}");
-    let text = result.content[0].as_text().unwrap().text.clone();
+    assert_ne!(reply.is_error, Some(true), "{reply:?}");
+    let text = reply.content[0].as_text().unwrap().text.clone();
     assert!(
         text.starts_with("100 rows, more remain, next page cursor "),
         "{text}"
@@ -418,14 +422,14 @@ async fn summary_result_text_sends_one_line_beside_the_structured_rows() {
             "The full result is not in this text; structuredContent holds this page only."
         )
     );
-    let structured = result.structured_content.unwrap();
+    let structured = reply.structured_content.unwrap();
     assert_eq!(structured["rows"].as_array().unwrap().len(), 100);
     assert!(text.contains(structured["cursor"].as_str().unwrap()));
     rig.finish().await;
 }
 
-fn begun_handle(result: &CallToolResult) -> String {
-    result.structured_content.as_ref().unwrap()["handle"]["id"]
+fn begun_handle(call_result: &CallToolResult) -> String {
+    call_result.structured_content.as_ref().unwrap()["handle"]["id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -478,8 +482,11 @@ fn audit_file_path(scratch: &support::Scratch) -> std::path::PathBuf {
     std::fs::read_dir(data_dir)
         .unwrap()
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .map(|directory_entry| directory_entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
         .expect("an audit file exists")
 }
 
@@ -558,7 +565,8 @@ async fn the_catalog_tools_list_describe_count_and_explain() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["kind"] == "primary key" && c["name"] == "orders_pkey"),
+            .any(|constraint| constraint["kind"] == "primary key"
+                && constraint["name"] == "orders_pkey"),
         "{relation}"
     );
     assert_eq!(relation["indexes"].as_array().unwrap().len(), 2);
@@ -634,7 +642,7 @@ async fn the_catalog_tools_list_describe_count_and_explain() {
 
     let estimate = rig.call("pg_count", json!({"table": "orders"})).await;
     let structured = estimate.structured_content.clone().unwrap();
-    assert_eq!(structured["count"], 300);
+    assert_eq!(structured["row_count"], 300);
     assert_eq!(structured["method"], "reltuples");
 
     let exact = rig
@@ -644,7 +652,7 @@ async fn the_catalog_tools_list_describe_count_and_explain() {
         )
         .await;
     let structured = exact.structured_content.clone().unwrap();
-    assert_eq!(structured["count"], 10);
+    assert_eq!(structured["row_count"], 10);
     assert_eq!(structured["method"], "count");
 
     let filtered_estimate = rig
@@ -760,7 +768,7 @@ async fn health_and_doctor_report_without_secrets() {
         .iter()
         .find(|line| line["name"] == "password")
         .expect("the password line");
-    assert!(["set", "unset"].contains(&password["value"].as_str().unwrap()));
+    assert!(["set", "unset"].contains(&password["text"].as_str().unwrap()));
     rig.finish().await;
 }
 
@@ -809,42 +817,48 @@ async fn a_discover_first_client_and_a_call_first_client_are_answered() {
             .await
             .unwrap();
         let line = lines.next_line().await.unwrap().expect("a response line");
-        let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], 1, "{line}");
+        let body_json: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(body_json["id"], 1, "{line}");
         if first_request == "discover" {
-            let versions = response["result"]["supportedVersions"].as_array().unwrap();
-            assert!(versions.iter().any(|v| v == "2026-07-28"), "{line}");
-            assert!(versions.iter().any(|v| v == "2025-11-25"), "{line}");
-            assert_eq!(response["result"]["resultType"], "complete");
+            let versions = body_json["result"]["supportedVersions"].as_array().unwrap();
             assert!(
-                response["result"]["instructions"]
+                versions.iter().any(|version| version == "2026-07-28"),
+                "{line}"
+            );
+            assert!(
+                versions.iter().any(|version| version == "2025-11-25"),
+                "{line}"
+            );
+            assert_eq!(body_json["result"]["resultType"], "complete");
+            assert!(
+                body_json["result"]["instructions"]
                     .as_str()
                     .unwrap()
                     .contains("app")
             );
-            assert!(response["result"]["capabilities"]["tools"].is_object());
+            assert!(body_json["result"]["capabilities"]["tools"].is_object());
         } else {
             assert_eq!(
-                response["result"]["structuredContent"]["count"], 300,
+                body_json["result"]["structuredContent"]["row_count"], 300,
                 "{line}"
             );
-            assert_eq!(response["result"]["resultType"], "complete");
+            assert_eq!(body_json["result"]["resultType"], "complete");
         }
-        let list =
+        let request =
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": meta}});
         client_write
-            .write_all(format!("{list}\n").as_bytes())
+            .write_all(format!("{request}\n").as_bytes())
             .await
             .unwrap();
         let line = lines.next_line().await.unwrap().unwrap();
-        let response: Value = serde_json::from_str(&line).unwrap();
+        let body_json: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(
-            response["result"]["tools"].as_array().unwrap().len(),
+            body_json["result"]["tools"].as_array().unwrap().len(),
             8,
             "{line}"
         );
-        assert_eq!(response["result"]["ttlMs"], 60_000, "{line}");
-        assert_eq!(response["result"]["cacheScope"], "private", "{line}");
+        assert_eq!(body_json["result"]["ttlMs"], 60_000, "{line}");
+        assert_eq!(body_json["result"]["cacheScope"], "private", "{line}");
         drop(client_write);
         drop(lines);
         let exit = task.await.unwrap().unwrap();
@@ -886,13 +900,13 @@ async fn the_bypass_corpus_is_refused_by_the_live_read_only_server() {
     let rig = rig(&scratch, Mode::ReadOnly).await;
     let mut refused_count = 0;
     for sql in ownpg_core::classify::BYPASS_CORPUS {
-        let result = rig.call("pg_run_query", json!({"sql": sql})).await;
+        let reply = rig.call("pg_run_query", json!({"sql": sql})).await;
         assert_eq!(
-            result.is_error,
+            reply.is_error,
             Some(true),
-            "{sql} was not refused: {result:?}"
+            "{sql} was not refused: {reply:?}"
         );
-        let code = result.structured_content.clone().unwrap()["code"]
+        let code = reply.structured_content.clone().unwrap()["code"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -920,15 +934,15 @@ async fn the_bypass_corpus_is_refused_by_the_live_read_only_server() {
         .unwrap()
         .get(0);
     assert_eq!(before, after, "no corpus statement reached the table");
-    let content = std::fs::read_to_string(audit_file_path(&scratch)).unwrap();
-    let logged_refusals = content.matches("\"decision\":\"refused\"").count();
+    let log_text = std::fs::read_to_string(audit_file_path(&scratch)).unwrap();
+    let logged_refusals = log_text.matches("\"decision\":\"refused\"").count();
     assert!(
         logged_refusals >= refused_count,
         "{logged_refusals} refusals logged for {refused_count} inputs"
     );
     assert!(
-        !content.contains("needle-literal-7") && !content.contains("id = 4242"),
+        !log_text.contains("needle-literal-7") && !log_text.contains("id = 4242"),
         "statement literals never reach the audit log"
     );
-    assert!(content.contains("customer = $1"), "{content}");
+    assert!(log_text.contains("customer = $1"), "{log_text}");
 }

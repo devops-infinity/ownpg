@@ -429,28 +429,28 @@ restore_tree() {
 }
 
 replace_atomically() {
-	local target="$1" source="$2" dir temp
+	local target="$1" source="$2" dir temporary_file
 	dir="$(dirname -- "$target")"
-	temp="$(mktemp "$dir/.replace.XXXXXX")" || die "could not create a temp file for $target"
-	cat -- "$source" >"$temp"
-	mv -f -- "$temp" "$target"
+	temporary_file="$(mktemp "$dir/.replace.XXXXXX")" || die "could not create a temp file for $target"
+	cat -- "$source" >"$temporary_file"
+	mv -f -- "$temporary_file" "$target"
 }
 
 rewrite_file() {
 	local target="$1" program="$2"
 	shift 2
-	local temp="$WORK_DIR/rewrite.tmp" code=0
-	awk "$@" -f "$program" "$target" >"$temp" || code=$?
+	local temporary_file="$WORK_DIR/rewrite.tmp" code=0
+	awk "$@" -f "$program" "$target" >"$temporary_file" || code=$?
 	if [[ $code -ne 0 ]]; then
-		rm -f -- "$temp"
+		rm -f -- "$temporary_file"
 		return "$code"
 	fi
-	if cmp -s -- "$temp" "$target"; then
-		rm -f -- "$temp"
+	if cmp -s -- "$temporary_file" "$target"; then
+		rm -f -- "$temporary_file"
 		return 0
 	fi
-	replace_atomically "$target" "$temp"
-	rm -f -- "$temp"
+	replace_atomically "$target" "$temporary_file"
+	rm -f -- "$temporary_file"
 }
 
 bump_workspace_version() {
@@ -990,13 +990,13 @@ publish_github_release() {
 	[[ -z "$target_repo" ]] || repo_flag=(--repo "$target_repo")
 	local where="${target_repo:-this repository}"
 
-	local -a assets=() entries=()
-	local entry notes="$WORK_DIR/release-notes.md"
+	local -a assets=()
+	local notes="$WORK_DIR/release-notes.md"
 	shopt -s nullglob
-	entries=(target/distrib/*)
+	local -a dist_files=(target/distrib/*)
 	shopt -u nullglob
-	for entry in "${entries[@]}"; do
-		[[ -f "$entry" && "$entry" != *-dist-manifest.json ]] && assets+=("$entry")
+	for dist_file in "${dist_files[@]}"; do
+		[[ -f "$dist_file" && "$dist_file" != *-dist-manifest.json ]] && assets+=("$dist_file")
 	done
 	[[ ${#assets[@]} -gt 0 ]] || die "target/distrib has no files; nothing to upload"
 

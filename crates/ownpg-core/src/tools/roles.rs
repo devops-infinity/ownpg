@@ -3,10 +3,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::catalog;
-use super::ddl::{Missing, Toggle, cascade_suffix, if_exists_clause, number, run_ddl, scoped_name};
+use super::ddl::{
+    Missing, Toggle, cascade_suffix, if_exists_clause, parse_integer, run_ddl, scoped_name,
+};
 use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route, text_rows};
 use crate::error::{Error, Result};
-use crate::render::{expression, ident_list, quote_ident, quote_literal, validate_ident};
+use crate::render::{
+    expression, identifier_list, quote_identifier, quote_literal, validate_identifier,
+};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -89,7 +93,7 @@ pub struct RoleArgs {
     pub parameter: String,
     #[serde(default)]
     #[schemars(description = "set_config: the value.")]
-    pub value: String,
+    pub parameter_value: String,
     #[serde(default)]
     #[schemars(description = "rename: the new role name.")]
     pub new_name: String,
@@ -144,19 +148,27 @@ async fn password_literal(call: &Call, args: &RoleArgs) -> Result<Option<String>
 
 fn role_options(args: &RoleArgs, password: Option<&str>) -> Result<Vec<String>> {
     let mut parts = Vec::new();
-    let flag = |value: Toggle, yes: &str, no: &str| -> Option<String> {
-        value
+    let toggle_option = |toggle: Toggle, yes_text: &str, no_text: &str| -> Option<String> {
+        toggle
             .as_bool()
-            .map(|on| if on { yes } else { no }.to_owned())
+            .map(|is_on| if is_on { yes_text } else { no_text }.to_owned())
     };
-    parts.extend(flag(args.can_login, "LOGIN", "NOLOGIN"));
-    parts.extend(flag(args.superuser, "SUPERUSER", "NOSUPERUSER"));
-    parts.extend(flag(args.create_db, "CREATEDB", "NOCREATEDB"));
-    parts.extend(flag(args.create_role, "CREATEROLE", "NOCREATEROLE"));
-    parts.extend(flag(args.inherit, "INHERIT", "NOINHERIT"));
-    parts.extend(flag(args.replication, "REPLICATION", "NOREPLICATION"));
-    parts.extend(flag(args.bypass_rls, "BYPASSRLS", "NOBYPASSRLS"));
-    if let Some(limit) = number("connection_limit", &args.connection_limit)? {
+    parts.extend(toggle_option(args.can_login, "LOGIN", "NOLOGIN"));
+    parts.extend(toggle_option(args.superuser, "SUPERUSER", "NOSUPERUSER"));
+    parts.extend(toggle_option(args.create_db, "CREATEDB", "NOCREATEDB"));
+    parts.extend(toggle_option(
+        args.create_role,
+        "CREATEROLE",
+        "NOCREATEROLE",
+    ));
+    parts.extend(toggle_option(args.inherit, "INHERIT", "NOINHERIT"));
+    parts.extend(toggle_option(
+        args.replication,
+        "REPLICATION",
+        "NOREPLICATION",
+    ));
+    parts.extend(toggle_option(args.bypass_rls, "BYPASSRLS", "NOBYPASSRLS"));
+    if let Some(limit) = parse_integer("connection_limit", &args.connection_limit)? {
         parts.push(format!("CONNECTION LIMIT {}", limit.max(-1)));
     }
     if args.clear_password {
@@ -175,8 +187,8 @@ fn role_options(args: &RoleArgs, password: Option<&str>) -> Result<Vec<String>> 
 
 pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        validate_ident("name", &args.name)?;
-        let name = quote_ident(&args.name);
+        validate_identifier("name", &args.name)?;
+        let name = quote_identifier(&args.name);
         let password = if matches!(args.operation, RoleOperation::Create | RoleOperation::Alter) {
             password_literal(&call, &args).await?
         } else {
@@ -188,7 +200,7 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
                 if !args.in_roles.is_empty() {
                     options.push(format!(
                         "IN ROLE {}",
-                        ident_list("in_roles", &args.in_roles)?
+                        identifier_list("in_roles", &args.in_roles)?
                     ));
                 }
                 (
@@ -215,11 +227,11 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
                 )
             }
             RoleOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER ROLE {name} RENAME TO {}",
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
@@ -232,8 +244,8 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
                 let mut missing = Missing::new();
                 missing.need("group_role", !args.group_role.trim().is_empty());
                 missing.finish("membership")?;
-                validate_ident("group_role", args.group_role.trim())?;
-                let target = quote_ident(args.group_role.trim());
+                validate_identifier("group_role", args.group_role.trim())?;
+                let target = quote_identifier(args.group_role.trim());
                 if args.operation == RoleOperation::GrantMembership {
                     let mut options = Vec::new();
                     if args.admin_option {
@@ -269,24 +281,26 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
                 let mut missing = Missing::new();
                 missing
                     .need("parameter", !args.parameter.trim().is_empty())
-                    .need("value", !args.value.trim().is_empty());
+                    .need("value", !args.parameter_value.trim().is_empty());
                 missing.finish("set_config")?;
-                validate_ident("parameter", args.parameter.trim())?;
-                let value = args.value.trim();
-                let rendered = if value.starts_with('\'') {
-                    expression("value", value)?
-                } else if value
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '-')
-                {
-                    value.to_owned()
+                validate_identifier("parameter", args.parameter.trim())?;
+                let parameter_value = args.parameter_value.trim();
+                let rendered = if parameter_value.starts_with('\'') {
+                    expression("value", parameter_value)?
+                } else if parameter_value.chars().all(|character| {
+                    character.is_alphanumeric()
+                        || character == '_'
+                        || character == '.'
+                        || character == '-'
+                }) {
+                    parameter_value.to_owned()
                 } else {
-                    quote_literal(value)
+                    quote_literal(parameter_value)
                 };
                 (
                     format!(
                         "ALTER ROLE {name} SET {} = {rendered}",
-                        quote_ident(args.parameter.trim())
+                        quote_identifier(args.parameter.trim())
                     ),
                     &["AlterRoleSetStmt"],
                 )
@@ -295,11 +309,11 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
                 let mut missing = Missing::new();
                 missing.need("parameter", !args.parameter.trim().is_empty());
                 missing.finish("reset_config")?;
-                validate_ident("parameter", args.parameter.trim())?;
+                validate_identifier("parameter", args.parameter.trim())?;
                 (
                     format!(
                         "ALTER ROLE {name} RESET {}",
-                        quote_ident(args.parameter.trim())
+                        quote_identifier(args.parameter.trim())
                     ),
                     &["AlterRoleSetStmt"],
                 )
@@ -379,7 +393,7 @@ pub struct GrantArgs {
     pub transaction: String,
 }
 
-fn privilege_list(privileges: &[String], maintain_available: bool) -> Result<String> {
+fn privilege_list(privileges: &[String], is_maintain_available: bool) -> Result<String> {
     if privileges.is_empty() {
         return Err(Error::ArgumentInvalid {
             argument: "privileges".to_owned(),
@@ -406,7 +420,7 @@ fn privilege_list(privileges: &[String], maintain_available: bool) -> Result<Str
         "ALL",
         "ALL PRIVILEGES",
     ];
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for privilege in privileges {
         let upper = privilege.trim().to_ascii_uppercase();
         if !allowed.contains(&upper.as_str()) {
@@ -415,15 +429,15 @@ fn privilege_list(privileges: &[String], maintain_available: bool) -> Result<Str
                 detail: format!("`{privilege}` is not a privilege name"),
             });
         }
-        if upper == "MAINTAIN" && !maintain_available {
+        if upper == "MAINTAIN" && !is_maintain_available {
             return Err(Error::ArgumentInvalid {
                 argument: "privileges".to_owned(),
                 detail: "MAINTAIN exists from PostgreSQL 17 on; this server is older".to_owned(),
             });
         }
-        out.push(upper);
+        buffer.push(upper);
     }
-    Ok(out.join(", "))
+    Ok(buffer.join(", "))
 }
 
 fn role_list(roles: &[String]) -> Result<String> {
@@ -433,22 +447,22 @@ fn role_list(roles: &[String]) -> Result<String> {
             detail: "at least one role is required".to_owned(),
         });
     }
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for role in roles {
         if role.trim().eq_ignore_ascii_case("public") {
-            out.push("PUBLIC".to_owned());
+            buffer.push("PUBLIC".to_owned());
         } else {
-            validate_ident("roles", role.trim())?;
-            out.push(quote_ident(role.trim()));
+            validate_identifier("roles", role.trim())?;
+            buffer.push(quote_identifier(role.trim()));
         }
     }
-    Ok(out.join(", "))
+    Ok(buffer.join(", "))
 }
 
 pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let scoped = call.settings().schema.value.clone();
-        let schema = quote_ident(&scoped);
+        let schema = quote_identifier(&scoped);
         let privileges = privilege_list(
             &args.privileges,
             call.engine().features().supports_maintain_privilege(),
@@ -464,7 +478,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
             let names: Result<Vec<String>> = args
                 .names
                 .iter()
-                .map(|name| scoped_name(&call, "names", name).map(|n| n.sql()))
+                .map(|name| scoped_name(&call, "names", name).map(|scoped| scoped.sql()))
                 .collect();
             Ok(names?.join(", "))
         };
@@ -485,12 +499,13 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
                 .names
                 .iter()
                 .map(|name| {
-                    scoped_name(&call, "names", name).map(|n| format!("{}({types})", n.sql()))
+                    scoped_name(&call, "names", name)
+                        .map(|scoped| format!("{}({types})", scoped.sql()))
                 })
                 .collect();
             Ok(names?.join(", "))
         };
-        let object = match args.target {
+        let target_object = match args.target {
             GrantTarget::Table => format!("TABLE {}", named("table")?),
             GrantTarget::AllTables => format!("ALL TABLES IN SCHEMA {schema}"),
             GrantTarget::Sequence => format!("SEQUENCE {}", named("sequence")?),
@@ -500,12 +515,18 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
             GrantTarget::AllRoutines => format!("ALL ROUTINES IN SCHEMA {schema}"),
             GrantTarget::Schema => format!("SCHEMA {schema}"),
             GrantTarget::Database => {
-                format!("DATABASE {}", quote_ident(&call.settings().database.value))
+                format!(
+                    "DATABASE {}",
+                    quote_identifier(&call.settings().database.value)
+                )
             }
             GrantTarget::Parameter => {
-                ident_list("names", &args.names)?;
-                let parameters: Vec<String> =
-                    args.names.iter().map(|p| quote_ident(p.trim())).collect();
+                identifier_list("names", &args.names)?;
+                let parameters: Vec<String> = args
+                    .names
+                    .iter()
+                    .map(|name| quote_identifier(name.trim()))
+                    .collect();
                 format!("PARAMETER {}", parameters.join(", "))
             }
             GrantTarget::Type => format!("TYPE {}", named("type")?),
@@ -513,7 +534,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
         let (sql, kinds): (String, &[&str]) = match args.operation {
             GrantOperation::Grant => (
                 format!(
-                    "GRANT {privileges} ON {object} TO {roles}{}",
+                    "GRANT {privileges} ON {target_object} TO {roles}{}",
                     if args.with_grant_option {
                         " WITH GRANT OPTION"
                     } else {
@@ -524,7 +545,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
             ),
             GrantOperation::Revoke => (
                 format!(
-                    "REVOKE {}{privileges} ON {object} FROM {roles}{}",
+                    "REVOKE {}{privileges} ON {target_object} FROM {roles}{}",
                     if args.with_grant_option {
                         "GRANT OPTION FOR "
                     } else {
@@ -555,8 +576,8 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
                 let for_role = if args.for_role.trim().is_empty() {
                     String::new()
                 } else {
-                    validate_ident("for_role", args.for_role.trim())?;
-                    format!("FOR ROLE {} ", quote_ident(args.for_role.trim()))
+                    validate_identifier("for_role", args.for_role.trim())?;
+                    format!("FOR ROLE {} ", quote_identifier(args.for_role.trim()))
                 };
                 let sql = if args.operation == GrantOperation::DefaultGrant {
                     format!(
@@ -650,13 +671,13 @@ pub fn policy(call: Call, args: PolicyArgs) -> BoxFuture<'static, Outcome> {
             let mut missing = Missing::new();
             missing.need("name", !args.name.trim().is_empty());
             missing.finish(field)?;
-            validate_ident("name", args.name.trim())?;
-            Ok(quote_ident(args.name.trim()))
+            validate_identifier("name", args.name.trim())?;
+            Ok(quote_identifier(args.name.trim()))
         };
         let clauses = |include_command: bool| -> Result<String> {
-            let mut out = String::new();
+            let mut buffer = String::new();
             if include_command {
-                out.push_str(match args.command {
+                buffer.push_str(match args.command {
                     PolicyCommand::All => " FOR ALL",
                     PolicyCommand::Select => " FOR SELECT",
                     PolicyCommand::Insert => " FOR INSERT",
@@ -665,18 +686,18 @@ pub fn policy(call: Call, args: PolicyArgs) -> BoxFuture<'static, Outcome> {
                 });
             }
             if !args.roles.is_empty() {
-                out.push_str(&format!(" TO {}", role_list(&args.roles)?));
+                buffer.push_str(&format!(" TO {}", role_list(&args.roles)?));
             }
             if !args.using.trim().is_empty() {
-                out.push_str(&format!(" USING ({})", expression("using", &args.using)?));
+                buffer.push_str(&format!(" USING ({})", expression("using", &args.using)?));
             }
             if !args.with_check.trim().is_empty() {
-                out.push_str(&format!(
+                buffer.push_str(&format!(
                     " WITH CHECK ({})",
                     expression("with_check", &args.with_check)?
                 ));
             }
-            Ok(out)
+            Ok(buffer)
         };
         let (sql, kinds): (String, &[&str]) = match args.operation {
             PolicyOperation::Create => (
@@ -708,13 +729,13 @@ pub fn policy(call: Call, args: PolicyArgs) -> BoxFuture<'static, Outcome> {
                 )
             }
             PolicyOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER POLICY {} ON {} RENAME TO {}",
                         named("rename")?,
                         table.sql(),
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
@@ -815,7 +836,7 @@ pub enum PrivilegesOutput {
 pub struct RolePrivileges {
     pub role: String,
     pub has_schema_usage: bool,
-    pub member_of: Vec<String>,
+    pub member_roles: Vec<String>,
     pub tables: Vec<RolePrivilegeRow>,
     pub notice: &'static str,
 }
@@ -830,7 +851,7 @@ pub struct DefaultPrivileges {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ObjectPrivileges {
-    pub object: String,
+    pub target: String,
     pub rows: Vec<catalog::PrivilegeRow>,
     pub row_count: usize,
     pub notice: &'static str,
@@ -838,8 +859,8 @@ pub struct ObjectPrivileges {
 
 #[must_use]
 pub fn template_statements(template: Template, role: &str, schema: &str) -> Vec<String> {
-    let role = quote_ident(role);
-    let schema = quote_ident(schema);
+    let role = quote_identifier(role);
+    let schema = quote_identifier(schema);
     let mut statements = vec![format!("GRANT USAGE ON SCHEMA {schema} TO {role}")];
     match template {
         Template::Unset | Template::ReadOnly => {
@@ -938,22 +959,22 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                     None,
                     None,
                 );
-                let result = ObjectPrivileges {
-                    object: format!("{}.{}", relation.schema, relation.name),
+                let privileges = ObjectPrivileges {
+                    target: format!("{}.{}", relation.schema, relation.name),
                     row_count: rows.len(),
                     rows,
                     notice: UNTRUSTED_NOTICE,
                 };
-                Ok(ToolOutput::structured(&result, text)?
+                Ok(ToolOutput::structured(&privileges, text)?
                     .with_facts(AuditFacts {
                         operation: Some("object".to_owned()),
-                        row_count: Some(result.row_count as u64),
+                        row_count: Some(privileges.row_count as u64),
                         ..AuditFacts::default()
                     })
                     .into())
             }
             PrivilegesOperation::ListRole => {
-                validate_ident("name", args.name.trim())?;
+                validate_identifier("name", args.name.trim())?;
                 let role = args.name.trim().to_owned();
                 let profile = catalog::describe_role(call.engine(), &role).await?;
                 let rows = call
@@ -993,29 +1014,29 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                     None,
                     None,
                 );
-                let result = RolePrivileges {
+                let privileges = RolePrivileges {
                     role,
                     has_schema_usage,
-                    member_of: profile.member_of,
+                    member_roles: profile.member_roles,
                     tables,
                     notice: UNTRUSTED_NOTICE,
                 };
                 let text = format!(
                     "role {} usage on {}: {}, member of: {}\n{}",
-                    result.role,
+                    privileges.role,
                     scoped,
-                    result.has_schema_usage,
-                    if result.member_of.is_empty() {
+                    privileges.has_schema_usage,
+                    if privileges.member_roles.is_empty() {
                         "nothing".to_owned()
                     } else {
-                        result.member_of.join(", ")
+                        privileges.member_roles.join(", ")
                     },
                     text
                 );
-                Ok(ToolOutput::structured(&result, text)?
+                Ok(ToolOutput::structured(&privileges, text)?
                     .with_facts(AuditFacts {
                         operation: Some("role".to_owned()),
-                        row_count: Some(result.tables.len() as u64),
+                        row_count: Some(privileges.tables.len() as u64),
                         ..AuditFacts::default()
                     })
                     .into())
@@ -1023,7 +1044,7 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
             PrivilegesOperation::ListDefaults => {
                 let creator = args.name.trim();
                 if !creator.is_empty() {
-                    validate_ident("name", creator)?;
+                    validate_identifier("name", creator)?;
                 }
                 let mut defaults =
                     catalog::describe_default_privileges(call.engine(), &scoped).await?;
@@ -1053,16 +1074,16 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                     None,
                     None,
                 );
-                let result = DefaultPrivileges {
+                let privileges = DefaultPrivileges {
                     schema: scoped,
                     row_count: defaults.len(),
                     defaults,
                     notice: UNTRUSTED_NOTICE,
                 };
-                Ok(ToolOutput::structured(&result, text)?
+                Ok(ToolOutput::structured(&privileges, text)?
                     .with_facts(AuditFacts {
                         operation: Some("defaults".to_owned()),
-                        row_count: Some(result.row_count as u64),
+                        row_count: Some(privileges.row_count as u64),
                         ..AuditFacts::default()
                     })
                     .into())
@@ -1075,7 +1096,7 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                     }
                     .into());
                 }
-                validate_ident("name", args.name.trim())?;
+                validate_identifier("name", args.name.trim())?;
                 let statements = template_statements(args.template, args.name.trim(), &scoped);
                 let sql = template_block(&statements);
                 run_ddl(
@@ -1148,8 +1169,8 @@ mod tests {
         );
         assert!(privilege_list(&["DROP".to_owned()], true).is_err());
         assert!(privilege_list(&["maintain".to_owned()], true).is_ok());
-        let old = privilege_list(&["MAINTAIN".to_owned()], false).unwrap_err();
-        assert!(old.to_string().contains("PostgreSQL 17"), "{old}");
+        let older = privilege_list(&["MAINTAIN".to_owned()], false).unwrap_err();
+        assert!(older.to_string().contains("PostgreSQL 17"), "{older}");
         assert_eq!(
             role_list(&["public".to_owned(), "app".to_owned()]).unwrap(),
             "PUBLIC, \"app\""
@@ -1164,15 +1185,19 @@ mod tests {
         assert!(
             statements
                 .iter()
-                .any(|s| s.ends_with("SET search_path = ''"))
+                .any(|statement| statement.ends_with("SET search_path = ''"))
         );
         assert!(statements[0].contains("USAGE ON SCHEMA \"app\""));
         assert!(
             statements
                 .iter()
-                .any(|s| s.contains("default_transaction_read_only = on"))
+                .any(|statement| statement.contains("default_transaction_read_only = on"))
         );
-        assert!(statements.iter().any(|s| s.contains("pg_read_all_stats")));
+        assert!(
+            statements
+                .iter()
+                .any(|statement| statement.contains("pg_read_all_stats"))
+        );
         let block = template_block(&statements);
         assert!(block.starts_with("DO $ownpg_template$"));
         assert!(crate::render::verify(&block, &["DoStmt"]).is_ok());

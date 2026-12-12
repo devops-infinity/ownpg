@@ -6,21 +6,21 @@ use ownpg_core::config::profile::{ProfileFile, create_private, lock_profiles, wr
 use ownpg_core::config::{FlagLayer, Secret, Settings, Sources, resolve};
 use ownpg_core::{Error, ExitClass, Result};
 
-use crate::cli::{ConfigCommand, GlobalArgs, OutputFormatArg};
-use crate::context::{self, Process, keychain_entry};
+use crate::cli::{ConfigCommand, GlobalArgs, OutputFormatOption};
+use crate::context::{self, ProcessContext, keychain_entry};
 use crate::output::{emit, stdout_error};
 
 pub(crate) fn run(
     global: &GlobalArgs,
     command: &ConfigCommand,
-    process: &Process,
+    process: &ProcessContext,
 ) -> Result<ExitClass> {
     match command {
         ConfigCommand::Show { connection, format } => {
-            let flags = context::flag_layer(connection, global, None)?;
+            let flag_layer = context::flag_layer(connection, global, None)?;
             let lookup = context::keychain_lookup;
             let (settings, warnings) = resolve(
-                flags,
+                flag_layer,
                 Sources {
                     env: &process.env,
                     paths: process.paths.clone(),
@@ -32,7 +32,7 @@ pub(crate) fn run(
             }
             let lines = describe(&settings);
             match format {
-                OutputFormatArg::Json => {
+                OutputFormatOption::Json => {
                     let document = serde_json::json!({
                         "format_version": crate::doctor::FORMAT_VERSION,
                         "settings": lines,
@@ -44,10 +44,10 @@ pub(crate) fn run(
                     })?;
                     emit(|out| writeln!(out, "{rendered}")).map_err(stdout_error)?;
                 }
-                OutputFormatArg::Text => {
+                OutputFormatOption::Text => {
                     emit(|out| {
                         for line in &lines {
-                            writeln!(out, "{} = {} ({})", line.name, line.value, line.origin)?;
+                            writeln!(out, "{} = {} ({})", line.name, line.text, line.origin)?;
                         }
                         Ok(())
                     })
@@ -59,7 +59,7 @@ pub(crate) fn run(
         ConfigCommand::Path { format } => {
             let paths = &process.paths;
             match format {
-                OutputFormatArg::Json => {
+                OutputFormatOption::Json => {
                     let document = serde_json::json!({
                         "format_version": crate::doctor::FORMAT_VERSION,
                         "profiles": paths.config_file,
@@ -73,7 +73,7 @@ pub(crate) fn run(
                     })?;
                     emit(|out| writeln!(out, "{rendered}")).map_err(stdout_error)?;
                 }
-                OutputFormatArg::Text => {
+                OutputFormatOption::Text => {
                     emit(|out| {
                         writeln!(out, "profiles: {}", paths.config_file.display())?;
                         writeln!(out, "data: {}", paths.data_dir.display())?;
@@ -128,7 +128,7 @@ pub(crate) fn run(
     }
 }
 
-fn preview(process: &Process, profile: &str, action: &str) -> Result<ExitClass> {
+fn preview(process: &ProcessContext, profile: &str, action: &str) -> Result<ExitClass> {
     load_profiles(process, profile)?;
     emit(|out| {
         writeln!(
@@ -141,7 +141,7 @@ fn preview(process: &Process, profile: &str, action: &str) -> Result<ExitClass> 
     Ok(ExitClass::Success)
 }
 
-fn init(process: &Process, force: bool, dry_run: bool) -> Result<ExitClass> {
+fn init(process: &ProcessContext, force: bool, dry_run: bool) -> Result<ExitClass> {
     let path = &process.paths.config_file;
     let text = ownpg_core::config::profile::PROFILE_TEMPLATE;
     if dry_run {
@@ -166,18 +166,18 @@ fn init(process: &Process, force: bool, dry_run: bool) -> Result<ExitClass> {
     Ok(ExitClass::Success)
 }
 
-fn load_profiles(process: &Process, profile: &str) -> Result<ProfileFile> {
+fn load_profiles(process: &ProcessContext, profile: &str) -> Result<ProfileFile> {
     let path = &process.paths.config_file;
     let file = ProfileFile::load(path)?.ok_or_else(|| Error::ProfileUnknown {
         name: profile.to_owned(),
         path: path.clone(),
-        known: Vec::new(),
+        known_names: Vec::new(),
     })?;
     file.profile(profile, path)?;
     Ok(file)
 }
 
-fn read_secret(global: &GlobalArgs, process: &Process) -> Result<Secret> {
+fn read_secret(global: &GlobalArgs, process: &ProcessContext) -> Result<Secret> {
     let no_input =
         global.no_input || ownpg_core::config::no_input_from_env(&process.env)?.unwrap_or(false);
     let stdin = std::io::stdin();
@@ -204,12 +204,12 @@ fn read_secret(global: &GlobalArgs, process: &Process) -> Result<Secret> {
             stream: "stdin".to_owned(),
             source,
         })?;
-    let trimmed_len = text.trim_end_matches(['\r', '\n']).len();
-    text.truncate(trimmed_len);
+    let trimmed_length = text.trim_end_matches(['\r', '\n']).len();
+    text.truncate(trimmed_length);
     Ok(Secret::new(text))
 }
 
-fn resolved_profile(process: &Process, profile: &str) -> Result<Settings> {
+fn resolved_profile(process: &ProcessContext, profile: &str) -> Result<Settings> {
     let (settings, warnings) = resolve(
         FlagLayer {
             profile: Some(profile.to_owned()),
@@ -233,7 +233,7 @@ fn resolved_profile(process: &Process, profile: &str) -> Result<Settings> {
 
 const ACCOUNT_PROBE_DATABASE: &str = "postgres";
 
-fn set_password(global: &GlobalArgs, process: &Process, profile: &str) -> Result<ExitClass> {
+fn set_password(global: &GlobalArgs, process: &ProcessContext, profile: &str) -> Result<ExitClass> {
     let _lock = lock_profiles(&process.paths.config_file)?;
     let mut file = load_profiles(process, profile)?;
     let password = read_secret(global, process)?;
@@ -260,7 +260,7 @@ fn set_password(global: &GlobalArgs, process: &Process, profile: &str) -> Result
 }
 
 fn store_then_save(
-    process: &Process,
+    process: &ProcessContext,
     file: &ProfileFile,
     account: &str,
     setting: &str,
@@ -308,7 +308,7 @@ fn forget_secret(account: &str, setting: &str) -> Result<()> {
     }
 }
 
-fn ssh_account(process: &Process, profile: &str) -> Result<String> {
+fn ssh_account(process: &ProcessContext, profile: &str) -> Result<String> {
     ssh_secret_account_for(&resolved_profile(process, profile)?).ok_or_else(|| {
         Error::ArgumentInvalid {
             argument: "profile".to_owned(),
@@ -317,13 +317,17 @@ fn ssh_account(process: &Process, profile: &str) -> Result<String> {
     })
 }
 
-fn set_ssh_passphrase(global: &GlobalArgs, process: &Process, profile: &str) -> Result<ExitClass> {
+fn set_ssh_passphrase(
+    global: &GlobalArgs,
+    process: &ProcessContext,
+    profile: &str,
+) -> Result<ExitClass> {
     let _lock = lock_profiles(&process.paths.config_file)?;
     let mut file = load_profiles(process, profile)?;
     if file
         .profiles
         .get(profile)
-        .is_none_or(|entry| entry.ssh.is_none())
+        .is_none_or(|profile_entry| profile_entry.ssh.is_none())
     {
         return Err(Error::ArgumentInvalid {
             argument: "profile".to_owned(),
@@ -341,7 +345,7 @@ fn set_ssh_passphrase(global: &GlobalArgs, process: &Process, profile: &str) -> 
     if let Some(ssh) = file
         .profiles
         .get_mut(profile)
-        .and_then(|entry| entry.ssh.as_mut())
+        .and_then(|profile_entry| profile_entry.ssh.as_mut())
     {
         ssh.passphrase_keychain = Some(true);
     }
@@ -356,7 +360,7 @@ fn set_ssh_passphrase(global: &GlobalArgs, process: &Process, profile: &str) -> 
     Ok(ExitClass::Success)
 }
 
-fn unset_ssh_passphrase(process: &Process, profile: &str) -> Result<ExitClass> {
+fn unset_ssh_passphrase(process: &ProcessContext, profile: &str) -> Result<ExitClass> {
     let _lock = lock_profiles(&process.paths.config_file)?;
     let mut file = load_profiles(process, profile)?;
     let account = ssh_account(process, profile)?;
@@ -364,7 +368,7 @@ fn unset_ssh_passphrase(process: &Process, profile: &str) -> Result<ExitClass> {
     if let Some(ssh) = file
         .profiles
         .get_mut(profile)
-        .and_then(|entry| entry.ssh.as_mut())
+        .and_then(|profile_entry| profile_entry.ssh.as_mut())
     {
         ssh.passphrase_keychain = None;
     }
@@ -373,7 +377,7 @@ fn unset_ssh_passphrase(process: &Process, profile: &str) -> Result<ExitClass> {
     Ok(ExitClass::Success)
 }
 
-fn unset_password(process: &Process, profile: &str) -> Result<ExitClass> {
+fn unset_password(process: &ProcessContext, profile: &str) -> Result<ExitClass> {
     let _lock = lock_profiles(&process.paths.config_file)?;
     let mut file = load_profiles(process, profile)?;
     let account = password_account_for(&resolved_profile(process, profile)?);

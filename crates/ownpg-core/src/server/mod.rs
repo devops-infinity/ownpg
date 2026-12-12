@@ -144,10 +144,10 @@ struct AuditWriter {
 }
 
 impl AuditWriter {
-    fn write(&self, entry: Entry) {
+    fn write(&self, audit_entry: Entry) {
         let sink = Arc::clone(&self.sink);
         self.writes.spawn_blocking(move || {
-            if let Err(error) = sink.record(&entry) {
+            if let Err(error) = sink.record(&audit_entry) {
                 tracing::error!(%error, "the audit line could not be written");
             }
         });
@@ -177,8 +177,8 @@ impl AuditWriter {
         }
     }
 
-    fn record_ended(&self, ended: Vec<EndedHandle>) {
-        for handle in ended {
+    fn record_ended(&self, ended_handles: Vec<EndedHandle>) {
+        for handle in ended_handles {
             let kind = self
                 .handle_owners
                 .lock()
@@ -243,13 +243,13 @@ impl Server {
         let superuser = engine.role().await?.superuser;
         let settings = Arc::clone(engine.settings());
         let policy = policy::Policy::load(&settings.paths.data_dir.join("callers.json"))?;
-        let loaded: Vec<&'static str> = tool_specs::loaded(&settings)
+        let loaded_tools: Vec<&'static str> = tool_specs::loaded(&settings)
             .iter()
             .map(|spec| spec.name)
             .collect();
         let available = tools::all_routes()?;
         let mut routes = Vec::new();
-        for name in &loaded {
+        for name in &loaded_tools {
             if let Some(route) = available.iter().find(|route| route.spec.name == *name) {
                 routes.push(route.clone());
             }
@@ -311,9 +311,9 @@ impl Server {
                     }
                     writer.record_ended(engine.take_ended_handles());
                     if let Some(gauge) = &gauge {
-                        let open = engine.open_cursors().await.len()
+                        let open_count = engine.open_cursors().await.len()
                             + engine.open_transaction_count().await;
-                        gauge.store(open as u64, std::sync::atomic::Ordering::Relaxed);
+                        gauge.store(open_count as u64, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             })
@@ -340,8 +340,8 @@ impl Server {
         })
     }
 
-    fn write_audit(&self, entry: Entry) {
-        self.writer.write(entry);
+    fn write_audit(&self, audit_entry: Entry) {
+        self.writer.write(audit_entry);
     }
 
     pub fn note_http_rejection(&self, reason: &'static str) {
@@ -369,7 +369,7 @@ impl Server {
         &self,
         caller: &str,
         tool: &str,
-        read_only: bool,
+        is_read_only: bool,
         arguments: &rmcp::model::JsonObject,
     ) -> crate::error::Result<Option<serde_json::Value>> {
         let Some(key) = arguments
@@ -378,7 +378,7 @@ impl Server {
         else {
             return Ok(None);
         };
-        if read_only {
+        if is_read_only {
             return Err(crate::error::Error::ArgumentInvalid {
                 argument: "run_once_key".to_owned(),
                 detail: "only a tool that changes the database takes this key".to_owned(),
@@ -533,7 +533,7 @@ impl Server {
     ) {
         let settings = self.context.settings();
         let entry_outcome = outcome.clone();
-        let entry = Entry {
+        let audit_entry = Entry {
             request_id,
             call_id: None,
             tool: request.to_owned(),
@@ -559,7 +559,7 @@ impl Server {
             outcome,
             superuser: self.superuser,
         };
-        self.write_audit(entry);
+        self.write_audit(audit_entry);
         if let Some(metrics) = &self.metrics {
             metrics.record_call(request, decision, entry_outcome.as_deref(), duration);
         }
@@ -611,7 +611,7 @@ impl Server {
             );
             return Some(outcome);
         }
-        if let Err(error) = self.audit_admits(route.spec.read_only).await {
+        if let Err(error) = self.audit_admits(route.spec.is_read_only).await {
             let outcome: Outcome = Err(error.into());
             self.record_tool_call(
                 name,
@@ -745,7 +745,7 @@ impl Server {
             .lock()
             .map(|sinks| sinks.clone())
             .unwrap_or_default();
-        let mut dead = Vec::new();
+        let mut closed_sinks = Vec::new();
         for sink in &sinks {
             let accepted = sink.accepted();
             let subscribed_tables: Vec<String> = if everything {
@@ -759,7 +759,7 @@ impl Server {
             } else {
                 Vec::new()
             };
-            let wanted: Vec<&String> = uris
+            let wanted_uris: Vec<&String> = uris
                 .iter()
                 .filter(|uri| {
                     accepted
@@ -769,12 +769,12 @@ impl Server {
                 })
                 .chain(subscribed_tables.iter())
                 .collect();
-            let mut closed = false;
-            for uri in wanted {
+            let mut is_closed = false;
+            for uri in wanted_uris {
                 match sink.notify_resource_updated(uri.clone()).await {
                     Ok(()) => {}
                     Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => {
-                        closed = true;
+                        is_closed = true;
                         break;
                     }
                     Err(error) => {
@@ -782,24 +782,26 @@ impl Server {
                     }
                 }
             }
-            if !closed && accepted.resources_list_changed == Some(true) {
+            if !is_closed && accepted.resources_list_changed == Some(true) {
                 match sink.notify_resource_list_changed().await {
                     Ok(())
                     | Err(rmcp::service::SubscriptionSendError::NotificationNotAccepted(_)) => {}
-                    Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => closed = true,
+                    Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => {
+                        is_closed = true
+                    }
                     Err(error) => {
                         tracing::debug!(%error, "a resource list change was not delivered");
                     }
                 }
             }
-            if closed {
-                dead.push(sink.id().clone());
+            if is_closed {
+                closed_sinks.push(sink.id().clone());
             }
         }
-        if !dead.is_empty()
+        if !closed_sinks.is_empty()
             && let Ok(mut held) = self.sinks.lock()
         {
-            held.retain(|sink| !dead.contains(sink.id()));
+            held.retain(|sink| !closed_sinks.contains(sink.id()));
         }
         if let Some(peer) = &older_peer {
             for uri in uris.iter().skip(1) {
@@ -809,7 +811,7 @@ impl Server {
                 tracing::debug!(%error, "a resource list change was not delivered");
             }
         }
-        let subscribed: Vec<(Peer<RoleServer>, String)> = match self.older_subscriptions.lock() {
+        let subscriptions: Vec<(Peer<RoleServer>, String)> = match self.older_subscriptions.lock() {
             Ok(mut held) => {
                 held.retain(|(peer, _)| !peer.is_transport_closed());
                 held.iter()
@@ -824,7 +826,7 @@ impl Server {
             }
             Err(_) => Vec::new(),
         };
-        for (peer, uri) in &subscribed {
+        for (peer, uri) in &subscriptions {
             notify_older_peer(peer, uri).await;
         }
     }
@@ -844,7 +846,7 @@ impl Server {
             .is_some_and(|failure| failure.decision() == Decision::Refused);
         self.counters.record_call(refused, outcome.is_err());
         let settings = self.context.settings();
-        let deprecated = self
+        let deprecation_note = self
             .route(tool)
             .is_some_and(|route| route.spec.deprecated.is_some())
             .then(|| "deprecated".to_owned());
@@ -852,7 +854,7 @@ impl Server {
             Ok(Reply::Output(output)) => (
                 &output.facts,
                 output.facts.decision.unwrap_or(Decision::Allowed),
-                deprecated.clone(),
+                deprecation_note.clone(),
                 None,
                 None,
             ),
@@ -869,12 +871,12 @@ impl Server {
                     .facts()
                     .decision
                     .unwrap_or_else(|| failure.decision()),
-                failure.rule().or(deprecated),
+                failure.rule().or(deprecation_note),
                 Some(failure.audit_outcome()),
                 Some(failure.error().id().as_str()),
             ),
         };
-        let entry = Entry {
+        let audit_entry = Entry {
             request_id,
             call_id: Some(call_id),
             tool: tool.to_owned(),
@@ -900,7 +902,7 @@ impl Server {
             outcome: result,
             superuser: self.superuser,
         };
-        self.write_audit(entry);
+        self.write_audit(audit_entry);
         if let Some(metrics) = &self.metrics {
             metrics.record_call(tool, decision, code, duration);
         }
@@ -959,7 +961,7 @@ fn build_info(
     features: std::collections::BTreeMap<&'static str, bool>,
 ) -> InitializeResult {
     let names: Vec<&str> = routes.iter().map(|route| route.spec.name).collect();
-    let feature_list: Vec<String> = features
+    let features: Vec<String> = features
         .iter()
         .map(|(name, enabled)| format!("{name}={enabled}"))
         .collect();
@@ -974,7 +976,7 @@ fn build_info(
         prompts::DIAGNOSE_SLOW_QUERY,
         prompts::REVIEW_INDEXES,
         prompts::PLAN_COLUMN_CHANGE,
-        feature_list.join(", ")
+        features.join(", ")
     );
     let capabilities = ServerCapabilities::builder()
         .enable_tools()
@@ -1008,7 +1010,9 @@ fn request_id_from(context: &RequestContext<RoleServer>) -> String {
         if let Some(value) = context.meta.get(key).and_then(serde_json::Value::as_str) {
             let clean: String = value
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+                .filter(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '-')
+                })
                 .take(128)
                 .collect();
             if !clean.is_empty() {
@@ -1060,7 +1064,7 @@ impl ServerHandler for Server {
             let arguments = request.arguments.unwrap_or_default();
             let principal = self.principal_for(&context);
             let next_arguments = arguments.clone();
-            let read_only = self.route(&name).is_some_and(|route| route.spec.read_only);
+            let read_only = self.route(&name).is_some_and(|route| route.spec.is_read_only);
             if tasks::is_task_tool(&name)
                 && context
                     .client_capabilities()
@@ -1103,7 +1107,7 @@ impl ServerHandler for Server {
                                 return Err(TaskExit::Cancelled);
                             }
                         };
-                        let result = match outcome {
+                        let call_result = match outcome {
                             Some(Ok(Reply::Output(output))) => {
                                 output.into_call_result(result_text)
                             }
@@ -1122,7 +1126,7 @@ impl ServerHandler for Server {
                             }
                         };
                         task_context.set_status_message("finished");
-                        Ok(result)
+                        Ok(call_result)
                     })
                 });
                 return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
@@ -1130,14 +1134,14 @@ impl ServerHandler for Server {
             match self.run_once_check(&principal.name, &name, read_only, &next_arguments) {
                 Ok(None) => {}
                 Ok(Some(replay)) => {
-                    let result: CallToolResult =
+                    let call_result: CallToolResult =
                         serde_json::from_value(replay).map_err(|error| {
                             ErrorData::internal_error(
                                 format!("the stored run-once answer could not be read: {error}"),
                                 None,
                             )
                         })?;
-                    return Ok(CallToolResponse::Complete(result));
+                    return Ok(CallToolResponse::Complete(call_result));
                 }
                 Err(error) => {
                     let failure = tools::ToolFailure::from(error);
@@ -1175,16 +1179,16 @@ impl ServerHandler for Server {
                 .ok_or_else(|| {
                     ErrorData::invalid_params(format!("tool not found: {name}"), None)
                 })?;
-            let response = match outcome {
+            let reply = match outcome {
                 Ok(Reply::Output(output)) => {
-                    let result = output.into_call_result(self.context.settings().result_text.value);
-                    match serde_json::to_value(&result) {
+                    let call_result = output.into_call_result(self.context.settings().result_text.value);
+                    match serde_json::to_value(&call_result) {
                         Ok(value) => {
                             self.run_once_settle(&principal.name, &name, &next_arguments, value)
                         }
                         Err(_) => self.run_once_abandon(&principal.name, &name, &next_arguments),
                     }
-                    CallToolResponse::Complete(result)
+                    CallToolResponse::Complete(call_result)
                 }
                 Ok(Reply::InputRequired(result)) => {
                     self.run_once_abandon(&principal.name, &name, &next_arguments);
@@ -1209,7 +1213,7 @@ impl ServerHandler for Server {
                     )
                 }
             };
-            Ok(response)
+            Ok(reply)
         }
         .instrument(span)
         .await
@@ -1231,7 +1235,7 @@ impl ServerHandler for Server {
             started,
         )?;
         let cursor = request.and_then(|request| request.cursor);
-        let result = self.list_resource_items(cursor.as_deref()).await;
+        let listed = self.list_resource_items(cursor.as_deref()).await;
         self.record_protocol_request(
             "resources/list",
             request_id,
@@ -1239,9 +1243,9 @@ impl ServerHandler for Server {
             &principal,
             Decision::Allowed,
             None,
-            result.as_ref().err().map(protocol_outcome),
+            listed.as_ref().err().map(protocol_outcome),
         );
-        result
+        listed
     }
 
     async fn list_resource_templates(
@@ -1269,7 +1273,7 @@ impl ServerHandler for Server {
                 &request_id,
                 started,
             )?;
-            let result = self.read_resource_item(&request.uri, &principal).await;
+            let contents = self.read_resource_item(&request.uri, &principal).await;
             self.record_protocol_request(
                 "resources/read",
                 request_id,
@@ -1277,9 +1281,9 @@ impl ServerHandler for Server {
                 &principal,
                 Decision::Allowed,
                 None,
-                result.as_ref().err().map(protocol_outcome),
+                contents.as_ref().err().map(protocol_outcome),
             );
-            result.map(ReadResourceResponse::Complete)
+            contents.map(ReadResourceResponse::Complete)
         }
         .instrument(span)
         .await
@@ -1389,7 +1393,7 @@ impl ServerHandler for Server {
             &request_id,
             started,
         )?;
-        let result = self.completion(&request).await;
+        let completions = self.completion(&request).await;
         self.record_protocol_request(
             "completion/complete",
             request_id,
@@ -1397,9 +1401,9 @@ impl ServerHandler for Server {
             &principal,
             Decision::Allowed,
             None,
-            result.as_ref().err().map(protocol_outcome),
+            completions.as_ref().err().map(protocol_outcome),
         );
-        result
+        completions
     }
 
     fn accepted_subscription_filter(

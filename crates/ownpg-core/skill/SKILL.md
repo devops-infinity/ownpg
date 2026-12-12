@@ -86,7 +86,7 @@ Prefer the structured tools over raw SQL: they validate the table, the columns, 
 ## Host programs
 
 - `pg_dump`, `pg_dumpall_globals`, and `pg_restore` run the PostgreSQL programs on the host and write files into the output directory the operator set. `pg_basebackup` takes a physical backup and needs the `REPLICATION` attribute. `pg_upgrade_check` runs `pg_upgrade --check`.
-- These tools are only present when the operator loaded the `host` group and the program is on the host. A missing program gives `subprocess.failed`; report it and stop.
+- These tools are only present when the operator loaded the `host` group and the program is on the host. A program that is not installed gives `host_binary.missing`, and one that runs and fails gives `subprocess.failed`; report either and stop.
 
 ## Prompts and resources
 
@@ -107,7 +107,7 @@ Read `code` and `remedy` in the structured error, and use `nextCalls` when it is
 - `sql.failed`: PostgreSQL rejected the statement. Read `detail`, fix the cause, and do not retry the same text.
 - `connect.failed`, `connect.tls`, `ssh.failed`, `ssh.host_key_unknown`: the connection layer failed. Report the target and the cause. An unknown host key needs the operator to trust it; never bypass the check.
 - `role.refused`: the role is a superuser or has `BYPASSRLS` and `--strict-role` refused it. Report the role, not a workaround.
-- `handle.state`: the transaction handle is unknown, closed, or expired. Begin a new one.
+- `handle.state`: the transaction handle is unknown, closed, or expired. Begin another one.
 - `extension.missing`, `extension.outdated`: install or update the extension outside the tool, or ask the operator.
 - `audit.unwritable`, `audit.degraded`: the audit log cannot be written. Writes are refused on purpose. Report it; reads still work.
 - `pool.exhausted`, `server.not_ready`: the server is busy or not ready. Wait and retry once, then report.

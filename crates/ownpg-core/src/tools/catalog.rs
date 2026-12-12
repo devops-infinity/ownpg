@@ -136,7 +136,7 @@ pub fn read_column<'a, T: tokio_postgres::types::FromSql<'a>>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct ColumnInfo {
+pub struct CatalogColumn {
     pub name: String,
     pub data_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,7 +151,7 @@ pub struct ColumnInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct ConstraintInfo {
+pub struct CatalogConstraint {
     pub name: String,
     pub kind: String,
     pub definition: String,
@@ -159,7 +159,7 @@ pub struct ConstraintInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct IndexInfo {
+pub struct CatalogIndex {
     pub name: String,
     pub primary: bool,
     pub unique: bool,
@@ -169,14 +169,14 @@ pub struct IndexInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct TriggerInfo {
+pub struct CatalogTrigger {
     pub name: String,
     pub definition: String,
     pub enable_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct PolicyInfo {
+pub struct CatalogPolicy {
     pub name: String,
     pub command: String,
     pub permissive: bool,
@@ -188,7 +188,7 @@ pub struct PolicyInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct PartitionInfo {
+pub struct CatalogPartition {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
@@ -207,14 +207,14 @@ pub struct TableDescription {
     pub total_size_bytes: i64,
     pub table_size_bytes: i64,
     pub row_security: bool,
-    pub columns: Vec<ColumnInfo>,
-    pub constraints: Vec<ConstraintInfo>,
-    pub indexes: Vec<IndexInfo>,
-    pub triggers: Vec<TriggerInfo>,
-    pub policies: Vec<PolicyInfo>,
+    pub columns: Vec<CatalogColumn>,
+    pub constraints: Vec<CatalogConstraint>,
+    pub indexes: Vec<CatalogIndex>,
+    pub triggers: Vec<CatalogTrigger>,
+    pub policies: Vec<CatalogPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partition_key: Option<String>,
-    pub partitions: Vec<PartitionInfo>,
+    pub partitions: Vec<CatalogPartition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view_definition: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,8 +243,8 @@ pub async fn describe_relation(
     let persistence: String = read_column(head, 0)?;
     let comment: Option<String> = read_column(head, 1)?;
     let reltuples: f64 = read_column(head, 2)?;
-    let total_size: i64 = read_column(head, 3)?;
-    let table_size: i64 = read_column(head, 4)?;
+    let total_size_bytes: i64 = read_column(head, 3)?;
+    let table_size_bytes: i64 = read_column(head, 4)?;
     let row_security: bool = read_column(head, 5)?;
     let partition_key: Option<String> = read_column(head, 6)?;
     let view_definition: Option<String> = read_column(head, 7)?;
@@ -264,7 +264,7 @@ pub async fn describe_relation(
     {
         let identity: String = read_column(&row, 4)?;
         let generated: String = read_column(&row, 5)?;
-        columns.push(ColumnInfo {
+        columns.push(CatalogColumn {
             name: read_column(&row, 0)?,
             data_type: read_column(&row, 1)?,
             default: read_column(&row, 2)?,
@@ -293,7 +293,7 @@ pub async fn describe_relation(
         .await?
     {
         let kind: String = read_column(&row, 1)?;
-        constraints.push(ConstraintInfo {
+        constraints.push(CatalogConstraint {
             name: read_column(&row, 0)?,
             kind: match kind.as_str() {
                 "p" => "primary key",
@@ -322,7 +322,7 @@ pub async fn describe_relation(
         )
         .await?
     {
-        indexes.push(IndexInfo {
+        indexes.push(CatalogIndex {
             name: read_column(&row, 0)?,
             primary: read_column(&row, 1)?,
             unique: read_column(&row, 2)?,
@@ -342,7 +342,7 @@ pub async fn describe_relation(
         .await?
     {
         let enabled: String = read_column(&row, 2)?;
-        triggers.push(TriggerInfo {
+        triggers.push(CatalogTrigger {
             name: read_column(&row, 0)?,
             definition: read_column(&row, 1)?,
             enable_mode: match enabled.as_str() {
@@ -367,7 +367,7 @@ pub async fn describe_relation(
         .await?
     {
         let command: String = read_column(&row, 1)?;
-        policies.push(PolicyInfo {
+        policies.push(CatalogPolicy {
             name: read_column(&row, 0)?,
             command: match command.as_str() {
                 "r" => "select",
@@ -395,7 +395,7 @@ pub async fn describe_relation(
             )
             .await?
         {
-            partitions.push(PartitionInfo {
+            partitions.push(CatalogPartition {
                 name: read_column(&row, 0)?,
                 bound: read_column(&row, 1)?,
             });
@@ -414,8 +414,8 @@ pub async fn describe_relation(
         },
         comment,
         estimated_rows: (reltuples >= 0.0).then(|| reltuples.round() as i64),
-        total_size_bytes: total_size,
-        table_size_bytes: table_size,
+        total_size_bytes,
+        table_size_bytes,
         row_security,
         columns,
         constraints,
@@ -451,7 +451,7 @@ pub async fn describe_routines(engine: &Engine, name: &str) -> Result<Vec<Routin
     let scoped = engine.settings().schema.value.clone();
     let (schema, bare) = crate::render::split_name(name, &scoped);
     check_scope(&schema, &scoped)?;
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for row in engine
         .catalog_rows(
             "SELECT n.nspname::text, p.proname::text, p.oid::regprocedure::text, p.prokind::text, l.lanname::text, p.prosecdef, \
@@ -466,7 +466,7 @@ pub async fn describe_routines(engine: &Engine, name: &str) -> Result<Vec<Routin
         .await?
     {
         let kind: String = read_column(&row, 3)?;
-        out.push(RoutineDescription {
+        buffer.push(RoutineDescription {
             schema: read_column(&row, 0)?,
             name: read_column(&row, 1)?,
             signature: read_column(&row, 2)?,
@@ -487,13 +487,13 @@ pub async fn describe_routines(engine: &Engine, name: &str) -> Result<Vec<Routin
             config: read_column(&row, 10)?,
         });
     }
-    if out.is_empty() {
+    if buffer.is_empty() {
         return Err(Error::ArgumentInvalid {
             argument: "name".to_owned(),
             detail: format!("`{name}` names no function or procedure in schema `{schema}`"),
         });
     }
-    Ok(out)
+    Ok(buffer)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -504,7 +504,7 @@ pub struct TypeDescription {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     pub enum_labels: Vec<String>,
-    pub attributes: Vec<ColumnInfo>,
+    pub attributes: Vec<CatalogColumn>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_type: Option<String>,
     pub constraints: Vec<String>,
@@ -562,7 +562,7 @@ pub async fn describe_type(engine: &Engine, name: &str) -> Result<TypeDescriptio
                 )
                 .await?
             {
-                attributes.push(ColumnInfo {
+                attributes.push(CatalogColumn {
                     name: read_column(&attribute, 0)?,
                     data_type: read_column(&attribute, 1)?,
                     default: None,
@@ -700,7 +700,7 @@ pub struct RoleDescription {
     pub connection_limit: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<String>,
-    pub member_of: Vec<String>,
+    pub member_roles: Vec<String>,
     pub config: Vec<String>,
 }
 
@@ -730,7 +730,7 @@ pub async fn describe_role(engine: &Engine, name: &str) -> Result<RoleDescriptio
         bypass_rls: read_column(row, 7)?,
         connection_limit: read_column(row, 8)?,
         valid_until: read_column(row, 9)?,
-        member_of: read_column(row, 10)?,
+        member_roles: read_column(row, 10)?,
         config: read_column(row, 11)?,
     })
 }
@@ -747,7 +747,7 @@ pub async fn describe_privileges(
     engine: &Engine,
     relation: &ResolvedRelation,
 ) -> Result<Vec<PrivilegeRow>> {
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for row in engine
         .catalog_rows(
             "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END, a.privilege_type::text, a.is_grantable, pg_catalog.pg_get_userbyid(a.grantor)::text \
@@ -757,14 +757,14 @@ pub async fn describe_privileges(
         )
         .await?
     {
-        out.push(PrivilegeRow {
+        buffer.push(PrivilegeRow {
             grantee: read_column(&row, 0)?,
             privilege: read_column(&row, 1)?,
             grantable: read_column(&row, 2)?,
             grantor: read_column(&row, 3)?,
         });
     }
-    Ok(out)
+    Ok(buffer)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -782,7 +782,7 @@ pub async fn describe_default_privileges(
     engine: &Engine,
     schema: &str,
 ) -> Result<Vec<DefaultPrivilegeRow>> {
-    let mut out = Vec::new();
+    let mut buffer = Vec::new();
     for row in engine
         .catalog_rows(
             "SELECT pg_catalog.pg_get_userbyid(d.defaclrole)::text, n.nspname::text, \
@@ -797,7 +797,7 @@ pub async fn describe_default_privileges(
         )
         .await?
     {
-        out.push(DefaultPrivilegeRow {
+        buffer.push(DefaultPrivilegeRow {
             for_role: read_column(&row, 0)?,
             schema: read_column(&row, 1)?,
             object_type: read_column(&row, 2)?,
@@ -806,7 +806,7 @@ pub async fn describe_default_privileges(
             grantable: read_column(&row, 5)?,
         });
     }
-    Ok(out)
+    Ok(buffer)
 }
 
 impl ObjectType {

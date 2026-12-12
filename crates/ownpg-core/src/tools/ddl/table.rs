@@ -8,10 +8,11 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::render::{
-    expression, ident_list, operator, partition_bound, quote_ident, type_name, validate_ident,
+    expression, identifier_list, operator, partition_bound, quote_identifier, type_name,
+    validate_identifier,
 };
 use crate::tool_specs;
-use crate::tools::ddl::index::index_element;
+use crate::tools::ddl::index::index_expression;
 use crate::tools::{Call, Outcome, Route, route};
 
 const TABLE_DESCRIPTION: &str = "Create, alter, rename, truncate, or drop a table in the scoped schema, and attach or detach partitions. create takes columns with types, defaults, identity, generated expressions, and inline constraints, plus a composite primary key, partitioning, LIKE, and inheritance. drop, truncate, and detach_partition are destructive and need confirm: true or the confirmation prompt. dry_run returns the rendered SQL.";
@@ -55,14 +56,17 @@ pub struct ColumnSpec {
 }
 
 pub fn column_definition(call: &Call, column: &ColumnSpec, kind: &str) -> Result<String> {
-    validate_ident(kind, &column.name)?;
+    validate_identifier(kind, &column.name)?;
     let mut parts = vec![
-        quote_ident(&column.name),
+        quote_identifier(&column.name),
         type_name(kind, &column.data_type)?,
     ];
     if !column.collation.trim().is_empty() {
-        validate_ident("collation", column.collation.trim())?;
-        parts.push(format!("COLLATE {}", quote_ident(column.collation.trim())));
+        validate_identifier("collation", column.collation.trim())?;
+        parts.push(format!(
+            "COLLATE {}",
+            quote_identifier(column.collation.trim())
+        ));
     }
     if !column.default.trim().is_empty() {
         parts.push(format!(
@@ -111,10 +115,10 @@ pub fn column_definition(call: &Call, column: &ColumnSpec, kind: &str) -> Result
         let target = scoped_name(call, "references", &column.references)?;
         let mut clause = format!("REFERENCES {}", target.sql());
         if !column.references_column.trim().is_empty() {
-            validate_ident("references_column", column.references_column.trim())?;
+            validate_identifier("references_column", column.references_column.trim())?;
             clause.push_str(&format!(
                 " ({})",
-                quote_ident(column.references_column.trim())
+                quote_identifier(column.references_column.trim())
             ));
         }
         if column.on_delete != ReferentialAction::Unset {
@@ -227,22 +231,22 @@ pub fn table(call: Call, args: TableArgs) -> BoxFuture<'static, Outcome> {
                     !args.columns.is_empty() || !args.like.trim().is_empty(),
                 );
                 missing.finish("create")?;
-                let mut items = Vec::new();
+                let mut terms = Vec::new();
                 if !args.like.trim().is_empty() {
                     let source = scoped_name(&call, "like", &args.like)?;
-                    items.push(format!("LIKE {} INCLUDING ALL", source.sql()));
+                    terms.push(format!("LIKE {} INCLUDING ALL", source.sql()));
                 }
                 for column in &args.columns {
-                    items.push(column_definition(&call, column, "columns")?);
+                    terms.push(column_definition(&call, column, "columns")?);
                 }
                 if !args.primary_key.is_empty() {
-                    items.push(format!(
+                    terms.push(format!(
                         "PRIMARY KEY ({})",
-                        ident_list("primary_key", &args.primary_key)?
+                        identifier_list("primary_key", &args.primary_key)?
                     ));
                 }
                 let target = if args.temporary {
-                    crate::render::quote_ident(&name.name)
+                    crate::render::quote_identifier(&name.name)
                 } else {
                     name.sql()
                 };
@@ -251,13 +255,13 @@ pub fn table(call: Call, args: TableArgs) -> BoxFuture<'static, Outcome> {
                     if args.temporary { " TEMPORARY" } else { "" },
                     if args.unlogged { " UNLOGGED" } else { "" },
                     if_not_exists_clause(args.if_not_exists),
-                    items.join(", ")
+                    terms.join(", ")
                 );
                 if !args.inherits.is_empty() {
                     let parents: Result<Vec<String>> = args
                         .inherits
                         .iter()
-                        .map(|parent| scoped_name(&call, "inherits", parent).map(|n| n.sql()))
+                        .map(|parent| scoped_name(&call, "inherits", parent).map(|name| name.sql()))
                         .collect();
                     sql.push_str(&format!(" INHERITS ({})", parents?.join(", ")));
                 }
@@ -294,12 +298,12 @@ pub fn table(call: Call, args: TableArgs) -> BoxFuture<'static, Outcome> {
                 &["DropStmt"],
             ),
             TableOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "ALTER TABLE {} RENAME TO {}",
                         name.sql(),
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
@@ -326,12 +330,12 @@ pub fn table(call: Call, args: TableArgs) -> BoxFuture<'static, Outcome> {
                 &["AlterTableStmt"],
             ),
             TableOperation::SetOwner => {
-                validate_ident("owner", &args.owner)?;
+                validate_identifier("owner", &args.owner)?;
                 (
                     format!(
                         "ALTER TABLE {} OWNER TO {}",
                         name.sql(),
-                        quote_ident(&args.owner)
+                        quote_identifier(&args.owner)
                     ),
                     &["AlterTableStmt"],
                 )
@@ -469,8 +473,8 @@ pub struct ColumnArgs {
 pub fn column(call: Call, args: ColumnArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let table = scoped_name(&call, "table", &args.table)?;
-        validate_ident("column", &args.column)?;
-        let column = quote_ident(&args.column);
+        validate_identifier("column", &args.column)?;
+        let column = quote_identifier(&args.column);
         let head = format!("ALTER TABLE {} ", table.sql());
         let (sql, kinds): (String, &[&str]) = match args.operation {
             ColumnOperation::Add => {
@@ -500,11 +504,11 @@ pub fn column(call: Call, args: ColumnArgs) -> BoxFuture<'static, Outcome> {
                 &["AlterTableStmt"],
             ),
             ColumnOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "{head}RENAME COLUMN {column} TO {}",
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )
@@ -741,7 +745,7 @@ fn exclude_element(element: &str) -> Result<String> {
     };
     let body = trimmed[..with_pos].trim();
     let operator_text = trimmed[with_pos + " with ".len()..].trim();
-    let rendered_body = index_element(body)?;
+    let rendered_body = index_expression(body)?;
     let rendered_operator = operator("elements", operator_text)?;
     Ok(format!("{rendered_body} WITH {rendered_operator}"))
 }
@@ -751,8 +755,8 @@ fn exclude_method(method: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    validate_ident("method", trimmed)?;
-    Ok(format!("USING {} ", quote_ident(trimmed)))
+    validate_identifier("method", trimmed)?;
+    Ok(format!("USING {} ", quote_identifier(trimmed)))
 }
 
 fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
@@ -771,7 +775,7 @@ fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
             let mut missing = Missing::new();
             missing.need("columns", !args.columns.is_empty());
             missing.finish("add")?;
-            let mut columns = ident_list("columns", &args.columns)?;
+            let mut columns = identifier_list("columns", &args.columns)?;
             if !args.without_overlaps.trim().is_empty() {
                 if !features.supports_without_overlaps() {
                     return Err(Error::ArgumentInvalid {
@@ -779,10 +783,10 @@ fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
                         detail: "WITHOUT OVERLAPS needs PostgreSQL 18 or later".to_owned(),
                     });
                 }
-                validate_ident("without_overlaps", args.without_overlaps.trim())?;
+                validate_identifier("without_overlaps", args.without_overlaps.trim())?;
                 columns.push_str(&format!(
                     ", {} WITHOUT OVERLAPS",
-                    quote_ident(args.without_overlaps.trim())
+                    quote_identifier(args.without_overlaps.trim())
                 ));
             }
             let nulls = if kind == ConstraintKind::Unique && args.nulls_not_distinct {
@@ -813,7 +817,7 @@ fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
             let mut missing = Missing::new();
             missing.need("columns", args.columns.len() == 1);
             missing.finish("add")?;
-            format!("NOT NULL {}", ident_list("columns", &args.columns)?)
+            format!("NOT NULL {}", identifier_list("columns", &args.columns)?)
         }
         ConstraintKind::ForeignKey => {
             let mut missing = Missing::new();
@@ -822,13 +826,13 @@ fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
                 .need("references", !args.references.trim().is_empty());
             missing.finish("add")?;
             let target = scoped_name(call, "references", &args.references)?;
-            let mut local = ident_list("columns", &args.columns)?;
+            let mut local = identifier_list("columns", &args.columns)?;
             let mut remote = if args.references_columns.is_empty() {
                 String::new()
             } else {
                 format!(
                     " ({})",
-                    ident_list("references_columns", &args.references_columns)?
+                    identifier_list("references_columns", &args.references_columns)?
                 )
             };
             if !args.period.trim().is_empty() {
@@ -838,8 +842,8 @@ fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
                         detail: "PERIOD foreign keys need PostgreSQL 18 or later".to_owned(),
                     });
                 }
-                validate_ident("period", args.period.trim())?;
-                let period = quote_ident(args.period.trim());
+                validate_identifier("period", args.period.trim())?;
+                let period = quote_identifier(args.period.trim());
                 local.push_str(&format!(", PERIOD {period}"));
                 if remote.is_empty() {
                     return Err(Error::ArgumentInvalid {
@@ -866,12 +870,12 @@ fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
             missing.need("elements", !args.elements.is_empty());
             missing.finish("add")?;
             let method = exclude_method(&args.method)?;
-            let elements: Result<Vec<String>> = args
+            let excluded_terms: Result<Vec<String>> = args
                 .elements
                 .iter()
                 .map(|element| exclude_element(element))
                 .collect();
-            let mut body = format!("EXCLUDE {method}({})", elements?.join(", "));
+            let mut body = format!("EXCLUDE {method}({})", excluded_terms?.join(", "));
             if !args.where_clause.trim().is_empty() {
                 body.push_str(&format!(
                     " WHERE ({})",
@@ -912,8 +916,8 @@ pub fn constraint(call: Call, args: ConstraintArgs) -> BoxFuture<'static, Outcom
         let table = scoped_name(&call, "table", &args.table)?;
         let head = format!("ALTER TABLE {} ", table.sql());
         let named = |field: &str| -> Result<String> {
-            validate_ident(field, args.name.trim())?;
-            Ok(quote_ident(args.name.trim()))
+            validate_identifier(field, args.name.trim())?;
+            Ok(quote_identifier(args.name.trim()))
         };
         let (sql, kinds): (String, &[&str]) = match args.operation {
             ConstraintOperation::Add => {
@@ -939,12 +943,12 @@ pub fn constraint(call: Call, args: ConstraintArgs) -> BoxFuture<'static, Outcom
                 &["AlterTableStmt"],
             ),
             ConstraintOperation::Rename => {
-                validate_ident("new_name", &args.new_name)?;
+                validate_identifier("new_name", &args.new_name)?;
                 (
                     format!(
                         "{head}RENAME CONSTRAINT {} TO {}",
                         named("name")?,
-                        quote_ident(&args.new_name)
+                        quote_identifier(&args.new_name)
                     ),
                     &["RenameStmt"],
                 )

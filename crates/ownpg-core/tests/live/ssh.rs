@@ -200,11 +200,11 @@ async fn a_tunnel_through_an_in_process_bastion_reaches_postgresql() {
     );
     let connector = Connector::new(Arc::new(settings)).with_ssh_hints(Hints::default());
     let session = connector.connect().await.expect("the tunnel connects");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     assert!(
-        session.info.target.contains("via deploy@127.0.0.1"),
+        session.details.target.contains("via deploy@127.0.0.1"),
         "{}",
-        session.info.target
+        session.details.target
     );
     let one: i32 = session
         .client
@@ -213,7 +213,7 @@ async fn a_tunnel_through_an_in_process_bastion_reaches_postgresql() {
         .unwrap()
         .get(0);
     assert_eq!(one, 1);
-    assert_eq!(session.info.database, scratch.database);
+    assert_eq!(session.details.database, scratch.database);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -228,7 +228,7 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
     let client_key = write_client_key(dir.path());
     let bastion = start_bastion(client_key.public.clone()).await;
     let known_hosts = dir.path().join("known_hosts");
-    let entry = SshEntry {
+    let ssh_entry = SshEntry {
         host: "127.0.0.1".to_owned(),
         port: Some(bastion.port),
         user: Some("deploy".to_owned()),
@@ -237,7 +237,7 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
         known_hosts: Some(known_hosts.clone()),
         ..SshEntry::default()
     };
-    let strict = Connector::new(Arc::new(tunnel_settings(&scratch, entry.clone(), None)));
+    let strict = Connector::new(Arc::new(tunnel_settings(&scratch, ssh_entry.clone(), None)));
     let error = strict
         .connect()
         .await
@@ -246,12 +246,12 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
     assert!(error.to_string().contains("SHA256:"), "{error}");
     assert!(!known_hosts.exists());
 
-    let trusting = Connector::new(Arc::new(tunnel_settings(&scratch, entry, Some(true))));
+    let trusting = Connector::new(Arc::new(tunnel_settings(&scratch, ssh_entry, Some(true))));
     let session = trusting
         .connect()
         .await
         .expect("trust-on-first-use connects");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     let recorded = std::fs::read_to_string(&known_hosts).unwrap();
     assert!(
         recorded.contains(&format!("[127.0.0.1]:{}", bastion.port)),
@@ -308,11 +308,11 @@ async fn a_jump_host_chain_reaches_the_bastion_and_then_postgresql() {
         .connect()
         .await
         .expect("the two-hop tunnel connects");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     assert!(
-        session.info.target.contains(" -> "),
+        session.details.target.contains(" -> "),
         "{}",
-        session.info.target
+        session.details.target
     );
     let one: i32 = session
         .client
@@ -414,7 +414,7 @@ async fn an_ssh_agent_holding_the_key_authenticates_the_tunnel() {
         .connect()
         .await
         .expect("the agent key opens the tunnel");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     let one: i32 = session
         .client
         .query_one("SELECT 1", &[])
@@ -473,11 +473,11 @@ async fn an_ssh_config_alias_supplies_the_host_port_user_and_key() {
         .connect()
         .await
         .expect("the alias resolves through the ssh config");
-    assert_eq!(session.info.via, Via::Ssh);
+    assert_eq!(session.details.via, Via::Ssh);
     assert!(
-        session.info.target.contains("deploy@127.0.0.1"),
+        session.details.target.contains("deploy@127.0.0.1"),
         "{}",
-        session.info.target
+        session.details.target
     );
     let one: i32 = session
         .client
@@ -532,15 +532,15 @@ async fn a_pooled_engine_opens_one_tunnel_per_pooled_connection() {
         )
         .await
         .unwrap();
-    let count: i64 = distinct_pids.rows[0][0]
+    let row_count: i64 = distinct_pids.rows[0][0]
         .as_ref()
         .map(Cell::text)
         .unwrap()
         .parse()
         .unwrap();
     assert!(
-        count >= 3,
-        "{count} tunneled connections for two handles and a read"
+        row_count >= 3,
+        "{row_count} tunneled connections for two handles and a read"
     );
     engine.rollback(&alice.id, "alice").await.unwrap();
     engine.rollback(&bob.id, "bob").await.unwrap();

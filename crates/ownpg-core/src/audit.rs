@@ -220,12 +220,12 @@ fn is_rotation_suffix(suffix: &str) -> bool {
 pub struct Sink {
     inner: Mutex<Option<OpenLog>>,
     max_bytes: u64,
-    keep_files: u32,
+    keep_file_count: u32,
     keep_days: u32,
     on_failure: AuditFailure,
     base: PathBuf,
     family: Family,
-    enabled: bool,
+    is_enabled: bool,
     dropped: AtomicU64,
     unreported: AtomicU64,
     degraded: AtomicBool,
@@ -255,9 +255,9 @@ fn family_label(profile: Option<&str>) -> String {
     };
     let label: String = name
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
             } else {
                 '_'
             }
@@ -283,14 +283,14 @@ impl Sink {
         Self {
             inner: Mutex::new(None),
             max_bytes: 0,
-            keep_files: 0,
+            keep_file_count: 0,
             keep_days: 0,
             on_failure: AuditFailure::Continue,
             base: PathBuf::new(),
             family: Family::Fixed {
                 file_name: String::new(),
             },
-            enabled: false,
+            is_enabled: false,
             dropped: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
@@ -331,12 +331,12 @@ impl Sink {
         let sink = Self {
             inner: Mutex::new(None),
             max_bytes: settings.max_bytes.value,
-            keep_files: settings.keep_files.value,
+            keep_file_count: settings.keep_file_count.value,
             keep_days: settings.keep_days.value,
             on_failure,
             base,
             family,
-            enabled: true,
+            is_enabled: true,
             dropped: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
@@ -387,12 +387,12 @@ impl Sink {
 
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.is_enabled
     }
 
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
-        self.enabled.then_some(self.base.as_path())
+        self.is_enabled.then_some(self.base.as_path())
     }
 
     #[must_use]
@@ -402,15 +402,15 @@ impl Sink {
 
     #[must_use]
     pub fn is_degraded(&self) -> bool {
-        self.enabled && self.degraded.load(Ordering::Acquire)
+        self.is_enabled && self.degraded.load(Ordering::Acquire)
     }
 
-    pub fn record(&self, entry: &Entry) -> Result<()> {
-        self.write(entry)
+    pub fn record(&self, audit_entry: &Entry) -> Result<()> {
+        self.write(audit_entry)
             .inspect_err(|error| self.note_failure(error))
     }
 
-    pub fn admit(&self, read_only: bool) -> Result<()> {
+    pub fn admit(&self, is_read_only: bool) -> Result<()> {
         if !self.is_degraded() {
             return Ok(());
         }
@@ -419,7 +419,7 @@ impl Sink {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.remember(&error);
-                if self.on_failure.refuses(read_only) {
+                if self.on_failure.refuses(is_read_only) {
                     Err(Error::AuditDegraded {
                         policy: self.on_failure.as_str().to_owned(),
                         detail: error.to_string(),
@@ -448,7 +448,7 @@ impl Sink {
             .ok()
             .and_then(|held| held.clone())
             .unwrap_or_else(|| "the reason was not kept".to_owned());
-        let entries = if dropped == 1 { "entry" } else { "entries" };
+        let entry_noun = if dropped == 1 { "entry" } else { "entries" };
         let state = if self.is_degraded() {
             format!(
                 "it is still failing, and audit_on_failure = {} applies",
@@ -458,7 +458,7 @@ impl Sink {
             "writing has resumed".to_owned()
         };
         Some(format!(
-            "the audit log is degraded: {dropped} {entries} could not be written since this server started; {state}; the last failure was: {last}"
+            "the audit log is degraded: {dropped} {entry_noun} could not be written since this server started; {state}; the last failure was: {last}"
         ))
     }
 
@@ -483,7 +483,7 @@ impl Sink {
     }
 
     fn with_log(&self, work: impl FnOnce(&Self, &mut OpenLog) -> Result<()>) -> Result<()> {
-        if !self.enabled {
+        if !self.is_enabled {
             return Ok(());
         }
         let mut guard = self.lock()?;
@@ -494,13 +494,13 @@ impl Sink {
         work(self, open)
     }
 
-    fn write(&self, entry: &Entry) -> Result<()> {
+    fn write(&self, audit_entry: &Entry) -> Result<()> {
         self.with_log(|sink, open| {
             sink.close_gap(open)?;
             let line = Line {
                 format_version: FORMAT_VERSION,
                 timestamp: now_rfc3339(),
-                entry,
+                entry: audit_entry,
                 prev: &open.prev,
             };
             let text = serde_json::to_string(&line).map_err(|error| Error::AuditUnwritable {
@@ -568,7 +568,7 @@ impl Sink {
     }
 
     fn prune(&self, open: &mut OpenLog) {
-        if self.keep_days == 0 && self.keep_files == 0 {
+        if self.keep_days == 0 && self.keep_file_count == 0 {
             return;
         }
         let parent = self
@@ -576,26 +576,26 @@ impl Sink {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let active: Vec<String> = [self.base.as_path(), open.path.as_path()]
+        let active_paths: Vec<String> = [self.base.as_path(), open.path.as_path()]
             .iter()
             .filter_map(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .collect();
-        let entries = match fs::read_dir(parent) {
+        let directory_entries = match fs::read_dir(parent) {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(%error, "the audit directory could not be listed for pruning");
                 return;
             }
         };
-        let mut closed: Vec<(SystemTime, String)> = entries
+        let mut closed_files: Vec<(SystemTime, String)> = directory_entries
             .filter_map(std::result::Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name().to_str()?.to_owned();
-                if active.contains(&name) || !self.family.owns(&name) {
+            .filter_map(|directory_entry| {
+                let name = directory_entry.file_name().to_str()?.to_owned();
+                if active_paths.contains(&name) || !self.family.owns(&name) {
                     return None;
                 }
-                let metadata = entry.metadata().ok()?;
+                let metadata = directory_entry.metadata().ok()?;
                 metadata
                     .file_type()
                     .is_file()
@@ -604,7 +604,7 @@ impl Sink {
                     .map(|modified| (modified, name))
             })
             .collect();
-        closed.sort_by(|left, right| {
+        closed_files.sort_by(|left, right| {
             left.0
                 .cmp(&right.0)
                 .then_with(|| rotation_order(&left.1).cmp(&rotation_order(&right.1)))
@@ -616,13 +616,15 @@ impl Sink {
                 ))
             })
             .flatten();
-        let over_count = if self.keep_files > 0 {
-            closed.len().saturating_sub(self.keep_files as usize)
+        let over_count = if self.keep_file_count > 0 {
+            closed_files
+                .len()
+                .saturating_sub(self.keep_file_count as usize)
         } else {
             0
         };
         let mut pruned = Vec::new();
-        for (position, (modified, name)) in closed.iter().enumerate() {
+        for (position, (modified, name)) in closed_files.iter().enumerate() {
             let expired = cutoff.is_some_and(|cutoff| *modified < cutoff);
             if !expired && position >= over_count {
                 continue;
@@ -693,12 +695,12 @@ fn last_line_hash(file: &mut File) -> std::io::Result<String> {
         return Ok(String::new());
     }
     file.seek(SeekFrom::Start(length.saturating_sub(TAIL_SCAN_BYTES)))?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail)?;
-    if tail.last() == Some(&b'\n') {
-        tail.pop();
+    let mut tail_lines = Vec::new();
+    file.read_to_end(&mut tail_lines)?;
+    if tail_lines.last() == Some(&b'\n') {
+        tail_lines.pop();
     }
-    let last_line = tail
+    let last_line = tail_lines
         .rsplit(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default();
@@ -752,8 +754,8 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
         std::fs::TryLockError::Error(source) => unwritable(source),
     })?;
     let (written, tail) = recover_tail(&mut file).map_err(unwritable)?;
-    let starts_file = written == 0;
-    let prev = if starts_file {
+    let is_new_file = written == 0;
+    let previous_hash = if is_new_file {
         carried.to_owned()
     } else {
         tail
@@ -762,7 +764,7 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
         file,
         path: path.to_path_buf(),
         written,
-        prev,
+        prev: previous_hash,
         rotated_to: None,
     };
     let mut marker = Marker::new(CHAIN_START, &open.prev);
@@ -770,14 +772,14 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
         Start::Fresh { on_failure } => marker.on_failure = Some(on_failure.as_str()),
         Start::Resumed { on_failure } => {
             marker.on_failure = Some(on_failure.as_str());
-            marker.resumed = starts_file && !carried.is_empty();
+            marker.resumed = is_new_file && !carried.is_empty();
         }
         Start::Rotated { on_failure, from } => {
             marker.on_failure = Some(on_failure.as_str());
             marker.rotated_from = Some(from);
         }
     }
-    if !starts_file {
+    if !is_new_file {
         marker.rotated_from = None;
         marker.resumed = false;
     }
@@ -793,19 +795,19 @@ fn recover_tail(file: &mut File) -> std::io::Result<(u64, String)> {
     }
     let start = written.saturating_sub(TAIL_SCAN_BYTES);
     file.seek(SeekFrom::Start(start))?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail)?;
-    if tail.last() != Some(&b'\n') {
+    let mut tail_lines = Vec::new();
+    file.read_to_end(&mut tail_lines)?;
+    if tail_lines.last() != Some(&b'\n') {
         file.write_all(b"\n")?;
         written += 1;
-        let torn = tail
+        let torn = tail_lines
             .rsplit(|byte| *byte == b'\n')
             .next()
             .unwrap_or_default();
         return Ok((written, sha256_hex(torn)));
     }
-    tail.pop();
-    let last_line = tail
+    tail_lines.pop();
+    let last_line = tail_lines
         .rsplit(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default();
@@ -864,9 +866,9 @@ pub fn verify_chain(path: &Path) -> std::result::Result<usize, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
-    let mut prev = String::new();
-    let mut count = 0usize;
-    let mut number = 0usize;
+    let mut previous_hash = String::new();
+    let mut entry_count = 0usize;
+    let mut line_number = 0usize;
     loop {
         line.clear();
         let read = reader
@@ -875,62 +877,67 @@ pub fn verify_chain(path: &Path) -> std::result::Result<usize, String> {
         if read == 0 {
             break;
         }
-        number += 1;
+        line_number += 1;
         if line.pop() != Some(b'\n') {
             return Err(format!(
-                "line {number}: the line has no newline, so it was cut off while being written"
+                "line {line_number}: the line has no newline, so it was cut off while being written"
             ));
         }
-        let value: serde_json::Value =
-            serde_json::from_slice(&line).map_err(|error| format!("line {number}: {error}"))?;
-        let version = value
+        let audit_line: serde_json::Value = serde_json::from_slice(&line)
+            .map_err(|error| format!("line {line_number}: {error}"))?;
+        let version = audit_line
             .get("v")
             .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| format!("line {number}: the format version `v` is missing"))?;
+            .ok_or_else(|| format!("line {line_number}: the format version `v` is missing"))?;
         if version > u64::from(FORMAT_VERSION) {
             return Err(format!(
-                "line {number}: format version {version} is newer than this OwnPG reads ({FORMAT_VERSION}); check the file with a newer ownpg"
+                "line {line_number}: format version {version} is newer than this OwnPG reads ({FORMAT_VERSION}); check the file with a newer ownpg"
             ));
         }
-        let recorded = value
+        let recorded = audit_line
             .get("prev")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("line {number}: `prev` is missing"))?;
-        let marker = value.get("marker").and_then(serde_json::Value::as_str);
-        let starts_file = marker == Some(CHAIN_START)
-            && (value.get("rotated_from").is_some()
-                || value.get("resumed").and_then(serde_json::Value::as_bool) == Some(true));
-        if number == 1 {
+            .ok_or_else(|| format!("line {line_number}: `prev` is missing"))?;
+        let marker = audit_line.get("marker").and_then(serde_json::Value::as_str);
+        let opens_new_file = marker == Some(CHAIN_START)
+            && (audit_line.get("rotated_from").is_some()
+                || audit_line
+                    .get("resumed")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true));
+        if line_number == 1 {
             if marker != Some(CHAIN_START) {
                 return Err(
                     "line 1: the file does not open with a chain-start marker, so its head may be missing"
                         .to_owned(),
                 );
             }
-            if !recorded.is_empty() && !starts_file {
+            if !recorded.is_empty() && !opens_new_file {
                 return Err(
                     "line 1: the chain-start marker links to a line that is not in this file, so its head may be missing"
                         .to_owned(),
                 );
             }
-        } else if starts_file {
+        } else if opens_new_file {
             return Err(format!(
-                "line {number}: a marker that opens a new file appears in the middle of this one"
+                "line {line_number}: a marker that opens a new file appears in the middle of this one"
             ));
-        } else if recorded != prev {
+        } else if recorded != previous_hash {
             return Err(match marker {
                 Some(_) => {
-                    format!("line {number}: the chain marker does not link to the previous line")
+                    format!(
+                        "line {line_number}: the chain marker does not link to the previous line"
+                    )
                 }
-                None => format!("line {number}: prev does not match the previous line"),
+                None => format!("line {line_number}: prev does not match the previous line"),
             });
         }
-        prev = sha256_hex(&line);
+        previous_hash = sha256_hex(&line);
         if marker.is_none() {
-            count += 1;
+            entry_count += 1;
         }
     }
-    Ok(count)
+    Ok(entry_count)
 }
 
 #[must_use]
@@ -943,7 +950,7 @@ mod tests {
     use super::*;
     use crate::config::{Origin, Resolved};
 
-    fn entry(tool: &str) -> Entry {
+    fn audit_entry(tool: &str) -> Entry {
         Entry {
             request_id: "r1".to_owned(),
             call_id: Some(7),
@@ -977,13 +984,13 @@ mod tests {
             enabled: Resolved::preset(true),
             path: Some(Resolved::new(dir.join("audit.jsonl"), Origin::Flag)),
             max_bytes: Resolved::preset(max_bytes),
-            keep_files: Resolved::preset(0),
+            keep_file_count: Resolved::preset(0),
             keep_days: Resolved::preset(0),
             on_failure: Resolved::preset(AuditFailure::RefuseWrites),
         }
     }
 
-    fn per_process(dir: &Path, keep_days: u32) -> AuditSettings {
+    fn settings_for_one_writer(dir: &Path, keep_days: u32) -> AuditSettings {
         AuditSettings {
             path: None,
             keep_days: Resolved::preset(keep_days),
@@ -1022,10 +1029,10 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         {
             let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
-            sink.record(&entry("pg_run_query")).unwrap();
+            sink.record(&audit_entry("pg_run_query")).unwrap();
         }
         let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
-        sink.record(&entry("pg_describe")).unwrap();
+        sink.record(&audit_entry("pg_describe")).unwrap();
         drop(sink);
         assert_eq!(verify_chain(&path).unwrap(), 2);
         let text = fs::read_to_string(&path).unwrap();
@@ -1046,13 +1053,13 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         {
             let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
-            sink.record(&entry("pg_run_query")).unwrap();
+            sink.record(&audit_entry("pg_run_query")).unwrap();
         }
         let mut torn = fs::read_to_string(&path).unwrap();
         torn.push_str("{\"v\":1,\"tool\":\"cut");
         fs::write(&path, torn).unwrap();
         let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
-        sink.record(&entry("pg_describe")).unwrap();
+        sink.record(&audit_entry("pg_describe")).unwrap();
         drop(sink);
         let text = fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -1076,15 +1083,15 @@ mod tests {
     fn rotated_files_are_pruned_to_the_keep_count() {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = settings(dir.path(), 300);
-        settings.keep_files = Resolved::preset(1);
+        settings.keep_file_count = Resolved::preset(1);
         let sink = Sink::open(&settings, dir.path(), None).unwrap();
         for _ in 0..12 {
-            sink.record(&entry("pg_run_query")).unwrap();
+            sink.record(&audit_entry("pg_run_query")).unwrap();
         }
         let rotated = fs::read_dir(dir.path())
             .unwrap()
-            .filter(|entry| {
-                entry
+            .filter(|directory_entry| {
+                directory_entry
                     .as_ref()
                     .unwrap()
                     .file_name()
@@ -1099,8 +1106,8 @@ mod tests {
     fn every_line_chains_to_the_previous_one_and_verifies() {
         let dir = tempfile::tempdir().unwrap();
         let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
-        sink.record(&entry("pg_run_query")).unwrap();
-        sink.record(&entry("pg_describe")).unwrap();
+        sink.record(&audit_entry("pg_run_query")).unwrap();
+        sink.record(&audit_entry("pg_describe")).unwrap();
         let path = sink.path().unwrap().to_path_buf();
         assert_eq!(verify_chain(&path).unwrap(), 2);
         let text = fs::read_to_string(&path).unwrap();
@@ -1149,11 +1156,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sink = Sink::open(&settings(dir.path(), 300), dir.path(), None).unwrap();
         for _ in 0..4 {
-            sink.record(&entry("pg_run_query")).unwrap();
+            sink.record(&audit_entry("pg_run_query")).unwrap();
         }
         let files: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .map(|directory_entry| {
+                directory_entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
         assert!(files.len() >= 2, "{files:?}");
         assert!(files.iter().any(|name| name.starts_with("audit.jsonl.")));
@@ -1169,7 +1182,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("data");
         let sink = Sink::open(&settings(&nested, 0), &nested, None).unwrap();
-        sink.record(&entry("x")).unwrap();
+        sink.record(&audit_entry("x")).unwrap();
         assert_eq!(
             fs::metadata(sink.path().unwrap()).unwrap().mode() & 0o777,
             0o600
@@ -1182,7 +1195,7 @@ mod tests {
         let sink = Sink::disabled();
         assert!(!sink.is_enabled());
         assert!(sink.path().is_none());
-        sink.record(&entry("x")).unwrap();
+        sink.record(&audit_entry("x")).unwrap();
         assert_eq!(sink.dropped(), 0);
         assert!(sink.warning().is_none());
     }
@@ -1193,12 +1206,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("data");
         let sink = Sink::open(&settings(&nested, 1), &nested, None).unwrap();
-        sink.record(&entry("pg_run_query")).unwrap();
+        sink.record(&audit_entry("pg_run_query")).unwrap();
         assert_eq!(sink.dropped(), 0);
         assert!(sink.warning().is_none());
         break_directory(&nested);
         for expected in 1..=2 {
-            let error = sink.record(&entry("pg_run_query")).unwrap_err();
+            let error = sink.record(&audit_entry("pg_run_query")).unwrap_err();
             assert_eq!(error.id().as_str(), "audit.unwritable");
             assert_eq!(sink.dropped(), expected);
         }
@@ -1208,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_file_name_carries_the_profile_and_the_process() {
+    fn the_default_file_name_carries_the_profile_and_the_writer() {
         assert_eq!(
             default_file_name(Some("staging"), 42),
             "audit-staging-42.jsonl"
@@ -1233,8 +1246,8 @@ mod tests {
         let sink = Sink::open(&settings(&nested, 0), &nested, None).unwrap();
         sink.admit(false).unwrap();
         break_directory(&nested);
-        sink.record(&entry("pg_run_write")).unwrap_err();
-        sink.record(&entry("pg_run_write")).unwrap_err();
+        sink.record(&audit_entry("pg_run_write")).unwrap_err();
+        sink.record(&audit_entry("pg_run_write")).unwrap_err();
         assert!(sink.is_degraded());
         let refused = sink.admit(false).unwrap_err();
         assert_eq!(refused.id().as_str(), "audit.degraded");
@@ -1245,11 +1258,11 @@ mod tests {
         sink.admit(false).unwrap();
         assert!(!sink.is_degraded());
         assert!(sink.warning().unwrap().contains("writing has resumed"));
-        sink.record(&entry("pg_run_write")).unwrap();
+        sink.record(&audit_entry("pg_run_write")).unwrap();
         let path = nested.join("audit.jsonl");
         let written = lines(&path);
-        let gap = written.iter().find(|line| line["marker"] == "gap").unwrap();
-        assert_eq!(gap["dropped"], 2);
+        let gap_line = written.iter().find(|line| line["marker"] == "gap").unwrap();
+        assert_eq!(gap_line["dropped"], 2);
         assert_eq!(written.first().unwrap()["resumed"], true);
         assert_eq!(verify_chain(&path).unwrap(), 1);
     }
@@ -1267,7 +1280,7 @@ mod tests {
             chosen.on_failure = Resolved::preset(policy);
             let sink = Sink::open(&chosen, &nested, None).unwrap();
             break_directory(&nested);
-            sink.record(&entry("pg_run_query")).unwrap_err();
+            sink.record(&audit_entry("pg_run_query")).unwrap_err();
             assert_eq!(sink.admit(true).is_err(), read_refused, "{policy}");
             assert_eq!(sink.admit(false).is_err(), write_refused, "{policy}");
         }
@@ -1277,8 +1290,8 @@ mod tests {
     fn the_first_line_must_open_the_chain_so_a_cut_head_is_caught() {
         let dir = tempfile::tempdir().unwrap();
         let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
-        sink.record(&entry("pg_run_query")).unwrap();
-        sink.record(&entry("pg_describe")).unwrap();
+        sink.record(&audit_entry("pg_run_query")).unwrap();
+        sink.record(&audit_entry("pg_describe")).unwrap();
         let path = sink.path().unwrap().to_path_buf();
         drop(sink);
         let text = fs::read_to_string(&path).unwrap();
@@ -1321,7 +1334,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sink = Sink::open(&settings(dir.path(), 300), dir.path(), None).unwrap();
         for _ in 0..3 {
-            sink.record(&entry("pg_run_query")).unwrap();
+            sink.record(&audit_entry("pg_run_query")).unwrap();
         }
         let current = sink.path().unwrap().to_path_buf();
         let first = lines(&current).into_iter().next().unwrap();
@@ -1342,21 +1355,33 @@ mod tests {
     #[test]
     fn old_files_of_this_profile_are_pruned_and_recorded_but_live_and_foreign_files_stay() {
         let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join("audit-staging-11.jsonl");
+        let previous = dir.path().join("audit-staging-11.jsonl");
         let old_rotated = dir.path().join("audit-staging-11.jsonl.1700000000");
         let recent = dir.path().join("audit-staging-12.jsonl");
         let live = dir.path().join("audit-staging-13.jsonl");
         let foreign = dir.path().join("audit-staging-x-14.jsonl");
         let unrelated = dir.path().join("audit-staging-15.jsonl.bak");
-        for path in [&old, &old_rotated, &recent, &live, &foreign, &unrelated] {
+        for path in [
+            &previous,
+            &old_rotated,
+            &recent,
+            &live,
+            &foreign,
+            &unrelated,
+        ] {
             fs::write(path, "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}\n").unwrap();
             age(path, 400);
         }
         age(&recent, 3);
         let holder = OpenOptions::new().append(true).open(&live).unwrap();
         holder.try_lock().unwrap();
-        let sink = Sink::open(&per_process(dir.path(), 366), dir.path(), Some("staging")).unwrap();
-        assert!(!old.exists());
+        let sink = Sink::open(
+            &settings_for_one_writer(dir.path(), 366),
+            dir.path(),
+            Some("staging"),
+        )
+        .unwrap();
+        assert!(!previous.exists());
         assert!(!old_rotated.exists());
         for kept in [&recent, &live, &foreign, &unrelated] {
             assert!(kept.exists(), "{}", kept.display());
@@ -1390,8 +1415,8 @@ mod tests {
     #[test]
     fn a_count_cap_keeps_only_the_newest_closed_files() {
         let dir = tempfile::tempdir().unwrap();
-        let mut chosen = per_process(dir.path(), 0);
-        chosen.keep_files = Resolved::preset(1);
+        let mut chosen = settings_for_one_writer(dir.path(), 0);
+        chosen.keep_file_count = Resolved::preset(1);
         for (process, days) in [(21, 30), (22, 20), (23, 10)] {
             let path = dir.path().join(format!("audit-default-{process}.jsonl"));
             fs::write(
@@ -1410,22 +1435,26 @@ mod tests {
     #[test]
     fn keep_days_zero_and_keep_files_zero_prune_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join("audit-default-31.jsonl");
-        fs::write(&old, "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}\n").unwrap();
-        age(&old, 4000);
-        let _sink = Sink::open(&per_process(dir.path(), 0), dir.path(), None).unwrap();
-        assert!(old.exists());
+        let previous = dir.path().join("audit-default-31.jsonl");
+        fs::write(
+            &previous,
+            "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}\n",
+        )
+        .unwrap();
+        age(&previous, 4000);
+        let _sink = Sink::open(&settings_for_one_writer(dir.path(), 0), dir.path(), None).unwrap();
+        assert!(previous.exists());
     }
 
     #[test]
     fn a_removed_log_file_is_replaced_and_the_chain_continues() {
         let dir = tempfile::tempdir().unwrap();
         let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
-        sink.record(&entry("pg_run_query")).unwrap();
+        sink.record(&audit_entry("pg_run_query")).unwrap();
         let path = sink.path().unwrap().to_path_buf();
         let before = fs::read_to_string(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        sink.record(&entry("pg_describe")).unwrap();
+        sink.record(&audit_entry("pg_describe")).unwrap();
         let after = lines(&path);
         assert_eq!(after.first().unwrap()["resumed"], true);
         assert_eq!(
@@ -1455,7 +1484,7 @@ mod tests {
         let sink = Sink::open(&settings(dir.path(), 0), dir.path(), None).unwrap();
         let first = lines(sink.path().unwrap()).into_iter().next().unwrap();
         assert_eq!(first["on_failure"], "refuse-writes");
-        sink.record(&entry("pg_run_query")).unwrap();
+        sink.record(&audit_entry("pg_run_query")).unwrap();
         let second = lines(sink.path().unwrap()).into_iter().nth(1).unwrap();
         assert_eq!(second["relations"][0], "public.notes");
         assert_eq!(second["call_id"], 7);

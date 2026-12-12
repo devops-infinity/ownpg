@@ -135,9 +135,9 @@ impl Metrics {
             .with_unit("{connection}")
             .with_callback(move |observer| {
                 if let Some(status) = source.pool_status() {
-                    for (state, value) in [("idle", status.idle), ("used", status.used)] {
+                    for (state, gauge) in [("idle", status.idle), ("used", status.used)] {
                         observer.observe(
-                            pool_count(value),
+                            pool_count(gauge),
                             &[
                                 name.clone(),
                                 KeyValue::new("db.client.connection.state", state),
@@ -214,8 +214,9 @@ impl Metrics {
         Arc::clone(&self.open_handles)
     }
 
-    pub fn set_open_handles(&self, count: u64) {
-        self.open_handles.store(count, Ordering::Relaxed);
+    pub fn set_open_handles(&self, open_handle_count: u64) {
+        self.open_handles
+            .store(open_handle_count, Ordering::Relaxed);
     }
 
     pub async fn shutdown(&self) {
@@ -235,8 +236,8 @@ impl Metrics {
     }
 }
 
-fn pool_count(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
+fn pool_count(in_use: usize) -> i64 {
+    i64::try_from(in_use).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -270,12 +271,12 @@ pub struct Counters {
 }
 
 impl Counters {
-    pub fn record_call(&self, refused: bool, failed: bool) {
+    pub fn record_call(&self, was_refused: bool, did_fail: bool) {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        if refused {
+        if was_refused {
             self.refusals.fetch_add(1, Ordering::Relaxed);
         }
-        if failed {
+        if did_fail {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
     }

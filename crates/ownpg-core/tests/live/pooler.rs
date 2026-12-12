@@ -22,7 +22,7 @@ fn parsed_host_and_port(dsn: &str) -> (String, u16) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pg_pool_status_reports_pools_and_stats_from_a_real_pgbouncer() {
+async fn pg_pool_status_reports_pools_and_stats_from_a_running_pgbouncer() {
     let Some(pgbouncer_dsn) = support::pgbouncer_admin_dsn() else {
         eprintln!(
             "{} is not set; the PgBouncer live test is skipped",

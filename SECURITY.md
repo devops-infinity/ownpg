@@ -1,49 +1,52 @@
 # Security policy
 
+## Scope
+
+A report is in scope when it affects OwnPG itself (the binary, the published crates, or a release artifact):
+
+- A statement running despite an access mode that does not allow it.
+- A statement or a `DROP ... CASCADE` reaching an object outside the served schema.
+- A destructive statement executing without the confirmation gate.
+- An authorization bypass in HTTP: a bearer token or JWT accepted despite failing an audience, issuer, expiry, or signature check, `--auth none` outside loopback, or a request served despite a `Host` or `Origin` outside the allowed list.
+- A credential in a log, an audit-log entry, or a debug output.
+- A TLS or SSH host-key verification bypass that the configured setting does not call for.
+- A compromised release artifact, or a checksum or signature that does not match.
+
 ## Supported versions
 
-Only the most recent release receives security fixes. OwnPG is pre-1.0, so a fix ships as the next release, and earlier releases get no backports.
+Only the most recent release receives security fixes. A fix ships as the next release, and earlier releases get no backports.
 
-## Reporting a vulnerability
+## How to report
 
-Report a vulnerability through GitHub's private vulnerability reporting on the release repository: https://github.com/devops-infinity/ownpg-releases/security/advisories/new. If that channel is unavailable, email sazzad@devops.bd instead. Do not report a vulnerability through a public GitHub issue, pull request, or discussion, in this repository or in `ownpg-releases`.
+Report a vulnerability through [GitHub's private reporting](https://github.com/devops-infinity/ownpg-releases/security/advisories/new) on the release repository. If that channel is unavailable, email <sazzad@devops.bd>. Do not report a vulnerability through a public GitHub issue, pull request, or discussion, in this repository or in `ownpg-releases`.
 
-Expect acknowledgement within a few business days. Response time after that depends on severity and maintainer availability; OwnPG is pre-1.0 and does not commit to a fixed resolution deadline.
-
-Include in your report:
+## What a report includes
 
 - The affected version or commit.
 - Steps to reproduce the issue.
 - The impact: what an attacker gains, and under what conditions.
 
-## Scope
+## What happens next
 
-A report is in scope when it affects OwnPG itself (the binary, the published crates, or a release artifact) and shows one of these:
+OwnPG acknowledges a report within 3 business days. A confirmed vulnerability is scored with CVSS 4.0 and disclosed within 90 days. The advisory is a GitHub security advisory with a CVE requested from GitHub's CNA, and it names the release that carries the fix. When a fix needs more time, the report gets an update before the 90 days end.
 
-- A statement running despite an access mode that does not allow it, such as a write or DDL statement under `--mode read-only`.
-- A statement or a `DROP ... CASCADE` that reaches an object outside the served schema.
-- A destructive statement executing without passing through the confirmation gate (an explicit `confirm: true` argument or a sealed elicitation round trip).
-- An authorization bypass in the HTTP layer: a bearer token or JSON Web Token (JWT) accepted despite failing a check (a JWT with the wrong audience, issuer, or expiration, for example), `--auth none` accepted on an address outside the loopback interface, or a request served despite a `Host` or `Origin` outside the allowed list.
-- A credential (a database password, an SSH key passphrase, a bearer token) appearing in a log, an audit-log entry, or a debug output.
-- A TLS or SSH host-key verification bypass that the configured `sslmode` or SSH trust setting does not call for.
-- A compromised release artifact, or a checksum or signature that does not match.
+## Out of scope
 
-A report about the PostgreSQL server, role, or network you configured OwnPG to connect to is out of scope, and so is a role granted more privilege than the task needs. OwnPG warns when it connects as a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`, and refuses to start under `--strict-role`, but the grant itself is the operator's decision.
+A report about your PostgreSQL server, role, or network, or a role granted more privilege than the task needs, is out of scope. OwnPG warns when it connects as a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`, and refuses to start under `--strict-role`, but the grant is the operator's decision. A misconfiguration of your own client, network, or database is out of scope too.
 
-## Data OwnPG handles
+## What OwnPG handles
 
-On the machine running OwnPG:
+OwnPG reads database content to answer a tool call and writes only when a tool changes data. Credentials come from `OWNPG_PASSWORD`, `OWNPG_DSN`, a profile in the OS keychain, the libpq files, TLS client certificate and key files, and SSH keys or the agent. The host tools pass the database password through a temporary owner-only pgpass file, never on the command line. The audit log records each call's tool, statement class, structural fingerprint, relations, principal, and outcome. It keeps a normalized statement and a host command line of 200 bytes or less, and never a password or unparsable statement text. Closed audit files are removed after 366 days unless `audit_keep_days` or `audit_keep_file_count` says otherwise. `docs/configuration.md` covers the sources of a secret, and `docs/operations.md` covers the audit log and the metrics.
 
-- Credentials come from a flag, an environment variable, a `.pgpass` file, the OS keychain, TLS client certificate and key files, and SSH keys or the SSH agent. Under the default `keychain_scope = "file"`, a keychain entry is bound to the profile file and the server it was saved for. In HTTP mode, bearer tokens are held as SHA-256 digests.
-- The host-program tools pass the database password to `pg_dump` and the others through a temporary owner-only pgpass file in the data directory, never on the command line. A leftover file is removed after a day.
-- A password given to `pg_role` is hashed with the server's `password_encryption` method before it is sent, unless it is already a SCRAM or MD5 hash.
-- The audit log is a local file in the data directory that `ownpg config path` prints. Each line records the tool, the statement class, a fingerprint of the statement's structure (literal values left out), the relations it touches, the calling principal (a token name, or the JWT subject or client id, never the token itself), a server call id, and the outcome.
-- The audit log also keeps two things in the clear: a statement of 200 bytes or less, normalized with literal values replaced by placeholders, and the full command line of a host-program tool, which never holds the password. It never keeps the text of a statement the parser can't read. Closed audit files are removed after 366 days unless `audit_keep_days` says otherwise, and each removal is recorded in the chain.
-- `pg_activity`, `pg_locks`, and `pg_top_queries` show other sessions' statement text with every string and number literal replaced by `?`, and withhold a statement that mentions a password, secret, or credential.
+OwnPG sends SQL to the PostgreSQL server and to PgBouncer's admin console, returns tool results to the MCP client, fetches a JSON Web Key Set in OAuth mode, and sends OpenTelemetry metrics when an OTLP endpoint is set. No statement text or principal goes into the metrics.
 
-Leaving the machine:
+## Verifying releases
 
-- SQL to the configured PostgreSQL server, and to PgBouncer's admin console for `pg_pool_status`.
-- Tool results, to the connected MCP (Model Context Protocol) client.
-- In OAuth mode, a request for the JSON Web Key Set at the configured URL.
-- In HTTP mode, when `OTEL_EXPORTER_OTLP_ENDPOINT` or the `http.otel_endpoint` profile key is set, OpenTelemetry metrics: tool names, decisions, error codes, call durations, HTTP rejection reasons, audit-log health, connection-pool counts, the OwnPG version, and the database name. No statement text or principal is sent.
+Each release signs its `sha256.sum` with minisign. The public key is in `minisign.pub` at the repository root, and `README.md` gives the check commands.
+
+## Links
+
+- `README.md`: install and configuration.
+- `CHANGELOG.md`: the change history.
+- `docs/configuration.md`: every setting.
+- `docs/operations.md`: the audit log and the metrics.

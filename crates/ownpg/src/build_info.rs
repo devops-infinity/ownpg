@@ -31,6 +31,9 @@ mod tests {
         let date = env!("OWNPG_BUILD_DATE");
         let widths: Vec<usize> = date.split('-').map(str::len).collect();
         assert_eq!(widths, [4, 2, 2]);
-        assert!(date.chars().all(|c| c.is_ascii_digit() || c == '-'));
+        assert!(
+            date.chars()
+                .all(|character| character.is_ascii_digit() || character == '-')
+        );
     }
 }

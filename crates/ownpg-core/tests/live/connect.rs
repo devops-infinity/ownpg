@@ -18,12 +18,12 @@ async fn a_tcp_connection_pins_the_schema_reads_the_version_and_the_role() {
         .connect()
         .await
         .expect("the scratch database connects");
-    assert_eq!(session.info.via, Via::Tcp);
-    assert_eq!(session.info.database, scratch.database);
-    assert_eq!(session.info.search_path, "app");
-    assert!(session.info.server_version_num >= 140_000);
-    assert_eq!(session.info.attempts.len(), 1);
-    assert!(session.info.attempts[0].outcome.is_ok());
+    assert_eq!(session.details.via, Via::Tcp);
+    assert_eq!(session.details.database, scratch.database);
+    assert_eq!(session.details.search_path, "app");
+    assert!(session.details.server_version_num >= 140_000);
+    assert_eq!(session.details.attempts.len(), 1);
+    assert!(session.details.attempts[0].outcome.is_ok());
     let search_path: String = session
         .client
         .query_one("SHOW search_path", &[])
@@ -48,7 +48,7 @@ async fn a_tcp_connection_pins_the_schema_reads_the_version_and_the_role() {
     let role = RoleProfile::load(&session.client).await.unwrap();
     assert_eq!(role.name, scratch.user);
     assert!(session.is_alive().await);
-    assert!(session.info.tls_warning().is_some());
+    assert!(session.details.tls_warning().is_some());
     drop(session);
 }
 
@@ -96,9 +96,9 @@ async fn a_socket_directory_host_connects_over_the_unix_socket() {
     });
     let connector = Connector::new(support::shared(settings));
     let session = connector.connect().await.expect("the socket connects");
-    assert_eq!(session.info.via, Via::Socket);
-    assert!(session.info.tls.is_none());
-    assert!(session.info.tls_warning().is_none());
+    assert_eq!(session.details.via, Via::Socket);
+    assert!(session.details.tls.is_none());
+    assert!(session.details.tls_warning().is_none());
     drop(session);
 }
 
