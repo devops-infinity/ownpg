@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-13
+
 ### Added
 
 - `ownpg skill` prints the agent skill that teaches an MCP client the tool choice, the safety rules, and every error remedy.
@@ -30,6 +32,10 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - **Breaking:** the profile keys are `http.allow_older_client_sessions` and `audit_keep_file_count` instead of `http.older_client_sessions` and `audit_keep_files`, and the `ownpg health` flag is `--timeout-seconds` instead of `--timeout`.
 - **Breaking:** the library exports are `CatalogColumn`, `CatalogConstraint`, `CatalogIndex`, `CatalogTrigger`, `CatalogPolicy`, and `CatalogPartition` instead of the six `*Info` types, `SessionDetails` instead of `SessionInfo`, `HandleStatus` instead of `HandleInfo`, `SessionFactory` instead of `SessionManager`, and `ProcessContext` instead of `Process`. The doctor error names `tried_addresses` instead of `tried`.
 - A caller that used an old name from the entries above moves to the new one, with no alias kept.
+
+### Fixed
+
+- A numeric environment value above 4294967295 now stops startup with its variable named, instead of being clamped to the 32-bit maximum.
 
 ## [0.1.2] - 2026-09-24
 
@@ -103,7 +109,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.3
 [0.1.2]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.2
 [0.1.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.1
 [0.1.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.0
