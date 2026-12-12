@@ -602,7 +602,7 @@ async fn an_unparsed_statement_is_reported_by_a_dry_run_and_never_runs_in_any_mo
         return;
     };
     seed_schema(&scratch).await;
-    let sql = "UPDATE items SET qty = qty + 10 WHERE id = 1 RETURNING WITH (OLD AS o, NEW AS n) o.qty, n.qty";
+    let sql = "UPDATE items SET qty = qty + 10 WHERE id = 1 RETURNING WITH (OLD AS o, NEW AS n) o.qty, n.qty,";
     let (engine, audit) = engine_and_audit(&scratch, Mode::ReadWrite).await;
     let read_write = rig(engine, audit, "writer", (), ClientLifecycleMode::Initialize).await;
     let dry = read_write
@@ -685,7 +685,7 @@ async fn an_unparsed_statement_cannot_smuggle_ddl_through_the_write_tool() {
     };
     seed_schema(&scratch).await;
     let sql =
-        "CREATE TABLE app.smuggled (id int, doubled int GENERATED ALWAYS AS (id * 2) VIRTUAL)";
+        "CREATE TABLE app.smuggled (id int, doubled int GENERATED ALWAYS AS (id * 2) VIRTUAL,)";
     let (engine, audit) = engine_and_audit(&scratch, Mode::ReadWrite).await;
     let rig = rig(engine, audit, "writer", (), ClientLifecycleMode::Initialize).await;
     let dry = rig

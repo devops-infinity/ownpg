@@ -27,9 +27,9 @@ impl server::Handler for Bastion {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        if user == self.user && *public_key == self.accepted_key {
+        if user == self.user && *key.public_key == self.accepted_key {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())

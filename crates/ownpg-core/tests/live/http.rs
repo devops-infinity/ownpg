@@ -87,6 +87,7 @@ async fn remote(
         },
         Duration::from_secs(5),
     ));
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     HttpRig {
         base_url,

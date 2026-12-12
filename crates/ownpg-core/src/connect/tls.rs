@@ -73,6 +73,7 @@ impl std::fmt::Debug for Tls {
 
 const POSTGRESQL_ALPN: &[u8] = b"postgresql";
 
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

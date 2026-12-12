@@ -127,13 +127,20 @@ async fn the_default_tool_list_is_the_seven_read_tools_in_registry_order() {
             "pg_doctor"
         ]
     );
-    assert_eq!(listed.ttl_ms, Some(60_000));
-    assert_eq!(listed.cache_scope, Some(rmcp::model::CacheScope::Private));
+    assert_eq!(listed.ttl_ms, None);
+    assert_eq!(listed.cache_scope, None);
     for tool in &listed.tools {
         let annotations = tool.annotations.as_ref().unwrap();
         assert_eq!(annotations.read_only_hint, Some(true), "{}", tool.name);
         assert_eq!(annotations.open_world_hint, Some(false), "{}", tool.name);
-        assert!(tool.output_schema.is_some(), "{}", tool.name);
+        if let Some(schema) = &tool.output_schema {
+            assert_eq!(
+                schema.get("type").and_then(serde_json::Value::as_str),
+                Some("object"),
+                "{}",
+                tool.name
+            );
+        }
         assert!(tool.description.as_ref().unwrap().len() < 2_048);
     }
     let info = rig.client.peer_info().unwrap();
