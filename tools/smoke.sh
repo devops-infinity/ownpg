@@ -127,7 +127,7 @@ if not tools:
     raise SystemExit("tools/list answered with no tools")
 
 rest = load("rest-tools.json")
-if rest.get("count", 0) < 1 or not rest.get("tools"):
+if rest.get("tool_count", 0) < 1 or not rest.get("tools"):
     raise SystemExit("GET /v1/tools answered with no tools")
 names = {tool.get("name") for tool in rest["tools"]}
 if "pg_health" not in names:
@@ -161,7 +161,7 @@ if call.get("isError") is True:
 if "structuredContent" not in call:
     raise SystemExit("POST /v1/tools/pg_health returned no structuredContent")
 
-print(f"server {server['version']}, {len(tools)} MCP tools, {rest['count']} REST tools")
+print(f"server {server['version']}, {len(tools)} MCP tools, {rest['tool_count']} REST tools")
 PYJSON
 say SUCCESS "mcp handshake and tools/list"
 say SUCCESS "rest tools, openapi, capabilities, skill, and one call"

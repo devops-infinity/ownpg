@@ -279,6 +279,19 @@ fn env_u64(env: &Environment, name: &str) -> Result<Option<u64>> {
         .map_err(|_| invalid(name, raw, "expected a whole number"))
 }
 
+fn env_u32(env: &Environment, name: &str) -> Result<Option<u32>> {
+    let Some(raw) = env.var(name) else {
+        return Ok(None);
+    };
+    raw.trim().parse::<u32>().map(Some).map_err(|_| {
+        invalid(
+            name,
+            raw,
+            &format!("expected a whole number of at most {}", u32::MAX),
+        )
+    })
+}
+
 fn env_bool(env: &Environment, name: &str) -> Result<Option<bool>> {
     let Some(raw) = env.var(name) else {
         return Ok(None);
@@ -421,8 +434,7 @@ pub fn resolve_http(
     }
     let rate_limit_per_minute = pick(
         None,
-        env_u64(env, "OWNPG_RATE_LIMIT_PER_MINUTE")?
-            .map(|number_value| u32::try_from(number_value).unwrap_or(u32::MAX)),
+        env_u32(env, "OWNPG_RATE_LIMIT_PER_MINUTE")?,
         http_entry.rate_limit_per_minute,
     )
     .unwrap_or_else(|| Resolved::preset(DEFAULT_RATE_LIMIT));
@@ -439,13 +451,8 @@ pub fn resolve_http(
     )
     .map(|resolved| Resolved::new(Duration::from_secs(resolved.value), resolved.origin))
     .unwrap_or_else(|| Resolved::preset(DEFAULT_SHUTDOWN));
-    let pool_size = pick(
-        None,
-        env_u64(env, "OWNPG_POOL_SIZE")?
-            .map(|number_value| u32::try_from(number_value).unwrap_or(u32::MAX)),
-        http_entry.pool_size,
-    )
-    .unwrap_or_else(|| Resolved::preset(DEFAULT_POOL_SIZE));
+    let pool_size = pick(None, env_u32(env, "OWNPG_POOL_SIZE")?, http_entry.pool_size)
+        .unwrap_or_else(|| Resolved::preset(DEFAULT_POOL_SIZE));
     if pool_size.value == 0 || pool_size.value > MAX_POOL_SIZE {
         return Err(invalid(
             "http.pool_size",
@@ -602,8 +609,7 @@ pub fn resolve_http(
     .unwrap_or_else(|| Resolved::preset(Vec::new()));
     let max_connections = pick(
         None,
-        env_u64(env, "OWNPG_MAX_CONNECTIONS")?
-            .map(|number_value| u32::try_from(number_value).unwrap_or(u32::MAX)),
+        env_u32(env, "OWNPG_MAX_CONNECTIONS")?,
         http_entry.max_connections,
     )
     .unwrap_or_else(|| Resolved::preset(DEFAULT_MAX_CONNECTIONS));
@@ -743,6 +749,28 @@ mod tests {
         );
         assert!(settings.trusted_proxies.value.is_empty());
         assert_eq!(settings.max_connections.value, DEFAULT_MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn a_numeric_environment_value_past_the_range_is_refused_by_name() {
+        let http_flags = HttpFlags {
+            enabled: true,
+            ..HttpFlags::default()
+        };
+        for name in [
+            "OWNPG_RATE_LIMIT_PER_MINUTE",
+            "OWNPG_MAX_CONNECTIONS",
+            "OWNPG_POOL_SIZE",
+        ] {
+            let error = resolve_http(
+                &http_flags,
+                &env(&[(name, "4294967296")]),
+                None,
+                Mode::ReadOnly,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 
     #[test]

@@ -101,7 +101,9 @@ Environment:
   OWNPG_HOMEBREW_TAP        the tap repository (default devops-infinity/homebrew-tap)
   OWNPG_SKIP_TAP            set to 1 to leave the formula in target/distrib instead of pushing it
   OWNPG_SKIP_NPM            set to 1 to leave the npm package in target/distrib instead of publishing it
+  OWNPG_SKIP_CONTAINER      set to 1 to skip pushing the container image
   OWNPG_ALLOW_PARTIAL       set to 1 to continue past a missing cross toolchain instead of stopping
+  CARGO_REGISTRY_TOKEN      the crates.io API token, when cargo login has not stored one
   OWNPG_TEST_DSN            the database tools/verify.sh runs the live tests against; see that script
   OWNPG_SKIP_LIVE_TESTS     set to 1 to let tools/verify.sh skip the live tests when OWNPG_TEST_DSN is unset
 USAGE
