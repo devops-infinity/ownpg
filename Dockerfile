@@ -3,7 +3,8 @@ ARG OWNPG_BUILD_COMMIT=unknown
 ARG SOURCE_DATE_EPOCH=
 ENV OWNPG_BUILD_COMMIT=$OWNPG_BUILD_COMMIT \
     SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH
-RUN cargo install --locked cargo-auditable@0.7.6 cargo-about@0.9.2
+RUN cargo install --locked cargo-auditable@0.7.6 \
+    && cargo install --locked cargo-about@0.9.2 --features cli
 RUN install -d -m 0700 /out/var/lib/ownpg /out/var/lib/ownpg/config /out/var/lib/ownpg/data /out/var/lib/ownpg/state
 WORKDIR /src
 COPY Cargo.toml Cargo.lock about.toml about.hbs LICENSE-MIT LICENSE-APACHE ./
