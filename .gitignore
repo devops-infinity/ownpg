@@ -8,4 +8,7 @@
 .vscode/
 /mutants.out*
 /THIRD-PARTY.txt
+.env
+.env.*
+!.env.example
 /secrets/

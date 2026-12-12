@@ -156,7 +156,7 @@ fn env_u32(env: &Environment, name: &str) -> Result<Option<u32>> {
         .map_err(|_| Error::ConfigInvalid {
             setting: name.to_owned(),
             value: raw.to_owned(),
-            detail: "expected a whole number".to_owned(),
+            detail: format!("expected a whole number of at most {}", u32::MAX),
         })
 }
 
@@ -634,20 +634,10 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             seconds(profile.cursor_expiry_seconds),
         )
         .or_preset(DEFAULT_CURSOR_EXPIRY),
-        row_cap: Pick::new(
-            None,
-            env_u64(env, "OWNPG_ROW_CAP")?
-                .map(|raw_cap| u32::try_from(raw_cap).unwrap_or(u32::MAX)),
-            profile.row_cap,
-        )
-        .or_preset(DEFAULT_ROW_CAP),
-        byte_cap: Pick::new(
-            None,
-            env_u64(env, "OWNPG_BYTE_CAP")?
-                .map(|raw_cap| u32::try_from(raw_cap).unwrap_or(u32::MAX)),
-            profile.byte_cap,
-        )
-        .or_preset(DEFAULT_BYTE_CAP),
+        row_cap: Pick::new(None, env_u32(env, "OWNPG_ROW_CAP")?, profile.row_cap)
+            .or_preset(DEFAULT_ROW_CAP),
+        byte_cap: Pick::new(None, env_u32(env, "OWNPG_BYTE_CAP")?, profile.byte_cap)
+            .or_preset(DEFAULT_BYTE_CAP),
     };
     if limits.row_cap.value == 0 || limits.row_cap.value > MAX_ROW_CAP {
         return Err(Error::ConfigInvalid {
@@ -1519,6 +1509,18 @@ mod tests {
         let error = resolve_with(FlagLayer::default(), &env, paths).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigInvalid);
         assert!(error.to_string().contains("row_cap"));
+    }
+
+    #[test]
+    fn a_byte_cap_past_the_range_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Environment::default()
+            .with_var("OWNPG_DATABASE", "app")
+            .with_var("OWNPG_BYTE_CAP", "4294967296");
+        let paths = paths_under(dir.path());
+        let error = resolve_with(FlagLayer::default(), &env, paths).unwrap_err();
+        assert_eq!(error.id(), ErrorId::ConfigInvalid);
+        assert!(error.to_string().contains("OWNPG_BYTE_CAP"));
     }
 
     #[test]

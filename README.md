@@ -269,7 +269,11 @@ Settings for the HTTP listener:
 
 With `OTEL_EXPORTER_OTLP_ENDPOINT` set, OwnPG sends OpenTelemetry metrics over OTLP/HTTP: tool calls, refusals, call duration, open handles, dropped audit lines, refused HTTP requests, and the database connection pool (`db.client.connection.count`, `db.client.connection.max`, and `db.client.connection.pending_requests`).
 
-`docker-compose.yml` in the repository root runs a full deployment: PostgreSQL on an internal network, Docker secrets for the database password and bearer tokens, and a read-only OwnPG service. The PostgreSQL data volume is external, so create it once with `docker volume create ownpg-postgres-data`. The files under `secrets/` are mounted as they are and must be readable by user id 65532, the user the image runs as.
+`docker-compose.yml` in the repository root runs a full deployment: PostgreSQL on an internal network, Docker secrets for the database password and bearer tokens, and a read-only OwnPG service. The PostgreSQL data volume is external, so create it once with `docker volume create ownpg-postgres-data`. The files under `secrets/` are mounted as they are and must be readable by user id 65532, the user the image runs as. The compose file mounts three of them:
+
+- `secrets/ownpg_tokens`: the bearer token file described above.
+- `secrets/pgpass`: one libpq password line for the `app_reader` role, `postgres:5432:app:app_reader:<password>`.
+- `secrets/postgres_password`: the `app_admin` password, alone on one line.
 
 ### Connecting a remote client
 

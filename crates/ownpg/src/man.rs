@@ -124,11 +124,15 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
         "OWNPG_BODY_CAP_BYTES, OWNPG_RATE_LIMIT_PER_MINUTE, OWNPG_MAX_CONNECTIONS, OWNPG_POOL_SIZE, OWNPG_SHUTDOWN_SECONDS, OWNPG_OLDER_CLIENT_SESSIONS",
         "HTTP limits",
     ),
-    ("OTEL_EXPORTER_OTLP_ENDPOINT", "where metrics go when set"),
+    (
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "where metrics and traces go when set",
+    ),
     (
         "RUST_LOG",
         "extra log directives that compose with -v and -q",
     ),
+    ("RUST_BACKTRACE", "whether a Rust panic prints a backtrace"),
     ("NO_COLOR", "honored; OwnPG never colors its writer"),
 ];
 
@@ -260,6 +264,8 @@ mod tests {
             include_str!("../../ownpg-core/src/config/resolve.rs"),
             include_str!("../../ownpg-core/src/config/http.rs"),
             include_str!("../../ownpg-core/src/config/libpq.rs"),
+            include_str!("logging.rs"),
+            include_str!("main.rs"),
             include_str!("cli.rs"),
             include_str!("context.rs"),
         ];
@@ -270,7 +276,12 @@ mod tests {
             .join(" ");
         let mut checked = 0;
         for source in sources {
-            for (marker, skip) in [("\"OWNPG_", 1), ("(\"PG", 2)] {
+            for (marker, skip) in [
+                ("\"OWNPG_", 1),
+                ("(\"PG", 2),
+                ("\"RUST_", 1),
+                ("\"OTEL_", 1),
+            ] {
                 for (index, _) in source.match_indices(marker) {
                     let rest = &source[index + skip..];
                     let end = rest.find('"').unwrap_or(rest.len());

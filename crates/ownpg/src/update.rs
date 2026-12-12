@@ -12,8 +12,7 @@ const RELEASES_URL: &str =
 const UPGRADE: &str = "brew upgrade devops-infinity/tap/ownpg, or cargo install ownpg --locked";
 
 pub(crate) fn run(args: &UpdateArgs) -> Result<ExitClass> {
-    let url = std::env::var("OWNPG_UPDATE_URL").unwrap_or_else(|_| RELEASES_URL.to_owned());
-    let latest = fetch(&url)?;
+    let latest = fetch(RELEASES_URL)?;
     let current = ownpg_core::VERSION.to_owned();
     let update = newer(&latest, &current);
     if args.json {
