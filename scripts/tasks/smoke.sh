@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$REPO/tools/lib.sh"
-require_bash 4.4 "$REPO/tools/smoke.sh" "$@"
+REPO="${DEVKIT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+source "$REPO/scripts/tasks/lib.sh"
+require_bash 4.4 "$REPO/scripts/tasks/smoke.sh" "$@"
 shopt -s inherit_errexit
 
 usage() {
 	cat <<'USAGE'
-Usage: tools/smoke.sh [--help] [BASE_URL]
+Usage: scripts/smoke.sh -- [--help] [BASE_URL]
 Call a running OwnPG server (default http://127.0.0.1:8765) and check its
 health routes, the MCP handshake and tool list, the REST tool list and one
-tool, the OpenAPI document, the capabilities, and the agent skill. It starts
+tool, the OpenAPI document, the capabilities, the agent skill, and the
+Prometheus counters. When the server loads the monitoring or host group, it
+also checks pg_topology, pg_backup_list, and pg_migration_status. It starts
 no server and changes nothing in the database.
 Environment:
   OWNPG_BEARER_TOKENS    the server's own value: entries separated by a semicolon,
@@ -75,6 +77,17 @@ check() {
 	fi
 }
 
+has_tool() {
+	python3 - "$WORK/rest-tools.json" "$1" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as handle:
+    tools = json.load(handle).get("tools", [])
+print("yes" if any(tool.get("name") == sys.argv[2] for tool in tools) else "no")
+PY
+}
+
 check "healthz" curl -fsS "$BASE/healthz/live"
 check "readyz" curl -fsS "$BASE/healthz/ready"
 
@@ -102,6 +115,24 @@ curl -fsS -X POST "${TOKEN_HEADER[@]}" \
 	-H 'content-type: application/json' \
 	-d '{}' "$BASE/v1/tools/pg_health" >"$WORK/rest-call.json"
 curl -fsS "${TOKEN_HEADER[@]}" "$BASE/metrics" >"$WORK/metrics.json"
+curl -fsS "${TOKEN_HEADER[@]}" "$BASE/metrics/prometheus" >"$WORK/prometheus.txt"
+mkdir -p "$WORK/migrations"
+printf 'SELECT 1;\n' >"$WORK/migrations/0001_smoke.sql"
+if [[ "$(has_tool pg_topology)" == yes ]]; then
+	curl -fsS -X POST "${TOKEN_HEADER[@]}" \
+		-H 'content-type: application/json' \
+		-d '{}' "$BASE/v1/tools/pg_topology" >"$WORK/topology.json"
+fi
+if [[ "$(has_tool pg_backup_list)" == yes ]]; then
+	curl -fsS -X POST "${TOKEN_HEADER[@]}" \
+		-H 'content-type: application/json' \
+		-d '{}' "$BASE/v1/tools/pg_backup_list" >"$WORK/backup-list.json"
+fi
+if [[ "$(has_tool pg_migration_status)" == yes ]]; then
+	curl -fsS -X POST "${TOKEN_HEADER[@]}" \
+		-H 'content-type: application/json' \
+		-d "{\"directory\":\"$WORK/migrations\"}" "$BASE/v1/tools/pg_migration_status" >"$WORK/migration.json"
+fi
 
 python3 - "$WORK" <<'PYJSON'
 import json
@@ -155,6 +186,31 @@ metrics = load("metrics.json")
 if metrics.get("calls", 0) < 1:
     raise SystemExit("GET /metrics counted no calls")
 
+prometheus = (root / "prometheus.txt").read_text()
+if "# TYPE ownpg_calls_total counter" not in prometheus or "ownpg_calls_total " not in prometheus:
+    raise SystemExit("GET /metrics/prometheus did not return the call counter")
+
+
+def content(name):
+    answer = load(name)
+    if answer.get("isError") is True:
+        raise SystemExit(f"{name} failed: {answer}")
+    return answer.get("structuredContent") or {}
+
+
+if (root / "topology.json").exists():
+    topology = content("topology.json")
+    if topology.get("row_count", 0) < 1:
+        raise SystemExit("pg_topology answered with no rows")
+if (root / "backup-list.json").exists():
+    listing = content("backup-list.json")
+    if "directory" not in listing:
+        raise SystemExit("pg_backup_list answered without a directory")
+if (root / "migration.json").exists():
+    migration = content("migration.json")
+    if migration.get("pending", 0) < 1:
+        raise SystemExit("pg_migration_status did not report the sample file as pending")
+
 call = load("rest-call.json")
 if call.get("isError") is True:
     raise SystemExit(f"POST /v1/tools/pg_health failed: {call}")
@@ -165,4 +221,5 @@ print(f"server {server['version']}, {len(tools)} MCP tools, {rest['tool_count']}
 PYJSON
 say SUCCESS "mcp handshake and tools/list"
 say SUCCESS "rest tools, openapi, capabilities, skill, and one call"
+say SUCCESS "prometheus counters, topology, backups, and migrations where loaded"
 say SUCCESS "smoke test passed against $BASE"

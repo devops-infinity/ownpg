@@ -69,3 +69,9 @@ The caller name is the bearer token name. `tools` restricts the tool list the ca
 ## Logging
 
 `-v` adds detail and repeats for trace, `-q` quiets it, `--log-format` takes `text` or `json`, and `--log-file` writes a rotated file. `RUST_LOG` composes with the flags.
+
+## Agent skill
+
+- `ownpg skill install --to TARGET` writes the built skill. `TARGET` is `claude` (`~/.claude/skills`), `agents` (`~/.agents/skills`), `auto` (every tool folder that exists), or an absolute skills folder. `--dry-run` reports the path and writes nothing.
+- `serve` and `ownpg` with no command write it at startup. `OWNPG_SKILL_AUTO_INSTALL=off`, or a `skill-auto-install` file in the data directory containing `off`, stops that.
+- An identical copy is left alone; a changed skill replaces it, and a symbolic link in the way is refused.

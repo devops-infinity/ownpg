@@ -25,7 +25,7 @@ const SETTINGS_DESCRIPTION: &str = "List server settings from pg_settings with v
 
 const TOP_QUERIES_DESCRIPTION: &str = "List the statements with the highest cost from pg_stat_statements: calls, total and mean execution time, rows, shared block hits and reads, and the normalized statement. order_by picks the ranking column. The extension must be installed in this database; the tool says so when it is absent. Sorted by the chosen column, largest first, then queryid.";
 
-async fn run_catalog(call: &Call, operation: &str, sql: &str, row_cap: u32) -> Outcome {
+pub(crate) async fn run_catalog(call: &Call, operation: &str, sql: &str, row_cap: u32) -> Outcome {
     let classification = verify(sql, &["SelectStmt"])?;
     let mut facts = facts_for(&classification);
     facts.operation = Some(operation.to_owned());

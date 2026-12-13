@@ -14,34 +14,34 @@ See `README.md` for what the project does and how to run it, `ARCHITECTURE.md` f
 
 ## Local verification
 
-This repository enforces its conventions locally, not in a hosted CI service. Run `tools/install-hooks.sh` once per checkout to point git at `.githooks/`: `.githooks/pre-commit` scans staged changes for secrets with `gitleaks`, and `.githooks/pre-push` runs `tools/verify.sh`, the full gate, before a push is allowed to leave the machine. Run `tools/verify.sh` directly at any time to check the same gate without pushing.
+This repository enforces its conventions locally, not in a hosted CI service. Run `scripts/setup.sh` once per checkout to point git at `.githooks/`: `.githooks/pre-commit` scans staged changes for secrets with `gitleaks`, and `.githooks/pre-push` runs `scripts/verify.sh`, the full gate, before a push is allowed to leave the machine. Run `scripts/verify.sh` directly at any time to check the same gate without pushing.
 
 ## Conventions this repository enforces
 
 - `cargo fmt --all -- --check`: formatting.
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: lint, denying every warning.
-- `cargo build --workspace --all-targets --all-features --locked` and `cargo check --workspace --all-targets --all-features --locked`: the build and the type check that `tools/verify.sh` runs before the tests.
-- `cargo nextest run --workspace --all-features --locked`: unit and integration tests. `cargo test --workspace --all-features --locked --doc`: doc tests. The live database tests need `OWNPG_TEST_DSN`, a libpq connection string or URI for a role that can create databases; `tools/verify.sh` stops without it unless `OWNPG_SKIP_LIVE_TESTS=1` is set, so a run never passes with the live tests silently skipped.
+- `cargo build --workspace --all-targets --all-features --locked` and `cargo check --workspace --all-targets --all-features --locked`: the build and the type check that `scripts/verify.sh` runs before the tests.
+- `cargo nextest run --workspace --all-features --locked`: unit and integration tests. `cargo test --workspace --all-features --locked --doc`: doc tests. The live database tests need `OWNPG_TEST_DSN`, a libpq connection string or URI for a role that can create databases; `scripts/verify.sh` stops without it unless `OWNPG_SKIP_LIVE_TESTS=1` is set, so a run never passes with the live tests silently skipped.
 - `cargo doc --workspace --all-features --no-deps --locked` with `RUSTDOCFLAGS=-D warnings`: the documentation build stays clean.
 - `cargo machete`: no unused dependencies.
 - `cargo audit --deny warnings` and `cargo deny check`: dependency advisories, license, and source checks against `deny.toml`.
-- `bash -n` on every tracked shell script, then `shellcheck -x -P .` and `shfmt -d` on `tools/*.sh` and `.githooks/pre-commit`/`.githooks/pre-push`: every shell script parses, lints clean, and stays formatted. `shellcheck`, `shfmt`, and `bats` must be installed; the gate stops when one is missing. The scripts need bash 4.4 or newer and hand themselves to a bash from Homebrew or `/usr/local` when an earlier one starts them. `bats tools/tests/toolset.bats` covers `tools/lib.sh`, `tools/install-hooks.sh`, both git hooks, and the comment-detection pattern this file's own gate uses.
-- Every tracked file under `crates/`, `tools/`, and the repository root's markdown files is grepped for the em-dash character, and the same scope excluding `LICENSE-*` is grepped for a short list of words that flag borrowed or superseded code. Every tracked `.rs` file is grepped for a code comment, and every tracked shell, TOML, YAML, and Docker file for a `#` comment line. See `tools/verify.sh` for the exact patterns.
+- `bash -n` on every tracked shell script, then `shellcheck -x -P .` and `shfmt -d` on `scripts/tasks/*.sh` and `.githooks/pre-commit`/`.githooks/pre-push`: every shell script parses, lints clean, and stays formatted. `shellcheck`, `shfmt`, and `bats` must be installed; the gate stops when one is missing. The scripts need bash 4.4 or newer and hand themselves to a bash from Homebrew or `/usr/local` when an earlier one starts them. `bats scripts/tests/toolset.bats` covers `scripts/tasks/lib.sh`, `scripts/tasks/install-hooks.sh`, both git hooks, and the comment-detection pattern this file's own gate uses.
+- Every tracked file under `crates/`, `scripts/`, and the repository root's markdown files is grepped for the em-dash character, and the same scope excluding `LICENSE-*` is grepped for a short list of words that flag borrowed or superseded code. Every tracked `.rs` file is grepped for a code comment, and every tracked shell, TOML, YAML, and Docker file for a `#` comment line. See `scripts/verify.sh` for the exact patterns.
 - The repository root's markdown files are grepped against the local AI-footprint word list when that list is present on the machine running the gate; a checkout without it skips this one check with a warning rather than failing.
 - No markdown table appears in any tracked markdown file at the repository root.
-- `cargo semver-checks check-release -p ownpg-core` (public-API compatibility with the published crate) runs in `tools/release.sh` before it publishes, not in `tools/verify.sh`, because it needs the registry to compare against. Line coverage is part of `tools/verify.sh` and fails under 80 percent; coverage instrumentation recompiles the whole workspace, so that step makes a gate run take longer than the others.
+- `cargo semver-checks check-release -p ownpg-core` (public-API compatibility with the published crate) runs in `scripts/release.sh` before it publishes, not in `scripts/verify.sh`, because it needs the registry to compare against. Line coverage is part of `scripts/verify.sh` and fails under 80 percent; coverage instrumentation recompiles the whole workspace, so that step makes a gate run take longer than the others.
 
 ## Do
 
 - Keep business and protocol logic in `ownpg-core`. Keep `ownpg` limited to the CLI shell.
-- Run `tools/verify.sh` before treating a change as finished, or let `.githooks/pre-push` run it for you.
+- Run `scripts/verify.sh` before treating a change as finished, or let `.githooks/pre-push` run it for you.
 - Verify a claim about behavior against the actual source in `crates/`, not against a commit message or an earlier version of a document.
 
 ## Don't
 
 - Don't write `unsafe` code. The workspace denies it (`unsafe_code = "forbid"`).
 - Don't use `unwrap()`, `expect()`, `panic!()`, indexing or slicing, integer division, `todo!()`, `unimplemented!()`, `println!()`, or `eprintln!()` outside test code, and never `dbg!()`. Clippy denies each one.
-- Don't write a code comment anywhere, in any file, for any reason. `tools/verify.sh` refuses one in every Rust, shell, TOML, YAML, and Dockerfile file it scans.
+- Don't write a code comment anywhere, in any file, for any reason. `scripts/verify.sh` refuses one in every Rust, shell, TOML, YAML, and Dockerfile file it scans.
 - Don't add `anyhow`, `openssl`, `openssl-sys`, `native-tls`, `atty`, `ansi_term`, `structopt`, `backoff`, `lazy_static`, or `exitcode` as a dependency. `deny.toml` bans each one by name.
 - Don't add a hosted CI workflow. This repository verifies itself locally, on the machine making the change.
 - Don't restate installation or usage instructions here. `README.md` covers them.

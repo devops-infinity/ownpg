@@ -33,6 +33,17 @@ The server runs in one of three modes, and the tool list follows from it.
 The same tools answer over MCP over stdio, MCP over HTTP at `/mcp`, and REST at `/v1/tools/{name}`.
 The skill itself is the MCP resource `skill://ownpg/SKILL.md` and the REST route `GET /v1/skill`.
 
+## Choose the first tool by job
+
+- A symptom in words, such as "the database is slow" or "locks are piling up": `pg_triage`. Pass `focus` or `table` to narrow it, and `plan_only` to see the plan before it runs.
+- What is in the schema, or how one table is built: `pg_list_objects`, then `pg_describe`.
+- Why one query is slow: `pg_explain`, then `pg_top_queries`, `pg_indexes_health`, and `pg_activity` or `pg_locks` when something is waiting.
+- Whether the database is healthy: `pg_health`, then `pg_topology`, `pg_replication`, and `pg_wal`.
+- Before a release, a switchover, or a failover: `pg_topology`, then `pg_health`.
+- Before a backup or an upgrade: `pg_backup_list`, take a dump, then `pg_backup_check`; after the upgrade, `pg_doctor` and `pg_health`.
+- A schema change or a versioned migration: `pg_migration_status` first, then the DDL tools in a transaction, after a dry run and a confirmation.
+- Who can do what: `pg_privileges`, then `pg_role`, `pg_grant`, and `pg_policy`.
+
 ## Start with the catalog, not with a guess
 
 - `pg_triage` runs a bounded set of read-only checks and returns one verdict with the evidence behind it, plus typed next calls. Start here for a symptom the user describes in words, such as "the database is slow" or "locks are piling up"; `focus` narrows the plan and `table` adds the checks for one table.
@@ -66,7 +77,7 @@ Prefer the structured tools over raw SQL: they validate the table, the columns, 
 - One tool per object family: `pg_table`, `pg_column`, `pg_constraint`, `pg_index`, `pg_view`, `pg_sequence`, `pg_routine`, `pg_trigger`, `pg_type`, `pg_extension`, and `pg_publication`. Each takes an `operation` and the fields that operation needs.
 - `pg_comment` sets or removes a comment on an object.
 - `DROP ... CASCADE` reports every object it would also drop in its dry run. Read that list to the user before confirming, including the schema, the table, and the column it names.
-- A migration is several DDL calls in a transaction. Begin a handle, make the calls, then commit. If one call fails, roll back and report the failing step.
+- A migration is several DDL calls in a transaction. Begin a handle, make the calls, then commit. If one call fails, roll back and report the failing step. Before you apply a versioned migration, call `pg_migration_status` with the directory of .sql files; it compares each version with the schema's `ownpg_migrations` table and reports applied, pending, changed, and missing.
 
 ## Roles and privileges
 
@@ -82,10 +93,13 @@ Prefer the structured tools over raw SQL: they validate the table, the columns, 
 - `pg_activity` lists sessions, `pg_locks` lists lock waits and their blockers, and `pg_top_queries` lists the most expensive statements from `pg_stat_statements`. A missing extension gives `extension.missing`; do not retry.
 - Statement text from these tools has every literal replaced by `?`, and a statement that mentions a password, secret, or credential is withheld. That is intended.
 - `pg_vacuum_needs`, `pg_bloat`, and `pg_indexes_health` show maintenance debt. `pg_replication` and `pg_wal` show standby and WAL state. `pg_settings` lists server settings. `pg_pool_status` reads PgBouncer when OwnPG connects through it.
+- `pg_topology` reports the cluster role, each standby and its replay lag, the replication slots, and whether a synchronous failover target exists. Read it before a switchover or when lag alarms.
 
 ## Host programs
 
 - `pg_dump`, `pg_dumpall_globals`, and `pg_restore` run the PostgreSQL programs on the host and write files into the output directory the operator set. `pg_basebackup` takes a physical backup and needs the `REPLICATION` attribute. `pg_upgrade_check` runs `pg_upgrade --check`.
+- `pg_backup_list` lists the files in the output directory with their size and age. `pg_backup_check` proves an archive is readable with `pg_restore --list`. Neither one restores anything.
+- When the client declares the MCP tasks extension, the host tools and `pg_vacuum` return a task id; poll `tasks/get`, and send `tasks/cancel` when the user changes their mind.
 - These tools are only present when the operator loaded the `host` group and the program is on the host. A program that is not installed gives `host_binary.missing`, and one that runs and fails gives `subprocess.failed`; report either and stop.
 
 ## Prompts and resources
@@ -101,8 +115,9 @@ Read `code` and `remedy` in the structured error, and use `nextCalls` when it is
 - `statement.unparsable`: the statement did not parse. Fix the syntax or use a tool that takes structured arguments.
 - `statement.multiple`: one call takes one statement. Split the script and run the statements in order, or inside a transaction handle.
 - `statement.refused`: the mode or the safety rule refused it. The remedy names the tool family that runs it, or the mode that would allow it. Do not rephrase the statement to get around the rule.
-- `confirmation.required`: dry run first, show the user the effect, then pass `confirm: true`.
+- `confirmation.required`: dry run first, show the user the effect, then pass `confirm: true`. One confirmation covers one call, so a batch needs one per call.
 - `argument.invalid`: a field is missing or has the wrong shape. The error names the field and the schema lists the bounds. Fix the argument.
+- `config.invalid`: a setting or a path the operator owns is unusable, such as `output_dir`. The detail names it; report it instead of retrying with another path.
 - `scope.insufficient`: this caller's token does not grant the tool's scope. Ask the operator for the grant; do not retry.
 - `sql.failed`: PostgreSQL rejected the statement. Read `detail`, fix the cause, and do not retry the same text.
 - `connect.failed`, `connect.tls`, `ssh.failed`, `ssh.host_key_unknown`: the connection layer failed. Report the target and the cause. An unknown host key needs the operator to trust it; never bypass the check.
@@ -113,6 +128,14 @@ Read `code` and `remedy` in the structured error, and use `nextCalls` when it is
 - `pool.exhausted`, `server.not_ready`: the server is busy or not ready. Wait and retry once, then report.
 - `commit.outcome_unknown`: verify the row state before any retry.
 - `call.cancelled`: the call was cancelled. Nothing partial is committed outside a transaction handle.
+
+## What this server does not do
+
+- It serves one database and one schema. A second database is another server entry, not another argument.
+- It runs no scheduler and sends no alerts. A backup or a maintenance job is a call you make, or a job the operator schedules; never tell the user a scheduled backup ran.
+- `pg_backup_check` proves an archive is readable; it does not restore it. A restore rehearsal is a separate run with its own result.
+- `pg_migration_status` reports state; it does not apply files. Apply a migration with the DDL tools, inside a transaction, and record what ran.
+- It has no user or team model. Identity is the token or OAuth claim the operator configured, and the caller policy bounds it.
 
 ## Before you reply
 

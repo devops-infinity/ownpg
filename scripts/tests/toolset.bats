@@ -3,15 +3,15 @@
 bats_require_minimum_version 1.5.0
 
 setup() {
-	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX DEVKIT_ROOT DEVKIT_TMP DEVKIT_VERB DEVKIT_YES DEVKIT_STRICT
 	REPO_ROOT="$(cd -- "$BATS_TEST_DIRNAME/../.." && pwd)"
 	TEST_REPO="$BATS_TEST_TMPDIR/repo"
-	mkdir -p "$TEST_REPO/tools" "$TEST_REPO/.githooks"
-	cp "$REPO_ROOT/tools/lib.sh" "$TEST_REPO/tools/lib.sh"
-	cp "$REPO_ROOT/tools/install-hooks.sh" "$TEST_REPO/tools/install-hooks.sh"
+	mkdir -p "$TEST_REPO/scripts/tasks" "$TEST_REPO/.githooks"
+	cp "$REPO_ROOT/scripts/tasks/lib.sh" "$TEST_REPO/scripts/tasks/lib.sh"
+	cp "$REPO_ROOT/scripts/tasks/install-hooks.sh" "$TEST_REPO/scripts/tasks/install-hooks.sh"
 	cp "$REPO_ROOT/.githooks/pre-commit" "$TEST_REPO/.githooks/pre-commit"
 	cp "$REPO_ROOT/.githooks/pre-push" "$TEST_REPO/.githooks/pre-push"
-	chmod +x "$TEST_REPO/tools/install-hooks.sh" "$TEST_REPO/.githooks/pre-commit" "$TEST_REPO/.githooks/pre-push"
+	chmod +x "$TEST_REPO/scripts/tasks/install-hooks.sh" "$TEST_REPO/.githooks/pre-commit" "$TEST_REPO/.githooks/pre-push"
 	cd "$TEST_REPO" || exit
 	git init -q
 	git config user.email "test@example.com"
@@ -25,36 +25,36 @@ setup() {
 }
 
 @test "lib.sh say() writes a UTC timestamp, the level, and the message to stderr, not stdout" {
-	run --separate-stderr bash -c 'source tools/lib.sh; say SUCCESS "hello"'
+	run --separate-stderr bash -c 'source scripts/tasks/lib.sh; say SUCCESS "hello"'
 	[ "$status" -eq 0 ]
 	[ -z "$output" ]
 	[[ "$stderr" =~ ^${TIMESTAMP}\ \[SUCCESS\]\ hello$ ]]
 }
 
 @test "lib.sh die() prints a timestamped FAILED line to stderr and exits 1" {
-	run --separate-stderr bash -c 'source tools/lib.sh; die "went wrong"'
+	run --separate-stderr bash -c 'source scripts/tasks/lib.sh; die "went wrong"'
 	[ "$status" -eq 1 ]
 	[[ "$stderr" =~ ^${TIMESTAMP}\ \[FAILED\]\ went\ wrong$ ]]
 }
 
 @test "version_at_least accepts equal and newer versions and rejects older ones" {
-	run bash -c 'source tools/lib.sh; version_at_least 1.8.2 1.8.2 && version_at_least 8.22.0 8.7.1 && version_at_least 5.3 4.4 && version_at_least 1.10 1.9.9'
+	run bash -c 'source scripts/tasks/lib.sh; version_at_least 1.8.2 1.8.2 && version_at_least 8.22.0 8.7.1 && version_at_least 5.3 4.4 && version_at_least 1.10 1.9.9'
 	[ "$status" -eq 0 ]
-	run bash -c 'source tools/lib.sh; version_at_least 8.7.1 8.22.0'
+	run bash -c 'source scripts/tasks/lib.sh; version_at_least 8.7.1 8.22.0'
 	[ "$status" -eq 1 ]
-	run bash -c 'source tools/lib.sh; version_at_least 1.7 1.8.2'
+	run bash -c 'source scripts/tasks/lib.sh; version_at_least 1.7 1.8.2'
 	[ "$status" -eq 1 ]
-	run bash -c 'source tools/lib.sh; version_at_least 1.8.x 1.8.2'
+	run bash -c 'source scripts/tasks/lib.sh; version_at_least 1.8.x 1.8.2'
 	[ "$status" -eq 1 ]
 }
 
 @test "require_bash passes on this bash and names the floor when bash is too old" {
-	run bash -c 'source tools/lib.sh; require_bash 4.4'
+	run bash -c 'source scripts/tasks/lib.sh; require_bash 4.4'
 	[ "$status" -eq 0 ]
-	run --separate-stderr bash -c 'source tools/lib.sh; require_bash 99.0'
+	run --separate-stderr bash -c 'source scripts/tasks/lib.sh; require_bash 99.0'
 	[ "$status" -eq 1 ]
 	[[ "$stderr" == *"bash 99.0 or newer is required"* ]]
-	run --separate-stderr bash -c 'source tools/lib.sh; require_bash 99.0 /dev/null'
+	run --separate-stderr bash -c 'source scripts/tasks/lib.sh; require_bash 99.0 /dev/null'
 	[ "$status" -eq 1 ]
 	[[ "$stderr" == *"brew install bash"* ]]
 }
@@ -70,19 +70,19 @@ setup() {
 	done
 	[[ -n "$newer" ]] || skip "no newer bash is installed"
 	local script="$BATS_TEST_TMPDIR/probe.sh"
-	printf '%s\n' '#!/bin/bash' 'source "$1/tools/lib.sh"' 'require_bash 4.4 "$0" "$@"' 'printf "%s.%s\n" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"' >"$script"
+	printf '%s\n' '#!/bin/bash' 'source "$1/scripts/tasks/lib.sh"' 'require_bash 4.4 "$0" "$@"' 'printf "%s.%s\n" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"' >"$script"
 	run /bin/bash "$script" "$PWD"
 	[ "$status" -eq 0 ]
 	[[ "$output" =~ ^([5-9]|4\.[4-9]) ]]
 }
 
 @test "live_tests_enabled succeeds when OWNPG_TEST_DSN is set" {
-	run env OWNPG_TEST_DSN="postgresql://tester@127.0.0.1:5432/postgres" bash -c 'source tools/lib.sh; live_tests_enabled'
+	run env OWNPG_TEST_DSN="postgresql://tester@127.0.0.1:5432/postgres" bash -c 'source scripts/tasks/lib.sh; live_tests_enabled'
 	[ "$status" -eq 0 ]
 }
 
 @test "live_tests_enabled refuses to run without OWNPG_TEST_DSN" {
-	run --separate-stderr env -u OWNPG_TEST_DSN -u OWNPG_SKIP_LIVE_TESTS bash -c 'source tools/lib.sh; live_tests_enabled; echo "continued"'
+	run --separate-stderr env -u OWNPG_TEST_DSN -u OWNPG_SKIP_LIVE_TESTS bash -c 'source scripts/tasks/lib.sh; live_tests_enabled; echo "continued"'
 	[ "$status" -eq 1 ]
 	[ -z "$output" ]
 	[[ "$stderr" == *"OWNPG_TEST_DSN is not set"* ]]
@@ -90,26 +90,26 @@ setup() {
 }
 
 @test "live_tests_enabled treats a blank OWNPG_TEST_DSN as unset" {
-	run --separate-stderr env -u OWNPG_SKIP_LIVE_TESTS OWNPG_TEST_DSN="   " bash -c 'source tools/lib.sh; live_tests_enabled; echo "continued"'
+	run --separate-stderr env -u OWNPG_SKIP_LIVE_TESTS OWNPG_TEST_DSN="   " bash -c 'source scripts/tasks/lib.sh; live_tests_enabled; echo "continued"'
 	[ "$status" -eq 1 ]
 	[[ "$stderr" == *"OWNPG_TEST_DSN is not set"* ]]
 }
 
 @test "live_tests_enabled reports a skip without stopping when OWNPG_SKIP_LIVE_TESTS=1" {
-	run env -u OWNPG_TEST_DSN OWNPG_SKIP_LIVE_TESTS=1 bash -c 'source tools/lib.sh; live_tests_enabled || echo "skipped"'
+	run env -u OWNPG_TEST_DSN OWNPG_SKIP_LIVE_TESTS=1 bash -c 'source scripts/tasks/lib.sh; live_tests_enabled || echo "skipped"'
 	[ "$status" -eq 0 ]
 	[ "$output" = "skipped" ]
 }
 
 @test "acquire_pid_lock takes a free lock and records its own process id" {
-	run bash -c 'source tools/lib.sh; acquire_pid_lock release.lock && [ "$(cat release.lock/pid)" = "$$" ]'
+	run bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock && [ "$(cat release.lock/pid)" = "$$" ]'
 	[ "$status" -eq 0 ]
 }
 
 @test "acquire_pid_lock refuses a lock held by a running process" {
 	mkdir release.lock
 	printf '%s\n' "$$" >release.lock/pid
-	run bash -c 'source tools/lib.sh; acquire_pid_lock release.lock'
+	run bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock'
 	[ "$status" -eq 1 ]
 	[ "$(cat release.lock/pid)" = "$$" ]
 }
@@ -120,25 +120,25 @@ setup() {
 	wait "$gone" || true
 	mkdir release.lock
 	printf '%s\n' "$gone" >release.lock/pid
-	run --separate-stderr bash -c 'source tools/lib.sh; acquire_pid_lock release.lock && [ "$(cat release.lock/pid)" = "$$" ]'
+	run --separate-stderr bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock && [ "$(cat release.lock/pid)" = "$$" ]'
 	[ "$status" -eq 0 ]
 	[[ "$stderr" == *"clearing a stale lock left by process $gone"* ]]
 }
 
 @test "acquire_pid_lock refuses a lock directory with no process id in it" {
 	mkdir release.lock
-	run bash -c 'source tools/lib.sh; acquire_pid_lock release.lock'
+	run bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock'
 	[ "$status" -eq 1 ]
 	[ -d release.lock ]
 }
 
 @test "release_pid_lock removes its own lock and leaves another process's lock alone" {
-	run bash -c 'source tools/lib.sh; acquire_pid_lock release.lock && release_pid_lock release.lock'
+	run bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock && release_pid_lock release.lock'
 	[ "$status" -eq 0 ]
 	[ ! -e release.lock ]
 	mkdir release.lock
 	printf '%s\n' "$$" >release.lock/pid
-	run bash -c 'source tools/lib.sh; release_pid_lock release.lock'
+	run bash -c 'source scripts/tasks/lib.sh; release_pid_lock release.lock'
 	[ "$status" -eq 0 ]
 	[ "$(cat release.lock/pid)" = "$$" ]
 }
@@ -147,7 +147,7 @@ setup() {
 	mkdir bin
 	touch -t 202001010000 bin/.ownpg.abc123 bin/.ownpg.exe.def456 bin/.ownpg.toolong7 bin/ownpg
 	touch bin/.ownpg.fresh1
-	run bash -c 'source tools/lib.sh; sweep_stale_install_temps bin ownpg'
+	run bash -c 'source scripts/tasks/lib.sh; sweep_stale_install_temps bin ownpg'
 	[ "$status" -eq 0 ]
 	[ ! -e bin/.ownpg.abc123 ]
 	[ ! -e bin/.ownpg.exe.def456 ]
@@ -157,15 +157,15 @@ setup() {
 }
 
 @test "sweep_stale_install_temps does nothing when the install directory does not exist" {
-	run bash -c 'source tools/lib.sh; sweep_stale_install_temps missing-dir ownpg'
+	run bash -c 'source scripts/tasks/lib.sh; sweep_stale_install_temps missing-dir ownpg'
 	[ "$status" -eq 0 ]
 }
 
 @test "install-hooks.sh points core.hooksPath at .githooks and makes the hooks executable" {
 	chmod -x .githooks/pre-commit .githooks/pre-push
-	printf '#!/usr/bin/env bash\n' >tools/verify.sh
-	chmod +x tools/verify.sh
-	run tools/install-hooks.sh
+	printf '#!/usr/bin/env bash\n' >scripts/verify.sh
+	chmod +x scripts/verify.sh
+	run scripts/tasks/install-hooks.sh
 	[ "$status" -eq 0 ]
 	run git config --get core.hooksPath
 	[ "$output" = ".githooks" ]
@@ -195,22 +195,22 @@ setup() {
 	[ "$status" -ne 0 ]
 }
 
-@test "pre-push refuses to run when tools/verify.sh is missing" {
+@test "pre-push refuses to run when scripts/verify.sh is missing" {
 	run .githooks/pre-push
 	[ "$status" -eq 1 ]
-	[[ "$output" == *"tools/verify.sh is missing or not executable"* ]]
+	[[ "$output" == *"scripts/verify.sh is missing or not executable"* ]]
 }
 
-@test "pre-push propagates the exit code of tools/verify.sh" {
-	printf '#!/usr/bin/env bash\nexit 7\n' >tools/verify.sh
-	chmod +x tools/verify.sh
+@test "pre-push propagates the exit code of scripts/verify.sh" {
+	printf '#!/usr/bin/env bash\nexit 7\n' >scripts/verify.sh
+	chmod +x scripts/verify.sh
 	run .githooks/pre-push
 	[ "$status" -eq 7 ]
 }
 
-@test "pre-push exits 0 and reports success when tools/verify.sh passes" {
-	printf '#!/usr/bin/env bash\nexit 0\n' >tools/verify.sh
-	chmod +x tools/verify.sh
+@test "pre-push exits 0 and reports success when scripts/verify.sh passes" {
+	printf '#!/usr/bin/env bash\nexit 0\n' >scripts/verify.sh
+	chmod +x scripts/verify.sh
 	run --separate-stderr .githooks/pre-push
 	[ "$status" -eq 0 ]
 	[[ "$stderr" == *"pre-push checks passed"* ]]
@@ -218,19 +218,19 @@ setup() {
 
 @test "verify.sh's Rust comment detector catches a leading comment" {
 	printf '// a leading comment\n' >sample.rs
-	run bash -c 'source tools/lib.sh; printf "sample.rs\0" | rust_comment_lines'
+	run bash -c 'source scripts/tasks/lib.sh; printf "sample.rs\0" | rust_comment_lines'
 	[ "$output" = "sample.rs:1:// a leading comment" ]
 }
 
 @test "verify.sh's Rust comment detector catches a trailing comment" {
 	printf 'let x = 5; // trailing comment\n' >sample.rs
-	run bash -c 'source tools/lib.sh; printf "sample.rs\0" | rust_comment_lines'
+	run bash -c 'source scripts/tasks/lib.sh; printf "sample.rs\0" | rust_comment_lines'
 	[ "$output" = "sample.rs:1:let x = 5; // trailing comment" ]
 }
 
 @test "verify.sh's Rust comment detector catches a block comment" {
 	printf 'let x = 5;\n/* a block comment */\nlet y = 6; /* trailing block */\n' >sample.rs
-	run bash -c 'source tools/lib.sh; printf "sample.rs\0" | rust_comment_lines'
+	run bash -c 'source scripts/tasks/lib.sh; printf "sample.rs\0" | rust_comment_lines'
 	[ "${lines[0]}" = "sample.rs:2:/* a block comment */" ]
 	[ "${lines[1]}" = "sample.rs:3:let y = 6; /* trailing block */" ]
 	[ "${#lines[@]}" -eq 2 ]
@@ -238,7 +238,7 @@ setup() {
 
 @test "verify.sh's Rust comment detector does not flag a URL or a glob in a string literal" {
 	printf 'let url = "https://example.com";\nlet glob = "/*";\n' >sample.rs
-	run bash -c 'source tools/lib.sh; printf "sample.rs\0" | rust_comment_lines'
+	run bash -c 'source scripts/tasks/lib.sh; printf "sample.rs\0" | rust_comment_lines'
 	[ "$status" -eq 0 ]
 	[ -z "$output" ]
 }
@@ -246,7 +246,7 @@ setup() {
 @test "verify.sh's hash comment detector flags a comment line and skips the shebang" {
 	printf '#!/usr/bin/env bash\necho hi\n  # an indented comment\nx=1\n' >sample.sh
 	printf '# a first-line comment\nkey = 1\n' >sample.toml
-	run bash -c 'source tools/lib.sh; printf "sample.sh\0sample.toml\0" | hash_comment_lines'
+	run bash -c 'source scripts/tasks/lib.sh; printf "sample.sh\0sample.toml\0" | hash_comment_lines'
 	[ "${lines[0]}" = "sample.sh:3:  # an indented comment" ]
 	[ "${lines[1]}" = "sample.toml:1:# a first-line comment" ]
 	[ "${#lines[@]}" -eq 2 ]
@@ -254,67 +254,67 @@ setup() {
 
 @test "verify.sh's hash comment detector skips a tracked file that is gone from the working tree" {
 	printf 'key = 1\n' >sample.toml
-	run bash -c 'source tools/lib.sh; printf "gone.toml\0sample.toml\0" | hash_comment_lines'
+	run bash -c 'source scripts/tasks/lib.sh; printf "gone.toml\0sample.toml\0" | hash_comment_lines'
 	[ "$status" -eq 0 ]
 	[ -z "$output" ]
 }
 
 @test "release.sh --resume needs the exact version it finishes" {
-	cp "$REPO_ROOT/tools/release.sh" "$TEST_REPO/tools/release.sh"
-	chmod +x "$TEST_REPO/tools/release.sh"
-	run --separate-stderr tools/release.sh --resume --patch
+	cp "$REPO_ROOT/scripts/tasks/release.sh" "$TEST_REPO/scripts/tasks/release.sh"
+	chmod +x "$TEST_REPO/scripts/tasks/release.sh"
+	run --separate-stderr scripts/tasks/release.sh --resume --patch
 	[ "$status" -eq 1 ]
 	[[ "$stderr" == *"--resume needs the version being finished"* ]]
-	run --separate-stderr tools/release.sh --resume --dry-run --version 1.2.3
+	run --separate-stderr scripts/tasks/release.sh --resume --dry-run --version 1.2.3
 	[ "$status" -eq 1 ]
 	[[ "$stderr" == *"cannot be combined with --dry-run"* ]]
 	[ ! -e .git/release.lock ]
 }
 
 @test "release.sh documents --resume in its usage text" {
-	cp "$REPO_ROOT/tools/release.sh" "$TEST_REPO/tools/release.sh"
-	chmod +x "$TEST_REPO/tools/release.sh"
-	run tools/release.sh --help
+	cp "$REPO_ROOT/scripts/tasks/release.sh" "$TEST_REPO/scripts/tasks/release.sh"
+	chmod +x "$TEST_REPO/scripts/tasks/release.sh"
+	run scripts/tasks/release.sh --help
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"--resume --version X.Y.Z"* ]]
 }
 
 @test "set_json_versions changes only the version values and keeps the layout" {
 	printf '{\n  "name": "ownpg",\n  "version": "0.1.0",\n  "keywords": ["postgres", "mcp"],\n  "packages": [\n    { "registryType": "cargo", "version": "0.1.0" }\n  ]\n}\n' >manifest.json
-	run bash -c 'source tools/lib.sh; set_json_versions manifest.json 0.2.0 out.json .version ".packages[] | select(.registryType == \"cargo\") | .version"'
+	run bash -c 'source scripts/tasks/lib.sh; set_json_versions manifest.json 0.2.0 out.json .version ".packages[] | select(.registryType == \"cargo\") | .version"'
 	[ "$status" -eq 0 ]
 	diff <(sed 's/"0\.1\.0"/"0.2.0"/' manifest.json) out.json
 }
 
 @test "set_json_versions refuses a manifest with a version field outside the given paths" {
 	printf '{\n  "version": "0.1.0",\n  "packages": [\n    { "registryType": "mcpb", "version": "0.1.0" }\n  ]\n}\n' >manifest.json
-	run bash -c 'source tools/lib.sh; set_json_versions manifest.json 0.2.0 out.json .version'
+	run bash -c 'source scripts/tasks/lib.sh; set_json_versions manifest.json 0.2.0 out.json .version'
 	[ "$status" -eq 1 ]
 }
 
 @test "json_versions_match tells a current manifest from one that still needs the bump" {
 	printf '{\n  "version": "0.2.0",\n  "keywords": ["postgres"]\n}\n' >manifest.json
-	run bash -c 'source tools/lib.sh; json_versions_match manifest.json 0.2.0 .version'
+	run bash -c 'source scripts/tasks/lib.sh; json_versions_match manifest.json 0.2.0 .version'
 	[ "$status" -eq 0 ]
-	run bash -c 'source tools/lib.sh; json_versions_match manifest.json 0.3.0 .version'
+	run bash -c 'source scripts/tasks/lib.sh; json_versions_match manifest.json 0.3.0 .version'
 	[ "$status" -eq 1 ]
 }
 
 @test "release.sh --prepare is documented and cannot be combined with --resume" {
-	cp "$REPO_ROOT/tools/release.sh" "$TEST_REPO/tools/release.sh"
-	chmod +x "$TEST_REPO/tools/release.sh"
-	run tools/release.sh --help
+	cp "$REPO_ROOT/scripts/tasks/release.sh" "$TEST_REPO/scripts/tasks/release.sh"
+	chmod +x "$TEST_REPO/scripts/tasks/release.sh"
+	run scripts/tasks/release.sh --help
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"--prepare --patch | --minor | --major | --version X.Y.Z"* ]]
-	run --separate-stderr tools/release.sh --prepare --resume --version 1.2.3
+	run --separate-stderr scripts/tasks/release.sh --prepare --resume --version 1.2.3
 	[ "$status" -eq 1 ]
 	[[ "$stderr" == *"cannot be combined with --prepare"* ]]
 }
 
 @test "release.sh --prepare bumps every release file, keeps the manifest layout, and moves the changelog links" {
-	cp "$REPO_ROOT/tools/release.sh" "$TEST_REPO/tools/release.sh"
+	cp "$REPO_ROOT/scripts/tasks/release.sh" "$TEST_REPO/scripts/tasks/release.sh"
 	cp "$REPO_ROOT/rust-toolchain.toml" "$TEST_REPO/rust-toolchain.toml"
-	chmod +x "$TEST_REPO/tools/release.sh"
+	chmod +x "$TEST_REPO/scripts/tasks/release.sh"
 	mkdir -p crates/ownpg-core/src crates/ownpg/src mcpb
 	printf '[workspace]\nmembers = ["crates/ownpg-core", "crates/ownpg"]\nresolver = "3"\n\n[workspace.package]\nversion = "0.1.0"\nedition = "2024"\n' >Cargo.toml
 	printf '[package]\nname = "ownpg-core"\nversion.workspace = true\nedition.workspace = true\n' >crates/ownpg-core/Cargo.toml
@@ -328,7 +328,7 @@ setup() {
 	cargo generate-lockfile --offline --quiet
 	git add -A
 	git commit -qm fixture
-	run --separate-stderr tools/release.sh --prepare --patch
+	run --separate-stderr scripts/tasks/release.sh --prepare --patch
 	[ "$status" -eq 0 ]
 	grep -qxF 'version = "0.1.1"' Cargo.toml
 	grep -qF 'ownpg-core = { path = "../ownpg-core", version = "0.1.1" }' crates/ownpg/Cargo.toml

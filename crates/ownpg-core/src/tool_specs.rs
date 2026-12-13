@@ -365,6 +365,42 @@ pub const PG_UPGRADE_CHECK: ToolSpec = host_tool(
     false,
 );
 
+pub const PG_BACKUP_LIST: ToolSpec = ToolSpec {
+    name: "pg_backup_list",
+    title: "List backups in output_dir",
+    group: Some(ToolGroup::Host),
+    modes: ALL_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: true,
+    is_destructive: false,
+    is_repeat_safe: true,
+    program: None,
+    deprecated: None,
+};
+
+pub const PG_BACKUP_CHECK: ToolSpec = ToolSpec {
+    name: "pg_backup_check",
+    title: "Check that a backup archive is readable",
+    group: Some(ToolGroup::Host),
+    modes: ALL_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: true,
+    is_destructive: false,
+    is_repeat_safe: true,
+    program: Some("pg_restore"),
+    deprecated: None,
+};
+
+pub const PG_TOPOLOGY: ToolSpec = monitoring_tool(
+    "pg_topology",
+    "Report the cluster topology and failover readiness",
+);
+
+pub const PG_MIGRATION_STATUS: ToolSpec = monitoring_tool(
+    "pg_migration_status",
+    "Compare migration files with the applied history",
+);
+
 pub const TOOLS: &[ToolSpec] = &[
     PG_LIST_OBJECTS,
     PG_DESCRIBE,
@@ -417,6 +453,10 @@ pub const TOOLS: &[ToolSpec] = &[
     PG_RESTORE,
     PG_BASEBACKUP,
     PG_UPGRADE_CHECK,
+    PG_BACKUP_LIST,
+    PG_BACKUP_CHECK,
+    PG_TOPOLOGY,
+    PG_MIGRATION_STATUS,
 ];
 
 #[must_use]

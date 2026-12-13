@@ -82,6 +82,69 @@ fn base_command(program: &Path) -> tokio::process::Command {
     command
 }
 
+const CAPTURE_BYTE_CAP: usize = 4 * 1024 * 1024;
+
+pub(crate) struct Captured {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+pub(crate) async fn capture_program(
+    call: &Call,
+    program: &str,
+    arguments: &[String],
+    timeout: Duration,
+) -> Result<Captured> {
+    let settings = call.settings();
+    let Some(path) = find_program(settings, program) else {
+        return Err(Error::HostBinaryMissing {
+            name: program.to_owned(),
+        });
+    };
+    let environment = connection_env(call).await?;
+    let mut command = base_command(&path);
+    for (key, value) in &environment.vars {
+        command.env(key, value);
+    }
+    for argument in arguments {
+        command.arg(argument);
+    }
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) => Ok(Captured {
+            exit_code: output.status.code(),
+            stdout: String::from_utf8_lossy(
+                output
+                    .stdout
+                    .get(..CAPTURE_BYTE_CAP)
+                    .unwrap_or(&output.stdout),
+            )
+            .into_owned(),
+            stderr: String::from_utf8_lossy(
+                output
+                    .stderr
+                    .get(..CAPTURE_BYTE_CAP)
+                    .unwrap_or(&output.stderr),
+            )
+            .into_owned(),
+            timed_out: false,
+        }),
+        Ok(Err(error)) => Err(Error::SubprocessFailed {
+            program: program.to_owned(),
+            status: error.to_string(),
+        }),
+        Err(_) => Ok(Captured {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+        }),
+    }
+}
+
 pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
     let mut report_lines = Vec::new();
     for name in PROGRAMS {
@@ -285,7 +348,7 @@ fn restrict_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn output_dir(call: &Call) -> Result<PathBuf> {
+pub(crate) fn output_dir(call: &Call) -> Result<PathBuf> {
     let Some(dir) = &call.settings().output_dir else {
         return Err(Error::ConfigInvalid {
             setting: "output_dir".to_owned(),
@@ -342,7 +405,7 @@ const RESERVED_WINDOWS_STEMS: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-fn output_name(argument: &str, value_text: &str) -> Result<String> {
+pub(crate) fn output_name(argument: &str, value_text: &str) -> Result<String> {
     let name = value_text.trim();
     let stem = name
         .split('.')
@@ -367,7 +430,7 @@ fn output_name(argument: &str, value_text: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-const PARTIAL_SUFFIX: &str = ".ownpg-partial";
+pub(crate) const PARTIAL_SUFFIX: &str = ".ownpg-partial";
 
 fn refuse_existing(path: &Path) -> Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
@@ -419,7 +482,7 @@ fn prepared_directory(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
     Ok((path, staging))
 }
 
-fn existing_input(dir: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn existing_input(dir: &Path, name: &str) -> Result<PathBuf> {
     let path = dir.join(name);
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| Error::ArgumentInvalid {
         argument: "file".to_owned(),

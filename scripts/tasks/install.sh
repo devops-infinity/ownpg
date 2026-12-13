@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$REPO/tools/lib.sh"
-require_bash 4.4 "$REPO/tools/reinstall.sh" "$@"
+REPO="${DEVKIT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+source "$REPO/scripts/tasks/lib.sh"
+require_bash 4.4 "$REPO/scripts/tasks/install.sh" "$@"
 shopt -s inherit_errexit
 BIN="ownpg"
 PROFILE="release"
@@ -19,7 +19,7 @@ STALE_HASHES=""
 
 usage() {
 	cat <<'USAGE'
-Usage: tools/reinstall.sh [options]
+Usage: scripts/install.sh -- [options]
 
   --debug           build the debug profile instead of release
   --dir <path>      install into this directory (default ~/.local/bin)
@@ -387,7 +387,7 @@ if [[ $PRUNE_ONLY -eq 1 ]]; then
 fi
 
 if [[ $SKIP_GATE -eq 0 ]]; then
-	"$REPO/tools/verify.sh" || die "the verification gate failed; pass --skip-gate to install without it"
+	"$REPO/scripts/verify.sh" || die "the verification gate failed; pass --skip-gate after -- to install without it"
 else
 	say WARNING "skipping the verification gate"
 fi

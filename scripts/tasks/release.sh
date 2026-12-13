@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$REPO/tools/lib.sh"
-require_bash 4.4 "$REPO/tools/release.sh" "$@"
+REPO="${DEVKIT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+source "$REPO/scripts/tasks/lib.sh"
+require_bash 4.4 "$REPO/scripts/tasks/release.sh" "$@"
 shopt -s inherit_errexit
 LIB_CRATE="ownpg-core"
 BIN_CRATE="ownpg"
@@ -50,12 +50,12 @@ CRATE_BODY_FILE=""
 
 usage() {
 	cat <<'USAGE'
-Usage: tools/release.sh --prepare --patch | --minor | --major | --version X.Y.Z
-       tools/release.sh --version X.Y.Z [options]
-       tools/release.sh --patch | --minor | --major --branch NAME [options]
-       tools/release.sh --dry-run --patch
-       tools/release.sh --resume --version X.Y.Z
-       tools/release.sh --yank X.Y.Z | --unyank X.Y.Z
+Usage: scripts/release.sh -- --prepare --patch | --minor | --major | --version X.Y.Z
+       scripts/release.sh -- --version X.Y.Z [options]
+       scripts/release.sh -- --patch | --minor | --major --branch NAME [options]
+       scripts/release.sh -- --dry-run --patch
+       scripts/release.sh -- --resume --version X.Y.Z
+       scripts/release.sh -- --yank X.Y.Z | --unyank X.Y.Z
 
   --major          release the next major version, worked out from the current one
   --minor          release the next minor version
@@ -104,8 +104,8 @@ Environment:
   OWNPG_SKIP_CONTAINER      set to 1 to skip pushing the container image
   OWNPG_ALLOW_PARTIAL       set to 1 to continue past a missing cross toolchain instead of stopping
   CARGO_REGISTRY_TOKEN      the crates.io API token, when cargo login has not stored one
-  OWNPG_TEST_DSN            the database tools/verify.sh runs the live tests against; see that script
-  OWNPG_SKIP_LIVE_TESTS     set to 1 to let tools/verify.sh skip the live tests when OWNPG_TEST_DSN is unset
+  OWNPG_TEST_DSN            the database scripts/verify.sh runs the live tests against; see that script
+  OWNPG_SKIP_LIVE_TESTS     set to 1 to let scripts/verify.sh skip the live tests when OWNPG_TEST_DSN is unset
 USAGE
 }
 
@@ -128,7 +128,7 @@ print_manual_binary_steps() {
 }
 
 print_manual_finish() {
-	say INFO "finish with: tools/release.sh --resume --version $VERSION"
+	say INFO "finish with: scripts/release.sh -- --resume --version $VERSION"
 	say INFO "or by hand with:"
 	if ! branch_is_protected "$BRANCH"; then
 		printf '  git add -- %s\n' "$(tracked_release_files | tr '\n' ' ')"
@@ -242,14 +242,14 @@ branch_is_protected() {
 }
 
 require_prepared_release() {
-	local fix="land the bump through a pull request first (tools/release.sh --prepare --version $VERSION on a new branch), then rerun this from $BRANCH"
+	local fix="land the bump through a pull request first (scripts/release.sh -- --prepare --version $VERSION on a new branch), then rerun this from $BRANCH"
 	[[ "$VERSION" == "$CURRENT_VERSION" ]] ||
-		die "tools/release.sh never commits to $BRANCH, which is on $CURRENT_VERSION, not $VERSION; $fix"
+		die "scripts/release.sh never commits to $BRANCH, which is on $CURRENT_VERSION, not $VERSION; $fix"
 	[[ -f "$CHANGELOG" ]] || return 0
 	grep -qF "## [$VERSION]" "$CHANGELOG" ||
-		die "tools/release.sh never commits to $BRANCH, and $CHANGELOG has no [$VERSION] section; $fix"
+		die "scripts/release.sh never commits to $BRANCH, and $CHANGELOG has no [$VERSION] section; $fix"
 	grep -qF "[$VERSION]: " "$CHANGELOG" ||
-		die "tools/release.sh never commits to $BRANCH, and $CHANGELOG has no [$VERSION] link; $fix"
+		die "scripts/release.sh never commits to $BRANCH, and $CHANGELOG has no [$VERSION] link; $fix"
 }
 
 refuse_commit_on_protected_branch() {
@@ -260,7 +260,7 @@ refuse_commit_on_protected_branch() {
 	changed="$(git status --porcelain -- "${files[@]}" | cut -c4- | tr '\n' ' ')"
 	[[ -n "${changed// /}" ]] || return 0
 	restore_tree
-	die "tools/release.sh never commits to $BRANCH, but this release would change: ${changed% }; land that through a pull request (tools/release.sh --prepare --version $VERSION on a new branch), then rerun"
+	die "scripts/release.sh never commits to $BRANCH, but this release would change: ${changed% }; land that through a pull request (scripts/release.sh -- --prepare --version $VERSION on a new branch), then rerun"
 }
 
 require_minisign_key() {
@@ -376,7 +376,7 @@ check_registry_state() {
 	fi
 	if [[ $LIB_PUBLISHED -eq 1 ]]; then
 		[[ $RESUME_REQUESTED -eq 1 ]] ||
-			die "$VERSION is already on crates.io for $LIB_CRATE$([[ $BIN_PUBLISHED -eq 1 ]] && printf ' and %s' "$BIN_CRATE"); a published version cannot be replaced, so finish it with: tools/release.sh --resume --version $VERSION"
+			die "$VERSION is already on crates.io for $LIB_CRATE$([[ $BIN_PUBLISHED -eq 1 ]] && printf ' and %s' "$BIN_CRATE"); a published version cannot be replaced, so finish it with: scripts/release.sh -- --resume --version $VERSION"
 		IRREVERSIBLE=1
 		say WARNING "this run resumes a part-finished $VERSION release; steps that already happened are skipped"
 		return 0
@@ -578,10 +578,10 @@ confirm() {
 		say WARNING "--yes was given, so the confirmation is skipped"
 		return 0
 	fi
-	[[ -t 0 ]] || die "no terminal to confirm on; pass --yes for an unattended run"
+	[[ -r /dev/tty ]] || die "no terminal to confirm on; pass --yes for an unattended run"
 	local typed=""
-	printf 'type %s to continue, anything else stops here: ' "$want"
-	IFS= read -r typed || true
+	printf 'type %s to continue, anything else stops here: ' "$want" >/dev/tty
+	IFS= read -r typed </dev/tty || true
 	[[ "$typed" == "$want" ]] || die "that did not match $want; nothing was published"
 }
 
@@ -691,11 +691,11 @@ build_dist_artifacts() {
 		[[ "${OWNPG_ALLOW_PARTIAL:-0}" == "1" ]] ||
 			die "built ${#built[@]} of ${#targets[@]} targets; install the missing cross toolchains, or set OWNPG_ALLOW_PARTIAL=1 to publish this partial set on purpose (crates.io and the tag are already live either way)"
 		if [[ $ASSUME_YES -ne 1 ]]; then
-			[[ -t 0 ]] || die "no terminal to confirm a partial target set on; pass --yes for an unattended run"
+			[[ -r /dev/tty ]] || die "no terminal to confirm a partial target set on; pass --yes for an unattended run"
 			local typed=""
 			printf 'built %s of %s targets (%s); type %s to publish this partial set, anything else stops here: ' \
-				"${#built[@]}" "${#targets[@]}" "${built[*]}" "$VERSION"
-			IFS= read -r typed || true
+				"${#built[@]}" "${#targets[@]}" "${built[*]}" "$VERSION" >/dev/tty
+			IFS= read -r typed </dev/tty || true
 			[[ "$typed" == "$VERSION" ]] ||
 				die "that did not match $VERSION; crates.io and the tag are already live, finish the binaries by hand when ready"
 		fi
@@ -936,7 +936,7 @@ sign_checksums() {
 	local sums="target/distrib/sha256.sum"
 	[[ -f "$sums" ]] || die "$sums is missing; the global build did not produce a checksum file"
 	STEP="minisign -Sm $sums"
-	if [[ -t 0 ]]; then
+	if [[ -r /dev/tty ]]; then
 		minisign -Sm "$sums" -s "$MINISIGN_KEY" -t "OwnPG $VERSION" </dev/tty || die "minisign failed"
 	else
 		minisign -Sm "$sums" -s "$MINISIGN_KEY" -t "OwnPG $VERSION" || die "minisign failed; it needs a terminal to ask for the key password"
@@ -1131,7 +1131,7 @@ prepare_release() {
 	say SUCCESS "$LOCK_FILE records $VERSION"
 	step "changelog"
 	move_changelog_section
-	say SUCCESS "the $CURRENT_VERSION -> $VERSION bump is in the working tree; commit it on a branch, merge it through a pull request, then run tools/release.sh --version $VERSION from $BRANCH"
+	say SUCCESS "the $CURRENT_VERSION -> $VERSION bump is in the working tree; commit it on a branch, merge it through a pull request, then run scripts/release.sh -- --version $VERSION from $BRANCH"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -1279,7 +1279,7 @@ if [[ "$MODE" == "release" ]] && branch_is_protected "$BRANCH"; then
 fi
 
 step "verification gate"
-run "tools/verify.sh" "$REPO/tools/verify.sh"
+run "scripts/verify.sh" "$REPO/scripts/verify.sh"
 check_semver
 write_attribution
 
@@ -1311,7 +1311,7 @@ if [[ "$MODE" == "dry-run" ]]; then
 		die "the release build prints '$DRY_RUN_PRINTED', expected '$BIN_CRATE $VERSION (commit ..., built ...)'"
 	say SUCCESS "the release build runs and reports $VERSION; the dry run installs nothing"
 else
-	run "./tools/reinstall.sh --skip-gate" ./tools/reinstall.sh --skip-gate
+	run "scripts/install.sh --skip-gate" "$REPO/scripts/install.sh" -- --skip-gate
 fi
 
 if [[ "$MODE" == "dry-run" ]]; then

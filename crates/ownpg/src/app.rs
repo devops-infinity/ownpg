@@ -1,7 +1,7 @@
 use clap::CommandFactory;
 use ownpg_core::{Error, ExitClass, Result};
 
-use crate::cli::{Cli, Command, ServeArgs, ShellOption};
+use crate::cli::{Cli, Command, ServeArgs, ShellOption, SkillArgs, SkillCommand};
 use crate::output::{emit, report_error, stdout_error};
 use crate::{audit_cmd, config_cmd, context, doctor, health, logging, serve, update};
 
@@ -19,7 +19,7 @@ pub(crate) fn run(args: Cli) -> ExitClass {
 fn dispatch(args: Cli) -> Result<ExitClass> {
     match &args.command {
         Some(Command::Man { command_words }) => return show_manual(command_words),
-        Some(Command::Skill) => return show_skill(),
+        Some(Command::Skill(skill_args)) => return run_skill(skill_args),
         Some(Command::Sbom) => return show_sbom(),
         Some(Command::Completions { shell }) => return show_completions(*shell),
         _ => {}
@@ -48,7 +48,7 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
         Some(Command::Audit(crate::cli::AuditCommand::Verify { path })) => audit_cmd::verify(&path),
         Some(Command::Update(update_args)) => update::run(&update_args),
         Some(
-            Command::Man { .. } | Command::Completions { .. } | Command::Skill | Command::Sbom,
+            Command::Man { .. } | Command::Completions { .. } | Command::Skill(..) | Command::Sbom,
         ) => Ok(ExitClass::Success),
     }
 }
@@ -98,6 +98,27 @@ fn show_sbom() -> Result<ExitClass> {
 fn show_skill() -> Result<ExitClass> {
     emit(|out| out.write_all(ownpg_core::skill::markdown().as_bytes())).map_err(stdout_error)?;
     Ok(ExitClass::Success)
+}
+
+fn run_skill(args: &SkillArgs) -> Result<ExitClass> {
+    let Some(command) = &args.command else {
+        return show_skill();
+    };
+    match command {
+        SkillCommand::Install(install) => {
+            let target = ownpg_core::skill::SkillTarget::parse(&install.to)?;
+            let home = etcetera::home_dir().ok();
+            let installed = ownpg_core::skill::install(target, home.as_deref(), install.dry_run)?;
+            emit(|out| {
+                for item in &installed {
+                    writeln!(out, "{}", item.describe())?;
+                }
+                Ok(())
+            })
+            .map_err(stdout_error)?;
+            Ok(ExitClass::Success)
+        }
+    }
 }
 
 fn show_completions(shell: ShellOption) -> Result<ExitClass> {

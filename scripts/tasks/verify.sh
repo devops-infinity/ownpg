@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO="${DEVKIT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
 cd "$REPO"
 
-source "$REPO/tools/lib.sh"
-require_bash 4.4 "$REPO/tools/verify.sh" "$@"
+source "$REPO/scripts/tasks/lib.sh"
+require_bash 4.4 "$REPO/scripts/tasks/verify.sh" "$@"
 shopt -s inherit_errexit
 
-SHELL_FILES=(tools/*.sh .githooks/pre-commit .githooks/pre-push)
+SHELL_FILES=(scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push)
 LOG="$(mktemp)"
 STEP="startup"
 
@@ -106,7 +106,7 @@ if [[ $DENY_CODE -ne 0 ]]; then
 fi
 say SUCCESS "dependency policy"
 run_check "suppression dates" "a deny.toml suppression is past its recheck date" \
-	python3 tools/check-suppressions.py
+	python3 scripts/tasks/check-suppressions.py
 say SUCCESS "suppression dates"
 run_check "no unused dependency" "cargo machete found an unused dependency; run: cargo machete" \
 	cargo machete
@@ -127,9 +127,9 @@ STEP="manifest versions"
 WORKSPACE_VERSION="$(read_workspace_version)"
 [[ -n "$WORKSPACE_VERSION" ]] || die "no version in [workspace.package] of Cargo.toml"
 json_versions_match mcpb/manifest.json "$WORKSPACE_VERSION" '.version' ||
-	die "mcpb/manifest.json does not carry $WORKSPACE_VERSION; run: tools/release.sh --prepare"
+	die "mcpb/manifest.json does not carry $WORKSPACE_VERSION; run: scripts/release.sh -- --prepare"
 json_versions_match server.json "$WORKSPACE_VERSION" '.version' '.packages[] | select(.registryType == "cargo") | .version' ||
-	die "server.json does not carry $WORKSPACE_VERSION; run: tools/release.sh --prepare"
+	die "server.json does not carry $WORKSPACE_VERSION; run: scripts/release.sh -- --prepare"
 say SUCCESS "manifest versions"
 
 run_check "shell scripts" "shellcheck found a problem; run: shellcheck -x -P . ${SHELL_FILES[*]}" \
@@ -138,13 +138,13 @@ run_check "shell scripts" "shfmt found unformatted shell; run: shfmt -w ${SHELL_
 	shfmt -d "${SHELL_FILES[@]}"
 say SUCCESS "shell scripts"
 
-run_check "shell script tests" "the bats suite failed; run: bats tools/tests/toolset.bats" \
-	bats tools/tests/toolset.bats
+run_check "shell script tests" "the bats suite failed; run: bats scripts/tests/toolset.bats" \
+	bats scripts/tests/toolset.bats
 say SUCCESS "shell script tests"
 
-hits=$(git ls-files -z -- crates tools ':(top,glob)*.md' ':(exclude)**/LICENSE-*' |
+hits=$(git ls-files -z -- crates scripts ':(top,glob)*.md' ':(exclude)**/LICENSE-*' |
 	xargs -0 grep -niIE 'legacy|backward.compat|inspired by|based on|ported from|fork of' 2>/dev/null |
-	grep -v '^tools/verify\.sh:' |
+	grep -v '^scripts/tasks/verify\.sh:' |
 	grep -v -i 'with_legacy_session_mode' || true)
 if [[ -n "$hits" ]]; then
 	printf '%s\n' "$hits"
@@ -167,7 +167,7 @@ else
 fi
 
 em_dash="$(printf '\342\200\224')"
-hits=$(git ls-files -z -- crates tools ':(top,glob)*.md' | xargs -0 grep -lI -- "$em_dash" 2>/dev/null || true)
+hits=$(git ls-files -z -- crates scripts ':(top,glob)*.md' | xargs -0 grep -lI -- "$em_dash" 2>/dev/null || true)
 if [[ -n "$hits" ]]; then
 	printf '%s\n' "$hits"
 	die "an em dash was found"
@@ -186,7 +186,7 @@ if [[ -n "$hits" ]]; then
 	printf '%s\n' "$hits"
 	die "a code comment was found in Rust source"
 fi
-hits=$(git ls-files -z -- 'tools/*.sh' '.githooks/*' '*.toml' '*.yml' '*.yaml' ':(glob).github/**/*.yml' Dockerfile |
+hits=$(git ls-files -z -- 'scripts/tasks/*.sh' '.githooks/*' '*.toml' '*.yml' '*.yaml' ':(glob).github/**/*.yml' Dockerfile |
 	hash_comment_lines)
 if [[ -n "$hits" ]]; then
 	printf '%s\n' "$hits"

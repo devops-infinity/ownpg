@@ -81,6 +81,8 @@ Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `s
 - `pg_wal`: report WAL and checkpoint activity.
 - `pg_settings`: list server settings.
 - `pg_pool_status`: report PgBouncer pool status when OwnPG connects through PgBouncer.
+- `pg_topology`: report the cluster role, the current WAL position, each standby with its state and replay lag, each replication slot, and one verdict on whether a failover target exists and whether it is synchronous.
+- `pg_migration_status`: compare a directory of versioned .sql files with the applied history in the schema's `ownpg_migrations` table, and report each version as applied, pending, changed, or missing. It reads files and history only; the apply step creates the table.
 
 Statement text from the monitoring tools has every string and number literal replaced by `?`, and a statement that mentions a password, secret, or credential is withheld.
 
@@ -91,6 +93,8 @@ Statement text from the monitoring tools has every string and number literal rep
 - `pg_restore`: restore an archive with `pg_restore`.
 - `pg_basebackup`: take a physical base backup. The role needs the `REPLICATION` attribute.
 - `pg_upgrade_check`: run `pg_upgrade --check` against two data directories.
+- `pg_backup_list`: list the backups in the configured output directory with their kind, size, and age, newest first, and warn when the newest is older than a week.
+- `pg_backup_check`: prove that an archive inside the output directory is readable with `pg_restore --list`, and report the object count by type. A plain SQL dump cannot be listed and is reported as unreadable by this check, so restore it with `psql`.
 
 These tools need the PostgreSQL programs on the host at the server's major version or newer. Files go into the output directory the operator set. A client that declares the MCP tasks extension runs the host tools and `pg_vacuum` as tasks and polls `tasks/get` for the result.
 

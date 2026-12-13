@@ -1,12 +1,12 @@
 # Releasing OwnPG
 
-This is the checklist for shipping an OwnPG release from a machine with the tools and accounts below. One release puts the same version on crates.io, on the GitHub release pages of `devops-infinity/ownpg` and `devops-infinity/ownpg-releases`, in the Homebrew tap, on npm, in the container registry, and in the MCP Registry. `tools/release.sh` does all of it except the MCP Registry, which you publish by hand at the end.
+This is the checklist for shipping an OwnPG release from a machine with the tools and accounts below. One release puts the same version on crates.io, on the GitHub release pages of `devops-infinity/ownpg` and `devops-infinity/ownpg-releases`, in the Homebrew tap, on npm, in the container registry, and in the MCP Registry. `scripts/release.sh` does all of it except the MCP Registry, which you publish by hand at the end.
 
 A release takes about an hour. Most of that is building the eight prebuilt binaries.
 
 ## One-time setup
 
-Do this once per machine. `tools/release.sh` checks the tools it invokes, the logins, the minisign key, the `dist` version, and the LLVM tools before it publishes anything. Install the cross targets, `zig`, and `mcp-publisher` by hand: a target with a missing cross toolchain is skipped, and `mcp-publisher` runs outside the script.
+Do this once per machine. `scripts/release.sh` checks the tools it invokes, the logins, the minisign key, the `dist` version, and the LLVM tools before it publishes anything. Install the cross targets, `zig`, and `mcp-publisher` by hand: a target with a missing cross toolchain is skipped, and `mcp-publisher` runs outside the script.
 
 ### Tools
 
@@ -31,7 +31,7 @@ Do this once per machine. `tools/release.sh` checks the tools it invokes, the lo
   ```
 
 - The MCPB bundle tool: `npm install -g @anthropic-ai/mcpb`
-- Git hooks, once per checkout: `tools/install-hooks.sh`. The pre-commit hook scans for secrets with gitleaks, and the pre-push hook runs `tools/verify.sh`.
+- Git hooks, once per checkout: `scripts/setup.sh`. The pre-commit hook scans for secrets with gitleaks, and the pre-push hook runs `scripts/verify.sh`.
 
 ### Accounts and keys
 
@@ -59,7 +59,7 @@ The release script never commits to `main`, so the version bump reaches it throu
 ```bash
 git switch main && git pull
 git switch -c prepare-X-Y-Z
-tools/release.sh --prepare --patch
+scripts/release.sh -- --prepare --patch
 ```
 
 Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch` as needed. `--prepare` sets the version in `Cargo.toml`, `crates/ownpg/Cargo.toml`, `Cargo.lock`, `mcpb/manifest.json`, and `server.json`. It adds an empty `## [X.Y.Z]` heading to `CHANGELOG.md` and moves the changelog links. Write the entries under that heading, because the release refuses an empty section. Then commit, push, open a pull request, and squash-merge it.
@@ -69,13 +69,13 @@ Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch` as needed. 
 ```bash
 git switch main && git pull
 export OWNPG_TEST_DSN='host=127.0.0.1 port=5432 user=<role> dbname=postgres'
-tools/release.sh --version X.Y.Z
+scripts/release.sh -- --version X.Y.Z
 ```
 
 The script asks you to type the version before it publishes. Add `--yes` to skip that. Then it runs, in order:
 
 1. Pre-flight: the tools, a clean tree level with `origin/main`, the crates.io, GitHub, and npm logins, the minisign key, the `dist` version, and the LLVM tools.
-2. `tools/verify.sh`, then `cargo semver-checks` against the published `ownpg-core`.
+2. `scripts/verify.sh`, then `cargo semver-checks` against the published `ownpg-core`.
 3. A packaging check, then a release build installed to `~/.local/bin`.
 4. Publish `ownpg-core`, wait until crates.io serves it, then publish `ownpg`.
 5. Tag `vX.Y.Z` and push the tag. The script pushes `main` only when your local `main` is ahead of `origin/main`.
@@ -115,17 +115,17 @@ docker buildx imagetools inspect ghcr.io/devops-infinity/ownpg:X.Y.Z
 
 Each one prints the released version. npm's public side can lag a few minutes behind the publish.
 
-After a deployment, `tools/smoke.sh [base-url]` probes the running server: `/healthz/live`, `/healthz/ready`, the MCP handshake, and `tools/list`. It reads `OWNPG_BEARER_TOKENS` when the server runs with `--auth bearer`, and it defaults to `http://127.0.0.1:8765`.
+After a deployment, `scripts/smoke.sh -- [base-url]` probes the running server: `/healthz/live`, `/healthz/ready`, the MCP handshake, and `tools/list`. It reads `OWNPG_BEARER_TOKENS` when the server runs with `--auth bearer`, and it defaults to `http://127.0.0.1:8765`.
 
 ## When something goes wrong
 
-- The release stopped part way: run it again with `--resume`, for example `tools/release.sh --resume --version X.Y.Z`. It skips every step that already happened.
+- The release stopped part way: run it again with `--resume`, for example `scripts/release.sh -- --resume --version X.Y.Z`. It skips every step that already happened.
 - "the working tree is not clean": commit or stash your changes first.
-- "tools/release.sh never commits to main": the version bump isn't merged yet. Go back to step 1.
+- "scripts/release.sh never commits to main": the version bump isn't merged yet. Go back to step 1.
 - A target was skipped for a missing cross toolchain: install it and resume. `OWNPG_ALLOW_PARTIAL=1` publishes the targets that did build, but the installers still offer every target. A target that fails for any other reason stops the release, because that's a real build error.
 - "the llvm-tools component is missing": run `rustup component add llvm-tools`.
 - "npm is not logged in", or npm asks for a one-time password: the bypass token in `~/.npmrc` is missing, expired, or was replaced by `npm login`. Put a bypass token there and resume.
 - The MCP Registry answers 403 and names your personal namespace in the message: you logged in through the browser. Log in again with `--token`, as in step 3.
 - The MCP Registry answers 400: fix `target/distrib/server.json`, check it with `mcp-publisher validate`, and publish again.
-- A published version is broken: `tools/release.sh --yank X.Y.Z` yanks it from both crates, and `--unyank X.Y.Z` brings it back. Ship the fix as the next version.
-- To rehearse without publishing anything: `tools/release.sh --dry-run --patch`.
+- A published version is broken: `scripts/release.sh -- --yank X.Y.Z` yanks it from both crates, and `--unyank X.Y.Z` brings it back. Ship the fix as the next version.
+- To rehearse without publishing anything: `scripts/release.sh -- --dry-run --patch`.
