@@ -303,6 +303,48 @@ impl Counters {
             "inFlight": self.in_flight.load(Ordering::Relaxed),
         })
     }
+
+    #[must_use]
+    pub fn prometheus(&self) -> String {
+        let mut text = String::new();
+        for (name, kind, help, value) in [
+            (
+                "ownpg_calls_total",
+                "counter",
+                "Tool calls since the server started.",
+                self.calls.load(Ordering::Relaxed),
+            ),
+            (
+                "ownpg_errors_total",
+                "counter",
+                "Tool calls that returned an error since the server started.",
+                self.errors.load(Ordering::Relaxed),
+            ),
+            (
+                "ownpg_refusals_total",
+                "counter",
+                "Tool calls refused since the server started.",
+                self.refusals.load(Ordering::Relaxed),
+            ),
+            (
+                "ownpg_http_rejections_total",
+                "counter",
+                "HTTP requests refused before they reached a tool since the server started.",
+                self.http_rejections.load(Ordering::Relaxed),
+            ),
+            (
+                "ownpg_in_flight",
+                "gauge",
+                "Tool calls running right now.",
+                self.in_flight.load(Ordering::Relaxed),
+            ),
+        ] {
+            text.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+            ));
+        }
+        text
+    }
 }
 
 #[cfg(test)]
@@ -323,5 +365,21 @@ mod counter_tests {
         assert_eq!(snapshot["refusals"], 1);
         assert_eq!(snapshot["httpRejections"], 1);
         assert_eq!(snapshot["inFlight"], 0);
+    }
+
+    #[test]
+    fn the_prometheus_rendering_carries_a_type_line_and_the_value_for_every_counter() {
+        let counters = Counters::default();
+        counters.record_call(true, true);
+        counters.begin();
+        let text = counters.prometheus();
+        assert!(text.contains("# TYPE ownpg_calls_total counter"));
+        assert!(text.contains("ownpg_calls_total 1\n"));
+        assert!(text.contains("# TYPE ownpg_errors_total counter"));
+        assert!(text.contains("ownpg_errors_total 1\n"));
+        assert!(text.contains("ownpg_refusals_total 1\n"));
+        assert!(text.contains("ownpg_http_rejections_total 0\n"));
+        assert!(text.contains("# TYPE ownpg_in_flight gauge"));
+        assert!(text.contains("ownpg_in_flight 1\n"));
     }
 }

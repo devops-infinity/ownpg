@@ -12096,5 +12096,434 @@ expression: schemas
       ],
       "type": "object"
     }
+  },
+  {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "name": "pg_topology",
+    "output": {
+      "$defs": {
+        "Cell": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "object"
+            },
+            {
+              "type": "array"
+            }
+          ]
+        },
+        "Column": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "type"
+          ],
+          "type": "object"
+        },
+        "Truncation": {
+          "enum": [
+            "row_cap",
+            "byte_cap",
+            "cell_cap"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "cells_cut": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "columns": {
+          "items": {
+            "$ref": "#/$defs/Column"
+          },
+          "type": "array"
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "estimate": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "notice": {
+          "type": "string"
+        },
+        "row_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows": {
+          "items": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Cell"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "rows_affected": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "truncated_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Truncation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "columns",
+        "rows",
+        "row_count",
+        "truncated",
+        "cells_cut",
+        "notice"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "name": "pg_backup_list",
+    "output": {
+      "$defs": {
+        "BackupEntry": {
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "modified_seconds_ago": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "kind",
+            "size_bytes",
+            "modified_seconds_ago"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/BackupEntry"
+          },
+          "type": "array"
+        },
+        "newest_seconds_ago": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "note": {
+          "type": "string"
+        },
+        "total_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "directory",
+        "entries",
+        "total_bytes",
+        "newest_seconds_ago",
+        "truncated",
+        "note"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "description": "File or directory name inside output_dir, as pg_dump or pg_basebackup wrote it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "file"
+      ],
+      "type": "object"
+    },
+    "name": "pg_backup_check",
+    "output": {
+      "$defs": {
+        "ObjectCount": {
+          "properties": {
+            "count": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "object_type": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "object_type",
+            "count"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "file_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "object_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "objects": {
+          "items": {
+            "$ref": "#/$defs/ObjectCount"
+          },
+          "type": "array"
+        },
+        "readable": {
+          "type": "boolean"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stderr_tail": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timed_out": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file",
+        "kind",
+        "readable",
+        "timed_out",
+        "object_count",
+        "objects",
+        "file_count",
+        "size_bytes",
+        "detail",
+        "stderr_tail"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "directory": {
+          "description": "Absolute path to the directory that holds the .sql migration files, named so their file names sort in apply order.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "directory"
+      ],
+      "type": "object"
+    },
+    "name": "pg_migration_status",
+    "output": {
+      "$defs": {
+        "MigrationRow": {
+          "properties": {
+            "applied_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "checksum": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "file": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "recorded_checksum": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "state",
+            "file",
+            "checksum",
+            "recorded_checksum",
+            "applied_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "applied": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/MigrationRow"
+          },
+          "type": "array"
+        },
+        "missing": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "type": "string"
+        },
+        "pending": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "registry": {
+          "type": "boolean"
+        },
+        "skipped": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "directory",
+        "registry",
+        "files",
+        "applied",
+        "pending",
+        "changed",
+        "missing",
+        "skipped",
+        "note"
+      ],
+      "type": "object"
+    }
   }
 ]

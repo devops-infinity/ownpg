@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod cascade;
 pub mod catalog;
 pub mod confirm;
@@ -5,6 +6,7 @@ pub mod ddl;
 pub mod health;
 pub mod host;
 pub mod maintenance;
+pub mod migrations;
 pub mod monitoring;
 pub mod objects;
 pub mod pooler;
@@ -12,6 +14,7 @@ pub mod read;
 pub mod recovery;
 pub mod roles;
 pub mod run_once;
+pub mod topology;
 pub mod transaction;
 pub mod triage;
 pub mod write;
@@ -482,6 +485,9 @@ pub fn all_routes() -> Result<Vec<Route>, Error> {
     routes.extend(monitoring::routes()?);
     routes.extend(pooler::routes()?);
     routes.extend(triage::routes()?);
+    routes.extend(topology::routes()?);
+    routes.extend(backup::routes()?);
+    routes.extend(migrations::routes()?);
     Ok(routes)
 }
 

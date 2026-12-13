@@ -17,7 +17,7 @@ Commands:
   config       Manage connection profiles and local state
   audit        Work with the audit log
   man          Write the manual page to stdout
-  skill        Print the agent skill to stdout
+  skill        Print the agent skill, or install it for your AI tools
   sbom         Print a CycloneDX bill of materials for the locked dependencies
   update       Check the latest release; it never upgrades itself
   completions  Write a shell completion script to stdout
@@ -853,13 +853,66 @@ Options:
           Print version
 
 ===== ownpg skill =====
-Print the agent skill to stdout
+Print the agent skill, or install it for your AI tools
 
-Usage: ownpg skill [OPTIONS]
+Usage: ownpg skill [OPTIONS] [COMMAND]
+
+Commands:
+  install  Install or update the agent skill in an AI tool's skills folder
 
 Options:
   -v, --verbose...
           More log detail on stderr; repeat for trace. Composes with RUST_LOG
+
+  -q, --quiet
+          Only errors on stderr
+
+      --no-input
+          Never prompt; fail instead. Implied by CI=true [env: OWNPG_NO_INPUT]
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr
+          
+          [default: text]
+          [possible values: text, json]
+
+      --log-file <PATH>
+          Also write logs to this file, rotated daily with the newest eight files kept. A bare name
+          lands under the log directory (see `config path`)
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory
+          
+          [env: OWNPG_CONFIG]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+EXAMPLES:
+  ownpg skill                                  print the skill
+  ownpg skill install --to auto                write it for every AI tool found
+  ownpg skill install --to claude --dry-run    show the path without writing
+
+===== ownpg skill install =====
+Install or update the agent skill in an AI tool's skills folder
+
+Usage: ownpg skill install [OPTIONS]
+
+Options:
+      --to <TARGET>
+          claude (~/.claude/skills), agents (~/.agents/skills), auto (every tool found), or an
+          absolute skills folder
+          
+          [default: auto]
+
+  -v, --verbose...
+          More log detail on stderr; repeat for trace. Composes with RUST_LOG
+
+      --dry-run
+          Print what would change and write nothing
 
   -q, --quiet
           Only errors on stderr

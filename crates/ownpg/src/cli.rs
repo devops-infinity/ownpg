@@ -121,6 +121,11 @@ pub(crate) const CONFIG_EXAMPLES: &str = "EXAMPLES:\n  \
     ownpg config show -p staging --format json\n  \
     ownpg config set-password staging   read the password from the terminal or stdin";
 
+pub(crate) const SKILL_EXAMPLES: &str = "EXAMPLES:\n  \
+    ownpg skill                                  print the skill\n  \
+    ownpg skill install --to auto                write it for every AI tool found\n  \
+    ownpg skill install --to claude --dry-run    show the path without writing";
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     #[command(
@@ -160,8 +165,11 @@ pub(crate) enum Command {
         command_words: Vec<String>,
     },
 
-    #[command(about = "Print the agent skill to stdout")]
-    Skill,
+    #[command(
+        about = "Print the agent skill, or install it for your AI tools",
+        after_long_help = SKILL_EXAMPLES
+    )]
+    Skill(SkillArgs),
 
     #[command(about = "Print a CycloneDX bill of materials for the locked dependencies")]
     Sbom,
@@ -496,6 +504,31 @@ pub(crate) enum AuditCommand {
     },
 }
 
+#[derive(Debug, Clone, Default, Args)]
+pub(crate) struct SkillArgs {
+    #[command(subcommand)]
+    pub command: Option<SkillCommand>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum SkillCommand {
+    #[command(about = "Install or update the agent skill in an AI tool's skills folder")]
+    Install(SkillInstallArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct SkillInstallArgs {
+    #[arg(
+        long,
+        value_name = "TARGET",
+        default_value = "auto",
+        help = "claude (~/.claude/skills), agents (~/.agents/skills), auto (every tool found), or an absolute skills folder"
+    )]
+    pub to: String,
+    #[arg(long, help = "Print what would change and write nothing")]
+    pub dry_run: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum ModeOption {
     #[value(name = "read-only", aliases = ["ro", "readonly"])]
@@ -642,6 +675,25 @@ mod tests {
             assert!(help.contains(code), "help footer lacks {code:?}");
         }
         assert!(help.contains("https://github.com/devops-infinity/ownpg-releases/issues/new"));
+    }
+
+    #[test]
+    fn the_skill_command_prints_by_default_and_takes_an_install_target() {
+        let plain = parse(&["skill"]).expect("the skill command parses");
+        let Some(Command::Skill(args)) = plain.command else {
+            panic!("skill was expected");
+        };
+        assert!(args.command.is_none());
+        let install = parse(&["skill", "install", "--to", "claude"])
+            .expect("the skill install command parses");
+        let Some(Command::Skill(args)) = install.command else {
+            panic!("skill was expected");
+        };
+        let Some(SkillCommand::Install(options)) = args.command else {
+            panic!("install was expected");
+        };
+        assert_eq!(options.to, "claude");
+        assert!(!options.dry_run);
     }
 
     #[test]

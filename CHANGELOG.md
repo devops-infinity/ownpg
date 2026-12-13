@@ -6,6 +6,14 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+### Added
+
+- `pg_topology` reports the cluster role, standby lag, replication slots, and whether a synchronous failover target exists.
+- `pg_backup_list` and `pg_backup_check` list the backups in `output_dir` and prove an archive is readable without restoring it.
+- `pg_migration_status` compares versioned .sql files with the applied history in `ownpg_migrations`.
+- `GET /metrics/prometheus` serves the process counters in Prometheus text format for a scrape.
+- `ownpg skill install --to claude|agents|auto|FOLDER` writes the built agent skill into an AI tool's skills folder, and `serve` installs it at startup unless it is switched off.
+
 ## [1.0.1] - 2026-12-13
 
 ### Fixed

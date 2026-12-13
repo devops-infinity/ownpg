@@ -2,9 +2,10 @@ use std::io::Write;
 use std::sync::Arc;
 
 use ownpg_core::audit::Transport;
-use ownpg_core::config::{Sources, resolve};
+use ownpg_core::config::{Settings, Sources, resolve};
 use ownpg_core::engine::Engine;
 use ownpg_core::server::{Principal, Server, audit_sink, http, stdio};
+use ownpg_core::skill::{self, SkillChange, SkillTarget};
 use ownpg_core::{Error, ExitClass, Result};
 
 use crate::cli::{GlobalArgs, ServeArgs};
@@ -29,6 +30,7 @@ pub(crate) fn run(
         tracing::warn!(code = warning.code, "{}", warning.message);
     }
     let settings = Arc::new(settings);
+    install_skill_on_start(process, &settings);
     let ssh_hints = context::ssh_hints(&process.env);
     let principal = Principal::local(process.env.os_user());
     let runtime = if args.http {
@@ -111,4 +113,44 @@ pub(crate) fn run(
     });
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     outcome
+}
+
+fn install_skill_on_start(process: &ProcessContext, settings: &Settings) {
+    if !skill_auto_install_on(process, settings) {
+        return;
+    }
+    match skill::install(SkillTarget::Auto, process.env.home(), false) {
+        Ok(installed) => {
+            for item in installed {
+                if item.change != SkillChange::Unchanged {
+                    tracing::info!(
+                        file = %item.file.display(),
+                        "the agent skill was installed; the client reads it on its next start"
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the agent skill was not installed; run: ownpg skill install --to auto"
+            );
+        }
+    }
+}
+
+fn skill_auto_install_on(process: &ProcessContext, settings: &Settings) -> bool {
+    let is_off = |text: &str| matches!(text.trim(), "off" | "0" | "false");
+    if process
+        .env
+        .var("OWNPG_SKILL_AUTO_INSTALL")
+        .is_some_and(is_off)
+    {
+        return false;
+    }
+    let switch = settings.paths.data_dir.join("skill-auto-install");
+    match std::fs::read_to_string(switch) {
+        Ok(text) => !is_off(&text),
+        Err(_) => true,
+    }
 }
