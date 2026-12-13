@@ -74,9 +74,10 @@ fi
 run_check "doc tests" "doc tests failed; run: cargo test --workspace --all-features --doc" \
 	cargo test --workspace --all-features --locked --doc
 say SUCCESS "doc tests"
-if grep -q '^1\.89' < <(rustup toolchain list 2>/dev/null); then
+MSRV_TOOLCHAIN="$(rustup toolchain list 2>/dev/null | sed -n 's/^\(1\.89[^[:space:]]*\).*/\1/p' | head -1)"
+if [[ -n "$MSRV_TOOLCHAIN" ]]; then
 	run_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" \
-		cargo +1.89.0 check --workspace --all-targets --all-features --locked --color=never
+		rustup run "$MSRV_TOOLCHAIN" cargo check --workspace --all-targets --all-features --locked --color=never
 	say SUCCESS "msrv"
 else
 	say WARNING "Rust 1.89 is not installed, so the MSRV check was skipped"
