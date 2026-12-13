@@ -7,13 +7,13 @@ use ownpg_core::audit::{Sink, Transport};
 use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server, stdio};
+use ownpg_core::server::{Principal, Server};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientConfig, ProgressNotificationParam, ProgressToken,
     RequestMetaObject,
 };
 use rmcp::service::{NotificationContext, RunningService};
-use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient};
+use rmcp::{ClientHandler, ClientLifecycleMode, RoleClient};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Default)]
@@ -77,16 +77,10 @@ async fn rig(scratch: &support::Scratch, mode: Mode, groups: Vec<ToolGroup>) -> 
         .await
         .expect("the server builds"),
     );
-    let (client_side, server_side) = tokio::io::duplex(1 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let server_task = tokio::spawn(stdio::serve(server, server_read, server_write));
-    let (client_read, client_write) = tokio::io::split(client_side);
     let handler = ProgressCounter::default();
     let progress = Arc::clone(&handler.progress);
-    let client = handler
-        .serve_with_lifecycle((client_read, client_write), ClientLifecycleMode::Initialize)
-        .await
-        .expect("the client handshake completes");
+    let (client, server_task) =
+        support::connect_stdio(server, handler, ClientLifecycleMode::Initialize).await;
     Rig {
         client,
         server_task,

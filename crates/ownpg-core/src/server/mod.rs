@@ -91,10 +91,12 @@ impl Principal {
 
     #[must_use]
     pub fn allows(&self, scope: &str) -> bool {
-        self.scopes
-            .as_ref()
-            .is_none_or(|scopes| scopes.iter().any(|held| held == scope))
+        scope_allowed(self.scopes.as_deref(), scope)
     }
+}
+
+pub(crate) fn scope_allowed(scopes: Option<&[String]>, scope: &str) -> bool {
+    scopes.is_none_or(|held| held.iter().any(|granted| granted == scope))
 }
 
 #[derive(Debug, Clone)]

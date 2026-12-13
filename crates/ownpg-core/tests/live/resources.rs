@@ -8,14 +8,14 @@ use ownpg_core::audit::{Sink, Transport};
 use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server, resources, stdio};
+use ownpg_core::server::{Principal, Server, resources};
 use rmcp::model::{
     CallToolRequestParams, ClientConfig, CompletionContext, ErrorCode, GetPromptRequestParams,
     ProtocolVersion, ReadResourceRequestParams, ResourceUpdatedNotificationParam,
     ServerNotification, SubscriptionFilter,
 };
 use rmcp::service::{NotificationContext, RunningService};
-use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient};
+use rmcp::{ClientHandler, ClientLifecycleMode, RoleClient};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Default)]
@@ -69,16 +69,8 @@ async fn rig(scratch: &support::Scratch, lifecycle: ClientLifecycleMode) -> Rig 
         .await
         .expect("the server builds"),
     );
-    let (client_side, server_side) = tokio::io::duplex(1 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let server_task = tokio::spawn(stdio::serve(server, server_read, server_write));
-    let (client_read, client_write) = tokio::io::split(client_side);
     let handler = ResourceWatcher::default();
-    let client = handler
-        .clone()
-        .serve_with_lifecycle((client_read, client_write), lifecycle)
-        .await
-        .expect("the client handshake completes");
+    let (client, server_task) = support::connect_stdio(server, handler.clone(), lifecycle).await;
     Rig {
         client,
         handler,

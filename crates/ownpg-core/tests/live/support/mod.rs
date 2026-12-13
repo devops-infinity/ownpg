@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ownpg_core::config::{AppPaths, Environment, FlagLayer, Settings, Sources, resolve};
+use ownpg_core::server::{Server, stdio};
+use rmcp::service::{RunningService, Service};
+use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 use tokio_postgres::NoTls;
 
 pub(crate) const DSN_VARIABLE: &str = "OWNPG_TEST_DSN";
@@ -165,6 +168,28 @@ impl Drop for Scratch {
         });
         let _ = cleanup.join();
     }
+}
+
+pub(crate) async fn connect_stdio<C>(
+    server: Arc<Server>,
+    handler: C,
+    lifecycle: ClientLifecycleMode,
+) -> (
+    RunningService<RoleClient, C>,
+    tokio::task::JoinHandle<ownpg_core::Result<ownpg_core::ExitClass>>,
+)
+where
+    C: Service<RoleClient>,
+{
+    let (client_side, server_side) = tokio::io::duplex(1 << 20);
+    let (server_read, server_write) = tokio::io::split(server_side);
+    let server_task = tokio::spawn(stdio::serve(server, server_read, server_write));
+    let (client_read, client_write) = tokio::io::split(client_side);
+    let client = handler
+        .serve_with_lifecycle((client_read, client_write), lifecycle)
+        .await
+        .expect("the client handshake completes");
+    (client, server_task)
 }
 
 pub(crate) fn shared(settings: Settings) -> Arc<Settings> {

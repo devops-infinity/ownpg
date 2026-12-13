@@ -5,8 +5,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::environment::Environment;
+use super::resolve::{env_bool, env_u32, env_u64, invalid};
 use super::{Mode, Origin, Resolved};
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8765";
 pub const DEFAULT_BODY_CAP: usize = 1024 * 1024;
@@ -171,14 +172,6 @@ pub struct HttpFlags {
     pub auth: Option<AuthMode>,
 }
 
-fn invalid(setting: &str, setting_value: &str, detail: &str) -> Error {
-    Error::ConfigInvalid {
-        setting: setting.to_owned(),
-        value: setting_value.to_owned(),
-        detail: detail.to_owned(),
-    }
-}
-
 fn parse_bind(setting: &str, text: &str) -> Result<SocketAddr> {
     let trimmed = text.trim();
     if let Ok(address) = trimmed.parse::<SocketAddr>() {
@@ -267,40 +260,6 @@ fn pick<T>(flag_value: Option<T>, env: Option<T>, profile: Option<T>) -> Option<
         return Some(Resolved::new(value, Origin::Environment));
     }
     profile.map(|chosen| Resolved::new(chosen, Origin::Profile))
-}
-
-fn env_u64(env: &Environment, name: &str) -> Result<Option<u64>> {
-    let Some(raw) = env.var(name) else {
-        return Ok(None);
-    };
-    raw.trim()
-        .parse::<u64>()
-        .map(Some)
-        .map_err(|_| invalid(name, raw, "expected a whole number"))
-}
-
-fn env_u32(env: &Environment, name: &str) -> Result<Option<u32>> {
-    let Some(raw) = env.var(name) else {
-        return Ok(None);
-    };
-    raw.trim().parse::<u32>().map(Some).map_err(|_| {
-        invalid(
-            name,
-            raw,
-            &format!("expected a whole number of at most {}", u32::MAX),
-        )
-    })
-}
-
-fn env_bool(env: &Environment, name: &str) -> Result<Option<bool>> {
-    let Some(raw) = env.var(name) else {
-        return Ok(None);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(Some(true)),
-        "0" | "false" | "no" | "off" => Ok(Some(false)),
-        other => Err(invalid(name, other, "expected true or false")),
-    }
 }
 
 pub(crate) fn pick_bind(

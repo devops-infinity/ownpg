@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use super::{Call, Outcome, Route, ToolOutput, route};
 use crate::error::{Error, Result};
+use crate::render::append_indented_lines;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -103,11 +104,7 @@ impl BackupCheck {
                 counted_object.object_type, counted_object.object_count
             ));
         }
-        for line in &self.stderr_tail {
-            text.push_str("  ");
-            text.push_str(line);
-            text.push('\n');
-        }
+        append_indented_lines(&mut text, &self.stderr_tail);
         text
     }
 }

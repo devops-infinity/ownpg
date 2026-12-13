@@ -8,8 +8,8 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::render::{
-    expression, identifier_list, operator, partition_bound, quote_identifier, type_name,
-    validate_identifier,
+    expression, identifier_list, operator, optional_identifier, partition_bound, quote_identifier,
+    type_name, validate_identifier,
 };
 use crate::tool_specs;
 use crate::tools::ddl::index::index_expression;
@@ -61,12 +61,8 @@ pub fn column_definition(call: &Call, column: &ColumnSpec, kind: &str) -> Result
         quote_identifier(&column.name),
         type_name(kind, &column.data_type)?,
     ];
-    if !column.collation.trim().is_empty() {
-        validate_identifier("collation", column.collation.trim())?;
-        parts.push(format!(
-            "COLLATE {}",
-            quote_identifier(column.collation.trim())
-        ));
+    if let Some(quoted) = optional_identifier("collation", &column.collation)? {
+        parts.push(format!("COLLATE {quoted}"));
     }
     if !column.default.trim().is_empty() {
         parts.push(format!(
