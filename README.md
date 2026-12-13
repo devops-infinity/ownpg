@@ -388,6 +388,14 @@ To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ow
 
 [How it keeps the database safe](#how-it-keeps-the-database-safe) covers the guard rails on every call. To report a vulnerability, and for the data OwnPG handles, see [SECURITY.md](https://github.com/devops-infinity/ownpg/blob/main/SECURITY.md).
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Authors and reviewers: [Md. Sazzad Hossain Sharkar](https://github.com/SHSharkar)
+- Approvers: [Owners](https://github.com/orgs/devops-infinity/people?query=role%3Aowner)
+- Privacy: OwnPG sends data only to the PostgreSQL server you configure and, when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, to that metrics and trace endpoint. It transfers no other information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
 ## Support
 
 File an issue at [devops-infinity/ownpg-releases](https://github.com/devops-infinity/ownpg-releases/issues/new).
