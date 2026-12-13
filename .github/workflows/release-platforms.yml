@@ -124,7 +124,7 @@ jobs:
               archive="target/distrib/ownpg-$TARGET.zip"
               binary="ownpg.exe"
               tar_exe="/c/Windows/System32/tar.exe"
-              "$tar_exe" -xf "$archive" -C "$stage/bin" --strip-components=1 "ownpg-$TARGET/$binary"
+              "$tar_exe" -xf "$archive" -C "$stage/bin" "$binary"
               ;;
             *)
               archive="target/distrib/ownpg-$TARGET.tar.gz"
