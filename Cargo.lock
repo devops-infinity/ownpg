@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "ownpg"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -2307,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "ownpg-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "base64",

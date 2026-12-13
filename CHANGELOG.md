@@ -6,6 +6,14 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-13
+
+### Fixed
+
+- The TLS connector error mapping that newer compilers report as unreachable is removed, so the lint gate passes on macOS.
+- The `homepage` metadata that repeats `repository` is removed, so Cargo no longer reports `redundant_homepage`.
+- The verification gate runs the MSRV check through rustup, so it works when the `cargo` on `PATH` is not rustup.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
@@ -109,7 +117,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v1.0.1
 [1.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v1.0.0
 [0.1.2]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.2
 [0.1.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.1
