@@ -3120,9 +3120,6 @@ expression: tools
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "applied": {
-          "type": "boolean"
-        },
         "columns": {
           "items": {
             "$ref": "#/$defs/MaskRule"
@@ -3131,12 +3128,15 @@ expression: tools
         },
         "file": {
           "type": "string"
+        },
+        "is_applied": {
+          "type": "boolean"
         }
       },
       "required": [
         "file",
         "columns",
-        "applied"
+        "is_applied"
       ],
       "type": "object"
     },

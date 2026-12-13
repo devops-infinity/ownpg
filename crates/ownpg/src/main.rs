@@ -26,21 +26,21 @@ fn main() -> ExitCode {
 
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
+    std::panic::set_hook(Box::new(move |panic_details| {
         let has_backtrace = backtrace_requested();
         {
             let mut stderr = io::stderr().lock();
-            write_panic_report(&mut stderr, info, has_backtrace);
+            write_panic_report(&mut stderr, panic_details, has_backtrace);
         }
         if has_backtrace {
-            previous(info);
+            previous(panic_details);
         }
     }));
 }
 
 fn write_panic_report(
     out: &mut impl Write,
-    info: &std::panic::PanicHookInfo<'_>,
+    panic_details: &std::panic::PanicHookInfo<'_>,
     has_backtrace: bool,
 ) {
     let _ = writeln!(out, "OwnPG stopped unexpectedly.");
@@ -51,7 +51,7 @@ fn write_panic_report(
     let _ = writeln!(out, "{}", build_info::ISSUES_URL);
     let _ = writeln!(out, "  version: {}", build_info::version_line());
     if !has_backtrace {
-        let _ = writeln!(out, "{info}");
+        let _ = writeln!(out, "{panic_details}");
     }
 }
 
@@ -70,9 +70,9 @@ mod tests {
         let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_for_hook = Arc::clone(&captured);
         let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
+        std::panic::set_hook(Box::new(move |panic_details| {
             if let Ok(mut buffer) = captured_for_hook.lock() {
-                write_panic_report(&mut *buffer, info, false);
+                write_panic_report(&mut *buffer, panic_details, false);
             }
         }));
         let caught = std::panic::catch_unwind(|| panic!("a deliberate test panic"));
@@ -95,9 +95,9 @@ mod tests {
         let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_for_hook = Arc::clone(&captured);
         let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
+        std::panic::set_hook(Box::new(move |panic_details| {
             if let Ok(mut buffer) = captured_for_hook.lock() {
-                write_panic_report(&mut *buffer, info, true);
+                write_panic_report(&mut *buffer, panic_details, true);
             }
         }));
         let caught = std::panic::catch_unwind(|| panic!("a second deliberate test panic"));

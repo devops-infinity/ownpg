@@ -212,33 +212,33 @@ pub fn list_objects(call: Call, args: ListObjectsArgs) -> BoxFuture<'static, Out
             total_count = catalog::read_column(row, 9)?;
             let kind_text: String = catalog::read_column(row, 2)?;
             let kind = ObjectType::parse(&kind_text).unwrap_or(ObjectType::Table);
-            let wants_summary = args.detail_level == DetailLevel::Summary;
+            let is_summary_requested = args.detail_level == DetailLevel::Summary;
             objects.push(ObjectRow {
                 schema: catalog::read_column(row, 0)?,
                 name: catalog::read_column(row, 1)?,
                 kind,
                 oid: catalog::read_column(row, 3)?,
-                owner: if wants_summary {
+                owner: if is_summary_requested {
                     catalog::read_column(row, 4)?
                 } else {
                     None
                 },
-                comment: if wants_summary {
+                comment: if is_summary_requested {
                     catalog::read_column(row, 5)?
                 } else {
                     None
                 },
-                size_bytes: if wants_summary {
+                size_bytes: if is_summary_requested {
                     catalog::read_column(row, 6)?
                 } else {
                     None
                 },
-                estimated_rows: if wants_summary {
+                estimated_rows: if is_summary_requested {
                     catalog::read_column(row, 7)?
                 } else {
                     None
                 },
-                detail: if wants_summary {
+                detail: if is_summary_requested {
                     catalog::read_column(row, 8)?
                 } else {
                     None

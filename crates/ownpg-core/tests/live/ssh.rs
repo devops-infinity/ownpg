@@ -116,13 +116,13 @@ struct ClientKey {
     public: PublicKey,
 }
 
-fn write_client_key(dir: &std::path::Path) -> ClientKey {
-    write_named_client_key(dir, "id_ed25519")
+fn write_client_key(directory: &std::path::Path) -> ClientKey {
+    write_named_client_key(directory, "id_ed25519")
 }
 
-fn write_named_client_key(dir: &std::path::Path, name: &str) -> ClientKey {
+fn write_named_client_key(directory: &std::path::Path, name: &str) -> ClientKey {
     let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
-    let path = dir.join(name);
+    let path = directory.join(name);
     let encoded = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
     std::fs::write(&path, encoded.as_bytes()).unwrap();
     #[cfg(unix)]
@@ -180,10 +180,10 @@ async fn a_tunnel_through_an_in_process_bastion_reaches_postgresql() {
         eprintln!("the maintenance DSN uses a socket; the tunnel test needs a TCP host");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let client_key = write_client_key(dir.path());
+    let directory = tempfile::tempdir().unwrap();
+    let client_key = write_client_key(directory.path());
     let bastion = start_bastion(client_key.public.clone()).await;
-    let known_hosts = dir.path().join("known_hosts");
+    let known_hosts = directory.path().join("known_hosts");
     learn_known_hosts_path("127.0.0.1", bastion.port, &bastion.host_key, &known_hosts).unwrap();
     let settings = tunnel_settings(
         &scratch,
@@ -224,10 +224,10 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
     if scratch.host.starts_with('/') {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let client_key = write_client_key(dir.path());
+    let directory = tempfile::tempdir().unwrap();
+    let client_key = write_client_key(directory.path());
     let bastion = start_bastion(client_key.public.clone()).await;
-    let known_hosts = dir.path().join("known_hosts");
+    let known_hosts = directory.path().join("known_hosts");
     let ssh_entry = SshEntry {
         host: "127.0.0.1".to_owned(),
         port: Some(bastion.port),
@@ -283,11 +283,11 @@ async fn a_jump_host_chain_reaches_the_bastion_and_then_postgresql() {
     if scratch.host.starts_with('/') {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let client_key = write_client_key(dir.path());
+    let directory = tempfile::tempdir().unwrap();
+    let client_key = write_client_key(directory.path());
     let first = start_bastion(client_key.public.clone()).await;
     let second = start_bastion(client_key.public.clone()).await;
-    let known_hosts = dir.path().join("known_hosts");
+    let known_hosts = directory.path().join("known_hosts");
     learn_known_hosts_path("127.0.0.1", first.port, &first.host_key, &known_hosts).unwrap();
     learn_known_hosts_path("127.0.0.1", second.port, &second.host_key, &known_hosts).unwrap();
     let settings = tunnel_settings(
@@ -331,12 +331,12 @@ async fn a_wrong_key_is_refused_with_every_method_named() {
     if scratch.host.starts_with('/') {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let accepted = write_client_key(dir.path());
-    let other_dir = tempfile::tempdir().unwrap();
-    let rejected = write_client_key(other_dir.path());
+    let directory = tempfile::tempdir().unwrap();
+    let accepted = write_client_key(directory.path());
+    let other_directory = tempfile::tempdir().unwrap();
+    let rejected = write_client_key(other_directory.path());
     let bastion = start_bastion(accepted.public.clone()).await;
-    let known_hosts = dir.path().join("known_hosts");
+    let known_hosts = directory.path().join("known_hosts");
     learn_known_hosts_path("127.0.0.1", bastion.port, &bastion.host_key, &known_hosts).unwrap();
     let settings = tunnel_settings(
         &scratch,
@@ -360,8 +360,8 @@ async fn a_wrong_key_is_refused_with_every_method_named() {
 }
 
 #[cfg(unix)]
-async fn start_agent(dir: &std::path::Path, key: &PrivateKey) -> PathBuf {
-    let socket = dir.join("agent.sock");
+async fn start_agent(directory: &std::path::Path, key: &PrivateKey) -> PathBuf {
+    let socket = directory.join("agent.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let connections = futures_util::stream::unfold(listener, |listener| async move {
         let next = listener.accept().await.map(|(stream, _)| stream);
@@ -386,11 +386,11 @@ async fn an_ssh_agent_holding_the_key_authenticates_the_tunnel() {
     if scratch.host.starts_with('/') {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
     let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
     let bastion = start_bastion(key.public_key().clone()).await;
-    let socket = start_agent(dir.path(), &key).await;
-    let known_hosts = dir.path().join("known_hosts");
+    let socket = start_agent(directory.path(), &key).await;
+    let known_hosts = directory.path().join("known_hosts");
     learn_known_hosts_path("127.0.0.1", bastion.port, &bastion.host_key, &known_hosts).unwrap();
     let settings = tunnel_settings(
         &scratch,
@@ -406,7 +406,7 @@ async fn an_ssh_agent_holding_the_key_authenticates_the_tunnel() {
     );
     let hints = Hints {
         agent_socket: Some(socket.clone()),
-        home: Some(dir.path().to_path_buf()),
+        home: Some(directory.path().to_path_buf()),
         os_user: None,
     };
     let session = Connector::new(Arc::new(settings.clone()))
@@ -426,7 +426,7 @@ async fn an_ssh_agent_holding_the_key_authenticates_the_tunnel() {
     let without_agent = Connector::new(Arc::new(settings))
         .with_ssh_hints(Hints {
             agent_socket: None,
-            home: Some(dir.path().to_path_buf()),
+            home: Some(directory.path().to_path_buf()),
             os_user: None,
         })
         .connect()
@@ -443,12 +443,12 @@ async fn an_ssh_config_alias_supplies_the_host_port_user_and_key() {
     if scratch.host.starts_with('/') {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let client_key = write_client_key(dir.path());
+    let directory = tempfile::tempdir().unwrap();
+    let client_key = write_client_key(directory.path());
     let bastion = start_bastion(client_key.public.clone()).await;
-    let known_hosts = dir.path().join("known_hosts");
+    let known_hosts = directory.path().join("known_hosts");
     learn_known_hosts_path("127.0.0.1", bastion.port, &bastion.host_key, &known_hosts).unwrap();
-    let config = dir.path().join("ssh_config");
+    let config = directory.path().join("ssh_config");
     std::fs::write(
         &config,
         format!(
@@ -496,10 +496,10 @@ async fn a_pooled_engine_opens_one_tunnel_per_pooled_connection() {
     if scratch.host.starts_with('/') {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let client_key = write_client_key(dir.path());
+    let directory = tempfile::tempdir().unwrap();
+    let client_key = write_client_key(directory.path());
     let bastion = start_bastion(client_key.public.clone()).await;
-    let known_hosts = dir.path().join("known_hosts");
+    let known_hosts = directory.path().join("known_hosts");
     learn_known_hosts_path("127.0.0.1", bastion.port, &bastion.host_key, &known_hosts).unwrap();
     let settings = tunnel_settings(
         &scratch,
@@ -555,10 +555,10 @@ async fn a_statement_running_through_a_tunnel_can_be_cancelled() {
     if scratch.host.starts_with('/') {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let client_key = write_client_key(dir.path());
+    let directory = tempfile::tempdir().unwrap();
+    let client_key = write_client_key(directory.path());
     let bastion = start_bastion(client_key.public.clone()).await;
-    let known_hosts = dir.path().join("known_hosts");
+    let known_hosts = directory.path().join("known_hosts");
     learn_known_hosts_path("127.0.0.1", bastion.port, &bastion.host_key, &known_hosts).unwrap();
     let settings = tunnel_settings(
         &scratch,

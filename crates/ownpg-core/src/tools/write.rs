@@ -1008,11 +1008,11 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     .copy_out(&sql, byte_cap)
                     .await
                     .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-                let data = crate::shape::sanitize(&String::from_utf8_lossy(&bytes));
+                let sanitized_text = crate::shape::sanitize(&String::from_utf8_lossy(&bytes));
                 let copy_out_result = CopyOutResult {
-                    data_bytes: data.len(),
+                    data_bytes: sanitized_text.len(),
                     truncated,
-                    data,
+                    data: sanitized_text,
                     notice: UNTRUSTED_NOTICE,
                 };
                 let text = format!(

@@ -99,8 +99,8 @@ fn required(request: &GetPromptRequestParams, name: &str) -> Result<String, Erro
     Ok(argument_value)
 }
 
-fn when_loaded(loaded: &[&str], name: &str, line: &str) -> String {
-    if loaded.contains(&name) {
+fn when_loaded(loaded_names: &[&str], name: &str, line: &str) -> String {
+    if loaded_names.contains(&name) {
         format!("\n- {line}")
     } else {
         String::new()
@@ -286,11 +286,11 @@ fn capped(mut completions: Vec<String>) -> CompletionInfo {
     } else {
         u32::try_from(completions.len()).ok()
     };
-    let mut info = CompletionInfo::default();
-    info.values = completions;
-    info.total = total_count;
-    info.has_more = Some(has_more);
-    info
+    let mut completion_info = CompletionInfo::default();
+    completion_info.values = completions;
+    completion_info.total = total_count;
+    completion_info.has_more = Some(has_more);
+    completion_info
 }
 
 fn completion_error(error: Error) -> ErrorData {
@@ -338,12 +338,12 @@ mod tests {
     #[test]
     fn completion_values_are_capped_at_one_hundred() {
         let completions: Vec<String> = (0..150).map(|index| format!("t{index:03}")).collect();
-        let info = capped(completions);
-        assert_eq!(info.values.len(), COMPLETION_CAP);
-        assert_eq!(info.has_more, Some(true));
-        assert_eq!(info.total, None);
-        let info = capped(vec!["orders".to_owned()]);
-        assert_eq!(info.total, Some(1));
-        assert_eq!(info.has_more, Some(false));
+        let completion_info = capped(completions);
+        assert_eq!(completion_info.values.len(), COMPLETION_CAP);
+        assert_eq!(completion_info.has_more, Some(true));
+        assert_eq!(completion_info.total, None);
+        let completion_info = capped(vec!["orders".to_owned()]);
+        assert_eq!(completion_info.total, Some(1));
+        assert_eq!(completion_info.has_more, Some(false));
     }
 }

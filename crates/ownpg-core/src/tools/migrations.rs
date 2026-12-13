@@ -55,7 +55,7 @@ pub struct MigrationRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct MigrationStatus {
     pub directory: String,
-    pub registry: bool,
+    pub has_registry: bool,
     pub files: Vec<MigrationRow>,
     pub applied: u64,
     pub pending: u64,
@@ -69,7 +69,12 @@ impl MigrationStatus {
     fn render(&self) -> String {
         let mut text = format!(
             "{UNTRUSTED_NOTICE}\n{}\nregistry: {}\napplied: {}  pending: {}  changed: {}  missing: {}\n",
-            self.directory, self.registry, self.applied, self.pending, self.changed, self.missing
+            self.directory,
+            self.has_registry,
+            self.applied,
+            self.pending,
+            self.changed,
+            self.missing
         );
         for row in &self.files {
             text.push_str(&format!("{}  {}\n", row.state, row.version));
@@ -110,15 +115,16 @@ struct MigrationFile {
 }
 
 fn sql_files(directory: &Path) -> Result<(Vec<MigrationFile>, u64, u64)> {
-    let entries = std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
-        path: directory.to_path_buf(),
-        source,
-    })?;
-    let mut found: Vec<MigrationFile> = Vec::new();
+    let directory_entries =
+        std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+    let mut matching_files: Vec<MigrationFile> = Vec::new();
     let mut skipped = 0_u64;
     let mut unreadable = 0_u64;
-    for entry in entries.filter_map(std::result::Result::ok) {
-        let path = entry.path();
+    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
+        let path = directory_entry.path();
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -145,20 +151,20 @@ fn sql_files(directory: &Path) -> Result<(Vec<MigrationFile>, u64, u64)> {
             continue;
         };
         match std::fs::read(&path) {
-            Ok(bytes) => found.push(MigrationFile {
+            Ok(bytes) => matching_files.push(MigrationFile {
                 version,
                 checksum: sha256_hex(&bytes),
             }),
             Err(_) => unreadable += 1,
         }
     }
-    found.sort_by(|left, right| left.version.cmp(&right.version));
-    if found.len() > MAX_FILES {
-        let extra = found.len().saturating_sub(MAX_FILES) as u64;
-        found.truncate(MAX_FILES);
+    matching_files.sort_by(|left, right| left.version.cmp(&right.version));
+    if matching_files.len() > MAX_FILES {
+        let extra = matching_files.len().saturating_sub(MAX_FILES) as u64;
+        matching_files.truncate(MAX_FILES);
         skipped = skipped.saturating_add(extra);
     }
-    Ok((found, skipped, unreadable))
+    Ok((matching_files, skipped, unreadable))
 }
 
 fn merge(
@@ -166,15 +172,15 @@ fn merge(
     registry: BTreeMap<String, (String, Option<String>)>,
 ) -> Vec<MigrationRow> {
     let mut rows: BTreeMap<String, MigrationRow> = BTreeMap::new();
-    for entry in files {
-        let file = format!("{}.sql", entry.version);
+    for migration_file in files {
+        let file = format!("{}.sql", migration_file.version);
         rows.insert(
-            entry.version.clone(),
+            migration_file.version.clone(),
             MigrationRow {
-                version: entry.version,
+                version: migration_file.version,
                 state: "pending".to_owned(),
                 file: Some(file),
-                checksum: Some(entry.checksum),
+                checksum: Some(migration_file.checksum),
                 recorded_checksum: None,
                 applied_at: None,
             },
@@ -183,8 +189,8 @@ fn merge(
     for (version, (recorded_checksum, applied_at)) in registry {
         if rows.contains_key(&version) {
             if let Some(row) = rows.get_mut(&version) {
-                let same = row.checksum.as_deref() == Some(recorded_checksum.as_str());
-                row.state = if same { "applied" } else { "changed" }.to_owned();
+                let is_same = row.checksum.as_deref() == Some(recorded_checksum.as_str());
+                row.state = if is_same { "applied" } else { "changed" }.to_owned();
                 row.recorded_checksum = Some(recorded_checksum);
                 row.applied_at = applied_at;
             }
@@ -206,12 +212,13 @@ fn merge(
 }
 
 fn counted(rows: &[MigrationRow]) -> (u64, u64, u64, u64) {
-    let count = |state: &str| rows.iter().filter(|row| row.state == state).count() as u64;
+    let count_rows_in_state =
+        |state: &str| rows.iter().filter(|row| row.state == state).count() as u64;
     (
-        count("applied"),
-        count("pending"),
-        count("changed"),
-        count("missing"),
+        count_rows_in_state("applied"),
+        count_rows_in_state("pending"),
+        count_rows_in_state("changed"),
+        count_rows_in_state("missing"),
     )
 }
 
@@ -251,7 +258,7 @@ pub fn migration_status(call: Call, args: MigrationStatusArgs) -> BoxFuture<'sta
             }
         }
         let rows = merge(files, registry);
-        let (applied, pending, changed, missing) = counted(&rows);
+        let (applied_count, pending_count, changed_count, missing_count) = counted(&rows);
         let mut notes = Vec::new();
         if !registry_exists {
             notes.push(format!(
@@ -268,12 +275,12 @@ pub fn migration_status(call: Call, args: MigrationStatusArgs) -> BoxFuture<'sta
         }
         let status = MigrationStatus {
             directory: directory.display().to_string(),
-            registry: registry_exists,
+            has_registry: registry_exists,
             files: rows,
-            applied,
-            pending,
-            changed,
-            missing,
+            applied: applied_count,
+            pending: pending_count,
+            changed: changed_count,
+            missing: missing_count,
             skipped,
             note: notes.join("; "),
         };
@@ -293,8 +300,8 @@ pub struct PlanEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct MigrationPlan {
     pub directory: String,
-    pub registry: bool,
-    pub pending: Vec<PlanEntry>,
+    pub has_registry: bool,
+    pub pending_entries: Vec<PlanEntry>,
     pub applied: u64,
     pub changed: u64,
 }
@@ -304,20 +311,20 @@ impl MigrationPlan {
         let mut text = format!(
             "{UNTRUSTED_NOTICE}\n{}\nregistry: {}\npending: {}  applied: {}  changed: {}\n",
             self.directory,
-            self.registry,
-            self.pending.len(),
+            self.has_registry,
+            self.pending_entries.len(),
             self.applied,
             self.changed
         );
-        if !self.registry {
+        if !self.has_registry {
             text.push_str(&format!(
                 "no {REGISTRY_TABLE} table exists in this schema yet, so every file is pending\n"
             ));
         }
-        for entry in &self.pending {
+        for pending_entry in &self.pending_entries {
             text.push_str(&format!(
                 "pending  {}  {}  {}\n",
-                entry.version, entry.statement_kind, entry.summary
+                pending_entry.version, pending_entry.statement_kind, pending_entry.summary
             ));
         }
         text
@@ -339,7 +346,7 @@ pub struct ApplyResult {
     pub checksum: String,
     pub fingerprint: String,
     pub statement_kind: String,
-    pub applied: bool,
+    pub is_applied: bool,
     pub dry_run: bool,
     pub approval: Option<String>,
 }
@@ -353,7 +360,7 @@ impl ApplyResult {
             self.statement_kind,
             self.checksum,
             self.fingerprint,
-            self.applied,
+            self.is_applied,
             self.approval.as_deref().unwrap_or("none")
         )
     }
@@ -386,8 +393,8 @@ pub struct DriftReport {
     pub live_fingerprint: String,
     pub recorded_fingerprint: Option<String>,
     pub recorded_version: Option<String>,
-    pub drifted: bool,
-    pub checked_files: u64,
+    pub has_drifted: bool,
+    pub checked_file_count: u64,
 }
 
 impl DriftReport {
@@ -397,8 +404,8 @@ impl DriftReport {
             self.live_fingerprint,
             self.recorded_version.as_deref().unwrap_or("none"),
             self.recorded_fingerprint.as_deref().unwrap_or("none"),
-            self.drifted,
-            self.checked_files
+            self.has_drifted,
+            self.checked_file_count
         );
         if self.recorded_fingerprint.is_none() {
             text.push_str(
@@ -426,12 +433,13 @@ fn migration_text(directory: &Path, version: &str) -> Result<String> {
             source,
         });
     }
-    let entries = std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
-        path: directory.to_path_buf(),
-        source,
-    })?;
-    for entry in entries.filter_map(std::result::Result::ok) {
-        let path = entry.path();
+    let directory_entries =
+        std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
+        let path = directory_entry.path();
         let stem = path.file_stem().and_then(|stem| stem.to_str());
         let is_sql = path
             .extension()
@@ -559,7 +567,7 @@ pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome>
         let (files, _, _) = sql_files(&directory)?;
         let schema = call.settings().schema.value.clone();
         let registry = registry_exists(&call, &schema).await?;
-        let mut records: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        let mut registry_records: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
         if registry {
             let qualified = format!(
                 "{}.{}",
@@ -573,19 +581,19 @@ pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome>
                 let version = super::catalog::read_column::<String>(&row, 0)?;
                 let checksum = super::catalog::read_column::<String>(&row, 1)?;
                 let applied_at = super::catalog::read_column::<Option<String>>(&row, 2)?;
-                records.insert(version, (checksum, applied_at));
+                registry_records.insert(version, (checksum, applied_at));
             }
         }
-        let rows = merge(files, records);
-        let (applied, _, changed, _) = counted(&rows);
-        let mut pending = Vec::new();
+        let rows = merge(files, registry_records);
+        let (applied_count, _, changed_count, _) = counted(&rows);
+        let mut pending_entries = Vec::new();
         for row in &rows {
             if row.state != "pending" {
                 continue;
             }
             let text = migration_text(&directory, &row.version)?;
             let classification = verify(&text, ALLOWED_KINDS)?;
-            pending.push(PlanEntry {
+            pending_entries.push(PlanEntry {
                 version: row.version.clone(),
                 checksum: row.checksum.clone().unwrap_or_default(),
                 statement_kind: classification.kind,
@@ -594,10 +602,10 @@ pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome>
         }
         let plan = MigrationPlan {
             directory: directory.display().to_string(),
-            registry,
-            pending,
-            applied,
-            changed,
+            has_registry: registry,
+            pending_entries,
+            applied: applied_count,
+            changed: changed_count,
         };
         let text = plan.render();
         Ok(ToolOutput::structured(&plan, text)?.into())
@@ -634,7 +642,7 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
                 checksum,
                 fingerprint: schema_fingerprint(&call, &schema).await?,
                 statement_kind,
-                applied: false,
+                is_applied: false,
                 dry_run: true,
                 approval: None,
             };
@@ -742,12 +750,12 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
         call.engine()
             .run_write(&update, call.caps(0), call.principal.as_str(), None, false)
             .await?;
-        let result = ApplyResult {
+        let answer = ApplyResult {
             version: version.to_owned(),
             checksum,
             fingerprint,
             statement_kind,
-            applied: true,
+            is_applied: true,
             dry_run: false,
             approval: if approval_id.is_empty() {
                 None
@@ -755,8 +763,8 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
                 Some(approval_id.to_owned())
             },
         };
-        let rendered = result.render();
-        Ok(ToolOutput::structured(&result, rendered)?.into())
+        let rendered = answer.render();
+        Ok(ToolOutput::structured(&answer, rendered)?.into())
     })
 }
 
@@ -791,8 +799,8 @@ pub fn migration_drift(call: Call, args: DriftArgs) -> BoxFuture<'static, Outcom
             live_fingerprint,
             recorded_fingerprint,
             recorded_version,
-            drifted,
-            checked_files,
+            has_drifted: drifted,
+            checked_file_count: checked_files,
         };
         let text = report.render();
         Ok(ToolOutput::structured(&report, text)?.into())
@@ -884,10 +892,10 @@ mod tests {
         assert_eq!(unreadable, 0);
         assert_eq!(files.len(), 2);
         assert_eq!(
-            files.first().map(|item| item.version.as_str()),
+            files.first().map(|file| file.version.as_str()),
             Some("0001_first")
         );
-        assert!(files.iter().all(|item| item.checksum.len() == 64));
+        assert!(files.iter().all(|file| file.checksum.len() == 64));
     }
 
     #[test]
@@ -900,7 +908,7 @@ mod tests {
     fn the_status_renders_the_counts_and_each_version() {
         let status = MigrationStatus {
             directory: "/migrations".to_owned(),
-            registry: true,
+            has_registry: true,
             files: vec![MigrationRow {
                 version: "0001_init".to_owned(),
                 state: "applied".to_owned(),

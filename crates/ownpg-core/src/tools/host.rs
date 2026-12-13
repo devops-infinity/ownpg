@@ -73,8 +73,8 @@ fn base_command(program: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
     command.env_clear();
     for key in FORWARDED_ENVIRONMENT {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
+        if let Some(variable_value) = std::env::var_os(key) {
+            command.env(key, variable_value);
         }
     }
     command.stdin(Stdio::null());
@@ -105,8 +105,8 @@ pub(crate) async fn capture_program(
     };
     let environment = connection_env(call).await?;
     let mut command = base_command(&path);
-    for (key, value) in &environment.vars {
-        command.env(key, value);
+    for (key, variable_value) in &environment.vars {
+        command.env(key, variable_value);
     }
     for argument in arguments {
         command.arg(argument);
@@ -349,7 +349,7 @@ fn restrict_directory(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn output_dir(call: &Call) -> Result<PathBuf> {
-    let Some(dir) = &call.settings().output_dir else {
+    let Some(directory) = &call.settings().output_dir else {
         return Err(Error::ConfigInvalid {
             setting: "output_dir".to_owned(),
             value: String::new(),
@@ -357,7 +357,7 @@ pub(crate) fn output_dir(call: &Call) -> Result<PathBuf> {
                 .to_owned(),
         });
     };
-    let path = &dir.value;
+    let path = &directory.value;
     if !path.is_absolute() {
         return Err(Error::ConfigInvalid {
             setting: "output_dir".to_owned(),
@@ -445,14 +445,14 @@ fn refuse_existing(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn staging_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!("{name}{PARTIAL_SUFFIX}"))
+fn staging_path(directory: &Path, name: &str) -> PathBuf {
+    directory.join(format!("{name}{PARTIAL_SUFFIX}"))
 }
 
-pub(crate) fn prepared_file(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
-    let path = dir.join(name);
+pub(crate) fn prepared_file(directory: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
+    let path = directory.join(name);
     refuse_existing(&path)?;
-    let staging = staging_path(dir, name);
+    let staging = staging_path(directory, name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -470,10 +470,10 @@ pub(crate) fn prepared_file(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)
     Ok((path, staging))
 }
 
-pub(crate) fn prepared_directory(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
-    let path = dir.join(name);
+pub(crate) fn prepared_directory(directory: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
+    let path = directory.join(name);
     refuse_existing(&path)?;
-    let staging = staging_path(dir, name);
+    let staging = staging_path(directory, name);
     std::fs::create_dir(&staging).map_err(|error| Error::ConfigUnwritable {
         path: staging.clone(),
         source: error,
@@ -482,8 +482,8 @@ pub(crate) fn prepared_directory(dir: &Path, name: &str) -> Result<(PathBuf, Pat
     Ok((path, staging))
 }
 
-pub(crate) fn existing_input(dir: &Path, name: &str) -> Result<PathBuf> {
-    let path = dir.join(name);
+pub(crate) fn existing_input(directory: &Path, name: &str) -> Result<PathBuf> {
+    let path = directory.join(name);
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| Error::ArgumentInvalid {
         argument: "file".to_owned(),
         detail: format!("{} does not exist inside output_dir", path.display()),
@@ -515,8 +515,8 @@ impl Drop for StagingGuard {
 
 const STALE_PARTIAL_AGE: Duration = Duration::from_secs(90_000);
 
-fn sweep_stale_partials(dir: &Path) {
-    let Ok(directory_entries) = std::fs::read_dir(dir) else {
+fn sweep_stale_partials(directory: &Path) {
+    let Ok(directory_entries) = std::fs::read_dir(directory) else {
         return;
     };
     for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
@@ -683,7 +683,7 @@ struct Job {
     arguments: Vec<String>,
     output: Option<PathBuf>,
     staging: Option<PathBuf>,
-    output_is_directory: bool,
+    is_output_directory: bool,
     cwd: Option<PathBuf>,
     dry_run: bool,
     confirm: bool,
@@ -728,7 +728,7 @@ fn push_tail(lines: &mut VecDeque<String>, line: String) {
 async fn run_program(call: &Call, job: Job) -> Outcome {
     let _staging = StagingGuard {
         path: job.staging.clone(),
-        is_directory: job.output_is_directory,
+        is_directory: job.is_output_directory,
     };
     let settings = call.settings();
     let Some(path) = find_program(settings, job.program) else {
@@ -782,16 +782,20 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     let env = connection_env(call)
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    let mut process = base_command(&path);
-    process.args(&job.arguments);
-    process.envs(env.vars.iter().map(|(key, value)| (key, value)));
+    let mut command = base_command(&path);
+    command.args(&job.arguments);
+    command.envs(
+        env.vars
+            .iter()
+            .map(|(key, variable_value)| (key, variable_value)),
+    );
     if let Some(cwd) = &job.cwd {
-        process.current_dir(cwd);
+        command.current_dir(cwd);
     }
-    process.stdout(Stdio::piped());
-    process.stderr(Stdio::piped());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
     let started = Instant::now();
-    let mut child = process.spawn().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         ToolFailure::from(Error::SubprocessFailed {
             program: job.program.to_owned(),
             status: format!("could not start: {error}"),
@@ -867,7 +871,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
                 &job.output,
                 std::fs::rename(staging, job.output.as_deref().unwrap_or(staging)),
             ) {
-                discard_staging(staging, job.output_is_directory);
+                discard_staging(staging, job.is_output_directory);
                 return Err(ToolFailure::from(Error::ConfigUnwritable {
                     path: output.clone(),
                     source: error,
@@ -875,7 +879,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
                 .with_facts(facts));
             }
         } else {
-            discard_staging(staging, job.output_is_directory);
+            discard_staging(staging, job.is_output_directory);
         }
     }
     let status = status.map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
@@ -903,13 +907,13 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         .with_facts(facts));
     }
     let output_bytes = job.output.as_ref().and_then(|path| {
-        if job.output_is_directory {
+        if job.is_output_directory {
             directory_size(path)
         } else {
             std::fs::metadata(path).ok().map(|meta| meta.len())
         }
     });
-    let output_sha256 = match job.output.clone().filter(|_| !job.output_is_directory) {
+    let output_sha256 = match job.output.clone().filter(|_| !job.is_output_directory) {
         Some(file) => tokio::task::spawn_blocking(move || file_sha256(&file))
             .await
             .ok()
@@ -959,8 +963,8 @@ fn file_sha256(path: &Path) -> Option<String> {
 fn directory_size(path: &Path) -> Option<u64> {
     let mut total_bytes = 0;
     let mut pending_directories = vec![path.to_path_buf()];
-    while let Some(dir) = pending_directories.pop() {
-        let directory_entries = std::fs::read_dir(&dir).ok()?;
+    while let Some(directory) = pending_directories.pop() {
+        let directory_entries = std::fs::read_dir(&directory).ok()?;
         for directory_entry in directory_entries {
             let directory_entry = directory_entry.ok()?;
             let metadata = directory_entry.metadata().ok()?;
@@ -993,7 +997,7 @@ pub enum DumpFormat {
 }
 
 impl DumpFormat {
-    const fn flag(self) -> &'static str {
+    const fn format_value(self) -> &'static str {
         match self {
             Self::Plain => "plain",
             Self::Custom => "custom",
@@ -1052,13 +1056,13 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
             }
             .into());
         }
-        let dir = output_dir(&call)?;
+        let directory = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
         let settings = call.settings();
         let mut arguments = vec![
             format!("--dbname={}", settings.database.value),
             format!("--schema={}", quote_identifier(&settings.schema.value)),
-            format!("--format={}", args.format.flag()),
+            format!("--format={}", args.format.format_value()),
             "--no-password".to_owned(),
         ];
         for table in table_patterns(&call, "tables", &args.tables)? {
@@ -1096,12 +1100,12 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
             arguments.push("--verbose".to_owned());
         }
         let (output, staging) = if args.dry_run {
-            (dir.join(&name), None)
+            (directory.join(&name), None)
         } else if args.format == DumpFormat::Directory {
-            let (output, staging) = prepared_directory(&dir, &name)?;
+            let (output, staging) = prepared_directory(&directory, &name)?;
             (output, Some(staging))
         } else {
-            let (output, staging) = prepared_file(&dir, &name)?;
+            let (output, staging) = prepared_file(&directory, &name)?;
             (output, Some(staging))
         };
         arguments.push(format!(
@@ -1116,7 +1120,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
                 arguments,
                 output: Some(output),
                 staging,
-                output_is_directory: args.format == DumpFormat::Directory,
+                is_output_directory: args.format == DumpFormat::Directory,
                 cwd: None,
                 dry_run: args.dry_run,
                 confirm: true,
@@ -1147,7 +1151,7 @@ pub struct DumpallArgs {
 
 pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let dir = output_dir(&call)?;
+        let directory = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
         let settings = call.settings();
         let mut arguments = vec![
@@ -1162,9 +1166,9 @@ pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outc
             arguments.push("--verbose".to_owned());
         }
         let (output, staging) = if args.dry_run {
-            (dir.join(&name), None)
+            (directory.join(&name), None)
         } else {
-            let (output, staging) = prepared_file(&dir, &name)?;
+            let (output, staging) = prepared_file(&directory, &name)?;
             (output, Some(staging))
         };
         arguments.push(format!(
@@ -1179,7 +1183,7 @@ pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outc
                 arguments,
                 output: Some(output),
                 staging,
-                output_is_directory: false,
+                is_output_directory: false,
                 cwd: None,
                 dry_run: args.dry_run,
                 confirm: true,
@@ -1272,9 +1276,9 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
         let if_exists = args.clean && args.if_exists.as_bool().unwrap_or(true);
         let should_exit_on_error =
             !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
-        let dir = output_dir(&call)?;
+        let directory = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
-        let existing = existing_input(&dir, &name)?;
+        let existing = existing_input(&directory, &name)?;
         let settings = call.settings();
         let mut arguments = vec![
             format!("--dbname={}", settings.database.value),
@@ -1318,7 +1322,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
                 arguments,
                 output: None,
                 staging: None,
-                output_is_directory: false,
+                is_output_directory: false,
                 cwd: None,
                 dry_run: args.dry_run,
                 confirm: args.confirm,
@@ -1388,7 +1392,7 @@ pub struct BasebackupArgs {
 
 pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let dir = output_dir(&call)?;
+        let directory = output_dir(&call)?;
         let name = output_name("directory", &args.directory)?;
         let mut arguments = vec![
             format!(
@@ -1426,9 +1430,9 @@ pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcom
             arguments.push("--verbose".to_owned());
         }
         let (output, staging) = if args.dry_run {
-            (dir.join(&name), None)
+            (directory.join(&name), None)
         } else {
-            let (output, staging) = prepared_directory(&dir, &name)?;
+            let (output, staging) = prepared_directory(&directory, &name)?;
             (output, Some(staging))
         };
         arguments.push(format!(
@@ -1443,7 +1447,7 @@ pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcom
                 arguments,
                 output: Some(output),
                 staging,
-                output_is_directory: true,
+                is_output_directory: true,
                 cwd: None,
                 dry_run: args.dry_run,
                 confirm: true,
@@ -1498,7 +1502,7 @@ pub struct UpgradeCheckArgs {
 
 pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let dir = output_dir(&call)?;
+        let directory = output_dir(&call)?;
         let old_bindir = absolute_directory("old_bindir", &args.old_bindir)?;
         let old_datadir = absolute_directory("old_datadir", &args.old_datadir)?;
         let new_datadir = absolute_directory("new_datadir", &args.new_datadir)?;
@@ -1554,8 +1558,8 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
                 arguments,
                 output: None,
                 staging: None,
-                output_is_directory: false,
-                cwd: Some(dir),
+                is_output_directory: false,
+                cwd: Some(directory),
                 dry_run: args.dry_run,
                 confirm: true,
                 destructive_reason: None,
@@ -1594,26 +1598,26 @@ mod tests {
 
     #[test]
     fn a_staging_file_is_removed_when_the_run_stops_early() {
-        let dir = tempfile::tempdir().unwrap();
-        let (output, staging) = prepared_file(dir.path(), "app.dump").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let (output, staging) = prepared_file(directory.path(), "app.dump").unwrap();
         assert!(staging.exists());
         drop(StagingGuard {
             path: Some(staging.clone()),
             is_directory: false,
         });
         assert!(!staging.exists());
-        let (_, again) = prepared_file(dir.path(), "app.dump").unwrap();
+        let (_, again) = prepared_file(directory.path(), "app.dump").unwrap();
         assert_eq!(again, staging);
         assert!(!output.exists());
     }
 
     #[test]
     fn only_old_partial_outputs_are_swept() {
-        let dir = tempfile::tempdir().unwrap();
-        let old_file = dir.path().join(format!("old.dump{PARTIAL_SUFFIX}"));
-        let old_directory = dir.path().join(format!("base{PARTIAL_SUFFIX}"));
-        let fresh = dir.path().join(format!("fresh.dump{PARTIAL_SUFFIX}"));
-        let finished = dir.path().join("done.dump");
+        let directory = tempfile::tempdir().unwrap();
+        let old_file = directory.path().join(format!("old.dump{PARTIAL_SUFFIX}"));
+        let old_directory = directory.path().join(format!("base{PARTIAL_SUFFIX}"));
+        let fresh = directory.path().join(format!("fresh.dump{PARTIAL_SUFFIX}"));
+        let finished = directory.path().join("done.dump");
         std::fs::write(&old_file, "x").unwrap();
         std::fs::create_dir(&old_directory).unwrap();
         std::fs::write(old_directory.join("part"), "x").unwrap();
@@ -1632,7 +1636,7 @@ mod tests {
             .unwrap()
             .set_modified(long_ago)
             .unwrap();
-        sweep_stale_partials(dir.path());
+        sweep_stale_partials(directory.path());
         assert!(!old_file.exists());
         assert!(!old_directory.exists());
         assert!(fresh.exists());
@@ -1686,16 +1690,19 @@ mod tests {
 
     #[test]
     fn a_missing_program_is_reported_without_a_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = crate::config::Environment::new(
             std::collections::BTreeMap::from([("OWNPG_DATABASE".to_owned(), "app".to_owned())]),
-            Some(dir.path().to_path_buf()),
+            Some(directory.path().to_path_buf()),
             None,
         );
-        let paths = crate::config::AppPaths::from_base(dir.path().join("c"), dir.path().join("d"));
+        let paths = crate::config::AppPaths::from_base(
+            directory.path().join("c"),
+            directory.path().join("d"),
+        );
         let (settings, _) = crate::config::resolve(
             crate::config::FlagLayer {
-                pg_bindir: Some(dir.path().to_path_buf()),
+                pg_bindir: Some(directory.path().to_path_buf()),
                 ..crate::config::FlagLayer::default()
             },
             crate::config::Sources {
@@ -1706,10 +1713,10 @@ mod tests {
         )
         .unwrap();
         assert!(find_program(&settings, "pg_dump").is_none());
-        assert!(output_dir_missing(&settings));
+        assert!(is_output_dir_missing(&settings));
     }
 
-    fn output_dir_missing(settings: &Settings) -> bool {
+    fn is_output_dir_missing(settings: &Settings) -> bool {
         settings.output_dir.is_none()
     }
 }

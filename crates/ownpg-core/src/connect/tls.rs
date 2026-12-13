@@ -441,8 +441,8 @@ mod tests {
 
     #[test]
     fn require_with_a_root_certificate_verifies_the_chain_like_libpq() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("root.pem");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("root.pem");
         std::fs::write(&path, SELF_SIGNED_ROOT).unwrap();
         let tls = build(&connection(SslMode::Require, path.to_str()), "db").unwrap();
         assert_eq!(tls.plan.verification, Verification::Chain);
@@ -452,11 +452,11 @@ mod tests {
 
     #[test]
     fn a_missing_or_empty_root_file_is_a_tls_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("none.pem");
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("none.pem");
         let error = build(&connection(SslMode::VerifyFull, missing.to_str()), "db").unwrap_err();
         assert_eq!(error.id(), crate::error::ErrorId::TlsFailed);
-        let empty = dir.path().join("empty.pem");
+        let empty = directory.path().join("empty.pem");
         std::fs::write(&empty, "").unwrap();
         let error = build(&connection(SslMode::VerifyFull, empty.to_str()), "db").unwrap_err();
         assert!(

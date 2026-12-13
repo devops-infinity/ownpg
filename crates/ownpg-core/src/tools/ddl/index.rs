@@ -539,23 +539,23 @@ fn sequence_options(call: &Call, args: &SequenceArgs, is_altering: bool) -> Resu
     if !args.as_type.trim().is_empty() {
         parts.push(format!("AS {}", type_name("as_type", &args.as_type)?));
     }
-    if let Some(value) = parse_integer("increment", &args.increment)? {
-        parts.push(format!("INCREMENT BY {value}"));
+    if let Some(option_value) = parse_integer("increment", &args.increment)? {
+        parts.push(format!("INCREMENT BY {option_value}"));
     }
-    if let Some(value) = parse_integer("min_value", &args.min_value)? {
-        parts.push(format!("MINVALUE {value}"));
+    if let Some(option_value) = parse_integer("min_value", &args.min_value)? {
+        parts.push(format!("MINVALUE {option_value}"));
     }
-    if let Some(value) = parse_integer("max_value", &args.max_value)? {
-        parts.push(format!("MAXVALUE {value}"));
+    if let Some(option_value) = parse_integer("max_value", &args.max_value)? {
+        parts.push(format!("MAXVALUE {option_value}"));
     }
-    if let Some(value) = parse_integer("start", &args.start)? {
-        parts.push(format!("START WITH {value}"));
+    if let Some(option_value) = parse_integer("start", &args.start)? {
+        parts.push(format!("START WITH {option_value}"));
     }
-    if is_altering && let Some(value) = parse_integer("restart", &args.restart)? {
-        parts.push(format!("RESTART WITH {value}"));
+    if is_altering && let Some(option_value) = parse_integer("restart", &args.restart)? {
+        parts.push(format!("RESTART WITH {option_value}"));
     }
-    if let Some(value) = parse_integer("cache", &args.cache)? {
-        parts.push(format!("CACHE {value}"));
+    if let Some(option_value) = parse_integer("cache", &args.cache)? {
+        parts.push(format!("CACHE {option_value}"));
     }
     if let Some(cycle) = args.cycle.as_bool() {
         parts.push(if cycle { "CYCLE" } else { "NO CYCLE" }.to_owned());

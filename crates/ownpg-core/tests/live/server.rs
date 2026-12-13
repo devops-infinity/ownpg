@@ -163,11 +163,12 @@ async fn the_default_tool_list_is_the_eight_read_tools_in_registry_order() {
         }
         assert!(tool.description.as_ref().unwrap().len() < 2_048);
     }
-    let info = rig.client.peer_info().unwrap();
-    assert_eq!(info.server_info.as_ref().unwrap().name, "ownpg");
-    assert!(info.instructions.as_ref().unwrap().contains("app"));
+    let peer_info = rig.client.peer_info().unwrap();
+    assert_eq!(peer_info.server_info.as_ref().unwrap().name, "ownpg");
+    assert!(peer_info.instructions.as_ref().unwrap().contains("app"));
     assert!(
-        info.instructions
+        peer_info
+            .instructions
             .as_ref()
             .unwrap()
             .contains("Server features by version: maintain_privilege=")
@@ -495,8 +496,8 @@ async fn handles_the_server_closes_on_its_own_reach_the_audit_log() {
 }
 
 fn audit_file_path(scratch: &support::Scratch) -> std::path::PathBuf {
-    let data_dir = &scratch.paths.data_dir;
-    std::fs::read_dir(data_dir)
+    let audit_directory = &scratch.paths.data_dir;
+    std::fs::read_dir(audit_directory)
         .unwrap()
         .filter_map(Result::ok)
         .map(|directory_entry| directory_entry.path())
@@ -890,8 +891,8 @@ async fn an_initialize_handshake_negotiates_the_2025_revision() {
     };
     seed_schema(&scratch).await;
     let rig = rig(&scratch, Mode::ReadOnly).await;
-    let info = rig.client.peer_info().unwrap();
-    assert_eq!(info.protocol_version.as_str(), "2025-11-25");
+    let peer_info = rig.client.peer_info().unwrap();
+    assert_eq!(peer_info.protocol_version.as_str(), "2025-11-25");
     let started = std::time::Instant::now();
     let exit = rig.finish().await;
     assert_eq!(exit, ownpg_core::ExitClass::Success);
@@ -1060,12 +1061,20 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
         .await;
     assert_ne!(listed.is_error, Some(true), "{listed:?}");
     for (tool, arguments) in [
-        ("pg_alerts", json!({})),
         ("pg_capacity", json!({})),
         ("pg_compliance_report", json!({})),
     ] {
         let answer = rig.call(tool, arguments).await;
         assert_ne!(answer.is_error, Some(true), "{tool}: {answer:?}");
+    }
+    let alerts = rig.call("pg_alerts", json!({})).await;
+    assert_ne!(alerts.is_error, Some(true), "{alerts:?}");
+    let alert_report = alerts.structured_content.clone().unwrap_or_default();
+    for key in ["rule_count", "firing_rules", "unknown_rules"] {
+        assert!(
+            alert_report.get(key).is_some(),
+            "pg_alerts dropped {key}: {alert_report}"
+        );
     }
     let masking = rig
         .call(
@@ -1121,7 +1130,7 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
     let restored = rehearsal
         .structured_content
         .as_ref()
-        .and_then(|body| body.get("restored"))
+        .and_then(|body| body.get("is_restored"))
         .and_then(Value::as_bool);
     assert_eq!(restored, Some(true), "{rehearsal:?}");
     let masking_read = rig

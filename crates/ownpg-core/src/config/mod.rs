@@ -230,10 +230,10 @@ impl AuditFailure {
     }
 
     #[must_use]
-    pub const fn refuses(self, read_only: bool) -> bool {
+    pub const fn refuses(self, is_read_only: bool) -> bool {
         match self {
             Self::Continue => false,
-            Self::RefuseWrites => !read_only,
+            Self::RefuseWrites => !is_read_only,
             Self::RefuseAll => true,
         }
     }

@@ -36,7 +36,7 @@ pub struct MaskingArgs {
 pub struct MaskingReport {
     pub file: String,
     pub columns: Vec<MaskRule>,
-    pub applied: bool,
+    pub is_applied: bool,
 }
 
 impl MaskingReport {
@@ -44,7 +44,7 @@ impl MaskingReport {
         let mut text = format!(
             "masking rules at {}\napplied: {}\n{} column rule(s)\n",
             self.file,
-            self.applied,
+            self.is_applied,
             self.columns.len()
         );
         for rule in &self.columns {
@@ -179,34 +179,34 @@ fn write_rules(path: &Path, columns: &[MaskRule]) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) fn mask_result(result: &mut ResultSet, rules: &[MaskRule]) {
+pub(crate) fn mask_result(rows: &mut ResultSet, rules: &[MaskRule]) {
     let pairs: Vec<(String, String)> = rules
         .iter()
         .map(|rule| (rule.column.clone(), rule.strategy.clone()))
         .collect();
-    apply_named(result, &pairs);
+    apply_named(rows, &pairs);
 }
 
 pub(crate) fn mask_result_for_sql(
-    result: &mut ResultSet,
+    rows: &mut ResultSet,
     rules: &[MaskRule],
     sql: &str,
 ) -> Result<()> {
     let pairs = masked_names(sql, rules)?;
-    apply_named(result, &pairs);
+    apply_named(rows, &pairs);
     Ok(())
 }
 
-fn apply_named(result: &mut ResultSet, pairs: &[(String, String)]) {
+fn apply_named(rows: &mut ResultSet, pairs: &[(String, String)]) {
     for (name, strategy_text) in pairs {
         let Some(strategy) = Strategy::parse(strategy_text) else {
             continue;
         };
-        for (index, column) in result.columns.iter().enumerate() {
+        for (index, column) in rows.columns.iter().enumerate() {
             if &column.name != name {
                 continue;
             }
-            for row in &mut result.rows {
+            for row in &mut rows.rows {
                 if let Some(Some(cell)) = row.get_mut(index) {
                     *cell = Cell::Text(strategy.apply(&cell.text()));
                 }
@@ -239,20 +239,20 @@ fn masked_names(sql: &str, rules: &[MaskRule]) -> Result<Vec<(String, String)>> 
         let Some(res) = target.get("ResTarget") else {
             continue;
         };
-        let Some(value) = res.get("val") else {
+        let Some(target_value) = res.get("val") else {
             continue;
         };
-        if let Some(column) = direct_column(value) {
+        if let Some(column) = direct_column(target_value) {
             if let Some(rule) = rules.iter().find(|rule| rule.column == column) {
-                let output = res
+                let output_name = res
                     .get("name")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(column);
-                if !pairs.iter().any(|(name, _)| name == output) {
-                    pairs.push((output.to_owned(), rule.strategy.clone()));
+                if !pairs.iter().any(|(name, _)| name == output_name) {
+                    pairs.push((output_name.to_owned(), rule.strategy.clone()));
                 }
             }
-        } else if contains_masked(value, rules) {
+        } else if contains_masked(target_value, rules) {
             return Err(Error::ArgumentInvalid {
                 argument: "sql".to_owned(),
                 detail: "a projection over a masked column cannot be masked safely; select the column directly or with an alias".to_owned(),
@@ -262,9 +262,8 @@ fn masked_names(sql: &str, rules: &[MaskRule]) -> Result<Vec<(String, String)>> 
     Ok(pairs)
 }
 
-fn direct_column(value: &serde_json::Value) -> Option<&str> {
-    value
-        .get("ColumnRef")?
+fn direct_column(node: &serde_json::Value) -> Option<&str> {
+    node.get("ColumnRef")?
         .get("fields")?
         .as_array()?
         .last()?
@@ -281,7 +280,7 @@ fn contains_masked(node: &serde_json::Value, rules: &[MaskRule]) -> bool {
                     .is_some_and(|column| rules.iter().any(|rule| rule.column == column)))
                 || contains_masked(child, rules)
         }),
-        serde_json::Value::Array(items) => items.iter().any(|item| contains_masked(item, rules)),
+        serde_json::Value::Array(items) => items.iter().any(|child| contains_masked(child, rules)),
         _ => false,
     }
 }
@@ -290,7 +289,7 @@ pub fn rules(call: Call, args: MaskingArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let data_dir = call.settings().paths.data_dir.clone();
         let path = data_dir.join(RULES_FILE);
-        let applied = match args.operation.trim() {
+        let is_applied = match args.operation.trim() {
             "get" => false,
             "set" => {
                 for rule in &args.columns {
@@ -315,7 +314,7 @@ pub fn rules(call: Call, args: MaskingArgs) -> BoxFuture<'static, Outcome> {
                 .into());
             }
         };
-        let columns = if applied {
+        let columns = if is_applied {
             args.columns
         } else {
             read_rules(&data_dir)?
@@ -323,7 +322,7 @@ pub fn rules(call: Call, args: MaskingArgs) -> BoxFuture<'static, Outcome> {
         let payload = MaskingReport {
             file: path.display().to_string(),
             columns,
-            applied,
+            is_applied,
         };
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?.into())
@@ -407,15 +406,15 @@ mod tests {
         assert!(classification.refusals.is_empty());
     }
 
-    fn result_set(values: Vec<Option<&str>>) -> ResultSet {
+    fn result_set(cells: Vec<Option<&str>>) -> ResultSet {
         ResultSet {
             columns: vec![Column {
                 name: "email".to_owned(),
                 type_name: "text".to_owned(),
             }],
-            rows: values
+            rows: cells
                 .into_iter()
-                .map(|value| vec![value.map(|text| Cell::Text(text.to_owned()))])
+                .map(|cell| vec![cell.map(|text| Cell::Text(text.to_owned()))])
                 .collect(),
             row_count: 0,
             truncated: false,

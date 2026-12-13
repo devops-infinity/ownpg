@@ -302,16 +302,16 @@ mod tests {
 
     #[test]
     fn secrets_are_masked_and_every_line_names_an_origin() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::new(
             BTreeMap::from([
                 ("OWNPG_DATABASE".to_owned(), "app".to_owned()),
                 ("PGPASSWORD".to_owned(), "hunter2".to_owned()),
             ]),
-            Some(dir.path().to_path_buf()),
+            Some(directory.path().to_path_buf()),
             Some("tester".to_owned()),
         );
-        let paths = AppPaths::from_base(dir.path().join("c"), dir.path().join("d"));
+        let paths = AppPaths::from_base(directory.path().join("c"), directory.path().join("d"));
         let (settings, _) = resolve(
             FlagLayer::default(),
             Sources {

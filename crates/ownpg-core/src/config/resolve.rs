@@ -503,12 +503,12 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             PasswordFileOutcome::NoMatch | PasswordFileOutcome::Missing => {}
         }
     }
-    let uses_fallback = user.origin == Origin::Preset
+    let is_using_fallback = user.origin == Origin::Preset
         && host.is_none()
         && hostaddr.is_none()
         && ssh.is_none()
         && user.value != presets::FALLBACK_TCP_USER;
-    let fallback_password = if !uses_fallback {
+    let fallback_password = if !is_using_fallback {
         None
     } else if password.is_some() && !is_from_password_file {
         password.clone()
@@ -950,8 +950,8 @@ mod tests {
     use crate::error::ErrorId;
     use std::collections::BTreeMap;
 
-    fn paths_under(dir: &std::path::Path) -> AppPaths {
-        AppPaths::from_base(dir.join("config"), dir.join("data"))
+    fn paths_under(directory: &std::path::Path) -> AppPaths {
+        AppPaths::from_base(directory.join("config"), directory.join("data"))
     }
 
     fn resolve_with(
@@ -975,9 +975,9 @@ mod tests {
 
     #[test]
     fn a_bare_run_with_a_database_flag_uses_the_presets() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default().with_os_user("sharkar");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let flag_layer = FlagLayer {
             database: Some("app".to_owned()),
             ..FlagLayer::default()
@@ -1004,23 +1004,24 @@ mod tests {
 
     #[test]
     fn the_result_text_setting_reads_full_or_summary_and_refuses_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let flag_layer = || FlagLayer {
             database: Some("app".to_owned()),
             ..FlagLayer::default()
         };
         let summary = Environment::default().with_var("OWNPG_RESULT_TEXT", "summary");
-        let (settings, _) = resolve_with(flag_layer(), &summary, paths_under(dir.path())).unwrap();
+        let (settings, _) =
+            resolve_with(flag_layer(), &summary, paths_under(directory.path())).unwrap();
         assert_eq!(settings.result_text.value, ResultText::Summary);
         assert_eq!(settings.result_text.origin, Origin::Environment);
         let wrong = Environment::default().with_var("OWNPG_RESULT_TEXT", "json");
-        let error = resolve_with(flag_layer(), &wrong, paths_under(dir.path())).unwrap_err();
+        let error = resolve_with(flag_layer(), &wrong, paths_under(directory.path())).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigInvalid);
     }
 
     #[test]
     fn remote_mode_refuses_elevated_roles_unless_told_otherwise() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default().with_os_user("sharkar");
         let flag_layer = FlagLayer {
             database: Some("app".to_owned()),
@@ -1032,13 +1033,14 @@ mod tests {
             ..FlagLayer::default()
         };
         let (settings, _) =
-            resolve_with(flag_layer.clone(), &env, paths_under(dir.path())).unwrap();
+            resolve_with(flag_layer.clone(), &env, paths_under(directory.path())).unwrap();
         assert!(settings.strict_role.value);
         assert_eq!(settings.strict_role.origin, Origin::Preset);
         let relaxed = Environment::default()
             .with_os_user("sharkar")
             .with_var("OWNPG_STRICT_ROLE", "false");
-        let (settings, _) = resolve_with(flag_layer, &relaxed, paths_under(dir.path())).unwrap();
+        let (settings, _) =
+            resolve_with(flag_layer, &relaxed, paths_under(directory.path())).unwrap();
         assert!(!settings.strict_role.value);
         let tight = Environment::default()
             .with_os_user("sharkar")
@@ -1049,7 +1051,7 @@ mod tests {
                 ..FlagLayer::default()
             },
             &tight,
-            paths_under(dir.path()),
+            paths_under(directory.path()),
         )
         .unwrap_err();
         assert!(
@@ -1060,7 +1062,7 @@ mod tests {
 
     #[test]
     fn relative_path_settings_are_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         for (name, env_value) in [
             ("OWNPG_PG_BINDIR", "bin"),
             ("OWNPG_AUDIT_PATH", "logs/audit.jsonl"),
@@ -1075,7 +1077,7 @@ mod tests {
                     ..FlagLayer::default()
                 },
                 &env,
-                paths_under(dir.path()),
+                paths_under(directory.path()),
             )
             .unwrap_err();
             assert!(
@@ -1087,9 +1089,9 @@ mod tests {
 
     #[test]
     fn no_database_anywhere_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default();
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let error = resolve_with(FlagLayer::default(), &env, paths).unwrap_err();
         assert_eq!(error.id(), ErrorId::DatabaseMissing);
         assert!(error.remedy().contains("--database"));
@@ -1097,13 +1099,13 @@ mod tests {
 
     #[test]
     fn a_flag_beats_the_environment_which_beats_the_profile_which_beats_libpq() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_MODE", "read-write")
             .with_var("OWNPG_PROFILE", "local")
             .with_var("PGHOST", "env-host")
             .with_var("PGDATABASE", "env-db");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let mut file = ProfileFile::default();
         file.profiles.insert(
             "local".to_owned(),
@@ -1134,11 +1136,11 @@ mod tests {
 
     #[test]
     fn an_exported_preference_never_stands_in_for_a_flag_in_the_origin() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_MODE", "read-write")
             .with_var("OWNPG_DATABASE", "app");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let (settings, _) = resolve_with(FlagLayer::default(), &env, paths).unwrap();
         assert_eq!(settings.mode.value, Mode::ReadWrite);
         assert_eq!(settings.mode.origin, Origin::Environment);
@@ -1146,9 +1148,9 @@ mod tests {
 
     #[test]
     fn a_named_profile_that_does_not_exist_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default();
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let flag_layer = FlagLayer {
             profile: Some("staging".to_owned()),
             database: Some("x".to_owned()),
@@ -1160,8 +1162,8 @@ mod tests {
 
     #[test]
     fn the_service_file_wins_over_the_environment_and_the_dsn_wins_over_the_service() {
-        let dir = tempfile::tempdir().unwrap();
-        let service_file = dir.path().join("service.conf");
+        let directory = tempfile::tempdir().unwrap();
+        let service_file = directory.path().join("service.conf");
         std::fs::write(
             &service_file,
             "[staging]\nhost=service-host\nport=5433\nuser=svc\n",
@@ -1173,7 +1175,7 @@ mod tests {
             .with_var("PGHOST", "env-host")
             .with_var("PGUSER", "env-user")
             .with_var("OWNPG_DSN", "postgresql://dsn-user@dsn-host/dsn-db");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let (settings, _) = resolve_with(FlagLayer::default(), &env, paths).unwrap();
         assert_eq!(settings.connection.host.as_ref().unwrap().value, "dsn-host");
         assert_eq!(settings.connection.user.value, "dsn-user");
@@ -1189,8 +1191,8 @@ mod tests {
     #[test]
     fn the_password_file_supplies_a_password_and_a_loose_one_only_warns() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let pgpass = dir.path().join("pgpass");
+        let directory = tempfile::tempdir().unwrap();
+        let pgpass = directory.path().join("pgpass");
         std::fs::write(&pgpass, "db.internal:5432:app:reader:from-file\n").unwrap();
         std::fs::set_permissions(&pgpass, std::fs::Permissions::from_mode(0o600)).unwrap();
         let env = Environment::default()
@@ -1198,7 +1200,7 @@ mod tests {
             .with_var("PGHOST", "db.internal")
             .with_var("PGUSER", "reader")
             .with_var("PGDATABASE", "app");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let (settings, warnings) = resolve_with(FlagLayer::default(), &env, paths.clone()).unwrap();
         assert_eq!(
             settings
@@ -1224,8 +1226,8 @@ mod tests {
     #[test]
     fn the_postgres_fallback_gets_its_own_password_file_entry_but_shares_a_plain_password() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let pgpass = dir.path().join("pgpass");
+        let directory = tempfile::tempdir().unwrap();
+        let pgpass = directory.path().join("pgpass");
         std::fs::write(
             &pgpass,
             "localhost:*:*:alice:for-alice\n127.0.0.1:*:*:postgres:for-postgres\n",
@@ -1236,7 +1238,7 @@ mod tests {
             .with_var("PGPASSFILE", pgpass.to_str().unwrap())
             .with_var("PGDATABASE", "app")
             .with_os_user("alice");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let (settings, _) = resolve_with(FlagLayer::default(), &env, paths.clone()).unwrap();
         let expose = |resolved_secret: &Option<Resolved<Secret>>| {
             resolved_secret
@@ -1266,10 +1268,10 @@ mod tests {
 
     #[test]
     fn a_keychain_secret_is_never_released_to_another_profile_file_or_target() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default().with_os_user("alice");
-        let owner = paths_under(&dir.path().join("owner"));
-        let foreign = paths_under(&dir.path().join("foreign"));
+        let owner = paths_under(&directory.path().join("owner"));
+        let foreign = paths_under(&directory.path().join("foreign"));
         let profile_entry = |host: &str| ProfileEntry {
             database: Some("app".to_owned()),
             host: Some(host.to_owned()),
@@ -1338,11 +1340,11 @@ mod tests {
 
     #[test]
     fn a_profile_password_and_a_password_env_and_the_keychain_are_all_honored() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_PROFILE", "plain")
             .with_var("APP_DB_PASSWORD", "from-env");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let mut file = ProfileFile::default();
         file.profiles.insert(
             "plain".to_owned(),
@@ -1455,11 +1457,11 @@ mod tests {
 
     #[test]
     fn a_bad_environment_value_names_the_variable() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_DATABASE", "app")
             .with_var("OWNPG_STRICT_ROLE", "maybe");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let error = resolve_with(FlagLayer::default(), &env, paths).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigInvalid);
         assert!(error.to_string().contains("OWNPG_STRICT_ROLE"));
@@ -1467,9 +1469,9 @@ mod tests {
 
     #[test]
     fn a_tool_group_the_mode_forbids_is_refused_at_resolution() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default().with_var("OWNPG_DATABASE", "app");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let flag_layer = FlagLayer {
             tools: Some(vec![ToolGroup::Ddl]),
             ..FlagLayer::default()
@@ -1481,12 +1483,12 @@ mod tests {
 
     #[test]
     fn write_groups_load_in_read_write_mode_and_named_groups_join_them() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_DATABASE", "app")
             .with_var("OWNPG_MODE", "read-write")
             .with_var("OWNPG_TOOLS", "monitoring, ddl");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let (settings, _) = resolve_with(FlagLayer::default(), &env, paths).unwrap();
         assert_eq!(
             settings.loaded_groups(),
@@ -1501,11 +1503,11 @@ mod tests {
 
     #[test]
     fn a_row_cap_past_the_ceiling_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_DATABASE", "app")
             .with_var("OWNPG_ROW_CAP", "5000");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let error = resolve_with(FlagLayer::default(), &env, paths).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigInvalid);
         assert!(error.to_string().contains("row_cap"));
@@ -1513,11 +1515,11 @@ mod tests {
 
     #[test]
     fn a_byte_cap_past_the_range_is_refused_by_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_DATABASE", "app")
             .with_var("OWNPG_BYTE_CAP", "4294967296");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let error = resolve_with(FlagLayer::default(), &env, paths).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigInvalid);
         assert!(error.to_string().contains("OWNPG_BYTE_CAP"));
@@ -1525,11 +1527,11 @@ mod tests {
 
     #[test]
     fn the_ci_variable_implies_no_input_unless_a_flag_says_otherwise() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_DATABASE", "app")
             .with_var("CI", "true");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let (settings, _) = resolve_with(FlagLayer::default(), &env, paths.clone()).unwrap();
         assert!(settings.no_input.value);
         assert_eq!(settings.no_input.origin, Origin::Environment);
@@ -1558,8 +1560,8 @@ mod tests {
 
     #[test]
     fn the_system_ssh_transport_refuses_trust_on_first_use_from_any_layer() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = paths_under(dir.path());
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths_under(directory.path());
         let mut file = ProfileFile::default();
         file.profiles.insert(
             "staging".to_owned(),
@@ -1592,22 +1594,22 @@ mod tests {
             .with_var("OWNPG_DATABASE", "app")
             .with_var("OWNPG_PROFILE", "staging");
         assert!(resolve_with(flagged, &plain_env, paths.clone()).is_err());
-        let in_process = FlagLayer {
+        let in_process_layer = FlagLayer {
             ssh_transport: Some(SshTransport::InProcess),
             ..FlagLayer::default()
         };
-        assert!(resolve_with(in_process, &plain_env, paths).is_ok());
+        assert!(resolve_with(in_process_layer, &plain_env, paths).is_ok());
     }
 
     #[test]
     fn ssh_settings_come_from_the_flag_with_profile_details_underneath() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = Environment::default()
             .with_var("OWNPG_DATABASE", "app")
             .with_var("OWNPG_PROFILE", "staging")
             .with_home("/home/u".into())
             .with_os_user("u");
-        let paths = paths_under(dir.path());
+        let paths = paths_under(directory.path());
         let mut file = ProfileFile::default();
         file.profiles.insert(
             "staging".to_owned(),

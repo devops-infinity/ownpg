@@ -613,8 +613,8 @@ mod tests {
     #[test]
     fn an_oversized_token_file_is_refused_before_it_is_read_whole() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tokens");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tokens");
         let line = "abcdefghijklmnop0123 read-only\n";
         let text = line.repeat((crate::config::FILE_CAP_BYTES as usize).div_euclid(line.len()) + 2);
         std::fs::write(&path, text).unwrap();

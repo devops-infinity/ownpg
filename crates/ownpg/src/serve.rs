@@ -121,10 +121,10 @@ fn install_skill_on_start(process: &ProcessContext, settings: &Settings) {
     }
     match skill::install(SkillTarget::Auto, process.env.home(), false) {
         Ok(installed) => {
-            for item in installed {
-                if item.change != SkillChange::Unchanged {
+            for install in installed {
+                if install.change != SkillChange::Unchanged {
                     tracing::info!(
-                        file = %item.file.display(),
+                        file = %install.file.display(),
                         "the agent skill was installed; the client reads it on its next start"
                     );
                 }

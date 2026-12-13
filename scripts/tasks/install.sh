@@ -90,19 +90,19 @@ fi
 
 cd "$REPO"
 
-INSTALL_TMP=""
-remove_install_temp() {
-	if [[ -n "$INSTALL_TMP" && -e "$INSTALL_TMP" ]]; then
-		rm -f "$INSTALL_TMP"
+INSTALL_STAGED_FILE=""
+remove_install_staged_file() {
+	if [[ -n "$INSTALL_STAGED_FILE" && -e "$INSTALL_STAGED_FILE" ]]; then
+		rm -f "$INSTALL_STAGED_FILE"
 	fi
 }
 on_signal() {
 	say FAILED "interrupted"
-	remove_install_temp
+	remove_install_staged_file
 	trap - "$1"
 	kill -s "$1" "$$"
 }
-trap remove_install_temp EXIT
+trap remove_install_staged_file EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
@@ -138,7 +138,7 @@ human_kb() {
 	}'
 }
 
-dir_kb() {
+directory_kb() {
 	if [[ ! -d "$1" ]]; then
 		printf '0\n'
 		return 0
@@ -146,7 +146,7 @@ dir_kb() {
 	du -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }' || true
 }
 
-resolve_build_dir() {
+resolve_build_directory() {
 	local target="$REPO/target" repository_path
 	if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
 		say INFO "CARGO_TARGET_DIR is set, so target/ is left alone"
@@ -167,12 +167,12 @@ resolve_build_dir() {
 	return 1
 }
 
-inside_build_dir() {
-	local path="$1" real
+inside_build_directory() {
+	local path="$1" resolved_path
 	[[ -n "$BUILD_DIR" && "$path" == /* ]] || return 1
 	[[ -d "$path" && ! -L "$path" ]] || return 1
-	real="$(cd -- "$path" 2>/dev/null && pwd -P)" || return 1
-	case "$real" in
+	resolved_path="$(cd -- "$path" 2>/dev/null && pwd -P)" || return 1
+	case "$resolved_path" in
 	"$BUILD_DIR" | "$BUILD_DIR"/*) return 0 ;;
 	esac
 	return 1
@@ -186,7 +186,7 @@ remove_path() {
 		return 0
 	fi
 	[[ -e "$path" || -L "$path" ]] || return 0
-	if ! inside_build_dir "$(dirname -- "$path")"; then
+	if ! inside_build_directory "$(dirname -- "$path")"; then
 		say WARNING "refused to remove $path"
 		return 0
 	fi
@@ -194,7 +194,7 @@ remove_path() {
 }
 
 newest_mtime() {
-	local dir="$1" newest=0 stamp line
+	local directory="$1" newest=0 stamp line
 	while IFS= read -r line; do
 		stamp="${line%% *}"
 		stamp="${stamp%%.*}"
@@ -202,7 +202,7 @@ newest_mtime() {
 		if [[ $stamp -gt $newest ]]; then
 			newest=$stamp
 		fi
-	done < <(mtimes "$dir" "$dir"/* 2>/dev/null)
+	done < <(mtimes "$directory" "$directory"/* 2>/dev/null)
 	printf '%s\n' "$newest"
 }
 
@@ -211,7 +211,7 @@ add_stale_hashes() {
 	STALE_HASHES="$(printf '%s\n%s\n' "$STALE_HASHES" "$1")"
 }
 
-prune_stale_dirs() {
+prune_stale_directories() {
 	local active="$BUILD_DIR/$PROFILE" cutoff entry touched
 	cutoff=$(($(date +%s) - STALE_DAYS * 86400))
 	while IFS= read -r entry; do
@@ -231,8 +231,8 @@ prune_stale_dirs() {
 }
 
 prune_units() {
-	local dir="$1"
-	local fingerprints="$dir/.fingerprint"
+	local directory="$1"
+	local fingerprints="$directory/.fingerprint"
 	local live stamped current stale found newest rustc_id hash line
 	[[ -d "$fingerprints" ]] || return 0
 
@@ -260,8 +260,8 @@ prune_units() {
 		fi
 	fi
 
-	if [[ -f "$REPO/Cargo.lock" && -d "$dir/deps" ]]; then
-		found="$(grep -o -H -E 'registry/src/[^/ ]+/[^/ ]+/' "$dir"/deps/*.d 2>/dev/null |
+	if [[ -f "$REPO/Cargo.lock" && -d "$directory/deps" ]]; then
+		found="$(grep -o -H -E 'registry/src/[^/ ]+/[^/ ]+/' "$directory"/deps/*.d 2>/dev/null |
 			awk -v lock="$REPO/Cargo.lock" '
 				BEGIN {
 					name = ""
@@ -291,15 +291,15 @@ prune_units() {
 		add_stale_hashes "$found"
 	fi
 
-	if [[ -d "$dir/deps" ]]; then
-		found="$(find "$dir/deps" -mindepth 1 -maxdepth 1 2>/dev/null |
+	if [[ -d "$directory/deps" ]]; then
+		found="$(find "$directory/deps" -mindepth 1 -maxdepth 1 2>/dev/null |
 			sed -n 's|.*/[^/]*-\([0-9a-f]\{16\}\)\(\..*\)\{0,1\}$|\1|p' | sort -u |
 			comm -23 - <(printf '%s\n' "$live"))" || true
 		add_stale_hashes "$found"
 	fi
 
-	if [[ -d "$dir/build" ]]; then
-		found="$(find "$dir/build" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
+	if [[ -d "$directory/build" ]]; then
+		found="$(find "$directory/build" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
 			sed -n 's|.*-\([0-9a-f]\{16\}\)$|\1|p' | sort -u |
 			comm -23 - <(printf '%s\n' "$live"))" || true
 		add_stale_hashes "$found"
@@ -310,9 +310,9 @@ prune_units() {
 		[[ -n "$hash" ]] || continue
 		for line in \
 			"$fingerprints"/*-"$hash" \
-			"$dir"/deps/*-"$hash" \
-			"$dir"/deps/*-"$hash".* \
-			"$dir"/build/*-"$hash"; do
+			"$directory"/deps/*-"$hash" \
+			"$directory"/deps/*-"$hash".* \
+			"$directory"/build/*-"$hash"; do
 			if [[ -e "$line" ]]; then
 				remove_path "$line"
 			fi
@@ -322,31 +322,31 @@ prune_units() {
 }
 
 prune_incremental() {
-	local dir="$1/incremental" line entry
+	local directory="$1/incremental" line entry
 	local caches=()
-	[[ -d "$dir" ]] || return 0
+	[[ -d "$directory" ]] || return 0
 	while IFS= read -r line; do
 		caches+=("$line")
-	done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
+	done < <(find "$directory" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
 	[[ ${#caches[@]} -gt $KEEP_INCREMENTAL ]] || return 0
 	while IFS= read -r line; do
-		cache_dir="${line#* }"
-		remove_path "$cache_dir"
+		cache_directory="${line#* }"
+		remove_path "$cache_directory"
 	done < <(mtimes "${caches[@]}" 2>/dev/null | sort -rn | tail -n +$((KEEP_INCREMENTAL + 1)))
 }
 
 prune_objects() {
-	local deps="$1/deps"
-	inside_build_dir "$deps" || return 0
-	find "$deps" -maxdepth 1 -type f -name '*.rcgu.o' -delete 2>/dev/null || true
+	local dependencies="$1/deps"
+	inside_build_directory "$dependencies" || return 0
+	find "$dependencies" -maxdepth 1 -type f -name '*.rcgu.o' -delete 2>/dev/null || true
 }
 
-clean_build_dir() {
+clean_build_directory() {
 	local before after reclaimed profile
 
-	resolve_build_dir || return 0
+	resolve_build_directory || return 0
 
-	before="$(dir_kb "$BUILD_DIR")"
+	before="$(directory_kb "$BUILD_DIR")"
 	say INFO "target/ holds $(human_kb "$before")"
 
 	if [[ $FULL_CLEAN -eq 1 ]]; then
@@ -356,7 +356,7 @@ clean_build_dir() {
 			cargo sweep --installed "$BUILD_DIR" >/dev/null 2>&1 ||
 				say WARNING "cargo-sweep did not finish; the built-in clean still ran"
 		fi
-		prune_stale_dirs
+		prune_stale_directories
 		while IFS= read -r profile; do
 			prune_units "$profile"
 			prune_incremental "$profile"
@@ -365,7 +365,7 @@ clean_build_dir() {
 			sed 's|/\.fingerprint$||')
 	fi
 
-	after="$(dir_kb "$BUILD_DIR")"
+	after="$(directory_kb "$BUILD_DIR")"
 	reclaimed=$((before - after))
 	if [[ $after -eq 0 ]]; then
 		say SUCCESS "cleaned $(human_kb "$before"); target/ is empty"
@@ -377,7 +377,7 @@ clean_build_dir() {
 }
 
 if [[ $FULL_CLEAN -eq 1 || $KEEP_BUILD -eq 0 ]]; then
-	clean_build_dir
+	clean_build_directory
 else
 	say INFO "leaving target/ alone"
 fi
@@ -408,11 +408,11 @@ fi
 say SUCCESS "built $(du -h "$BUILT" | cut -f1 | tr -d ' ')"
 
 mkdir -p "$INSTALL_DIR"
-INSTALL_TMP="$(mktemp "$INSTALL_DIR/.$BIN.XXXXXX")" || die "could not create a temp file in $INSTALL_DIR"
-cp "$BUILT" "$INSTALL_TMP" || die "could not install into $INSTALL_DIR"
-chmod 755 "$INSTALL_TMP" 2>/dev/null || true
-mv -f "$INSTALL_TMP" "$INSTALL_DIR/$BIN" || die "could not install into $INSTALL_DIR"
-INSTALL_TMP=""
+INSTALL_STAGED_FILE="$(mktemp "$INSTALL_DIR/.$BIN.XXXXXX")" || die "could not create a temp file in $INSTALL_DIR"
+cp "$BUILT" "$INSTALL_STAGED_FILE" || die "could not install into $INSTALL_DIR"
+chmod 755 "$INSTALL_STAGED_FILE" 2>/dev/null || true
+mv -f "$INSTALL_STAGED_FILE" "$INSTALL_DIR/$BIN" || die "could not install into $INSTALL_DIR"
+INSTALL_STAGED_FILE=""
 say SUCCESS "installed $INSTALL_DIR/$BIN"
 
 if command -v shasum >/dev/null 2>&1; then

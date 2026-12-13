@@ -851,7 +851,7 @@ async fn a_trailing_comment_in_a_view_query_never_hides_its_options() {
         .unwrap()
         .get(0);
     assert_eq!(option, "LOCAL");
-    let populated: bool = client
+    let is_populated: bool = client
         .query_one(
             "SELECT ispopulated FROM pg_catalog.pg_matviews WHERE schemaname = 'app' AND matviewname = 'empty_mv'",
             &[],
@@ -859,7 +859,7 @@ async fn a_trailing_comment_in_a_view_query_never_hides_its_options() {
         .await
         .unwrap()
         .get(0);
-    assert!(!populated);
+    assert!(!is_populated);
     let unnamed = rig
         .failed(
             "pg_index",

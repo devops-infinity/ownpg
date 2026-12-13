@@ -113,8 +113,8 @@ pub struct Server {
     index: HashMap<&'static str, usize>,
     audit: Arc<Sink>,
     principal: Principal,
-    superuser: bool,
-    info: InitializeResult,
+    is_superuser: bool,
+    initialize_result: InitializeResult,
     sinks: std::sync::Mutex<Vec<SubscriptionSink>>,
     older_subscriptions: std::sync::Mutex<Vec<(Peer<RoleServer>, String)>>,
     parked_invalidations: std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>,
@@ -139,7 +139,7 @@ struct AuditWriter {
     handle_owners: Arc<std::sync::Mutex<VecDeque<(String, PrincipalKind)>>>,
     settings: Arc<crate::config::Settings>,
     transport: Transport,
-    superuser: bool,
+    is_superuser: bool,
     fallback_kind: PrincipalKind,
 }
 
@@ -184,8 +184,8 @@ impl AuditWriter {
                 .lock()
                 .ok()
                 .and_then(|mut owners| {
-                    let position = owners.iter().position(|(id, _)| *id == handle.id)?;
-                    owners.remove(position).map(|(_, kind)| kind)
+                    let index = owners.iter().position(|(id, _)| *id == handle.id)?;
+                    owners.remove(index).map(|(_, kind)| kind)
                 })
                 .unwrap_or(self.fallback_kind);
             self.write(Entry {
@@ -212,7 +212,7 @@ impl AuditWriter {
                 rows_affected: None,
                 truncated: false,
                 outcome: None,
-                superuser: self.superuser,
+                superuser: self.is_superuser,
             });
         }
     }
@@ -240,7 +240,7 @@ impl Server {
         transport: Transport,
         principal: Principal,
     ) -> Result<Self> {
-        let superuser = engine.role().await?.superuser;
+        let is_superuser = engine.role().await?.superuser;
         let settings = Arc::clone(engine.settings());
         let policy = policy::Policy::load(&settings.paths.data_dir.join("callers.json"))?;
         let loaded_tools: Vec<&'static str> = tool_specs::loaded(&settings)
@@ -257,7 +257,7 @@ impl Server {
         let index = routes
             .iter()
             .enumerate()
-            .map(|(position, route)| (route.spec.name, position))
+            .map(|(index, route)| (route.spec.name, index))
             .collect();
         let gate = match &settings.http.state_key_file {
             Some(path) if transport == Transport::Http => {
@@ -271,7 +271,7 @@ impl Server {
             audit: Arc::clone(&audit),
             gate: Arc::new(gate),
         };
-        let info = build_info(&settings, &routes, context.engine.features().as_map());
+        let initialize_result = build_info(&settings, &routes, context.engine.features().as_map());
         let metrics = match (&settings.http.otel_endpoint, transport) {
             (Some(endpoint), Transport::Http) => Some(metrics::Metrics::start(
                 &endpoint.value,
@@ -286,7 +286,7 @@ impl Server {
             handle_owners: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             settings: Arc::clone(&settings),
             transport,
-            superuser,
+            is_superuser,
             fallback_kind: principal.kind,
         };
         let sweeper = {
@@ -324,8 +324,8 @@ impl Server {
             index,
             audit,
             principal,
-            superuser,
-            info,
+            is_superuser,
+            initialize_result,
             sinks: std::sync::Mutex::new(Vec::new()),
             older_subscriptions: std::sync::Mutex::new(Vec::new()),
             parked_invalidations: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -437,12 +437,12 @@ impl Server {
         &self.audit
     }
 
-    pub async fn audit_admits(&self, read_only: bool) -> crate::error::Result<()> {
+    pub async fn audit_admits(&self, is_read_only: bool) -> crate::error::Result<()> {
         if !self.audit.is_degraded() {
             return Ok(());
         }
         let audit = Arc::clone(&self.audit);
-        tokio::task::spawn_blocking(move || audit.admit(read_only))
+        tokio::task::spawn_blocking(move || audit.admit(is_read_only))
             .await
             .map_err(|error| crate::error::Error::AuditDegraded {
                 policy: self.audit.on_failure().as_str().to_owned(),
@@ -474,7 +474,7 @@ impl Server {
     pub fn route(&self, name: &str) -> Option<&Route> {
         self.index
             .get(name)
-            .and_then(|position| self.routes.get(*position))
+            .and_then(|index| self.routes.get(*index))
     }
 
     #[must_use]
@@ -557,7 +557,7 @@ impl Server {
             rows_affected: None,
             truncated: false,
             outcome,
-            superuser: self.superuser,
+            superuser: self.is_superuser,
         };
         self.write_audit(audit_entry);
         if let Some(metrics) = &self.metrics {
@@ -716,7 +716,7 @@ impl Server {
         parked
             .iter()
             .position(|(id, _)| id == handle)
-            .and_then(|position| parked.remove(position))
+            .and_then(|index| parked.remove(index))
             .map(|(_, relations)| relations)
             .unwrap_or_default()
     }
@@ -725,11 +725,11 @@ impl Server {
         &self,
         relations: &[String],
         older_peer: Option<Peer<RoleServer>>,
-        everything: bool,
+        is_full_invalidation: bool,
     ) {
         let scoped = self.context.settings().schema.value.clone();
         let table_prefix = format!("{}/", self.schema_resource_uri());
-        let mut uris = vec![self.schema_resource_uri()];
+        let mut resource_uris = vec![self.schema_resource_uri()];
         for relation in relations {
             let (schema, name) = relation
                 .split_once('.')
@@ -737,7 +737,7 @@ impl Server {
                     (schema, name)
                 });
             if schema == scoped {
-                uris.push(self.table_resource_uri(name));
+                resource_uris.push(self.table_resource_uri(name));
             }
         }
         let sinks: Vec<SubscriptionSink> = self
@@ -748,7 +748,7 @@ impl Server {
         let mut closed_sinks = Vec::new();
         for sink in &sinks {
             let accepted = sink.accepted();
-            let subscribed_tables: Vec<String> = if everything {
+            let subscribed_tables: Vec<String> = if is_full_invalidation {
                 accepted
                     .resource_subscriptions
                     .iter()
@@ -759,7 +759,7 @@ impl Server {
             } else {
                 Vec::new()
             };
-            let wanted_uris: Vec<&String> = uris
+            let matched_uris: Vec<&String> = resource_uris
                 .iter()
                 .filter(|uri| {
                     accepted
@@ -770,7 +770,7 @@ impl Server {
                 .chain(subscribed_tables.iter())
                 .collect();
             let mut is_closed = false;
-            for uri in wanted_uris {
+            for uri in matched_uris {
                 match sink.notify_resource_updated(uri.clone()).await {
                     Ok(()) => {}
                     Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => {
@@ -804,7 +804,7 @@ impl Server {
             held.retain(|sink| !closed_sinks.contains(sink.id()));
         }
         if let Some(peer) = &older_peer {
-            for uri in uris.iter().skip(1) {
+            for uri in resource_uris.iter().skip(1) {
                 notify_older_peer(peer, uri).await;
             }
             if let Err(error) = peer.notify_resource_list_changed().await {
@@ -816,7 +816,7 @@ impl Server {
                 held.retain(|(peer, _)| !peer.is_transport_closed());
                 held.iter()
                     .filter(|(peer, uri)| {
-                        uris.contains(uri)
+                        resource_uris.contains(uri)
                             && !older_peer
                                 .as_ref()
                                 .is_some_and(|caller| same_peer(caller, peer))
@@ -900,7 +900,7 @@ impl Server {
             rows_affected: facts.rows_affected,
             truncated: facts.truncated,
             outcome: result,
-            superuser: self.superuser,
+            superuser: self.is_superuser,
         };
         self.write_audit(audit_entry);
         if let Some(metrics) = &self.metrics {
@@ -1025,7 +1025,7 @@ fn request_id_from(context: &RequestContext<RoleServer>) -> String {
 
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        self.info.clone()
+        self.initialize_result.clone()
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -1064,7 +1064,7 @@ impl ServerHandler for Server {
             let arguments = request.arguments.unwrap_or_default();
             let principal = self.principal_for(&context);
             let next_arguments = arguments.clone();
-            let read_only = self.route(&name).is_some_and(|route| route.spec.is_read_only);
+            let is_read_only = self.route(&name).is_some_and(|route| route.spec.is_read_only);
             if tasks::is_task_tool(&name)
                 && context
                     .client_capabilities()
@@ -1131,7 +1131,7 @@ impl ServerHandler for Server {
                 });
                 return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
             }
-            match self.run_once_check(&principal.name, &name, read_only, &next_arguments) {
+            match self.run_once_check(&principal.name, &name, is_read_only, &next_arguments) {
                 Ok(None) => {}
                 Ok(Some(replay)) => {
                     let call_result: CallToolResult =

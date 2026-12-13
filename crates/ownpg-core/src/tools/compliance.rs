@@ -40,8 +40,8 @@ pub struct ComplianceCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ComplianceReport {
-    pub passed: u64,
-    pub failed: u64,
+    pub checks_passed: u64,
+    pub checks_failed: u64,
     pub checks: Vec<ComplianceCheck>,
 }
 
@@ -50,8 +50,8 @@ impl ComplianceReport {
         let mut text = format!(
             "{UNTRUSTED_NOTICE}\n{} check(s): {} pass, {} fail\n",
             self.checks.len(),
-            self.passed,
-            self.failed
+            self.checks_passed,
+            self.checks_failed
         );
         for check in &self.checks {
             text.push_str(&format!(
@@ -63,10 +63,10 @@ impl ComplianceReport {
     }
 }
 
-fn verdict(name: &str, passed: bool, detail: String) -> ComplianceCheck {
+fn verdict(name: &str, is_pass: bool, detail: String) -> ComplianceCheck {
     ComplianceCheck {
         name: name.to_owned(),
-        state: if passed { "pass" } else { "fail" }.to_owned(),
+        state: if is_pass { "pass" } else { "fail" }.to_owned(),
         detail,
     }
 }
@@ -79,22 +79,22 @@ fn unknown(name: &str, detail: String) -> ComplianceCheck {
     }
 }
 
-fn is_on(value: &str) -> bool {
+fn is_on(setting_value: &str) -> bool {
     matches!(
-        value.trim().to_ascii_lowercase().as_str(),
+        setting_value.trim().to_ascii_lowercase().as_str(),
         "on" | "true" | "yes" | "1"
     )
 }
 
-fn logging_enabled(value: &str) -> bool {
+fn logging_enabled(setting_value: &str) -> bool {
     !matches!(
-        value.trim().to_ascii_lowercase().as_str(),
+        setting_value.trim().to_ascii_lowercase().as_str(),
         "" | "off" | "false" | "no" | "0"
     )
 }
 
-fn setting_check(name: &str, value: Option<&str>) -> ComplianceCheck {
-    let Some(value) = value else {
+fn setting_check(name: &str, setting_value: Option<&str>) -> ComplianceCheck {
+    let Some(setting_value) = setting_value else {
         return unknown(
             name,
             format!("the server does not report the {name} setting"),
@@ -103,24 +103,30 @@ fn setting_check(name: &str, value: Option<&str>) -> ComplianceCheck {
     match name {
         "password_encryption" => verdict(
             name,
-            value == "scram-sha-256",
-            format!("password_encryption is {value}"),
+            setting_value == "scram-sha-256",
+            format!("password_encryption is {setting_value}"),
         ),
-        "log_connections" | "log_disconnections" => {
-            verdict(name, logging_enabled(value), format!("{name} is {value}"))
-        }
-        "ssl" | "data_checksums" => verdict(name, is_on(value), format!("{name} is {value}")),
+        "log_connections" | "log_disconnections" => verdict(
+            name,
+            logging_enabled(setting_value),
+            format!("{name} is {setting_value}"),
+        ),
+        "ssl" | "data_checksums" => verdict(
+            name,
+            is_on(setting_value),
+            format!("{name} is {setting_value}"),
+        ),
         _ => unknown(name, format!("no rule is defined for the {name} setting")),
     }
 }
 
 fn report_from(
     settings: &BTreeMap<String, String>,
-    superusers: i64,
+    superuser_count: i64,
     rls_off: i64,
     schema: &str,
-    pgaudit: bool,
-    public_create: bool,
+    has_pgaudit: bool,
+    allows_public_create: bool,
 ) -> ComplianceReport {
     let mut checks = Vec::new();
     for name in SETTING_NAMES {
@@ -128,8 +134,8 @@ fn report_from(
     }
     checks.push(verdict(
         "superuser_roles",
-        superusers <= 1,
-        format!("{superusers} role(s) have rolsuper"),
+        superuser_count <= 1,
+        format!("{superuser_count} role(s) have rolsuper"),
     ));
     checks.push(verdict(
         "row_level_security",
@@ -142,8 +148,8 @@ fn report_from(
     ));
     checks.push(verdict(
         "pgaudit",
-        pgaudit,
-        if pgaudit {
+        has_pgaudit,
+        if has_pgaudit {
             "pgaudit is installed in this database".to_owned()
         } else {
             "pgaudit is not installed in this database".to_owned()
@@ -151,8 +157,8 @@ fn report_from(
     ));
     checks.push(verdict(
         "public_schema_create",
-        !public_create,
-        if public_create {
+        !allows_public_create,
+        if allows_public_create {
             "the public schema grants CREATE to PUBLIC".to_owned()
         } else {
             "the public schema does not grant CREATE to PUBLIC".to_owned()
@@ -162,11 +168,11 @@ fn report_from(
         "data_checksums",
         settings.get("data_checksums").map(String::as_str),
     ));
-    let passed = checks.iter().filter(|check| check.state == "pass").count() as u64;
-    let failed = checks.iter().filter(|check| check.state == "fail").count() as u64;
+    let passed_check_count = checks.iter().filter(|check| check.state == "pass").count() as u64;
+    let failed_check_count = checks.iter().filter(|check| check.state == "fail").count() as u64;
     ComplianceReport {
-        passed,
-        failed,
+        checks_passed: passed_check_count,
+        checks_failed: failed_check_count,
         checks,
     }
 }
@@ -215,18 +221,19 @@ async fn scalar_bool(call: &Call, sql: &str) -> Result<bool> {
 pub fn compliance(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let settings = load_settings(&call).await?;
-        let superusers = scalar(&call, SUPERUSER_SQL).await?;
+        let superuser_count = scalar(&call, SUPERUSER_SQL).await?;
         let schema = call.settings().schema.value.clone();
         let rls_off = scalar_for_schema(&call, RLS_SQL, &schema).await?;
-        let pgaudit = scalar_bool(&call, PGAUDIT_SQL).await?;
-        let public_create = super::health::public_schema_grants_create(call.engine()).await?;
+        let has_pgaudit = scalar_bool(&call, PGAUDIT_SQL).await?;
+        let allows_public_create =
+            super::health::public_schema_grants_create(call.engine()).await?;
         let payload = report_from(
             &settings,
-            superusers,
+            superuser_count,
             rls_off,
             &schema,
-            pgaudit,
-            public_create,
+            has_pgaudit,
+            allows_public_create,
         );
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?.into())
@@ -278,8 +285,8 @@ mod tests {
                 "data_checksums",
             ]
         );
-        assert_eq!(report.passed, 9);
-        assert_eq!(report.failed, 0);
+        assert_eq!(report.checks_passed, 9);
+        assert_eq!(report.checks_failed, 0);
     }
 
     #[test]
@@ -290,22 +297,22 @@ mod tests {
         settings.insert("log_connections".to_owned(), "off".to_owned());
         settings.insert("data_checksums".to_owned(), "off".to_owned());
         let report = report_from(&settings, 2, 3, "app", false, true);
-        assert_eq!(report.failed, 8);
-        assert_eq!(report.passed, 1);
-        let failed: Vec<&str> = report
+        assert_eq!(report.checks_failed, 8);
+        assert_eq!(report.checks_passed, 1);
+        let failing_checks: Vec<&str> = report
             .checks
             .iter()
             .filter(|check| check.state == "fail")
             .map(|check| check.name.as_str())
             .collect();
-        assert!(failed.contains(&"password_encryption"));
-        assert!(failed.contains(&"ssl"));
-        assert!(failed.contains(&"log_connections"));
-        assert!(failed.contains(&"data_checksums"));
-        assert!(failed.contains(&"superuser_roles"));
-        assert!(failed.contains(&"row_level_security"));
-        assert!(failed.contains(&"pgaudit"));
-        assert!(failed.contains(&"public_schema_create"));
+        assert!(failing_checks.contains(&"password_encryption"));
+        assert!(failing_checks.contains(&"ssl"));
+        assert!(failing_checks.contains(&"log_connections"));
+        assert!(failing_checks.contains(&"data_checksums"));
+        assert!(failing_checks.contains(&"superuser_roles"));
+        assert!(failing_checks.contains(&"row_level_security"));
+        assert!(failing_checks.contains(&"pgaudit"));
+        assert!(failing_checks.contains(&"public_schema_create"));
     }
 
     #[test]
@@ -319,8 +326,8 @@ mod tests {
             .find(|check| check.name == "ssl")
             .unwrap();
         assert_eq!(ssl.state, "unknown");
-        assert_eq!(report.passed, 8);
-        assert_eq!(report.failed, 0);
+        assert_eq!(report.checks_passed, 8);
+        assert_eq!(report.checks_failed, 0);
     }
 
     #[test]

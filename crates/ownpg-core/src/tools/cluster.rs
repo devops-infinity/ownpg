@@ -40,7 +40,7 @@ pub struct ClusterArgs {
 pub struct ClusterAction {
     pub operation: String,
     pub candidate: String,
-    pub accepted: bool,
+    pub is_accepted: bool,
     pub status: u16,
     pub body: String,
 }
@@ -49,7 +49,7 @@ impl ClusterAction {
     fn render(&self) -> String {
         format!(
             "{UNTRUSTED_NOTICE}\n{} {}\naccepted: {}\nstatus: {}\n{}",
-            self.operation, self.candidate, self.accepted, self.status, self.body
+            self.operation, self.candidate, self.is_accepted, self.status, self.body
         )
     }
 }
@@ -100,22 +100,22 @@ fn request_url(base: &str, operation: &str) -> String {
 }
 
 fn base_url() -> Result<String> {
-    let value = std::env::var(BASE_URL_VARIABLE).unwrap_or_default();
-    if value.trim().is_empty() {
+    let configured = std::env::var(BASE_URL_VARIABLE).unwrap_or_default();
+    if configured.trim().is_empty() {
         return Err(Error::ConfigInvalid {
             setting: BASE_URL_VARIABLE.to_owned(),
             value: String::new(),
             detail: BASE_URL_DETAIL.to_owned(),
         });
     }
-    Ok(value.trim().to_owned())
+    Ok(configured.trim().to_owned())
 }
 
 fn token() -> Option<String> {
     std::env::var(TOKEN_VARIABLE)
         .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
 }
 
 pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outcome> {
@@ -135,14 +135,14 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
         if let Some(token) = token() {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await;
-        let response = response.map_err(|error| Error::ConfigInvalid {
+        let answer = request.send().await;
+        let answer = answer.map_err(|error| Error::ConfigInvalid {
             setting: BASE_URL_VARIABLE.to_owned(),
             value: base.clone(),
             detail: format!("the Patroni request to {url} failed: {error}"),
         })?;
-        let status = response.status();
-        let body = response.text().await;
+        let status = answer.status();
+        let body = answer.text().await;
         let body = body.map_err(|error| Error::ConfigInvalid {
             setting: BASE_URL_VARIABLE.to_owned(),
             value: base.clone(),
@@ -151,7 +151,7 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
         let action = ClusterAction {
             operation: operation.to_owned(),
             candidate: args.candidate.trim().to_owned(),
-            accepted: status.is_success(),
+            is_accepted: status.is_success(),
             status: status.as_u16(),
             body: crate::shape::cut_graphemes(&body, BODY_CAP),
         };

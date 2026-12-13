@@ -111,8 +111,8 @@ fn run_skill(args: &SkillArgs) -> Result<ExitClass> {
             let home = etcetera::home_dir().ok();
             let installed = ownpg_core::skill::install(target, home.as_deref(), install.dry_run)?;
             emit(|out| {
-                for item in &installed {
-                    writeln!(out, "{}", item.describe())?;
+                for install in &installed {
+                    writeln!(out, "{}", install.describe())?;
                 }
                 Ok(())
             })

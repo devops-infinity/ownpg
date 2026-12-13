@@ -772,13 +772,13 @@ mod snapshots {
     pub(crate) const TOKEN_BUDGET_BYTES: usize = 28_000;
 
     fn settings_for(mode: Mode, tools: &str) -> Settings {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let mut vars = BTreeMap::from([("OWNPG_DATABASE".to_owned(), "app".to_owned())]);
         if !tools.is_empty() {
             vars.insert("OWNPG_TOOLS".to_owned(), tools.to_owned());
         }
-        let env = Environment::new(vars, Some(dir.path().to_path_buf()), None);
-        let paths = AppPaths::from_base(dir.path().join("c"), dir.path().join("d"));
+        let env = Environment::new(vars, Some(directory.path().to_path_buf()), None);
+        let paths = AppPaths::from_base(directory.path().join("c"), directory.path().join("d"));
         resolve(
             FlagLayer {
                 mode: Some(mode),

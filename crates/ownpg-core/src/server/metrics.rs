@@ -268,11 +268,11 @@ const HISTORY_CAP: usize = 200;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HistorySample {
-    pub at: String,
-    pub calls: u64,
-    pub errors: u64,
-    pub refusals: u64,
-    pub http_rejections: u64,
+    pub recorded_at: String,
+    pub call_count: u64,
+    pub error_count: u64,
+    pub refusal_count: u64,
+    pub http_rejection_count: u64,
     pub in_flight: u64,
 }
 
@@ -302,11 +302,11 @@ impl Counters {
 
     fn record_history(&self) {
         let sample = HistorySample {
-            at: crate::audit::now_rfc3339(),
-            calls: self.calls.load(Ordering::Relaxed),
-            errors: self.errors.load(Ordering::Relaxed),
-            refusals: self.refusals.load(Ordering::Relaxed),
-            http_rejections: self.http_rejections.load(Ordering::Relaxed),
+            recorded_at: crate::audit::now_rfc3339(),
+            call_count: self.calls.load(Ordering::Relaxed),
+            error_count: self.errors.load(Ordering::Relaxed),
+            refusal_count: self.refusals.load(Ordering::Relaxed),
+            http_rejection_count: self.http_rejections.load(Ordering::Relaxed),
             in_flight: self.in_flight.load(Ordering::Relaxed),
         };
         let Ok(mut history) = self.history.lock() else {
@@ -354,7 +354,7 @@ impl Counters {
     #[must_use]
     pub fn prometheus(&self) -> String {
         let mut text = String::new();
-        for (name, kind, help, value) in [
+        for (name, kind, help, counter_value) in [
             (
                 "ownpg_calls_total",
                 "counter",
@@ -387,7 +387,7 @@ impl Counters {
             ),
         ] {
             text.push_str(&format!(
-                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {counter_value}\n"
             ));
         }
         text
@@ -421,26 +421,26 @@ mod counter_tests {
         let first = counters.history();
         let samples = first["samples"].as_array().expect("samples is an array");
         assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0]["calls"], 1);
-        assert_eq!(samples[0]["errors"], 1);
-        assert_eq!(samples[0]["refusals"], 1);
-        assert_eq!(samples[0]["http_rejections"], 0);
+        assert_eq!(samples[0]["call_count"], 1);
+        assert_eq!(samples[0]["error_count"], 1);
+        assert_eq!(samples[0]["refusal_count"], 1);
+        assert_eq!(samples[0]["http_rejection_count"], 0);
         assert_eq!(samples[0]["in_flight"], 0);
         assert!(
-            samples[0]["at"]
+            samples[0]["recorded_at"]
                 .as_str()
                 .is_some_and(|text| !text.is_empty()),
             "{first}"
         );
-        let total = HISTORY_CAP as u64 * HISTORY_INTERVAL;
-        for _ in 0..total {
+        let history_seconds = HISTORY_CAP as u64 * HISTORY_INTERVAL;
+        for _ in 0..history_seconds {
             counters.record_call(false, false);
         }
         let history = counters.history();
         let samples = history["samples"].as_array().expect("samples is an array");
         assert_eq!(samples.len(), HISTORY_CAP);
         assert_eq!(
-            samples.last().expect("the newest sample")["calls"],
+            samples.last().expect("the newest sample")["call_count"],
             HISTORY_CAP as u64 * HISTORY_INTERVAL
         );
     }

@@ -268,12 +268,12 @@ impl AsyncRead for TunnelStream {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.project() {
-            TunnelStreamProj::Channel { inner } => inner.poll_read(cx, buf),
+            TunnelStreamProj::Channel { inner } => inner.poll_read(cx, buffer),
             #[cfg(unix)]
-            TunnelStreamProj::Unix { inner } => inner.poll_read(cx, buf),
+            TunnelStreamProj::Unix { inner } => inner.poll_read(cx, buffer),
         }
     }
 }
@@ -282,12 +282,12 @@ impl AsyncWrite for TunnelStream {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-        buf: &[u8],
+        buffer: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         match self.project() {
-            TunnelStreamProj::Channel { inner } => inner.poll_write(cx, buf),
+            TunnelStreamProj::Channel { inner } => inner.poll_write(cx, buffer),
             #[cfg(unix)]
-            TunnelStreamProj::Unix { inner } => inner.poll_write(cx, buf),
+            TunnelStreamProj::Unix { inner } => inner.poll_write(cx, buffer),
         }
     }
 
@@ -890,8 +890,11 @@ mod tests {
     use crate::config::{Environment, FlagLayer, Sources, resolve};
 
     fn settings_for(flag_layer: FlagLayer, env: &Environment) -> Settings {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::config::AppPaths::from_base(dir.path().join("c"), dir.path().join("d"));
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::config::AppPaths::from_base(
+            directory.path().join("c"),
+            directory.path().join("d"),
+        );
         resolve(
             flag_layer,
             Sources {

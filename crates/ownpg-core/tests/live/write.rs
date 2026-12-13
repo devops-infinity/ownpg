@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
 struct ConfirmingClient {
-    proceed: bool,
+    should_proceed: bool,
 }
 
 impl ClientHandler for ConfirmingClient {
@@ -31,7 +31,7 @@ impl ClientHandler for ConfirmingClient {
         };
         assert!(message.contains("destructive"), "{message}");
         Ok(ElicitResult::new(ElicitationAction::Accept)
-            .with_content(json!({"proceed": self.proceed})))
+            .with_content(json!({"proceed": self.should_proceed})))
     }
 
     fn get_info(&self) -> ClientConfig {
@@ -47,7 +47,7 @@ struct Rig<C: rmcp::service::Service<RoleClient>> {
     engine: Arc<Engine>,
     client: RunningService<RoleClient, C>,
     server_task: tokio::task::JoinHandle<ownpg_core::Result<ownpg_core::ExitClass>>,
-    data_dir: std::path::PathBuf,
+    audit_directory: std::path::PathBuf,
 }
 
 async fn seed_schema(scratch: &support::Scratch) {
@@ -98,7 +98,7 @@ async fn rig<C>(
 where
     C: rmcp::service::Service<RoleClient>,
 {
-    let data_dir = audit
+    let audit_directory = audit
         .path()
         .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
         .unwrap();
@@ -124,7 +124,7 @@ where
         engine,
         client,
         server_task,
-        data_dir,
+        audit_directory,
     }
 }
 
@@ -373,7 +373,9 @@ async fn destructive_statements_need_confirm_without_elicitation_and_are_prompte
         Arc::clone(&engine),
         Arc::clone(&audit),
         "writer",
-        ConfirmingClient { proceed: false },
+        ConfirmingClient {
+            should_proceed: false,
+        },
         ClientLifecycleMode::Discover {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         },
@@ -394,7 +396,9 @@ async fn destructive_statements_need_confirm_without_elicitation_and_are_prompte
         Arc::clone(&engine),
         Arc::clone(&audit),
         "writer",
-        ConfirmingClient { proceed: true },
+        ConfirmingClient {
+            should_proceed: true,
+        },
         ClientLifecycleMode::Discover {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         },
@@ -403,10 +407,10 @@ async fn destructive_statements_need_confirm_without_elicitation_and_are_prompte
     let accepted = accepting.call("pg_delete", json!({"table": "items"})).await;
     assert_ne!(accepted.is_error, Some(true), "{accepted:?}");
     assert_eq!(structured(&accepted)["rows_affected"], 3);
-    let data_dir = accepting.data_dir.clone();
+    let audit_directory = accepting.audit_directory.clone();
     accepting.finish().await;
 
-    let audit_file = std::fs::read_dir(&data_dir)
+    let audit_file = std::fs::read_dir(&audit_directory)
         .unwrap()
         .flatten()
         .map(|directory_entry| directory_entry.path())
@@ -649,9 +653,9 @@ async fn an_unparsed_statement_is_reported_by_a_dry_run_and_never_runs_in_any_mo
         .await;
     assert_eq!(structured(&untouched)["rows"][0][0], 3);
     assert_eq!(structured(&untouched)["rows"][0][1], 6);
-    let data_dir = read_write.data_dir.clone();
+    let audit_directory = read_write.audit_directory.clone();
     read_write.finish().await;
-    let audit_file = std::fs::read_dir(&data_dir)
+    let audit_file = std::fs::read_dir(&audit_directory)
         .unwrap()
         .flatten()
         .map(|directory_entry| directory_entry.path())

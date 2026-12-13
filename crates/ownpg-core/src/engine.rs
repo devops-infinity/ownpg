@@ -394,7 +394,7 @@ impl Conn {
 #[derive(Debug)]
 struct Lane {
     conn: Conn,
-    in_read_transaction: bool,
+    is_in_read_transaction: bool,
     cursors: BTreeMap<String, Cursor>,
     next_cursor: u64,
 }
@@ -407,14 +407,14 @@ impl Lane {
     const fn from_conn(conn: Conn) -> Self {
         Self {
             conn,
-            in_read_transaction: false,
+            is_in_read_transaction: false,
             cursors: BTreeMap::new(),
             next_cursor: 0,
         }
     }
 
     fn forget_state(&mut self) {
-        self.in_read_transaction = false;
+        self.is_in_read_transaction = false;
         self.cursors.clear();
     }
 }
@@ -944,7 +944,7 @@ impl Engine {
                 .features
                 .supports_transaction_timeout()
                 .then_some(self.settings.limits.transaction_timeout.value),
-            behind_pooler: self.settings.connection.pooled.value == Some(true),
+            is_behind_pooler: self.settings.connection.pooled.value == Some(true),
         }
     }
 
@@ -1010,12 +1010,12 @@ impl Engine {
     pub async fn run_read_paged(
         &self,
         sql: &str,
-        keep_cursor: bool,
+        should_keep_cursor: bool,
         caps: Caps,
         principal: &str,
     ) -> Result<ResultSet> {
         let expiry = self.settings.limits.cursor_expiry.value;
-        let owner = keep_cursor.then_some(principal);
+        let owner = should_keep_cursor.then_some(principal);
         let mut hold = self.read_hold().await?;
         let lane = hold.lane()?;
         let _tracked = self.track(lane.conn.session())?;
@@ -1199,9 +1199,9 @@ impl Engine {
             .await
             .map_err(|error| describe_sqlstate(&error))?;
         let handle = self.new_write_handle(principal);
-        let info = Self::describe_handle(&handle);
+        let handle_status = Self::describe_handle(&handle);
         primary.write_handle = Some(handle);
-        Ok(info)
+        Ok(handle_status)
     }
 
     fn new_write_handle(&self, principal: &str) -> WriteHandle {
@@ -1300,13 +1300,13 @@ impl Engine {
                     state: "unknown".to_owned(),
                 });
             };
-            let mut info = Self::describe_handle(&handle);
+            let mut handle_status = Self::describe_handle(&handle);
             match outcome {
                 Ok(()) => {
-                    info.state = state;
-                    info.expires_in_seconds = 0;
+                    handle_status.state = state;
+                    handle_status.expires_in_seconds = 0;
                     self.note_closed(&mut primary.closed, handle.id, state);
-                    Ok(info)
+                    Ok(handle_status)
                 }
                 Err(error) => {
                     let settled_state = if primary.lane.conn.client().is_closed() {
@@ -1398,9 +1398,9 @@ impl Engine {
         caps: Caps,
         principal: &str,
         handle: Option<&str>,
-        outside_transaction: bool,
+        is_outside_transaction: bool,
     ) -> Result<ResultSet> {
-        self.run_write_with(sql, caps, principal, handle, outside_transaction, None)
+        self.run_write_with(sql, caps, principal, handle, is_outside_transaction, None)
             .await
     }
 
@@ -1410,7 +1410,7 @@ impl Engine {
         caps: Caps,
         principal: &str,
         handle: Option<&str>,
-        outside_transaction: bool,
+        is_outside_transaction: bool,
         timeout: Option<Duration>,
     ) -> Result<ResultSet> {
         self.run_write_reporting_pid(
@@ -1418,7 +1418,7 @@ impl Engine {
             caps,
             principal,
             handle,
-            outside_transaction,
+            is_outside_transaction,
             timeout,
             None,
         )
@@ -1431,12 +1431,12 @@ impl Engine {
         caps: Caps,
         principal: &str,
         handle: Option<&str>,
-        outside_transaction: bool,
+        is_outside_transaction: bool,
         timeout: Option<Duration>,
         backend_pid: Option<&std::sync::atomic::AtomicI32>,
     ) -> Result<ResultSet> {
         if let Some(id) = handle {
-            if outside_transaction {
+            if is_outside_transaction {
                 return Err(Error::StatementRefused {
                     rule: "this statement cannot run inside a transaction block; call it without a transaction handle".to_owned(),
                     mode: self.settings.mode.value.to_string(),
@@ -1500,7 +1500,7 @@ impl Engine {
                 self.commit_probe(),
                 self.transaction_prefix(),
                 self.timeout_plan(timeout),
-                outside_transaction,
+                is_outside_transaction,
                 sql,
                 caps,
             )
@@ -1517,7 +1517,7 @@ impl Engine {
         }
         sweep_expired(&mut primary.lane).await?;
         finish_if_idle(&mut primary.lane).await?;
-        if !primary.lane.in_read_transaction {
+        if !primary.lane.is_in_read_transaction {
             let _tracked = self.track(primary.lane.conn.session())?;
             report_backend_pid(primary.lane.conn.client(), backend_pid).await;
             return autocommit(
@@ -1525,7 +1525,7 @@ impl Engine {
                 self.commit_probe(),
                 self.transaction_prefix(),
                 self.timeout_plan(timeout),
-                outside_transaction,
+                is_outside_transaction,
                 sql,
                 caps,
             )
@@ -1539,7 +1539,7 @@ impl Engine {
         })?;
         sweep_expired(lane).await?;
         finish_if_idle(lane).await?;
-        if lane.in_read_transaction {
+        if lane.is_in_read_transaction {
             return Err(Error::HandleState {
                 handle: "cursors".to_owned(),
                 state: "open on both connections; close a cursor or let it expire before writing"
@@ -1553,7 +1553,7 @@ impl Engine {
             self.commit_probe(),
             self.transaction_prefix(),
             self.timeout_plan(timeout),
-            outside_transaction,
+            is_outside_transaction,
             sql,
             caps,
         )
@@ -1563,12 +1563,12 @@ impl Engine {
     pub async fn copy_in(
         &self,
         sql: &str,
-        data: &[u8],
+        payload: &[u8],
         principal: &str,
         handle: Option<&str>,
     ) -> Result<u64> {
         if self.pool.is_some() {
-            return self.pooled_copy_in(sql, data, principal, handle).await;
+            return self.pooled_copy_in(sql, payload, principal, handle).await;
         }
         let mut primary = self.primary.lock().await;
         self.expire_write_handle(&mut primary).await?;
@@ -1587,7 +1587,7 @@ impl Engine {
             (None, None) => {
                 sweep_expired(&mut primary.lane).await?;
                 finish_if_idle(&mut primary.lane).await?;
-                if primary.lane.in_read_transaction {
+                if primary.lane.is_in_read_transaction {
                     return Err(Error::HandleState {
                         handle: "cursors".to_owned(),
                         state: "open; close a cursor or let it expire before a COPY".to_owned(),
@@ -1602,7 +1602,7 @@ impl Engine {
             self.transaction_prefix(),
             handle.is_some(),
             sql,
-            data,
+            payload,
         )
         .await?;
         if let Some(id) = handle
@@ -1642,7 +1642,7 @@ impl Engine {
         }
         sweep_expired(&mut primary.lane).await?;
         finish_if_idle(&mut primary.lane).await?;
-        if !primary.lane.in_read_transaction {
+        if !primary.lane.is_in_read_transaction {
             let _tracked = self.track(primary.lane.conn.session())?;
             return run_then_rollback(
                 primary.lane.conn.client(),
@@ -1660,7 +1660,7 @@ impl Engine {
         })?;
         sweep_expired(lane).await?;
         finish_if_idle(lane).await?;
-        if lane.in_read_transaction {
+        if lane.is_in_read_transaction {
             return Err(Error::HandleState {
                 handle: "cursors".to_owned(),
                 state: "open on both connections; close a cursor or let it expire first".to_owned(),
@@ -1789,7 +1789,7 @@ impl Engine {
             .await
             .map_err(|error| describe_sqlstate(&error))?;
         let handle = self.new_write_handle(principal);
-        let info = Self::describe_handle(&handle);
+        let handle_status = Self::describe_handle(&handle);
         let mut handles = self.pooled_handles.lock().await;
         if let Some(open) = Self::open_handle_for(&handles, principal) {
             roll_back_ignoring_failure(lane.conn.client()).await;
@@ -1802,7 +1802,7 @@ impl Engine {
                 held: Arc::new(Mutex::new(PooledHandle { lane, handle })),
             },
         );
-        Ok(info)
+        Ok(handle_status)
     }
 
     async fn pooled_status(&self, id: &str, principal: &str) -> Result<HandleStatus> {
@@ -1896,16 +1896,16 @@ impl Engine {
         let _tracked = self.track(guard.lane.conn.session())?;
         let outcome =
             finish_block(guard.lane.conn.client(), self.commit_probe(), id, statement).await;
-        let mut info = Self::describe_handle(&guard.handle);
+        let mut handle_status = Self::describe_handle(&guard.handle);
         let is_closed = guard.lane.conn.client().is_closed();
         drop(guard);
         let mut handles = self.pooled_handles.lock().await;
         match outcome {
             Ok(()) => {
-                info.state = state;
-                info.expires_in_seconds = 0;
+                handle_status.state = state;
+                handle_status.expires_in_seconds = 0;
                 self.note_closed(&mut handles.closed, id.to_owned(), state);
-                Ok(info)
+                Ok(handle_status)
             }
             Err(error) => {
                 let settled_state = if is_closed {
@@ -1996,7 +1996,7 @@ impl Engine {
     async fn pooled_copy_in(
         &self,
         sql: &str,
-        data: &[u8],
+        payload: &[u8],
         principal: &str,
         handle: Option<&str>,
     ) -> Result<u64> {
@@ -2009,7 +2009,7 @@ impl Engine {
                 self.transaction_prefix(),
                 false,
                 sql,
-                data,
+                payload,
             )
             .await;
         };
@@ -2027,7 +2027,7 @@ impl Engine {
             self.transaction_prefix(),
             true,
             sql,
-            data,
+            payload,
         )
         .await?;
         guard.handle.statement_count += 1;
@@ -2318,7 +2318,7 @@ async fn catalog_on_lane(
     params: &[&dyn CatalogParam],
 ) -> Result<Vec<tokio_postgres::Row>> {
     if transaction_prefix.is_none() {
-        if lane.in_read_transaction {
+        if lane.is_in_read_transaction {
             let client = lane.conn.client();
             let outcome = guarded(client, || query_rows(client, sql, params)).await;
             settle_lane(lane, &outcome).await;
@@ -2387,12 +2387,12 @@ async fn autocommit(
     probe: Option<&Connector>,
     transaction_prefix: Option<&str>,
     plan: TimeoutPlan,
-    outside_transaction: bool,
+    is_outside_transaction: bool,
     sql: &str,
     caps: Caps,
 ) -> Result<ResultSet> {
     let client = &session.client;
-    let Some(transaction_prefix) = transaction_prefix.filter(|_| !outside_transaction) else {
+    let Some(transaction_prefix) = transaction_prefix.filter(|_| !is_outside_transaction) else {
         return timed(session, plan, false, || {
             autocommit_statement(client, sql, caps)
         })
@@ -2441,18 +2441,18 @@ async fn copy_in_on(
     client: &tokio_postgres::Client,
     probe: Option<&Connector>,
     transaction_prefix: Option<&str>,
-    inside_handle: bool,
+    is_inside_handle: bool,
     sql: &str,
-    data: &[u8],
+    payload: &[u8],
 ) -> Result<u64> {
-    let wrap = transaction_prefix.filter(|_| !inside_handle);
+    let wrap = transaction_prefix.filter(|_| !is_inside_handle);
     if let Some(transaction_prefix) = wrap {
         client
             .batch_execute(&format!("BEGIN; {transaction_prefix}"))
             .await
             .map_err(|error| describe_sqlstate(&error))?;
     }
-    if inside_handle {
+    if is_inside_handle {
         client
             .batch_execute(&format!("SAVEPOINT {SAVEPOINT_NAME}"))
             .await
@@ -2464,7 +2464,7 @@ async fn copy_in_on(
             .await
             .map_err(|error| describe_sqlstate(&error))?;
         let mut sink = std::pin::pin!(sink);
-        sink.send(bytes::Bytes::copy_from_slice(data))
+        sink.send(bytes::Bytes::copy_from_slice(payload))
             .await
             .map_err(|error| describe_sqlstate(&error))?;
         sink.finish()
@@ -2472,7 +2472,7 @@ async fn copy_in_on(
             .map_err(|error| describe_sqlstate(&error))
     }
     .await;
-    if inside_handle {
+    if is_inside_handle {
         if copy.is_ok() {
             client
                 .batch_execute(&format!("RELEASE SAVEPOINT {SAVEPOINT_NAME}"))
@@ -2505,7 +2505,7 @@ async fn copy_out_on_lane(
             .map_err(|error| describe_sqlstate(&error))?;
         let mut stream = std::pin::pin!(stream);
         let mut buffer = Vec::new();
-        let mut truncated = false;
+        let mut is_truncated = false;
         while let Some(chunk) = stream
             .try_next()
             .await
@@ -2514,16 +2514,16 @@ async fn copy_out_on_lane(
             if buffer.len() + chunk.len() > byte_cap {
                 let room = byte_cap.saturating_sub(buffer.len());
                 buffer.extend_from_slice(chunk.get(..room).unwrap_or_default());
-                truncated = true;
+                is_truncated = true;
                 break;
             }
             buffer.extend_from_slice(&chunk);
         }
-        if truncated {
+        if is_truncated {
             let _ = session.cancel_running_statement().await;
             while stream.try_next().await.ok().flatten().is_some() {}
         }
-        Ok((buffer, truncated))
+        Ok((buffer, is_truncated))
     })
     .await;
     settle_lane(lane, &outcome).await;
@@ -2735,7 +2735,7 @@ fn new_handle_id() -> String {
 }
 
 async fn begin_read(lane: &mut Lane, transaction_prefix: Option<&str>) -> Result<()> {
-    if lane.in_read_transaction {
+    if lane.is_in_read_transaction {
         return Ok(());
     }
     let statement = match transaction_prefix {
@@ -2749,7 +2749,7 @@ async fn begin_read(lane: &mut Lane, transaction_prefix: Option<&str>) -> Result
         .batch_execute(&statement)
         .await
         .map_err(|error| describe_sqlstate(&error))?;
-    lane.in_read_transaction = true;
+    lane.is_in_read_transaction = true;
     Ok(())
 }
 
@@ -2766,8 +2766,8 @@ async fn rollback_savepoint(client: &tokio_postgres::Client) {
 
 async fn rollback_all(lane: &mut Lane) -> Result<()> {
     lane.cursors.clear();
-    if lane.in_read_transaction {
-        lane.in_read_transaction = false;
+    if lane.is_in_read_transaction {
+        lane.is_in_read_transaction = false;
         lane.conn
             .client()
             .batch_execute("ROLLBACK")
@@ -2778,7 +2778,7 @@ async fn rollback_all(lane: &mut Lane) -> Result<()> {
 }
 
 async fn finish_if_idle(lane: &mut Lane) -> Result<()> {
-    if lane.cursors.is_empty() && lane.in_read_transaction {
+    if lane.cursors.is_empty() && lane.is_in_read_transaction {
         rollback_all(lane).await?;
     }
     Ok(())
@@ -2945,7 +2945,7 @@ const TIMEOUT_HEADROOM: Duration = Duration::from_secs(5);
 struct TimeoutPlan {
     per_call: Option<Duration>,
     transaction_timeout: Option<Duration>,
-    behind_pooler: bool,
+    is_behind_pooler: bool,
 }
 
 impl TimeoutPlan {
@@ -2983,7 +2983,7 @@ impl TimeoutPlan {
 async fn timed<F, Fut>(
     session: &Session,
     plan: TimeoutPlan,
-    inside_transaction: bool,
+    is_inside_transaction: bool,
     run: F,
 ) -> Result<ResultSet>
 where
@@ -2994,10 +2994,10 @@ where
         return run().await;
     };
     let client = &session.client;
-    if plan.behind_pooler && !inside_transaction {
+    if plan.is_behind_pooler && !is_inside_transaction {
         return cancel_after(session, per_call, run()).await;
     }
-    let keyword = if inside_transaction {
+    let keyword = if is_inside_transaction {
         "SET LOCAL"
     } else {
         "SET"
@@ -3007,7 +3007,7 @@ where
         .await
         .map_err(|error| describe_sqlstate(&error))?;
     let statement = run().await;
-    if !inside_transaction && !client.is_closed() {
+    if !is_inside_transaction && !client.is_closed() {
         let restored = client
             .batch_execute(&plan.restore_statements().join("; "))
             .await;
@@ -3071,20 +3071,20 @@ async fn run_then_rollback(
 async fn page_from_cursor(
     client: &tokio_postgres::Client,
     cursor: &str,
-    pending: &mut VecDeque<Vec<Option<String>>>,
+    pending_rows: &mut VecDeque<Vec<Option<String>>>,
     columns: Vec<Column>,
     caps: Caps,
 ) -> Result<(Collector, bool)> {
     let wanted = caps.row_cap + 1;
     let mut is_exhausted = false;
-    while pending.len() < wanted && !is_exhausted {
-        let requested = wanted - pending.len();
+    while pending_rows.len() < wanted && !is_exhausted {
+        let requested = wanted - pending_rows.len();
         let batch = fetch_rows(client, cursor, requested).await?;
         let mut received = 0usize;
         for message in batch {
             if let SimpleQueryMessage::Row(row) = message {
                 received += 1;
-                pending.push_back(
+                pending_rows.push_back(
                     (0..row.len())
                         .map(|index| row.get(index).map(str::to_owned))
                         .collect(),
@@ -3097,15 +3097,15 @@ async fn page_from_cursor(
     }
     let mut collector = Collector::new(columns);
     while collector.rows.len() < caps.row_cap {
-        let Some(row) = pending.pop_front() else {
+        let Some(row) = pending_rows.pop_front() else {
             break;
         };
         if let Some(refused) = collector.offer(caps, row) {
-            pending.push_front(refused);
+            pending_rows.push_front(refused);
             break;
         }
     }
-    let has_more = !pending.is_empty();
+    let has_more = !pending_rows.is_empty();
     Ok((collector, has_more))
 }
 
@@ -3167,7 +3167,7 @@ mod tests {
         let dsn = std::env::var("OWNPG_TEST_DSN")
             .ok()
             .filter(|text| !text.trim().is_empty())?;
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let env = crate::config::Environment::new(
             BTreeMap::from([("OWNPG_DSN".to_owned(), dsn)]),
             None,
@@ -3178,14 +3178,14 @@ mod tests {
             crate::config::Sources {
                 env: &env,
                 paths: crate::config::AppPaths::from_base(
-                    dir.path().join("config"),
-                    dir.path().join("data"),
+                    directory.path().join("config"),
+                    directory.path().join("data"),
                 ),
                 keychain: None,
             },
         )
         .unwrap();
-        Some((Connector::new(Arc::new(settings)), dir))
+        Some((Connector::new(Arc::new(settings)), directory))
     }
 
     async fn finished_transaction(connector: &Connector, end: &str) -> String {
@@ -3338,7 +3338,7 @@ mod tests {
         let plan = TimeoutPlan {
             per_call: Some(Duration::from_secs(30)),
             transaction_timeout: Some(Duration::ZERO),
-            behind_pooler: false,
+            is_behind_pooler: false,
         };
         let statements = plan.raise_statements(Duration::from_secs(30), "SET LOCAL");
         assert_eq!(statements, vec!["SET LOCAL statement_timeout = '30000ms'"]);

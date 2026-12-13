@@ -722,16 +722,16 @@ async fn open_system(
     {
         builder.config_file(&config.value);
     }
-    let mut socket_dir = tempfile::Builder::new();
-    socket_dir.prefix(SOCKET_DIR_PREFIX);
+    let mut socket_directory = tempfile::Builder::new();
+    socket_directory.prefix(SOCKET_DIR_PREFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        socket_dir.permissions(std::fs::Permissions::from_mode(0o700));
+        socket_directory.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let socket_dir = tokio::task::spawn_blocking(move || {
-        sweep_stale_socket_dirs(&std::env::temp_dir());
-        socket_dir.tempdir()
+    let socket_directory = tokio::task::spawn_blocking(move || {
+        sweep_stale_socket_directories(&std::env::temp_dir());
+        socket_directory.tempdir()
     })
     .await
     .map_err(|error| {
@@ -746,12 +746,12 @@ async fn open_system(
             format!("no directory for the ssh sockets: {error}"),
         )
     })?;
-    builder.control_directory(socket_dir.path());
+    builder.control_directory(socket_directory.path());
     let session = builder
         .connect(&bastion.host)
         .await
         .map_err(|error| ssh_error(&bastion.host, format!("the system ssh failed: {error}")))?;
-    let socket_path = socket_dir.path().join("forward.sock");
+    let socket_path = socket_directory.path().join("forward.sock");
     session
         .request_port_forward(
             ForwardType::Local,
@@ -791,7 +791,7 @@ async fn open_system(
             target_host: target_host.to_owned(),
             target_port,
         },
-        lifetime_guards: vec![Box::new(session), Box::new(socket_dir)],
+        lifetime_guards: vec![Box::new(session), Box::new(socket_directory)],
     })
 }
 
@@ -801,7 +801,7 @@ const SOCKET_DIR_PREFIX: &str = "ownpg-ssh-";
 const STALE_SOCKET_DIR_AGE: Duration = Duration::from_secs(86_400);
 
 #[cfg(unix)]
-fn sweep_stale_socket_dirs(parent: &Path) {
+fn sweep_stale_socket_directories(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
@@ -869,19 +869,19 @@ mod tests {
         let live = parent.path().join(format!("{SOCKET_DIR_PREFIX}live"));
         let fresh = parent.path().join(format!("{SOCKET_DIR_PREFIX}fresh"));
         let other = parent.path().join("someone-else");
-        for dir in [&previous, &live, &fresh, &other] {
-            std::fs::create_dir(dir).unwrap();
+        for directory in [&previous, &live, &fresh, &other] {
+            std::fs::create_dir(directory).unwrap();
         }
         let listener = std::os::unix::net::UnixListener::bind(live.join("forward.sock")).unwrap();
         let long_ago =
             std::time::SystemTime::now() - STALE_SOCKET_DIR_AGE - Duration::from_secs(60);
-        for dir in [&previous, &live, &other] {
-            std::fs::File::open(dir)
+        for directory in [&previous, &live, &other] {
+            std::fs::File::open(directory)
                 .unwrap()
                 .set_modified(long_ago)
                 .unwrap();
         }
-        sweep_stale_socket_dirs(parent.path());
+        sweep_stale_socket_directories(parent.path());
         assert!(!previous.exists());
         assert!(live.exists());
         assert!(fresh.exists());
@@ -890,7 +890,7 @@ mod tests {
     }
     use crate::config::{Origin, Resolved, Secret};
 
-    fn settings(host: &str, jump: Vec<String>, config_file: Option<PathBuf>) -> SshSettings {
+    fn settings(host: &str, jump_hosts: Vec<String>, config_file: Option<PathBuf>) -> SshSettings {
         SshSettings {
             host: Resolved::new(host.to_owned(), Origin::Flag),
             port: Resolved::preset(22),
@@ -900,7 +900,7 @@ mod tests {
             password: None,
             trust_new_host: Resolved::preset(false),
             transport: Resolved::preset(SshTransport::InProcess),
-            jump: Resolved::preset(jump),
+            jump: Resolved::preset(jump_hosts),
             known_hosts: None,
             config_file: config_file.map(|path| Resolved::new(path, Origin::Profile)),
             connect_timeout: Resolved::preset(Duration::from_secs(10)),
@@ -934,8 +934,8 @@ mod tests {
 
     #[test]
     fn an_alias_in_the_ssh_config_supplies_the_host_name_the_user_and_the_jump() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
         std::fs::write(
             &config,
             "Host staging\n  HostName staging.internal\n  User ops\n  Port 2222\n  IdentityFile /keys/staging\n  ProxyJump edge@gate.example.com:2200\n",
@@ -965,15 +965,18 @@ mod tests {
 
     #[test]
     fn default_key_files_are_the_ones_that_exist_under_home() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".ssh")).unwrap();
-        std::fs::write(dir.path().join(".ssh/id_ed25519"), "x").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join(".ssh")).unwrap();
+        std::fs::write(directory.path().join(".ssh/id_ed25519"), "x").unwrap();
         let hints = Hints {
-            home: Some(dir.path().to_path_buf()),
+            home: Some(directory.path().to_path_buf()),
             ..Hints::default()
         };
         let hops = plan_route(&settings("bastion", Vec::new(), None), &hints).unwrap();
-        assert_eq!(hops[0].key_files, vec![dir.path().join(".ssh/id_ed25519")]);
+        assert_eq!(
+            hops[0].key_files,
+            vec![directory.path().join(".ssh/id_ed25519")]
+        );
     }
 
     #[cfg(unix)]

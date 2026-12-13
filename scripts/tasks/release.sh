@@ -274,7 +274,7 @@ require_llvm_tools() {
 		die "the llvm-tools component is missing, and cargo-xwin needs its llvm-lib for the Windows ARM64 build; run: rustup component add llvm-tools"
 }
 
-check_dist_version() {
+check_distribution_version() {
 	local declared installed
 	declared="$(awk '
 		/^\[workspace\.metadata\.dist\]/ { in_section = 1; next }
@@ -431,9 +431,9 @@ restore_tree() {
 }
 
 replace_atomically() {
-	local target="$1" source="$2" dir temporary_file
-	dir="$(dirname -- "$target")"
-	temporary_file="$(mktemp "$dir/.replace.XXXXXX")" || die "could not create a temp file for $target"
+	local target="$1" source="$2" directory temporary_file
+	directory="$(dirname -- "$target")"
+	temporary_file="$(mktemp "$directory/.replace.XXXXXX")" || die "could not create a temp file for $target"
 	cat -- "$source" >"$temporary_file"
 	mv -f -- "$temporary_file" "$target"
 }
@@ -610,7 +610,7 @@ publish_crate() {
 	say SUCCESS "published $name $VERSION"
 }
 
-dist_targets() {
+distribution_targets() {
 	local plan="$WORK_DIR/dist-plan.json" log="$WORK_DIR/dist-plan.log" code=0
 	dist plan --tag="v$VERSION" --output-format=json >"$plan" 2>"$log" || code=$?
 	if [[ $code -ne 0 ]]; then
@@ -649,11 +649,11 @@ skip_reason() {
 	fi
 }
 
-build_dist_artifacts() {
+build_distribution_artifacts() {
 	export XWIN_INCLUDE_DEBUG_SYMBOLS=true
-	local repo_root
-	repo_root="$(pwd)"
-	export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo_root=/ownpg --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+	local repository_root
+	repository_root="$(pwd)"
+	export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repository_root=/ownpg --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 	SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 	export SOURCE_DATE_EPOCH
 	rm -rf -- target/distrib
@@ -661,7 +661,7 @@ build_dist_artifacts() {
 	local -a targets=() built=() skipped=()
 	while IFS= read -r target; do
 		[[ -n "$target" ]] && targets+=("$target")
-	done < <(dist_targets)
+	done < <(distribution_targets)
 	[[ ${#targets[@]} -gt 0 ]] || die "dist plan returned no targets to build"
 	say INFO "building local artifacts for: ${targets[*]}"
 	for target in "${targets[@]}"; do
@@ -989,18 +989,18 @@ changelog_section_problem() {
 }
 
 publish_github_release() {
-	local target_repo="$1"
-	local -a repo_flag=()
-	[[ -z "$target_repo" ]] || repo_flag=(--repo "$target_repo")
-	local where="${target_repo:-this repository}"
+	local target_repository="$1"
+	local -a repository_flag=()
+	[[ -z "$target_repository" ]] || repository_flag=(--repo "$target_repository")
+	local where="${target_repository:-this repository}"
 
 	local -a assets=()
 	local notes="$WORK_DIR/release-notes.md"
 	shopt -s nullglob
-	local -a dist_files=(target/distrib/*)
+	local -a distribution_files=(target/distrib/*)
 	shopt -u nullglob
-	for dist_file in "${dist_files[@]}"; do
-		[[ -f "$dist_file" && "$dist_file" != *-dist-manifest.json ]] && assets+=("$dist_file")
+	for distribution_file in "${distribution_files[@]}"; do
+		[[ -f "$distribution_file" && "$distribution_file" != *-dist-manifest.json ]] && assets+=("$distribution_file")
 	done
 	[[ ${#assets[@]} -gt 0 ]] || die "target/distrib has no files; nothing to upload"
 
@@ -1015,8 +1015,8 @@ publish_github_release() {
 		grep -q '[^[:space:]]' "$notes" || die "no commits since the previous tag; nothing to write into the release notes"
 	fi
 
-	local view="$WORK_DIR/gh-view-${target_repo//\//-}.txt" view_err="$WORK_DIR/gh-view-${target_repo//\//-}.err"
-	if gh release view "v$VERSION" "${repo_flag[@]}" --json assets --jq '.assets[].name' >"$view" 2>"$view_err"; then
+	local view="$WORK_DIR/gh-view-${target_repository//\//-}.txt" view_err="$WORK_DIR/gh-view-${target_repository//\//-}.err"
+	if gh release view "v$VERSION" "${repository_flag[@]}" --json assets --jq '.assets[].name' >"$view" 2>"$view_err"; then
 		local name
 		local -a have_names=() want_names=()
 		while IFS= read -r name; do
@@ -1033,11 +1033,11 @@ publish_github_release() {
 		say INFO "  on the release: ${have_names[*]:-none}"
 		say INFO "  built here:     ${want_names[*]}"
 		if [[ $RESUME_REQUESTED -eq 1 ]]; then
-			run "gh release upload v$VERSION on $where" gh release upload "v$VERSION" "${assets[@]}" "${repo_flag[@]}" --clobber
+			run "gh release upload v$VERSION on $where" gh release upload "v$VERSION" "${assets[@]}" "${repository_flag[@]}" --clobber
 			say SUCCESS "GitHub release v$VERSION on $where now carries the full set built here, checksums and signature included"
 			return 0
 		fi
-		die "refusing to leave a mismatched release in place on $where; settle it with 'gh release upload v$VERSION \$(find target/distrib -maxdepth 1 -type f) ${repo_flag[*]} --clobber' or delete v$VERSION there and rerun"
+		die "refusing to leave a mismatched release in place on $where; settle it with 'gh release upload v$VERSION \$(find target/distrib -maxdepth 1 -type f) ${repository_flag[*]} --clobber' or delete v$VERSION there and rerun"
 	elif ! grep -qi 'release not found\|not found' "$view_err"; then
 		say INFO "last 40 lines of output:"
 		tail -n 40 "$view_err" >&2
@@ -1047,7 +1047,7 @@ publish_github_release() {
 	local label="gh release create v$VERSION on $where"
 	local log
 	log="$(log_path_for "$label")"
-	run "$label" gh release create "v$VERSION" "${assets[@]}" "${repo_flag[@]}" \
+	run "$label" gh release create "v$VERSION" "${assets[@]}" "${repository_flag[@]}" \
 		--title "OwnPG $VERSION" --notes-file "$notes"
 	local release_url
 	release_url="$(grep -oE 'https://github\.com/[^[:space:]]+/releases/tag/[^[:space:]]+' "$log" | tail -n 1 || true)"
@@ -1258,7 +1258,7 @@ require_credentials
 require_gh_auth
 require_npm_auth
 require_minisign_key
-check_dist_version
+check_distribution_version
 require_llvm_tools
 CURRENT_VERSION="$(read_current_version)"
 [[ -n "$CURRENT_VERSION" ]] || die "could not read the version from $ROOT_MANIFEST"
@@ -1320,7 +1320,7 @@ if [[ "$MODE" == "dry-run" ]]; then
 	REHEARSAL_TARGETS=()
 	while IFS= read -r REHEARSAL_TARGET; do
 		[[ -n "$REHEARSAL_TARGET" ]] && REHEARSAL_TARGETS+=("$REHEARSAL_TARGET")
-	done < <(dist_targets)
+	done < <(distribution_targets)
 	if [[ ${#REHEARSAL_TARGETS[@]} -gt 0 ]]; then
 		say SUCCESS "dist plan recognizes ${#REHEARSAL_TARGETS[@]} targets: ${REHEARSAL_TARGETS[*]}"
 	else
@@ -1407,7 +1407,7 @@ PUSHED=1
 say SUCCESS "pushed v$VERSION"
 
 step "dist build"
-build_dist_artifacts
+build_distribution_artifacts
 
 step "signature"
 sign_checksums

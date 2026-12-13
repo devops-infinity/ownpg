@@ -799,15 +799,15 @@ pub async fn serve(
     stop.cancel();
     limiter_sweeper.abort();
     drop(listener);
-    let mut saw_second_signal = false;
+    let mut has_second_signal = false;
     let drained = tokio::select! {
         drained = tokio::time::timeout(deadline, graceful.shutdown()) => drained.is_ok(),
         _ = shutdown_signal() => {
-            saw_second_signal = true;
+            has_second_signal = true;
             false
         }
     };
-    if saw_second_signal {
+    if has_second_signal {
         tracing::warn!("a second signal arrived; releasing handles and flushing the audit log now");
     } else if !drained {
         tracing::warn!(
@@ -816,7 +816,7 @@ pub async fn serve(
         );
     }
     gatekeeper.cancel.cancel();
-    let teardown = if saw_second_signal {
+    let teardown = if has_second_signal {
         Duration::from_secs(2)
     } else {
         Duration::from_secs(10)
