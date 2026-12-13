@@ -129,14 +129,13 @@ impl Canceller {
         };
         let stream = reopen.open(LIVENESS_TIMEOUT).await?;
         let mut make = self.tls.connector.clone();
-        let connect = <tokio_postgres_rustls::MakeRustlsConnect as MakeTlsConnect<
+        let connect = match <tokio_postgres_rustls::MakeRustlsConnect as MakeTlsConnect<
             TunnelStream,
         >>::make_tls_connect(&mut make, reopen.target_host())
-        .map_err(|error| Error::TlsFailed {
-            target: self.target.clone(),
-            detail: error.to_string(),
-            source: None,
-        })?;
+        {
+            Ok(connect) => connect,
+            Err(never) => match never {},
+        };
         self.token
             .cancel_query_raw(stream, connect)
             .await
@@ -675,14 +674,12 @@ impl Connector {
         };
         let mut make = tls.connector.clone();
         let connect =
-            <tokio_postgres_rustls::MakeRustlsConnect as MakeTlsConnect<S>>::make_tls_connect(
+            match <tokio_postgres_rustls::MakeRustlsConnect as MakeTlsConnect<S>>::make_tls_connect(
                 &mut make, &host_name,
-            )
-            .map_err(|error| Error::TlsFailed {
-                target: target_name.to_owned(),
-                detail: error.to_string(),
-                source: None,
-            })?;
+            ) {
+                Ok(connect) => connect,
+                Err(never) => match never {},
+            };
         let budget = self.settings.connection.connect_timeout.value;
         let (client, connection) =
             tokio::time::timeout(budget, config.connect_raw(stream, connect))
