@@ -50,7 +50,7 @@ fn filter_file(file: &Path, since: &str, until: &str) -> Result<String> {
     })?;
     let since = bound(since, "since")?;
     let until = bound(until, "until")?;
-    let bounded = since.is_some() || until.is_some();
+    let is_bounded = since.is_some() || until.is_some();
     let mut kept = String::new();
     for (position, line) in BufReader::new(opened).lines().enumerate() {
         let line = line.map_err(|source| Error::ConfigUnreadable {
@@ -63,7 +63,7 @@ fn filter_file(file: &Path, since: &str, until: &str) -> Result<String> {
         let keep = match timestamp_of(&line) {
             Some(timestamp) => match is_within(&timestamp, since, until) {
                 Some(keep) => keep,
-                None if bounded => {
+                None if is_bounded => {
                     return Err(Error::ConfigInvalid {
                         setting: "audit.export".to_owned(),
                         value: format!("{}:{}", file.display(), position + 1),
@@ -75,7 +75,7 @@ fn filter_file(file: &Path, since: &str, until: &str) -> Result<String> {
                 }
                 None => true,
             },
-            None if bounded => {
+            None if is_bounded => {
                 return Err(Error::ConfigInvalid {
                     setting: "audit.export".to_owned(),
                     value: format!("{}:{}", file.display(), position + 1),
@@ -98,8 +98,8 @@ fn filter_file(file: &Path, since: &str, until: &str) -> Result<String> {
 fn timestamp_of(line: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(line)
         .ok()
-        .and_then(|record| {
-            record
+        .and_then(|audit_record| {
+            audit_record
                 .get(TIMESTAMP_FIELD)
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)

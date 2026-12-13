@@ -565,18 +565,18 @@ mod tests {
     use crate::error::ErrorId;
 
     fn temporary_file(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(name);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(name);
         fs::write(&path, text).unwrap();
         restrict_to_owner(&path).unwrap();
-        (dir, path)
+        (directory, path)
     }
 
     #[test]
     fn a_missing_file_is_not_an_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         assert_eq!(
-            ProfileFile::load(&dir.path().join("none.toml")).unwrap(),
+            ProfileFile::load(&directory.path().join("none.toml")).unwrap(),
             None
         );
     }
@@ -584,8 +584,8 @@ mod tests {
     #[test]
     fn a_profile_round_trips_through_the_file() {
         let example = ProfileFile::example();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("profiles.toml");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested").join("profiles.toml");
         example.save(&path).unwrap();
         let loaded = ProfileFile::load(&path).unwrap().unwrap();
         assert_eq!(loaded, example);
@@ -599,8 +599,8 @@ mod tests {
     #[test]
     fn a_saved_file_and_its_directory_belong_to_the_owner_only() {
         use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("private").join("profiles.toml");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("private").join("profiles.toml");
         ProfileFile::example().save(&path).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(
@@ -711,9 +711,9 @@ tokens_file = "/etc/ownpg/tokens"
     #[test]
     fn a_private_open_reads_the_file_it_checked_even_when_the_path_is_swapped() {
         use std::os::unix::fs::PermissionsExt;
-        let (dir, path) = temporary_file("secret", "owner only\n");
+        let (directory, path) = temporary_file("secret", "owner only\n");
         let checked = open_private(&path).unwrap();
-        let planted = dir.path().join("planted");
+        let planted = directory.path().join("planted");
         fs::write(&planted, "someone else\n").unwrap();
         fs::set_permissions(&planted, fs::Permissions::from_mode(0o644)).unwrap();
         fs::rename(&planted, &path).unwrap();

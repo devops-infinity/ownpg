@@ -248,7 +248,7 @@ pub async fn describe_relation(
     let row_security: bool = read_column(head, 5)?;
     let partition_key: Option<String> = read_column(head, 6)?;
     let view_definition: Option<String> = read_column(head, 7)?;
-    let populated: Option<bool> = read_column(head, 8)?;
+    let is_populated: Option<bool> = read_column(head, 8)?;
 
     let mut columns = Vec::new();
     for row in engine
@@ -425,7 +425,7 @@ pub async fn describe_relation(
         partition_key,
         partitions,
         view_definition,
-        populated,
+        populated: is_populated,
     })
 }
 

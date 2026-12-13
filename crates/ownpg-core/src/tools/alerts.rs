@@ -52,17 +52,17 @@ pub struct AlertRulesFile {
 pub struct AlertRow {
     pub name: String,
     pub metric: String,
-    pub value: f64,
+    pub metric_value: f64,
     pub above: f64,
     pub severity: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct AlertReport {
-    pub rules: u64,
-    pub firing: Vec<AlertRow>,
+    pub rule_count: u64,
+    pub firing_rules: Vec<AlertRow>,
     pub clear: u64,
-    pub unknown: Vec<String>,
+    pub unknown_rules: Vec<String>,
     pub metrics: BTreeMap<String, f64>,
 }
 
@@ -70,25 +70,25 @@ impl AlertReport {
     fn render(&self, note: &str) -> String {
         let mut text = format!(
             "{UNTRUSTED_NOTICE}\n{} rule(s): {} firing, {} clear\n",
-            self.rules,
-            self.firing.len(),
+            self.rule_count,
+            self.firing_rules.len(),
             self.clear
         );
         if !note.is_empty() {
             text.push_str(note);
             text.push('\n');
         }
-        for row in &self.firing {
+        for row in &self.firing_rules {
             text.push_str(&format!(
                 "FIRING {}  {} = {} (above {}, severity {})\n",
-                row.name, row.metric, row.value, row.above, row.severity
+                row.name, row.metric, row.metric_value, row.above, row.severity
             ));
         }
-        for line in &self.unknown {
+        for line in &self.unknown_rules {
             text.push_str(&format!("UNKNOWN {line}\n"));
         }
-        for (metric, value) in &self.metrics {
-            text.push_str(&format!("metric {metric} = {value}\n"));
+        for (metric, metric_value) in &self.metrics {
+            text.push_str(&format!("metric {metric} = {metric_value}\n"));
         }
         text
     }
@@ -119,29 +119,29 @@ async fn metrics(call: &Call) -> Result<BTreeMap<String, f64>> {
     let Some(row) = rows.first() else {
         return Ok(BTreeMap::new());
     };
-    let mut values = BTreeMap::new();
+    let mut metric_values = BTreeMap::new();
     for (index, name) in METRIC_NAMES.iter().enumerate() {
-        values.insert((*name).to_owned(), catalog::read_column::<f64>(row, index)?);
+        metric_values.insert((*name).to_owned(), catalog::read_column::<f64>(row, index)?);
     }
-    Ok(values)
+    Ok(metric_values)
 }
 
 fn evaluate(
     rules: &[AlertRule],
     metrics: &BTreeMap<String, f64>,
 ) -> (Vec<AlertRow>, u64, Vec<String>) {
-    let mut firing = Vec::new();
-    let mut unknown = Vec::new();
+    let mut firing_rules = Vec::new();
+    let mut unknown_rules = Vec::new();
     for rule in rules {
-        let Some(value) = metrics.get(&rule.metric) else {
-            unknown.push(format!("{} uses unknown metric {}", rule.name, rule.metric));
+        let Some(metric_value) = metrics.get(&rule.metric) else {
+            unknown_rules.push(format!("{} uses unknown metric {}", rule.name, rule.metric));
             continue;
         };
-        if *value > rule.above {
-            firing.push(AlertRow {
+        if *metric_value > rule.above {
+            firing_rules.push(AlertRow {
                 name: rule.name.clone(),
                 metric: rule.metric.clone(),
-                value: *value,
+                metric_value: *metric_value,
                 above: rule.above,
                 severity: rule.severity.clone(),
             });
@@ -149,9 +149,9 @@ fn evaluate(
     }
     let clear = rules
         .len()
-        .saturating_sub(firing.len())
-        .saturating_sub(unknown.len()) as u64;
-    (firing, clear, unknown)
+        .saturating_sub(firing_rules.len())
+        .saturating_sub(unknown_rules.len()) as u64;
+    (firing_rules, clear, unknown_rules)
 }
 
 pub fn alerts(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
@@ -162,12 +162,12 @@ pub fn alerts(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Ou
             None => (Vec::new(), format!("no alert rules at {}", path.display())),
         };
         let metrics = metrics(&call).await?;
-        let (firing, clear, unknown) = evaluate(&rules, &metrics);
+        let (firing_rules, clear, unknown_rules) = evaluate(&rules, &metrics);
         let payload = AlertReport {
-            rules: rules.len() as u64,
-            firing,
+            rule_count: rules.len() as u64,
+            firing_rules,
             clear,
-            unknown,
+            unknown_rules,
             metrics,
         };
         let text = payload.render(&note);
@@ -210,13 +210,13 @@ mod tests {
         metrics.insert("active_connections".to_owned(), 42.0);
         metrics.insert("idle_in_transaction".to_owned(), 0.0);
         metrics.insert("longest_transaction_seconds".to_owned(), 5.0);
-        let (firing, clear, unknown) = evaluate(&rules, &metrics);
-        assert_eq!(firing.len(), 1);
-        assert_eq!(firing[0].name, "lag");
-        assert_eq!(firing[0].value, 2_097_152.0);
+        let (firing_rules, clear, unknown_rules) = evaluate(&rules, &metrics);
+        assert_eq!(firing_rules.len(), 1);
+        assert_eq!(firing_rules[0].name, "lag");
+        assert_eq!(firing_rules[0].metric_value, 2_097_152.0);
         assert_eq!(clear, 2);
-        assert_eq!(unknown.len(), 1);
-        assert!(unknown[0].contains("not_a_metric"));
+        assert_eq!(unknown_rules.len(), 1);
+        assert!(unknown_rules[0].contains("not_a_metric"));
     }
 
     #[test]
@@ -224,10 +224,10 @@ mod tests {
         let rules = vec![rule("idle", "idle_in_transaction", 0.0)];
         let mut metrics = BTreeMap::new();
         metrics.insert("idle_in_transaction".to_owned(), 0.0);
-        let (firing, clear, unknown) = evaluate(&rules, &metrics);
-        assert!(firing.is_empty());
+        let (firing_rules, clear, unknown_rules) = evaluate(&rules, &metrics);
+        assert!(firing_rules.is_empty());
         assert_eq!(clear, 1);
-        assert!(unknown.is_empty());
+        assert!(unknown_rules.is_empty());
     }
 
     #[test]

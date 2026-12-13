@@ -49,15 +49,15 @@ pub(crate) fn detect(global: &GlobalArgs) -> Result<ProcessContext> {
         value: String::new(),
         detail: error.to_string(),
     })?;
-    let log_dir = if cfg!(target_os = "macos") {
+    let log_directory = if cfg!(target_os = "macos") {
         home.as_ref()
             .map(|home| home.join("Library").join("Logs").join("ownpg"))
     } else {
         strategy.state_dir().map(|state| state.join("logs"))
     };
     let mut paths = AppPaths::from_base(strategy.config_dir(), strategy.data_dir());
-    if let Some(log_dir) = log_dir {
-        paths = paths.with_log_dir(log_dir);
+    if let Some(log_directory) = log_directory {
+        paths = paths.with_log_dir(log_directory);
     }
     if let Some(config) = &global.config {
         paths = paths.with_config_file(config.clone());

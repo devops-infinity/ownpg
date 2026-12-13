@@ -18,28 +18,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn copy_lockfile() -> Result<(), Box<dyn std::error::Error>> {
-    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+    let manifest_directory = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| std::io::Error::other("CARGO_MANIFEST_DIR is not set"))?;
     let lock = [
-        manifest_dir.join("../../Cargo.lock"),
-        manifest_dir.join("Cargo.lock"),
+        manifest_directory.join("../../Cargo.lock"),
+        manifest_directory.join("Cargo.lock"),
     ]
     .into_iter()
     .find(|path| path.is_file())
     .ok_or_else(|| std::io::Error::other("no Cargo.lock was found to embed"))?;
     println!("cargo::rerun-if-changed={}", lock.display());
-    let out_dir = env::var_os("OUT_DIR")
+    let output_directory = env::var_os("OUT_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| std::io::Error::other("OUT_DIR is not set"))?;
-    fs::copy(&lock, out_dir.join("Cargo.lock"))?;
+    fs::copy(&lock, output_directory.join("Cargo.lock"))?;
     Ok(())
 }
 
 fn workspace_root() -> Option<PathBuf> {
     env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
-        .and_then(|dir| dir.parent()?.parent().map(Path::to_path_buf))
+        .and_then(|directory| directory.parent()?.parent().map(Path::to_path_buf))
         .filter(|root| root.join(".git").exists())
 }
 
@@ -74,8 +74,8 @@ fn git_output(root: &Path, arguments: &[&str]) -> Option<String> {
 }
 
 fn packaged_commit() -> Option<String> {
-    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from)?;
-    let text = fs::read_to_string(manifest_dir.join(".cargo_vcs_info.json")).ok()?;
+    let manifest_directory = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from)?;
+    let text = fs::read_to_string(manifest_directory.join(".cargo_vcs_info.json")).ok()?;
     let marker = "\"sha1\"";
     let start = text.find(marker)? + marker.len();
     let rest = text.get(start..)?;

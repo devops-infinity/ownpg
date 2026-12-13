@@ -12271,14 +12271,14 @@ expression: schemas
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "directory": {
-          "type": "string"
-        },
-        "entries": {
+        "backup_entries": {
           "items": {
             "$ref": "#/$defs/BackupEntry"
           },
           "type": "array"
+        },
+        "directory": {
+          "type": "string"
         },
         "newest_seconds_ago": {
           "format": "uint64",
@@ -12302,7 +12302,7 @@ expression: schemas
       },
       "required": [
         "directory",
-        "entries",
+        "backup_entries",
         "total_bytes",
         "newest_seconds_ago",
         "truncated",
@@ -12331,7 +12331,7 @@ expression: schemas
       "$defs": {
         "ObjectCount": {
           "properties": {
-            "count": {
+            "object_count": {
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -12342,7 +12342,7 @@ expression: schemas
           },
           "required": [
             "object_type",
-            "count"
+            "object_count"
           ],
           "type": "object"
         }
@@ -12368,7 +12368,7 @@ expression: schemas
           "minimum": 0,
           "type": "integer"
         },
-        "objects": {
+        "object_counts": {
           "items": {
             "$ref": "#/$defs/ObjectCount"
           },
@@ -12398,7 +12398,7 @@ expression: schemas
         "readable",
         "timed_out",
         "object_count",
-        "objects",
+        "object_counts",
         "file_count",
         "size_bytes",
         "detail",
@@ -12547,7 +12547,7 @@ expression: schemas
         "archive": {
           "$ref": "#/$defs/ArchiveState"
         },
-        "backups": {
+        "backup_count": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -12555,7 +12555,7 @@ expression: schemas
         "directory": {
           "type": "string"
         },
-        "due": {
+        "is_due": {
           "type": "boolean"
         },
         "newest_seconds_ago": {
@@ -12585,10 +12585,10 @@ expression: schemas
       "required": [
         "directory",
         "policy",
-        "backups",
+        "backup_count",
         "total_bytes",
         "newest_seconds_ago",
-        "due",
+        "is_due",
         "archive"
       ],
       "type": "object"
@@ -12690,13 +12690,13 @@ expression: schemas
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "dropped": {
-          "type": "boolean"
-        },
         "file": {
           "type": "string"
         },
-        "restored": {
+        "is_dropped": {
+          "type": "boolean"
+        },
+        "is_restored": {
           "type": "boolean"
         },
         "scratch_database": {
@@ -12722,8 +12722,8 @@ expression: schemas
         "scratch_database",
         "tables_source",
         "tables_restored",
-        "restored",
-        "dropped",
+        "is_restored",
+        "is_dropped",
         "stderr_tail"
       ],
       "type": "object"
@@ -12812,6 +12812,9 @@ expression: schemas
           },
           "type": "array"
         },
+        "has_registry": {
+          "type": "boolean"
+        },
         "missing": {
           "format": "uint64",
           "minimum": 0,
@@ -12825,9 +12828,6 @@ expression: schemas
           "minimum": 0,
           "type": "integer"
         },
-        "registry": {
-          "type": "boolean"
-        },
         "skipped": {
           "format": "uint64",
           "minimum": 0,
@@ -12836,7 +12836,7 @@ expression: schemas
       },
       "required": [
         "directory",
-        "registry",
+        "has_registry",
         "files",
         "applied",
         "pending",
@@ -12905,20 +12905,20 @@ expression: schemas
         "directory": {
           "type": "string"
         },
-        "pending": {
+        "has_registry": {
+          "type": "boolean"
+        },
+        "pending_entries": {
           "items": {
             "$ref": "#/$defs/PlanEntry"
           },
           "type": "array"
-        },
-        "registry": {
-          "type": "boolean"
         }
       },
       "required": [
         "directory",
-        "registry",
-        "pending",
+        "has_registry",
+        "pending_entries",
         "applied",
         "changed"
       ],
@@ -12968,9 +12968,6 @@ expression: schemas
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "applied": {
-          "type": "boolean"
-        },
         "approval": {
           "type": [
             "string",
@@ -12986,6 +12983,9 @@ expression: schemas
         "fingerprint": {
           "type": "string"
         },
+        "is_applied": {
+          "type": "boolean"
+        },
         "statement_kind": {
           "type": "string"
         },
@@ -12998,7 +12998,7 @@ expression: schemas
         "checksum",
         "fingerprint",
         "statement_kind",
-        "applied",
+        "is_applied",
         "dry_run",
         "approval"
       ],
@@ -13024,12 +13024,12 @@ expression: schemas
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "checked_files": {
+        "checked_file_count": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
-        "drifted": {
+        "has_drifted": {
           "type": "boolean"
         },
         "live_fingerprint": {
@@ -13052,8 +13052,8 @@ expression: schemas
         "live_fingerprint",
         "recorded_fingerprint",
         "recorded_version",
-        "drifted",
-        "checked_files"
+        "has_drifted",
+        "checked_file_count"
       ],
       "type": "object"
     }
@@ -13197,21 +13197,21 @@ expression: schemas
             "metric": {
               "type": "string"
             },
+            "metric_value": {
+              "format": "double",
+              "type": "number"
+            },
             "name": {
               "type": "string"
             },
             "severity": {
               "type": "string"
-            },
-            "value": {
-              "format": "double",
-              "type": "number"
             }
           },
           "required": [
             "name",
             "metric",
-            "value",
+            "metric_value",
             "above",
             "severity"
           ],
@@ -13225,7 +13225,7 @@ expression: schemas
           "minimum": 0,
           "type": "integer"
         },
-        "firing": {
+        "firing_rules": {
           "items": {
             "$ref": "#/$defs/AlertRow"
           },
@@ -13238,12 +13238,12 @@ expression: schemas
           },
           "type": "object"
         },
-        "rules": {
+        "rule_count": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
-        "unknown": {
+        "unknown_rules": {
           "items": {
             "type": "string"
           },
@@ -13251,10 +13251,10 @@ expression: schemas
         }
       },
       "required": [
-        "rules",
-        "firing",
+        "rule_count",
+        "firing_rules",
         "clear",
-        "unknown",
+        "unknown_rules",
         "metrics"
       ],
       "type": "object"
@@ -13325,9 +13325,6 @@ expression: schemas
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "applied": {
-          "type": "boolean"
-        },
         "columns": {
           "items": {
             "$ref": "#/$defs/MaskRule"
@@ -13336,12 +13333,15 @@ expression: schemas
         },
         "file": {
           "type": "string"
+        },
+        "is_applied": {
+          "type": "boolean"
         }
       },
       "required": [
         "file",
         "columns",
-        "applied"
+        "is_applied"
       ],
       "type": "object"
     }
@@ -13616,20 +13616,20 @@ expression: schemas
           },
           "type": "array"
         },
-        "failed": {
+        "checks_failed": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
-        "passed": {
+        "checks_passed": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "passed",
-        "failed",
+        "checks_passed",
+        "checks_failed",
         "checks"
       ],
       "type": "object"
@@ -13673,14 +13673,14 @@ expression: schemas
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "accepted": {
-          "type": "boolean"
-        },
         "body": {
           "type": "string"
         },
         "candidate": {
           "type": "string"
+        },
+        "is_accepted": {
+          "type": "boolean"
         },
         "operation": {
           "type": "string"
@@ -13695,7 +13695,7 @@ expression: schemas
       "required": [
         "operation",
         "candidate",
-        "accepted",
+        "is_accepted",
         "status",
         "body"
       ],

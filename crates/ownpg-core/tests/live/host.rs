@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 struct Rig {
     client: RunningService<RoleClient, ()>,
     server_task: tokio::task::JoinHandle<ownpg_core::Result<ownpg_core::ExitClass>>,
-    output_dir: PathBuf,
+    output_directory: PathBuf,
     database: String,
 }
 
@@ -24,13 +24,13 @@ fn test_pg_bindir() -> Option<PathBuf> {
     std::env::var_os("OWNPG_TEST_PG_BINDIR").map(PathBuf::from)
 }
 
-async fn rig(scratch: &support::Scratch, output_dir: Option<PathBuf>) -> Rig {
+async fn rig(scratch: &support::Scratch, output_directory: Option<PathBuf>) -> Rig {
     let settings = Arc::new(scratch.settings(FlagLayer {
         schema: Some("app".to_owned()),
         mode: Some(Mode::ReadWrite),
         tools: Some(vec![ToolGroup::Host]),
         pg_bindir: test_pg_bindir(),
-        output_dir: output_dir.clone(),
+        output_dir: output_directory.clone(),
         ..FlagLayer::default()
     }));
     let engine = Engine::start(Arc::clone(&settings), Hints::default())
@@ -57,7 +57,7 @@ async fn rig(scratch: &support::Scratch, output_dir: Option<PathBuf>) -> Rig {
     Rig {
         client,
         server_task,
-        output_dir: output_dir.unwrap_or_default(),
+        output_directory: output_directory.unwrap_or_default(),
         database: scratch.database.clone(),
     }
 }
@@ -134,14 +134,17 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         )
         .await
         .unwrap();
-    let output_dir = tempfile::tempdir().unwrap();
+    let output_directory = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(output_dir.path(), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+        std::fs::set_permissions(
+            output_directory.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
     }
-    let rig = rig(&scratch, Some(output_dir.path().to_path_buf())).await;
+    let rig = rig(&scratch, Some(output_directory.path().to_path_buf())).await;
     let names = rig.names().await;
     for expected in [
         "pg_dump",
@@ -196,9 +199,9 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
     assert!(arguments.contains(&"--format=custom"));
     assert!(arguments.contains(&"--table=\"app\".\"items\""));
     assert!(arguments.contains(&"--no-password"));
-    let file_argument = format!("--file={}", rig.output_dir.join("app.dump").display());
+    let file_argument = format!("--file={}", rig.output_directory.join("app.dump").display());
     assert!(arguments.contains(&file_argument.as_str()), "{arguments:?}");
-    assert!(!rig.output_dir.join("app.dump").exists());
+    assert!(!rig.output_directory.join("app.dump").exists());
 
     for bad in [
         "../escape",
@@ -239,8 +242,8 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
             "pg_upgrade_check",
             json!({
                 "old_bindir": old_bindir.display().to_string(),
-                "old_datadir": rig.output_dir.display().to_string(),
-                "new_datadir": rig.output_dir.display().to_string(),
+                "old_datadir": rig.output_directory.display().to_string(),
+                "new_datadir": rig.output_directory.display().to_string(),
                 "old_port": "5433",
                 "method": "link",
                 "dry_run": true
@@ -272,14 +275,14 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         )
         .await;
     assert_eq!(dumped["exit_code"], 0, "{dumped}");
-    let dump_file = rig.output_dir.join("app.dump");
+    let dump_file = rig.output_directory.join("app.dump");
     assert!(dumped["output_bytes"].as_u64().unwrap() > 0);
     assert_eq!(dumped["output_path"], dump_file.display().to_string());
     assert_eq!(
         dumped["output_sha256"],
         ownpg_core::audit::sha256_hex(&std::fs::read(&dump_file).unwrap())
     );
-    assert!(!rig.output_dir.join("app.dump.ownpg-partial").exists());
+    assert!(!rig.output_directory.join("app.dump.ownpg-partial").exists());
     #[cfg(unix)]
     assert_eq!(permission_bits(&dump_file), 0o600);
     let repeat = rig
@@ -366,7 +369,7 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         )
         .await;
     assert_eq!(plain["exit_code"], 0, "{plain}");
-    let text = std::fs::read_to_string(rig.output_dir.join("app.sql")).unwrap();
+    let text = std::fs::read_to_string(rig.output_directory.join("app.sql")).unwrap();
     assert!(text.contains("CREATE TABLE app.items"), "{text}");
     assert!(!text.contains("secret"), "{text}");
 
@@ -377,10 +380,13 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         )
         .await;
     assert_eq!(globals["exit_code"], 0, "{globals}");
-    let text = std::fs::read_to_string(rig.output_dir.join("globals.sql")).unwrap();
+    let text = std::fs::read_to_string(rig.output_directory.join("globals.sql")).unwrap();
     assert!(text.contains("CREATE ROLE"), "{text}");
     #[cfg(unix)]
-    assert_eq!(permission_bits(&rig.output_dir.join("globals.sql")), 0o600);
+    assert_eq!(
+        permission_bits(&rig.output_directory.join("globals.sql")),
+        0o600
+    );
 
     client.batch_execute("DROP TABLE app.items").await.unwrap();
     let restored = rig.ok("pg_restore", json!({"file": "app.dump"})).await;

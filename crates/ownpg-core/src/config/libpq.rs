@@ -447,7 +447,7 @@ fn parse_key_values(text: &str) -> Result<LibpqLayer> {
 
 fn percent_decode(text: &str) -> Result<String> {
     let bytes = text.as_bytes();
-    let mut unescaped = Vec::with_capacity(bytes.len());
+    let mut unescaped_bytes = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes.get(index).copied().unwrap_or(0);
@@ -459,14 +459,14 @@ fn percent_decode(text: &str) -> Result<String> {
                 .ok_or_else(|| Error::DsnInvalid {
                     detail: "a percent escape needs two hex digits".to_owned(),
                 })?;
-            unescaped.push(pair);
+            unescaped_bytes.push(pair);
             index += 3;
         } else {
-            unescaped.push(byte);
+            unescaped_bytes.push(byte);
             index += 1;
         }
     }
-    String::from_utf8(unescaped).map_err(|_| Error::DsnInvalid {
+    String::from_utf8(unescaped_bytes).map_err(|_| Error::DsnInvalid {
         detail: "a percent escape produced text that is not UTF-8".to_owned(),
     })
 }
@@ -481,8 +481,8 @@ pub fn service_file_paths(env: &Environment) -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(dir) = env.var("PGSYSCONFDIR") {
-        paths.push(Path::new(dir).join("pg_service.conf"));
+    if let Some(directory) = env.var("PGSYSCONFDIR") {
+        paths.push(Path::new(directory).join("pg_service.conf"));
     }
     paths
 }
@@ -764,19 +764,19 @@ mod tests {
 
     #[test]
     fn a_service_section_is_read_from_the_user_file_before_the_system_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let user_file = dir.path().join("user.conf");
+        let directory = tempfile::tempdir().unwrap();
+        let user_file = directory.path().join("user.conf");
         fs::write(&user_file, "# user\n[staging]\nhost=user-host\nport=5433\n").unwrap();
-        let system_dir = dir.path().join("sys");
-        fs::create_dir_all(&system_dir).unwrap();
+        let system_directory = directory.path().join("sys");
+        fs::create_dir_all(&system_directory).unwrap();
         fs::write(
-            system_dir.join("pg_service.conf"),
+            system_directory.join("pg_service.conf"),
             "[staging]\nhost=system-host\n[other]\nhost=other-host\n",
         )
         .unwrap();
         let env = Environment::default()
             .with_var("PGSERVICEFILE", user_file.to_str().unwrap())
-            .with_var("PGSYSCONFDIR", system_dir.to_str().unwrap());
+            .with_var("PGSYSCONFDIR", system_directory.to_str().unwrap());
         let staging = service_section(&env, "staging").unwrap().unwrap();
         assert_eq!(staging.host.as_deref(), Some("user-host"));
         assert_eq!(staging.port, Some(5433));
@@ -786,9 +786,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn private_file(dir: &Path, name: &str, text: &str) -> PathBuf {
+    fn private_file(directory: &Path, name: &str, text: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
+        let path = directory.join(name);
         fs::write(&path, text).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         path
@@ -797,9 +797,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_password_file_matches_by_field_with_wildcards_and_escapes() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let path = private_file(
-            dir.path(),
+            directory.path(),
             "pgpass",
             "# comment\ndb.internal:5432:app:reader:first\n*:*:app:writer:se\\:cret\nlocalhost:*:*:*:local\n",
         );
@@ -818,9 +818,10 @@ mod tests {
             socket,
             PasswordFileOutcome::Found(Secret::new("local".to_owned()))
         );
-        let socket_dir = password_from_file(&path, Some("/tmp"), 5432, "any", "anyone").unwrap();
+        let socket_outcome =
+            password_from_file(&path, Some("/tmp"), 5432, "any", "anyone").unwrap();
         assert_eq!(
-            socket_dir,
+            socket_outcome,
             PasswordFileOutcome::Found(Secret::new("local".to_owned()))
         );
         let none = password_from_file(&path, Some("nope"), 1, "x", "y").unwrap();
@@ -831,8 +832,8 @@ mod tests {
     #[test]
     fn a_password_file_readable_by_others_is_ignored_not_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = private_file(dir.path(), "pgpass", "*:*:*:*:pw\n");
+        let directory = tempfile::tempdir().unwrap();
+        let path = private_file(directory.path(), "pgpass", "*:*:*:*:pw\n");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let outcome = password_from_file(&path, None, 5432, "a", "b").unwrap();
         assert!(matches!(
@@ -843,8 +844,9 @@ mod tests {
 
     #[test]
     fn a_missing_password_file_is_reported_as_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let outcome = password_from_file(&dir.path().join("none"), None, 5432, "a", "b").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let outcome =
+            password_from_file(&directory.path().join("none"), None, 5432, "a", "b").unwrap();
         assert_eq!(outcome, PasswordFileOutcome::Missing);
     }
 

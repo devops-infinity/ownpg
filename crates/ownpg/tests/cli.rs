@@ -28,18 +28,18 @@ fn ownpg() -> Command {
 }
 
 struct Home {
-    dir: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 impl Home {
     fn new() -> Self {
         Self {
-            dir: tempfile::tempdir().expect("a temporary home"),
+            directory: tempfile::tempdir().expect("a temporary home"),
         }
     }
 
     fn env_vars(&self) -> Vec<(&'static str, std::path::PathBuf)> {
-        let root = self.dir.path();
+        let root = self.directory.path();
         vec![
             ("HOME", root.to_path_buf()),
             ("USERPROFILE", root.to_path_buf()),
@@ -224,7 +224,7 @@ fn config_path_and_init_write_under_the_config_directory() {
         .find(|line| line.starts_with("profiles: "))
         .expect("a profiles line");
     assert!(
-        profiles_line.contains(&home.dir.path().display().to_string()),
+        profiles_line.contains(&home.directory.path().display().to_string()),
         "the config path must sit under the isolated home on every platform: {profiles_line}"
     );
 
@@ -473,8 +473,9 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
     assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(by_id(3)["result"]["structuredContent"]["rows"][0][0], 1);
-    let data = std::fs::read_dir(home.dir.path().join("data").join("ownpg")).unwrap();
-    let audit = data
+    let audit_directory_entries =
+        std::fs::read_dir(home.directory.path().join("data").join("ownpg")).unwrap();
+    let audit = audit_directory_entries
         .flatten()
         .map(|directory_entry| directory_entry.path())
         .find(|path| {
@@ -747,8 +748,8 @@ fn the_platform_keychain_holds_the_password_and_the_ssh_passphrase() {
     if std::env::var("OWNPG_TEST_KEYCHAIN").is_err() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let profiles = dir.path().join("profiles.toml");
+    let directory = tempfile::tempdir().unwrap();
+    let profiles = directory.path().join("profiles.toml");
     let profile = format!("kc-test-{}", std::process::id());
     std::fs::write(
         &profiles,
@@ -814,8 +815,8 @@ fn the_platform_keychain_holds_the_password_and_the_ssh_passphrase() {
 
 #[test]
 fn audit_verify_checks_a_written_log_and_names_the_bad_line() {
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    let log_path = dir.path().join("audit.jsonl");
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let log_path = directory.path().join("audit.jsonl");
     std::fs::write(
         &log_path,
         "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}\n",

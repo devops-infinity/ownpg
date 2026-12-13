@@ -160,10 +160,10 @@ pub fn run_query(call: Call, args: RunQueryArgs) -> BoxFuture<'static, Outcome> 
         let classification = classify_checked(&call, &args.sql).await?;
         refuse_non_read(&classification, context.settings().mode.value)?;
         let facts = facts_for(&classification);
-        let keep_cursor = classification.kind == "SelectStmt";
+        let should_keep_cursor = classification.kind == "SelectStmt";
         let paged = context
             .engine
-            .run_read_paged(&args.sql, keep_cursor, caps, &call.principal)
+            .run_read_paged(&args.sql, should_keep_cursor, caps, &call.principal)
             .await
             .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
         rows_reply(&call, Some(&args.sql), paged, facts)

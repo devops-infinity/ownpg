@@ -272,7 +272,7 @@ dump = content("dump.json")
 if dump.get("exit_code") != 0:
     raise SystemExit(f"pg_dump did not exit 0: {dump.get('stderr_tail')}")
 listing = content("backup-list.json")
-if not any(item.get("name") == "rehearse.dump" for item in listing.get("entries", [])):
+if not any(backup_entry.get("name") == "rehearse.dump" for backup_entry in listing.get("backup_entries", [])):
     raise SystemExit("pg_backup_list does not name rehearse.dump")
 check = content("backup-check.json")
 if check.get("readable") is not True or check.get("object_count", 0) < 1:
@@ -283,8 +283,9 @@ if migration.get("pending", 0) < 1:
 status = content("backup-status.json")
 if "directory" not in status or "archive" not in status:
     raise SystemExit("pg_backup_status answered without a directory or archive state")
-if "rules" not in content("alerts.json"):
-    raise SystemExit("pg_alerts answered without rules")
+alerts = content("alerts.json")
+if not all(key in alerts for key in ("rule_count", "firing_rules", "unknown_rules")):
+    raise SystemExit(f"pg_alerts answered without its rule report: {alerts}")
 if content("capacity.json").get("database_bytes", 0) <= 0:
     raise SystemExit("pg_capacity answered without a database size")
 if not content("compliance.json").get("checks"):

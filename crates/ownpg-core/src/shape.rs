@@ -390,7 +390,7 @@ impl Collector {
 
     #[must_use]
     pub fn finish(self, cursor: Option<String>, estimate: Option<i64>) -> ResultSet {
-        let truncated = self.truncated_by.is_some() || cursor.is_some() || self.cells_cut > 0;
+        let is_truncated = self.truncated_by.is_some() || cursor.is_some() || self.cells_cut > 0;
         let truncated_by = self
             .truncated_by
             .or(cursor.as_ref().map(|_| Truncation::Rows))
@@ -417,7 +417,7 @@ impl Collector {
             row_count: rows.len(),
             columns: self.columns,
             rows,
-            truncated,
+            truncated: is_truncated,
             truncated_by,
             cursor,
             estimate,

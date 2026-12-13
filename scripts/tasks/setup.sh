@@ -138,14 +138,14 @@ install_tools() {
 }
 
 shell_help() {
-	local data="${XDG_DATA_HOME:-$HOME/.local/share}/ownpg"
+	local data_home="${XDG_DATA_HOME:-$HOME/.local/share}/ownpg"
 	[[ -x "$BINARY" ]] || die "$BINARY is not executable; run scripts/install.sh first or pass --binary"
-	mkdir -p "$data/man" "$data/completions"
-	"$BINARY" man >"$data/man/ownpg.1"
-	"$BINARY" completions bash >"$data/completions/ownpg.bash"
-	"$BINARY" completions zsh >"$data/completions/_ownpg"
-	"$BINARY" completions fish >"$data/completions/ownpg.fish"
-	say SUCCESS "manual page and completions written under $data"
+	mkdir -p "$data_home/man" "$data_home/completions"
+	"$BINARY" man >"$data_home/man/ownpg.1"
+	"$BINARY" completions bash >"$data_home/completions/ownpg.bash"
+	"$BINARY" completions zsh >"$data_home/completions/_ownpg"
+	"$BINARY" completions fish >"$data_home/completions/ownpg.fish"
+	say SUCCESS "manual page and completions written under $data_home"
 }
 
 if [[ -n "$BINARY" && ! -x "$BINARY" && "$CHECK_ONLY" -eq 0 ]]; then

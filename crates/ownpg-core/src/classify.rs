@@ -367,7 +367,7 @@ pub fn classify(sql: &str) -> Result<Classification> {
         }
     }
     classification.class = strongest;
-    classification.returning = found.returning;
+    classification.returning = found.is_returning;
     classification.runs_outside_transaction = found.is_outside_transaction;
     if classification.destructive_reason.is_none() && classification.class != StatementClass::Read {
         classification.destructive_reason = found.destructive_reason.clone();
@@ -652,7 +652,7 @@ struct Findings {
     cte_names: Vec<String>,
     copies: Vec<CopyDetails>,
     destructive_reason: Option<String>,
-    returning: bool,
+    is_returning: bool,
     is_outside_transaction: bool,
 }
 
@@ -1007,7 +1007,7 @@ fn walk(node: &Value, found: &mut Findings) {
                         .and_then(Value::as_array)
                         .is_some_and(|nodes| !nodes.is_empty())
                 {
-                    found.returning = true;
+                    found.is_returning = true;
                 }
                 walk(child, found);
             }

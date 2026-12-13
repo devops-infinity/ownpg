@@ -24,7 +24,7 @@ struct Entry {
 
 #[derive(Debug, Default)]
 pub struct RunOnce {
-    entries: Mutex<HashMap<(String, String, String), Entry>>,
+    claim_entries: Mutex<HashMap<(String, String, String), Entry>>,
 }
 
 impl RunOnce {
@@ -37,7 +37,7 @@ impl RunOnce {
         now: Instant,
     ) -> Claim {
         let mut claims = self
-            .entries
+            .claim_entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         claims.retain(|_, claim| now.duration_since(claim.started) < TTL);
@@ -67,7 +67,7 @@ impl RunOnce {
 
     pub fn abandon(&self, caller: &str, tool: &str, key: &str) {
         let mut claims = self
-            .entries
+            .claim_entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         claims.remove(&(caller.to_owned(), tool.to_owned(), key.to_owned()));
@@ -75,7 +75,7 @@ impl RunOnce {
 
     pub fn settle(&self, caller: &str, tool: &str, key: &str, answer: Value) {
         let mut claims = self
-            .entries
+            .claim_entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(claim) = claims.get_mut(&(caller.to_owned(), tool.to_owned(), key.to_owned())) {

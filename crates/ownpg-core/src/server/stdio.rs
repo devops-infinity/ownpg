@@ -207,8 +207,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_line_past_the_cap_is_an_error_and_shorter_lines_pass() {
-        let data = b"short\nxxxxxxxxxxxx\n".to_vec();
-        let reader = LineCapReader::new(std::io::Cursor::new(data), 8);
+        let bytes = b"short\nxxxxxxxxxxxx\n".to_vec();
+        let reader = LineCapReader::new(std::io::Cursor::new(bytes), 8);
         let mut lines = tokio::io::BufReader::with_capacity(4, reader).lines();
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("short"));
         let error = lines.next_line().await.unwrap_err();
@@ -223,10 +223,10 @@ mod tests {
             lines in proptest::collection::vec("[a-z]{0,20}", 0..8),
             cap in 1usize..16,
         ) {
-            let data: Vec<u8> = lines.join("\n").into_bytes();
+            let bytes: Vec<u8> = lines.join("\n").into_bytes();
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
             runtime.block_on(async {
-                let reader = LineCapReader::new(std::io::Cursor::new(data), cap);
+                let reader = LineCapReader::new(std::io::Cursor::new(bytes), cap);
                 let mut buffered = tokio::io::BufReader::with_capacity(3, reader).lines();
                 loop {
                     match buffered.next_line().await {
@@ -245,8 +245,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_counter_resets_after_every_newline() {
-        let data = b"12345678\n12345678\n".to_vec();
-        let reader = LineCapReader::new(std::io::Cursor::new(data), 8);
+        let bytes = b"12345678\n12345678\n".to_vec();
+        let reader = LineCapReader::new(std::io::Cursor::new(bytes), 8);
         let mut lines = tokio::io::BufReader::new(reader).lines();
         assert!(lines.next_line().await.unwrap().is_some());
         assert!(lines.next_line().await.unwrap().is_some());

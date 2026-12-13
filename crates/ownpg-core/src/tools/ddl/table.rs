@@ -734,8 +734,8 @@ pub struct ConstraintArgs {
     pub transaction: String,
 }
 
-fn exclude_element(element: &str) -> Result<String> {
-    let trimmed = element.trim();
+fn exclude_element(element_text: &str) -> Result<String> {
+    let trimmed = element_text.trim();
     let lowered = trimmed.to_ascii_lowercase();
     let Some(with_pos) = lowered.rfind(" with ") else {
         return Err(Error::ArgumentInvalid {
@@ -873,7 +873,7 @@ fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
             let excluded_terms: Result<Vec<String>> = args
                 .elements
                 .iter()
-                .map(|element| exclude_element(element))
+                .map(|element_text| exclude_element(element_text))
                 .collect();
             let mut body = format!("EXCLUDE {method}({})", excluded_terms?.join(", "));
             if !args.where_clause.trim().is_empty() {

@@ -244,9 +244,9 @@ fn set_password(global: &GlobalArgs, process: &ProcessContext, profile: &str) ->
         });
     }
     let account = password_account_for(&resolved_profile(process, profile)?);
-    if let Some(entry) = file.profiles.get_mut(profile) {
-        entry.password = None;
-        entry.password_keychain = Some(true);
+    if let Some(profile_entry) = file.profiles.get_mut(profile) {
+        profile_entry.password = None;
+        profile_entry.password_keychain = Some(true);
     }
     store_then_save(
         process,
@@ -382,8 +382,8 @@ fn unset_password(process: &ProcessContext, profile: &str) -> Result<ExitClass> 
     let mut file = load_profiles(process, profile)?;
     let account = password_account_for(&resolved_profile(process, profile)?);
     forget_secret(&account, "password_keychain")?;
-    if let Some(entry) = file.profiles.get_mut(profile) {
-        entry.password_keychain = None;
+    if let Some(profile_entry) = file.profiles.get_mut(profile) {
+        profile_entry.password_keychain = None;
     }
     file.save(&process.paths.config_file)?;
     tracing::info!(profile, %account, "password removed from the platform keychain");

@@ -161,10 +161,10 @@ mod tests {
 
     #[test]
     fn a_password_account_is_readable_and_bound_to_the_file_and_the_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("profiles.toml");
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("profiles.toml");
         std::fs::write(&file, "").unwrap();
-        let other = dir.path().join("other.toml");
+        let other = directory.path().join("other.toml");
         std::fs::write(&other, "").unwrap();
         let account = password_account(KeychainScope::File, &file, target("DB.example.com."), None);
         assert!(

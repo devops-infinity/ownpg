@@ -81,40 +81,40 @@ hash_comment_lines() {
 }
 
 acquire_pid_lock() {
-	local dir="$1" holder=""
-	if ! mkdir -- "$dir" 2>/dev/null; then
-		[[ -f "$dir/pid" ]] || return 1
-		IFS= read -r holder <"$dir/pid" || true
+	local directory="$1" holder=""
+	if ! mkdir -- "$directory" 2>/dev/null; then
+		[[ -f "$directory/pid" ]] || return 1
+		IFS= read -r holder <"$directory/pid" || true
 		[[ "$holder" =~ ^[0-9]+$ ]] || return 1
 		if kill -0 "$holder" 2>/dev/null; then
 			return 1
 		fi
-		say WARNING "clearing a stale lock left by process $holder, which is no longer running: $dir"
-		rm -f -- "$dir/pid"
-		rmdir -- "$dir" 2>/dev/null || return 1
-		mkdir -- "$dir" 2>/dev/null || return 1
+		say WARNING "clearing a stale lock left by process $holder, which is no longer running: $directory"
+		rm -f -- "$directory/pid"
+		rmdir -- "$directory" 2>/dev/null || return 1
+		mkdir -- "$directory" 2>/dev/null || return 1
 	fi
-	if ! printf '%s\n' "$$" >"$dir/pid"; then
-		rmdir -- "$dir" 2>/dev/null || true
+	if ! printf '%s\n' "$$" >"$directory/pid"; then
+		rmdir -- "$directory" 2>/dev/null || true
 		return 1
 	fi
 }
 
 release_pid_lock() {
-	local dir="$1" holder=""
-	[[ -d "$dir" ]] || return 0
-	if [[ -f "$dir/pid" ]]; then
-		IFS= read -r holder <"$dir/pid" || true
+	local directory="$1" holder=""
+	[[ -d "$directory" ]] || return 0
+	if [[ -f "$directory/pid" ]]; then
+		IFS= read -r holder <"$directory/pid" || true
 		[[ "$holder" == "$$" ]] || return 0
-		rm -f -- "$dir/pid"
+		rm -f -- "$directory/pid"
 	fi
-	rmdir -- "$dir" 2>/dev/null || true
+	rmdir -- "$directory" 2>/dev/null || true
 }
 
 sweep_stale_install_temps() {
-	local dir="$1" bin="$2"
-	[[ -d "$dir" ]] || return 0
-	find "$dir" -maxdepth 1 -type f \( -name ".$bin.??????" -o -name ".$bin.exe.??????" \) -mmin +1440 -delete
+	local directory="$1" bin="$2"
+	[[ -d "$directory" ]] || return 0
+	find "$directory" -maxdepth 1 -type f \( -name ".$bin.??????" -o -name ".$bin.exe.??????" \) -mmin +1440 -delete
 }
 
 json_version_filter() {

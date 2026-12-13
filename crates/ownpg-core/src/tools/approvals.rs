@@ -104,8 +104,8 @@ fn read_row(row: &tokio_postgres::Row) -> Result<ApprovalRow> {
     })
 }
 
-fn first_text(result: &ResultSet) -> Option<String> {
-    match result
+fn first_text(rows: &ResultSet) -> Option<String> {
+    match rows
         .rows
         .first()
         .and_then(|row| row.first())
@@ -159,7 +159,7 @@ async fn request(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         }
         .into());
     };
-    let result = ApprovalResult {
+    let answer = ApprovalResult {
         id: row.id,
         subject: row.subject,
         state: row.state,
@@ -167,8 +167,8 @@ async fn request(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         decided_at: row.decided_at,
         approvals: Vec::new(),
     };
-    let text = result.render();
-    Ok(ToolOutput::structured(&result, text)?.into())
+    let text = answer.render();
+    Ok(ToolOutput::structured(&answer, text)?.into())
 }
 
 async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
@@ -218,7 +218,7 @@ async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         }
         .into());
     };
-    let result = ApprovalResult {
+    let answer = ApprovalResult {
         id: row.id,
         subject: row.subject,
         state: row.state,
@@ -226,11 +226,11 @@ async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         decided_at: row.decided_at,
         approvals: Vec::new(),
     };
-    let text = result.render();
-    Ok(ToolOutput::structured(&result, text)?.into())
+    let text = answer.render();
+    Ok(ToolOutput::structured(&answer, text)?.into())
 }
 
-async fn list(call: &Call, qualified: &str) -> Outcome {
+async fn list_approvals(call: &Call, qualified: &str) -> Outcome {
     let sql = format!(
         "SELECT id::text, subject::text, state::text, note::text, requested_at::text, decided_at::text FROM {qualified} ORDER BY requested_at DESC LIMIT {LIST_LIMIT}"
     );
@@ -238,7 +238,7 @@ async fn list(call: &Call, qualified: &str) -> Outcome {
     for row in call.engine().catalog_rows(&sql, &[]).await? {
         approvals.push(read_row(&row)?);
     }
-    let result = ApprovalResult {
+    let answer = ApprovalResult {
         id: String::new(),
         subject: String::new(),
         state: String::new(),
@@ -246,8 +246,8 @@ async fn list(call: &Call, qualified: &str) -> Outcome {
         decided_at: None,
         approvals,
     };
-    let text = result.render();
-    Ok(ToolOutput::structured(&result, text)?.into())
+    let text = answer.render();
+    Ok(ToolOutput::structured(&answer, text)?.into())
 }
 
 pub fn approval(call: Call, args: ApprovalArgs) -> BoxFuture<'static, Outcome> {
@@ -271,7 +271,7 @@ pub fn approval(call: Call, args: ApprovalArgs) -> BoxFuture<'static, Outcome> {
         match args.operation.trim() {
             "request" => request(&call, &qualified, &args).await,
             "decide" => decide(&call, &qualified, &args).await,
-            "list" => list(&call, &qualified).await,
+            "list" => list_approvals(&call, &qualified).await,
             other => Err(Error::ArgumentInvalid {
                 argument: "operation".to_owned(),
                 detail: format!("`{other}` is not request, decide, or list"),
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn the_first_returned_cell_is_read_as_text() {
-        let result = ResultSet {
+        let rows = ResultSet {
             columns: Vec::new(),
             rows: vec![vec![Some(Cell::Text("abc".to_owned()))]],
             row_count: 1,
@@ -320,7 +320,7 @@ mod tests {
             cells_cut: 0,
             notice: UNTRUSTED_NOTICE,
         };
-        assert_eq!(first_text(&result), Some("abc".to_owned()));
+        assert_eq!(first_text(&rows), Some("abc".to_owned()));
         let empty = ResultSet {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -357,7 +357,7 @@ mod tests {
         let text = single.render();
         assert!(text.contains("a1\t0001_init\tapproved"), "{text}");
         assert!(text.contains("2026-12-13 10:05:00+00"), "{text}");
-        let listed = ApprovalResult {
+        let listing = ApprovalResult {
             id: String::new(),
             subject: String::new(),
             state: String::new(),
@@ -365,7 +365,7 @@ mod tests {
             decided_at: None,
             approvals: vec![row],
         };
-        let text = listed.render();
+        let text = listing.render();
         assert!(text.contains("1 approvals"), "{text}");
         assert!(text.contains("ship it"), "{text}");
     }

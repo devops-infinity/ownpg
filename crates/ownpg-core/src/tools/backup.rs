@@ -32,7 +32,7 @@ pub struct BackupEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct BackupListing {
     pub directory: String,
-    pub entries: Vec<BackupEntry>,
+    pub backup_entries: Vec<BackupEntry>,
     pub total_bytes: u64,
     pub newest_seconds_ago: Option<u64>,
     pub truncated: bool,
@@ -44,13 +44,16 @@ impl BackupListing {
         let mut text = format!(
             "{UNTRUSTED_NOTICE}\n{}\n{} backup item(s), {} bytes\n",
             self.directory,
-            self.entries.len(),
+            self.backup_entries.len(),
             self.total_bytes
         );
-        for entry in &self.entries {
+        for backup_entry in &self.backup_entries {
             text.push_str(&format!(
                 "{}  {}  {} bytes  {} s ago\n",
-                entry.kind, entry.name, entry.size_bytes, entry.modified_seconds_ago
+                backup_entry.kind,
+                backup_entry.name,
+                backup_entry.size_bytes,
+                backup_entry.modified_seconds_ago
             ));
         }
         if !self.note.is_empty() {
@@ -64,7 +67,7 @@ impl BackupListing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ObjectCount {
     pub object_type: String,
-    pub count: u64,
+    pub object_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -74,7 +77,7 @@ pub struct BackupCheck {
     pub readable: bool,
     pub timed_out: bool,
     pub object_count: u64,
-    pub objects: Vec<ObjectCount>,
+    pub object_counts: Vec<ObjectCount>,
     pub file_count: u64,
     pub size_bytes: u64,
     pub detail: String,
@@ -94,8 +97,11 @@ impl BackupCheck {
             self.size_bytes,
             self.detail
         );
-        for object in &self.objects {
-            text.push_str(&format!("{}  {}\n", object.object_type, object.count));
+        for counted_object in &self.object_counts {
+            text.push_str(&format!(
+                "{}  {}\n",
+                counted_object.object_type, counted_object.object_count
+            ));
         }
         for line in &self.stderr_tail {
             text.push_str("  ");
@@ -110,75 +116,79 @@ fn recursive_size(path: &Path, depth: u32) -> u64 {
     if depth >= SIZE_DEPTH {
         return 0;
     }
-    let Ok(entries) = std::fs::read_dir(path) else {
+    let Ok(directory_entries) = std::fs::read_dir(path) else {
         return 0;
     };
-    let mut total = 0_u64;
-    for entry in entries.filter_map(std::result::Result::ok) {
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+    let mut total_bytes = 0_u64;
+    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
+        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
             continue;
         };
         if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {
-            total = total.saturating_add(recursive_size(&entry.path(), depth + 1));
+            total_bytes =
+                total_bytes.saturating_add(recursive_size(&directory_entry.path(), depth + 1));
         } else {
-            total = total.saturating_add(metadata.len());
+            total_bytes = total_bytes.saturating_add(metadata.len());
         }
     }
-    total
+    total_bytes
 }
 
-fn age_seconds(modified: Option<std::time::SystemTime>) -> u64 {
-    modified
+fn age_seconds(modified_at: Option<std::time::SystemTime>) -> u64 {
+    modified_at
         .and_then(|stamp| stamp.elapsed().ok())
         .map_or(0, |age| age.as_secs())
 }
 
 pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing> {
-    let entries = std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
-        path: directory.to_path_buf(),
-        source,
-    })?;
-    let mut listed = Vec::new();
+    let directory_entries =
+        std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+    let mut backup_entries = Vec::new();
     let mut total_bytes = 0_u64;
     let mut skipped = 0_usize;
-    for entry in entries.filter_map(std::result::Result::ok) {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
+        let name = directory_entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name.ends_with(super::host::PARTIAL_SUFFIX) {
             continue;
         }
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
             continue;
         };
         if metadata.file_type().is_symlink() {
             continue;
         }
         let (kind, size) = if metadata.is_dir() {
-            ("directory", recursive_size(&entry.path(), 0))
+            ("directory", recursive_size(&directory_entry.path(), 0))
         } else {
             ("file", metadata.len())
         };
         total_bytes = total_bytes.saturating_add(size);
-        if listed.len() >= cap {
+        if backup_entries.len() >= cap {
             skipped += 1;
             continue;
         }
-        listed.push(BackupEntry {
+        backup_entries.push(BackupEntry {
             name,
             kind: kind.to_owned(),
             size_bytes: size,
             modified_seconds_ago: age_seconds(metadata.modified().ok()),
         });
     }
-    listed.sort_by(|left, right| {
+    backup_entries.sort_by(|left, right| {
         left.modified_seconds_ago
             .cmp(&right.modified_seconds_ago)
             .then_with(|| left.name.cmp(&right.name))
     });
-    let newest_seconds_ago = listed.first().map(|entry| entry.modified_seconds_ago);
-    let note = if listed.is_empty() {
+    let newest_seconds_ago = backup_entries
+        .first()
+        .map(|backup_entry| backup_entry.modified_seconds_ago);
+    let note = if backup_entries.is_empty() {
         "no backup file or directory is in output_dir; run pg_dump, pg_basebackup, or your backup job first"
             .to_owned()
     } else if newest_seconds_ago.is_some_and(|age| age > OLD_AFTER_SECONDS) {
@@ -191,7 +201,7 @@ pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing
     };
     Ok(BackupListing {
         directory: directory.display().to_string(),
-        entries: listed,
+        backup_entries,
         total_bytes,
         newest_seconds_ago,
         truncated: skipped > 0,
@@ -215,17 +225,20 @@ fn toc_counts(text: &str) -> Vec<ObjectCount> {
         let counter = counts.entry(kind.to_owned()).or_insert(0);
         *counter = counter.saturating_add(1);
     }
-    let mut listed: Vec<ObjectCount> = counts
+    let mut object_counts: Vec<ObjectCount> = counts
         .into_iter()
-        .map(|(object_type, count)| ObjectCount { object_type, count })
+        .map(|(object_type, count)| ObjectCount {
+            object_type,
+            object_count: count,
+        })
         .collect();
-    listed.sort_by(|left, right| {
+    object_counts.sort_by(|left, right| {
         right
-            .count
-            .cmp(&left.count)
+            .object_count
+            .cmp(&left.object_count)
             .then_with(|| left.object_type.cmp(&right.object_type))
     });
-    listed
+    object_counts
 }
 
 fn tail_lines(text: &str, keep: usize) -> Vec<String> {
@@ -247,7 +260,11 @@ fn is_physical_backup(path: &Path) -> bool {
 
 fn physical_backup(path: &Path) -> BackupCheck {
     let file_count = std::fs::read_dir(path)
-        .map(|entries| entries.filter_map(std::result::Result::ok).count())
+        .map(|directory_entries| {
+            directory_entries
+                .filter_map(std::result::Result::ok)
+                .count()
+        })
         .unwrap_or(0);
     BackupCheck {
         file: path.display().to_string(),
@@ -255,7 +272,7 @@ fn physical_backup(path: &Path) -> BackupCheck {
         readable: true,
         timed_out: false,
         object_count: 0,
-        objects: Vec::new(),
+        object_counts: Vec::new(),
         file_count: file_count as u64,
         size_bytes: recursive_size(path, 0),
         detail: "a physical base backup; this check counts its files and does not replay it"
@@ -305,15 +322,15 @@ async fn check_archive(call: &Call, path: &Path, size_bytes: u64) -> Result<Back
         CHECK_TIMEOUT,
     )
     .await?;
-    let readable = captured.exit_code == Some(0) && !captured.timed_out;
-    let objects = toc_counts(&captured.stdout);
-    let object_count = objects
-        .iter()
-        .fold(0_u64, |sum, item| sum.saturating_add(item.count));
+    let is_readable = captured.exit_code == Some(0) && !captured.timed_out;
+    let object_counts = toc_counts(&captured.stdout);
+    let object_count = object_counts.iter().fold(0_u64, |sum, counted_object| {
+        sum.saturating_add(counted_object.object_count)
+    });
     let detail = if captured.timed_out {
         "pg_restore --list did not answer in time; the archive may be on a slow or stalled filesystem"
             .to_owned()
-    } else if readable {
+    } else if is_readable {
         format!("pg_restore read the archive and listed {object_count} object(s)")
     } else {
         "pg_restore could not read this as an archive; a plain SQL dump is restored with psql, and a truncated or corrupt archive must be replaced"
@@ -322,10 +339,10 @@ async fn check_archive(call: &Call, path: &Path, size_bytes: u64) -> Result<Back
     Ok(BackupCheck {
         file: path.display().to_string(),
         kind: "archive".to_owned(),
-        readable,
+        readable: is_readable,
         timed_out: captured.timed_out,
         object_count,
-        objects,
+        object_counts,
         file_count: 1,
         size_bytes,
         detail,
@@ -361,11 +378,11 @@ pub fn routes() -> Result<Vec<Route>> {
 mod tests {
     use super::*;
 
-    fn entry(name: &str, kind: &str, size: u64, age: u64) -> BackupEntry {
+    fn backup_entry(name: &str, kind: &str, size_bytes: u64, age: u64) -> BackupEntry {
         BackupEntry {
             name: name.to_owned(),
             kind: kind.to_owned(),
-            size_bytes: size,
+            size_bytes,
             modified_seconds_ago: age,
         }
     }
@@ -380,15 +397,20 @@ mod tests {
         std::fs::create_dir(directory.path().join("basebackup")).unwrap();
         std::fs::write(directory.path().join("basebackup/PG_VERSION"), b"18").unwrap();
         let listing = list_backups(directory.path(), LIST_CAP).unwrap();
-        assert_eq!(listing.entries.len(), 3);
+        assert_eq!(listing.backup_entries.len(), 3);
         assert_eq!(listing.total_bytes, 9 + 2);
         assert!(
             listing
-                .entries
+                .backup_entries
                 .iter()
                 .all(|candidate| !candidate.name.starts_with('.'))
         );
-        assert!(listing.entries.iter().any(|item| item.kind == "directory"));
+        assert!(
+            listing
+                .backup_entries
+                .iter()
+                .any(|backup_entry| backup_entry.kind == "directory")
+        );
         let text = listing.render();
         assert!(text.contains("older.dump"));
         assert!(text.contains("directory"));
@@ -398,7 +420,7 @@ mod tests {
     fn an_empty_directory_carries_the_instruction_to_take_a_backup() {
         let directory = tempfile::tempdir().unwrap();
         let listing = list_backups(directory.path(), LIST_CAP).unwrap();
-        assert!(listing.entries.is_empty());
+        assert!(listing.backup_entries.is_empty());
         assert!(listing.note.contains("no backup file"));
         assert!(listing.newest_seconds_ago.is_none());
     }
@@ -411,22 +433,22 @@ mod tests {
         assert_eq!(
             counts
                 .iter()
-                .find(|item| item.object_type == "TABLE")
-                .map(|item| item.count),
+                .find(|counted_object| counted_object.object_type == "TABLE")
+                .map(|counted_object| counted_object.object_count),
             Some(2)
         );
         assert_eq!(
             counts
                 .iter()
-                .find(|item| item.object_type == "INDEX")
-                .map(|item| item.count),
+                .find(|counted_object| counted_object.object_type == "INDEX")
+                .map(|counted_object| counted_object.object_count),
             Some(1)
         );
         assert_eq!(
             counts
                 .iter()
-                .find(|item| item.object_type == "ACL")
-                .map(|item| item.count),
+                .find(|counted_object| counted_object.object_type == "ACL")
+                .map(|counted_object| counted_object.object_count),
             Some(1)
         );
     }
@@ -449,9 +471,9 @@ mod tests {
             readable: true,
             timed_out: false,
             object_count: 3,
-            objects: vec![ObjectCount {
+            object_counts: vec![ObjectCount {
                 object_type: "TABLE".to_owned(),
-                count: 3,
+                object_count: 3,
             }],
             file_count: 1,
             size_bytes: 42,
@@ -465,8 +487,8 @@ mod tests {
 
     #[test]
     fn a_backup_entry_carries_its_kind_and_age() {
-        let item = entry("app.dump", "file", 10, 5);
-        assert_eq!(item.kind, "file");
-        assert_eq!(item.modified_seconds_ago, 5);
+        let sample = backup_entry("app.dump", "file", 10, 5);
+        assert_eq!(sample.kind, "file");
+        assert_eq!(sample.modified_seconds_ago, 5);
     }
 }

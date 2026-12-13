@@ -121,11 +121,11 @@ pub fn install(
     home: Option<&Path>,
     dry_run: bool,
 ) -> Result<Vec<SkillInstall>> {
-    let mut installed = Vec::new();
+    let mut install_results = Vec::new();
     for folder in skill_folders(&target, home)? {
-        installed.push(install_one(&folder, dry_run)?);
+        install_results.push(install_one(&folder, dry_run)?);
     }
-    Ok(installed)
+    Ok(install_results)
 }
 
 fn home_required(home: Option<&Path>) -> Result<&Path> {
@@ -283,7 +283,7 @@ mod tests {
             install(SkillTarget::Claude, Some(home.path()), false).expect("the install");
         assert_eq!(installed.len(), 1);
         assert_eq!(
-            installed.first().map(|item| item.change),
+            installed.first().map(|install| install.change),
             Some(SkillChange::Created)
         );
         let file = home.path().join(".claude/skills/ownpg/SKILL.md");
@@ -293,13 +293,13 @@ mod tests {
         );
         let again = install(SkillTarget::Claude, Some(home.path()), false).expect("the second run");
         assert_eq!(
-            again.first().map(|item| item.change),
+            again.first().map(|install| install.change),
             Some(SkillChange::Unchanged)
         );
         std::fs::write(&file, "edited").expect("the edit");
         let replaced = install(SkillTarget::Claude, Some(home.path()), false).expect("the repair");
         assert_eq!(
-            replaced.first().map(|item| item.change),
+            replaced.first().map(|install| install.change),
             Some(SkillChange::Replaced)
         );
         assert_eq!(
@@ -332,7 +332,7 @@ mod tests {
         let home = tempfile::tempdir().expect("a temporary home");
         let planned = install(SkillTarget::Claude, Some(home.path()), true).expect("the dry run");
         assert_eq!(
-            planned.first().map(|item| item.change),
+            planned.first().map(|install| install.change),
             Some(SkillChange::Created)
         );
         assert!(!home.path().join(".claude/skills/ownpg/SKILL.md").exists());

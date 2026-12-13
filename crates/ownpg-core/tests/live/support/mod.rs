@@ -62,15 +62,18 @@ pub(crate) async fn scratch() -> Option<Scratch> {
         .batch_execute(&statement)
         .await
         .expect("the scratch database is created");
-    let dir = tempfile::tempdir().expect("a temporary home for the test");
-    let paths = AppPaths::from_base(dir.path().join("config"), dir.path().join("data"));
+    let directory = tempfile::tempdir().expect("a temporary home for the test");
+    let paths = AppPaths::from_base(
+        directory.path().join("config"),
+        directory.path().join("data"),
+    );
     Some(Scratch {
         maintenance_dsn,
         database,
         host,
         port,
         user,
-        _dir: dir,
+        _dir: directory,
         paths,
     })
 }

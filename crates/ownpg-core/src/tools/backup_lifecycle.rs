@@ -61,28 +61,28 @@ pub struct ArchiveState {
 pub struct BackupStatus {
     pub directory: String,
     pub policy: Option<BackupPolicy>,
-    pub backups: u64,
+    pub backup_count: u64,
     pub total_bytes: u64,
     pub newest_seconds_ago: Option<u64>,
-    pub due: bool,
+    pub is_due: bool,
     pub archive: ArchiveState,
 }
 
-fn shown(value: &Option<String>) -> &str {
-    value.as_deref().unwrap_or("never")
+fn shown(text: &Option<String>) -> &str {
+    text.as_deref().unwrap_or("never")
 }
 
 impl BackupStatus {
     fn render(&self) -> String {
         let mut text = format!(
             "{UNTRUSTED_NOTICE}\n{}\nbackups: {}\ntotal bytes: {}\n",
-            self.directory, self.backups, self.total_bytes
+            self.directory, self.backup_count, self.total_bytes
         );
         match self.newest_seconds_ago {
             Some(age) => text.push_str(&format!("newest: {age} s ago\n")),
             None => text.push_str("newest: none\n"),
         }
-        text.push_str(&format!("due: {}\n", self.due));
+        text.push_str(&format!("due: {}\n", self.is_due));
         match &self.policy {
             Some(policy) => text.push_str(&format!(
                 "policy: every {} h, keep {} backup(s), format {}\n",
@@ -141,8 +141,8 @@ pub struct Rehearsal {
     pub scratch_database: String,
     pub tables_source: i64,
     pub tables_restored: i64,
-    pub restored: bool,
-    pub dropped: bool,
+    pub is_restored: bool,
+    pub is_dropped: bool,
     pub stderr_tail: Vec<String>,
 }
 
@@ -154,8 +154,8 @@ impl Rehearsal {
             self.scratch_database,
             self.tables_source,
             self.tables_restored,
-            self.restored,
-            self.dropped
+            self.is_restored,
+            self.is_dropped
         );
         for line in &self.stderr_tail {
             text.push_str("  ");
@@ -320,7 +320,10 @@ fn stderr_tail(text: &str, keep: usize) -> Vec<String> {
 }
 
 fn failure_status(code: Option<i32>, stderr: &str) -> String {
-    let code = code.map_or_else(|| "signal or timeout".to_owned(), |value| value.to_string());
+    let code = code.map_or_else(
+        || "signal or timeout".to_owned(),
+        |code_text| code_text.to_string(),
+    );
     format!(
         "exit {code}: {}",
         stderr_tail(stderr, STDERR_TAIL).join("; ")
@@ -403,10 +406,10 @@ pub fn status(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Ou
         let payload = BackupStatus {
             directory: listing.directory,
             policy,
-            backups: listing.entries.len() as u64,
+            backup_count: listing.backup_entries.len() as u64,
             total_bytes: listing.total_bytes,
             newest_seconds_ago: listing.newest_seconds_ago,
-            due,
+            is_due: due,
             archive,
         };
         let text = payload.render();
@@ -528,7 +531,7 @@ fn hash_reader(reader: &mut impl Read) -> Result<(u64, String)> {
     use sha2::{Digest as _, Sha256};
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024];
-    let mut total = 0_u64;
+    let mut total_bytes = 0_u64;
     loop {
         let read = reader
             .read(&mut buffer)
@@ -540,9 +543,9 @@ fn hash_reader(reader: &mut impl Read) -> Result<(u64, String)> {
             break;
         }
         hasher.update(buffer.get(..read).unwrap_or(&buffer));
-        total = total.saturating_add(read as u64);
+        total_bytes = total_bytes.saturating_add(read as u64);
     }
-    Ok((total, format_hex(&hasher.finalize())))
+    Ok((total_bytes, format_hex(&hasher.finalize())))
 }
 
 fn format_hex(bytes: &[u8]) -> String {
@@ -559,7 +562,7 @@ fn directory_digest(path: &Path, depth: u32) -> Result<(u64, String)> {
     collect_files(path, depth, &mut files);
     files.sort();
     let mut hasher = Sha256::new();
-    let mut total = 0_u64;
+    let mut total_bytes = 0_u64;
     for file_path in files {
         let mut file =
             std::fs::File::open(&file_path).map_err(|source| Error::ConfigUnreadable {
@@ -567,7 +570,7 @@ fn directory_digest(path: &Path, depth: u32) -> Result<(u64, String)> {
                 source,
             })?;
         let (bytes, hash) = hash_reader(&mut file)?;
-        total = total.saturating_add(bytes);
+        total_bytes = total_bytes.saturating_add(bytes);
         let relative = file_path
             .strip_prefix(path)
             .unwrap_or(&file_path)
@@ -578,41 +581,41 @@ fn directory_digest(path: &Path, depth: u32) -> Result<(u64, String)> {
         hasher.update(hash.as_bytes());
         hasher.update(b"\0");
     }
-    Ok((total, format_hex(&hasher.finalize())))
+    Ok((total_bytes, format_hex(&hasher.finalize())))
 }
 
 fn collect_files(directory: &Path, depth: u32, files: &mut Vec<PathBuf>) {
     if depth > 16 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(directory_entries) = std::fs::read_dir(directory) else {
         return;
     };
-    for entry in entries.filter_map(std::result::Result::ok) {
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
+        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
             continue;
         };
         if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {
-            collect_files(&entry.path(), depth + 1, files);
+            collect_files(&directory_entry.path(), depth + 1, files);
         } else {
-            files.push(entry.path());
+            files.push(directory_entry.path());
         }
     }
 }
 
 fn prune(directory: &Path, keep: u32) -> (u64, Option<String>) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(directory_entries) = std::fs::read_dir(directory) else {
         return (
             0,
             Some("the output directory could not be read for pruning".to_owned()),
         );
     };
-    let mut names: Vec<String> = entries
+    let mut names: Vec<String> = directory_entries
         .filter_map(std::result::Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .map(|directory_entry| directory_entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with("ownpg-backup-"))
         .collect();
     names.sort();
@@ -728,10 +731,10 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
             scratch_database: scratch,
             tables_source,
             tables_restored,
-            restored: restore.exit_code == Some(0)
+            is_restored: restore.exit_code == Some(0)
                 && tables_restored == tables_source
                 && tables_restored >= 0,
-            dropped,
+            is_dropped: dropped,
             stderr_tail: stderr_tail(&restore.stderr, STDERR_TAIL),
         };
         let text = payload.render();
@@ -823,18 +826,21 @@ mod tests {
                 "/backups/ownpg-backup-5.dump".to_owned(),
             ]
         );
-        let created = create_schema_arguments("ownpg_rehearsal_7", "it's");
+        let arguments = create_schema_arguments("ownpg_rehearsal_7", "it's");
         assert!(
-            created
+            arguments
                 .iter()
                 .any(|part| part == "CREATE SCHEMA IF NOT EXISTS \"it's\"")
         );
-        let count = table_count_arguments("ownpg_rehearsal_7", "it's");
-        assert_eq!(count.first().map(String::as_str), Some("-d"));
-        assert_eq!(count.get(1).map(String::as_str), Some("ownpg_rehearsal_7"));
-        assert_eq!(count.get(2).map(String::as_str), Some("-tA"));
+        let arguments = table_count_arguments("ownpg_rehearsal_7", "it's");
+        assert_eq!(arguments.first().map(String::as_str), Some("-d"));
         assert_eq!(
-            count.get(4).map(String::as_str),
+            arguments.get(1).map(String::as_str),
+            Some("ownpg_rehearsal_7")
+        );
+        assert_eq!(arguments.get(2).map(String::as_str), Some("-tA"));
+        assert_eq!(
+            arguments.get(4).map(String::as_str),
             Some("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'it''s'")
         );
     }
@@ -863,8 +869,8 @@ mod tests {
             scratch_database: "ownpg_rehearsal_1".to_owned(),
             tables_source: 5,
             tables_restored: 5,
-            restored: true,
-            dropped: true,
+            is_restored: true,
+            is_dropped: true,
             stderr_tail: vec!["a notice".to_owned()],
         };
         let text = rehearsal.render();

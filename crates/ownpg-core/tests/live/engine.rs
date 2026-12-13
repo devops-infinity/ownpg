@@ -192,7 +192,7 @@ async fn a_lost_connection_is_reconnected_once_and_cursors_are_gone() {
     killer
         .execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND datname = $2 AND pid <> pg_backend_pid()",
-            &[&info_application_name(&engine), &scratch.database],
+            &[&configured_application_name(&engine), &scratch.database],
         )
         .await
         .unwrap();
@@ -245,7 +245,7 @@ async fn a_connection_lost_during_commit_reports_the_server_side_rollback() {
         )
         .await
         .unwrap();
-    let application = info_application_name(&engine);
+    let application = configured_application_name(&engine);
     let terminate = async {
         for _ in 0..100 {
             let killed: i64 = client
@@ -279,7 +279,7 @@ async fn a_connection_lost_during_commit_reports_the_server_side_rollback() {
     assert_eq!(rows, 0);
 }
 
-fn info_application_name(engine: &Engine) -> String {
+fn configured_application_name(engine: &Engine) -> String {
     engine.settings().connection.application_name.value.clone()
 }
 
