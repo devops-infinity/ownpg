@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use super::ddl::run_ddl;
 use super::{Call, Outcome, Route, ToolOutput, route};
 use crate::audit::sha256_hex;
 use crate::error::{Error, Result};
-use crate::render::quote_identifier;
+use crate::render::{quote_identifier, quote_literal, verify};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -17,6 +18,29 @@ const STATUS_DESCRIPTION: &str = "Compare a directory of versioned SQL migration
 const MAX_FILES: usize = 500;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const REGISTRY_TABLE: &str = "ownpg_migrations";
+const APPROVALS_TABLE: &str = "ownpg_approvals";
+const PLAN_SUMMARY_CHARS: usize = 200;
+
+const ALLOWED_KINDS: &[&str] = &[
+    "CreateStmt",
+    "AlterTableStmt",
+    "IndexStmt",
+    "ViewStmt",
+    "CreateSeqStmt",
+    "CreateFunctionStmt",
+    "CreateTrigStmt",
+    "CreateEnumStmt",
+    "CreateExtensionStmt",
+    "CreatePolicyStmt",
+    "GrantStmt",
+    "CommentStmt",
+];
+
+const PLAN_DESCRIPTION: &str = "List the migration files that are not recorded in the schema's ownpg_migrations table, in version order. For each pending file it reads the SQL, names the statement kind, and shows the first non-empty line cut to 200 characters. The registry is created by the apply step; until then every file is pending and the text says so. It reads files and history only and changes nothing.";
+
+const APPLY_DESCRIPTION: &str = "Apply one migration file and record it in the schema's ownpg_migrations table. dry_run returns the plan for that version without changing anything; a real apply needs confirm. The file must hold one allowed DDL statement; the registry table is created when it is absent, and the statement runs inside a transaction with its registry row, rolled back on any error. When approval_id is set, the recorded approval must be approved for this version.";
+
+const DRIFT_DESCRIPTION: &str = "Compare the live schema fingerprint with the fingerprint recorded by the most recent pg_migration_apply. The fingerprint hashes the schema's tables, columns, indexes, and constraints in order. A schema with no applied migration reports drifted false and says so. It reads the catalog and files only.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct MigrationRow {
@@ -258,12 +282,546 @@ pub fn migration_status(call: Call, args: MigrationStatusArgs) -> BoxFuture<'sta
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PlanEntry {
+    pub version: String,
+    pub checksum: String,
+    pub statement_kind: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MigrationPlan {
+    pub directory: String,
+    pub registry: bool,
+    pub pending: Vec<PlanEntry>,
+    pub applied: u64,
+    pub changed: u64,
+}
+
+impl MigrationPlan {
+    fn render(&self) -> String {
+        let mut text = format!(
+            "{UNTRUSTED_NOTICE}\n{}\nregistry: {}\npending: {}  applied: {}  changed: {}\n",
+            self.directory,
+            self.registry,
+            self.pending.len(),
+            self.applied,
+            self.changed
+        );
+        if !self.registry {
+            text.push_str(&format!(
+                "no {REGISTRY_TABLE} table exists in this schema yet, so every file is pending\n"
+            ));
+        }
+        for entry in &self.pending {
+            text.push_str(&format!(
+                "pending  {}  {}  {}\n",
+                entry.version, entry.statement_kind, entry.summary
+            ));
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanArgs {
+    #[schemars(
+        description = "Absolute path to the directory that holds the .sql migration files, named so their file names sort in apply order."
+    )]
+    pub directory: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ApplyResult {
+    pub version: String,
+    pub checksum: String,
+    pub fingerprint: String,
+    pub statement_kind: String,
+    pub applied: bool,
+    pub dry_run: bool,
+    pub approval: Option<String>,
+}
+
+impl ApplyResult {
+    fn render(&self) -> String {
+        let prefix = if self.dry_run { "dry run: " } else { "" };
+        format!(
+            "{UNTRUSTED_NOTICE}\n{prefix}{} ({})\nchecksum: {}\nfingerprint: {}\napplied: {}\napproval: {}\n",
+            self.version,
+            self.statement_kind,
+            self.checksum,
+            self.fingerprint,
+            self.applied,
+            self.approval.as_deref().unwrap_or("none")
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyArgs {
+    #[schemars(
+        description = "Absolute path to the directory that holds the .sql migration files."
+    )]
+    pub directory: String,
+    #[schemars(description = "The migration version to apply, the file name without .sql.")]
+    pub version: String,
+    #[serde(default)]
+    #[schemars(
+        description = "An approval id from pg_approval that must be approved for this version. Empty skips the check."
+    )]
+    pub approval_id: String,
+    #[serde(default)]
+    #[schemars(description = "Show the plan for this version without changing the database.")]
+    pub dry_run: bool,
+    #[serde(default)]
+    #[schemars(description = "Run the migration for real.")]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DriftReport {
+    pub live_fingerprint: String,
+    pub recorded_fingerprint: Option<String>,
+    pub recorded_version: Option<String>,
+    pub drifted: bool,
+    pub checked_files: u64,
+}
+
+impl DriftReport {
+    fn render(&self) -> String {
+        let mut text = format!(
+            "{UNTRUSTED_NOTICE}\nlive fingerprint: {}\nrecorded version: {}\nrecorded fingerprint: {}\ndrifted: {}\nchecked files: {}\n",
+            self.live_fingerprint,
+            self.recorded_version.as_deref().unwrap_or("none"),
+            self.recorded_fingerprint.as_deref().unwrap_or("none"),
+            self.drifted,
+            self.checked_files
+        );
+        if self.recorded_fingerprint.is_none() {
+            text.push_str(
+                "no migration has been applied in this schema yet, so the schema cannot have drifted\n",
+            );
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DriftArgs {
+    #[schemars(
+        description = "Absolute path to the directory that holds the .sql migration files."
+    )]
+    pub directory: String,
+}
+
+fn migration_text(directory: &Path, version: &str) -> Result<String> {
+    let direct = directory.join(format!("{version}.sql"));
+    if direct.is_file() {
+        return std::fs::read_to_string(&direct).map_err(|source| Error::ConfigUnreadable {
+            path: direct,
+            source,
+        });
+    }
+    let entries = std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    for entry in entries.filter_map(std::result::Result::ok) {
+        let path = entry.path();
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        let is_sql = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("sql"));
+        if stem == Some(version) && is_sql {
+            return std::fs::read_to_string(&path)
+                .map_err(|source| Error::ConfigUnreadable { path, source });
+        }
+    }
+    Err(Error::ArgumentInvalid {
+        argument: "version".to_owned(),
+        detail: format!("no .sql file named `{version}.sql` exists in the directory"),
+    })
+}
+
+fn plan_summary(sql: &str) -> String {
+    let line = sql
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map_or("", str::trim);
+    crate::shape::cut_graphemes(line, PLAN_SUMMARY_CHARS)
+}
+
+#[must_use]
+pub fn fingerprint_sql(schema: &str) -> String {
+    let literal = quote_literal(schema);
+    format!(
+        "SELECT coalesce(md5(string_agg(signature, '|' ORDER BY signature)), '') AS fingerprint FROM (\
+         SELECT format('class:%s:%s:%s', c.oid, c.relname, c.relkind) AS signature \
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = {literal} AND c.relname NOT IN ('ownpg_migrations', 'ownpg_approvals') \
+         UNION ALL SELECT format('attribute:%s:%s:%s:%s', a.attrelid, a.attname, a.atttypid, a.attnotnull) \
+         FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = {literal} AND a.attnum > 0 AND NOT a.attisdropped \
+           AND c.relname NOT IN ('ownpg_migrations', 'ownpg_approvals') \
+         UNION ALL SELECT format('index:%s:%s:%s', i.indexrelid, i.indisunique, i.indisprimary) \
+         FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+         JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = {literal} AND t.relname NOT IN ('ownpg_migrations', 'ownpg_approvals') \
+         UNION ALL SELECT format('constraint:%s:%s:%s', co.oid, co.conname, co.contype) \
+         FROM pg_catalog.pg_constraint co JOIN pg_catalog.pg_namespace n ON n.oid = co.connamespace \
+         LEFT JOIN pg_catalog.pg_class t ON t.oid = co.conrelid \
+         WHERE n.nspname = {literal} AND (t.relname IS NULL OR t.relname NOT IN ('ownpg_migrations', 'ownpg_approvals'))\
+         ) AS signatures"
+    )
+}
+
+async fn schema_fingerprint(call: &Call, schema: &str) -> Result<String> {
+    let sql = fingerprint_sql(schema);
+    let rows = call.engine().catalog_rows(&sql, &[]).await?;
+    match rows.first() {
+        Some(row) => super::catalog::read_column::<String>(row, 0),
+        None => Ok(String::new()),
+    }
+}
+
+async fn registry_exists(call: &Call, schema: &str) -> Result<bool> {
+    let probe = format!(
+        "{}.{}",
+        quote_identifier(schema),
+        quote_identifier(REGISTRY_TABLE)
+    );
+    let rows = call
+        .engine()
+        .catalog_rows("SELECT to_regclass($1)::text", &[&probe])
+        .await?;
+    Ok(match rows.first() {
+        Some(row) => super::catalog::read_column::<Option<String>>(row, 0)?.is_some(),
+        None => false,
+    })
+}
+
+async fn check_approval(call: &Call, schema: &str, approval_id: &str, version: &str) -> Result<()> {
+    let qualified = format!(
+        "{}.{}",
+        quote_identifier(schema),
+        quote_identifier(APPROVALS_TABLE)
+    );
+    let probe_rows = call
+        .engine()
+        .catalog_rows("SELECT to_regclass($1)::text", &[&qualified])
+        .await?;
+    let exists = match probe_rows.first() {
+        Some(row) => super::catalog::read_column::<Option<String>>(row, 0)?.is_some(),
+        None => false,
+    };
+    if !exists {
+        return Err(Error::ArgumentInvalid {
+            argument: "approval_id".to_owned(),
+            detail: format!(
+                "no {APPROVALS_TABLE} table exists in the {schema} schema; request an approval with pg_approval first"
+            ),
+        });
+    }
+    let sql = format!(
+        "SELECT state::text, subject::text FROM {qualified} WHERE id = {}",
+        quote_literal(approval_id)
+    );
+    let rows = call.engine().catalog_rows(&sql, &[]).await?;
+    let Some(row) = rows.first() else {
+        return Err(Error::ArgumentInvalid {
+            argument: "approval_id".to_owned(),
+            detail: format!("no approval `{approval_id}` exists"),
+        });
+    };
+    let state = super::catalog::read_column::<String>(row, 0)?;
+    let subject = super::catalog::read_column::<String>(row, 1)?;
+    if state != "approved" || subject != version {
+        return Err(Error::ArgumentInvalid {
+            argument: "approval_id".to_owned(),
+            detail: format!(
+                "approval `{approval_id}` is {state} for `{subject}`, and this apply needs an approved approval for `{version}`"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        let directory = migration_directory(&args.directory)?;
+        let (files, _, _) = sql_files(&directory)?;
+        let schema = call.settings().schema.value.clone();
+        let registry = registry_exists(&call, &schema).await?;
+        let mut records: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        if registry {
+            let qualified = format!(
+                "{}.{}",
+                quote_identifier(&schema),
+                quote_identifier(REGISTRY_TABLE)
+            );
+            let sql = format!(
+                "SELECT version::text, checksum::text, applied_at::text FROM {qualified} ORDER BY version"
+            );
+            for row in call.engine().catalog_rows(&sql, &[]).await? {
+                let version = super::catalog::read_column::<String>(&row, 0)?;
+                let checksum = super::catalog::read_column::<String>(&row, 1)?;
+                let applied_at = super::catalog::read_column::<Option<String>>(&row, 2)?;
+                records.insert(version, (checksum, applied_at));
+            }
+        }
+        let rows = merge(files, records);
+        let (applied, _, changed, _) = counted(&rows);
+        let mut pending = Vec::new();
+        for row in &rows {
+            if row.state != "pending" {
+                continue;
+            }
+            let text = migration_text(&directory, &row.version)?;
+            let classification = verify(&text, ALLOWED_KINDS)?;
+            pending.push(PlanEntry {
+                version: row.version.clone(),
+                checksum: row.checksum.clone().unwrap_or_default(),
+                statement_kind: classification.kind,
+                summary: plan_summary(&text),
+            });
+        }
+        let plan = MigrationPlan {
+            directory: directory.display().to_string(),
+            registry,
+            pending,
+            applied,
+            changed,
+        };
+        let text = plan.render();
+        Ok(ToolOutput::structured(&plan, text)?.into())
+    })
+}
+
+pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        let directory = migration_directory(&args.directory)?;
+        let (files, _, _) = sql_files(&directory)?;
+        let version = args.version.trim();
+        if version.is_empty() {
+            return Err(Error::ArgumentInvalid {
+                argument: "version".to_owned(),
+                detail: "a migration version is required".to_owned(),
+            }
+            .into());
+        }
+        let recorded = files
+            .iter()
+            .find(|file| file.version == version)
+            .ok_or_else(|| Error::ArgumentInvalid {
+                argument: "version".to_owned(),
+                detail: format!("no .sql file named `{version}.sql` exists in the directory"),
+            })?;
+        let checksum = recorded.checksum.clone();
+        let text = migration_text(&directory, version)?;
+        let classification = verify(&text, ALLOWED_KINDS)?;
+        let statement_kind = classification.kind.clone();
+        let schema = call.settings().schema.value.clone();
+        if args.dry_run {
+            let plan = ApplyResult {
+                version: version.to_owned(),
+                checksum,
+                fingerprint: schema_fingerprint(&call, &schema).await?,
+                statement_kind,
+                applied: false,
+                dry_run: true,
+                approval: None,
+            };
+            let rendered = plan.render();
+            return Ok(ToolOutput::structured(&plan, rendered)?.into());
+        }
+        if !args.confirm {
+            return Err(Error::ConfirmationRequired {
+                operation: "pg_migration_apply".to_owned(),
+            }
+            .into());
+        }
+        let qualified = format!(
+            "{}.{}",
+            quote_identifier(&schema),
+            quote_identifier(REGISTRY_TABLE)
+        );
+        let create = format!(
+            "CREATE TABLE IF NOT EXISTS {qualified} (version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), fingerprint text NOT NULL, approval_id text NOT NULL DEFAULT '')"
+        );
+        run_ddl(
+            &call,
+            "pg_migration_apply",
+            create,
+            &["CreateStmt"],
+            false,
+            true,
+            "",
+        )
+        .await?;
+        let approval_id = args.approval_id.trim();
+        if !approval_id.is_empty() {
+            check_approval(&call, &schema, approval_id, version).await?;
+        }
+        let handle = call
+            .engine()
+            .begin_transaction(call.principal.as_str())
+            .await?;
+        if let Err(failure) = run_ddl(
+            &call,
+            "pg_migration_apply",
+            text,
+            ALLOWED_KINDS,
+            false,
+            true,
+            &handle.id,
+        )
+        .await
+        {
+            let _ = call
+                .engine()
+                .rollback(&handle.id, call.principal.as_str())
+                .await;
+            return Err(failure);
+        }
+        let insert = format!(
+            "INSERT INTO {qualified} (version, checksum, fingerprint, approval_id) VALUES ({}, {}, {}, {})",
+            quote_literal(version),
+            quote_literal(&checksum),
+            quote_literal(""),
+            quote_literal(approval_id)
+        );
+        if let Err(error) = verify(&insert, &["InsertStmt"]) {
+            let _ = call
+                .engine()
+                .rollback(&handle.id, call.principal.as_str())
+                .await;
+            return Err(error.into());
+        }
+        if let Err(error) = call
+            .engine()
+            .run_write(
+                &insert,
+                call.caps(0),
+                call.principal.as_str(),
+                Some(&handle.id),
+                false,
+            )
+            .await
+        {
+            let _ = call
+                .engine()
+                .rollback(&handle.id, call.principal.as_str())
+                .await;
+            return Err(error.into());
+        }
+        if let Err(error) = call
+            .engine()
+            .commit(&handle.id, call.principal.as_str())
+            .await
+        {
+            let _ = call
+                .engine()
+                .rollback(&handle.id, call.principal.as_str())
+                .await;
+            return Err(error.into());
+        }
+        let fingerprint = schema_fingerprint(&call, &schema).await?;
+        let update = format!(
+            "UPDATE {qualified} SET fingerprint = {} WHERE version = {}",
+            quote_literal(&fingerprint),
+            quote_literal(version)
+        );
+        verify(&update, &["UpdateStmt"])?;
+        call.engine()
+            .run_write(&update, call.caps(0), call.principal.as_str(), None, false)
+            .await?;
+        let result = ApplyResult {
+            version: version.to_owned(),
+            checksum,
+            fingerprint,
+            statement_kind,
+            applied: true,
+            dry_run: false,
+            approval: if approval_id.is_empty() {
+                None
+            } else {
+                Some(approval_id.to_owned())
+            },
+        };
+        let rendered = result.render();
+        Ok(ToolOutput::structured(&result, rendered)?.into())
+    })
+}
+
+pub fn migration_drift(call: Call, args: DriftArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        let directory = migration_directory(&args.directory)?;
+        let (files, _, _) = sql_files(&directory)?;
+        let checked_files = files.len() as u64;
+        let schema = call.settings().schema.value.clone();
+        let live_fingerprint = schema_fingerprint(&call, &schema).await?;
+        let mut recorded_version = None;
+        let mut recorded_fingerprint = None;
+        if registry_exists(&call, &schema).await? {
+            let qualified = format!(
+                "{}.{}",
+                quote_identifier(&schema),
+                quote_identifier(REGISTRY_TABLE)
+            );
+            let sql = format!(
+                "SELECT version::text, fingerprint::text FROM {qualified} ORDER BY applied_at DESC LIMIT 1"
+            );
+            let rows = call.engine().catalog_rows(&sql, &[]).await?;
+            if let Some(row) = rows.first() {
+                recorded_version = Some(super::catalog::read_column::<String>(row, 0)?);
+                recorded_fingerprint = Some(super::catalog::read_column::<String>(row, 1)?);
+            }
+        }
+        let drifted = recorded_fingerprint
+            .as_deref()
+            .is_some_and(|recorded| recorded != live_fingerprint.as_str());
+        let report = DriftReport {
+            live_fingerprint,
+            recorded_fingerprint,
+            recorded_version,
+            drifted,
+            checked_files,
+        };
+        let text = report.render();
+        Ok(ToolOutput::structured(&report, text)?.into())
+    })
+}
+
 pub fn routes() -> Result<Vec<Route>> {
-    Ok(vec![route::<MigrationStatusArgs, MigrationStatus, _>(
-        &tool_specs::PG_MIGRATION_STATUS,
-        STATUS_DESCRIPTION,
-        migration_status,
-    )?])
+    Ok(vec![
+        route::<MigrationStatusArgs, MigrationStatus, _>(
+            &tool_specs::PG_MIGRATION_STATUS,
+            STATUS_DESCRIPTION,
+            migration_status,
+        )?,
+        route::<PlanArgs, MigrationPlan, _>(
+            &tool_specs::PG_MIGRATION_PLAN,
+            PLAN_DESCRIPTION,
+            migration_plan,
+        )?,
+        route::<ApplyArgs, ApplyResult, _>(
+            &tool_specs::PG_MIGRATION_APPLY,
+            APPLY_DESCRIPTION,
+            migration_apply,
+        )?,
+        route::<DriftArgs, DriftReport, _>(
+            &tool_specs::PG_MIGRATION_DRIFT,
+            DRIFT_DESCRIPTION,
+            migration_drift,
+        )?,
+    ])
 }
 
 #[cfg(test)]
@@ -361,5 +919,67 @@ mod tests {
         let text = status.render();
         assert!(text.contains("applied: 1"));
         assert!(text.contains("applied  0001_init"));
+    }
+
+    #[test]
+    fn the_fingerprint_sql_parses_and_names_the_schema() {
+        let sql = fingerprint_sql("app");
+        assert!(sql.contains("'app'"), "{sql}");
+        assert!(sql.contains("pg_catalog.pg_class"), "{sql}");
+        let classification = verify(&sql, &["SelectStmt"]).unwrap();
+        assert_eq!(classification.kind, "SelectStmt");
+    }
+
+    #[test]
+    fn the_plan_summary_keeps_the_first_non_empty_line_cut_to_200() {
+        assert_eq!(
+            plan_summary("\n  -- create the users table\nCREATE TABLE users (id int);\n"),
+            "-- create the users table"
+        );
+        assert_eq!(plan_summary(""), "");
+        let long = "x".repeat(300);
+        let cut = plan_summary(&format!("\n\n{long}"));
+        assert_eq!(cut.chars().count(), 200);
+        assert_eq!(cut.len(), 200);
+    }
+
+    #[test]
+    fn the_allowed_kinds_cover_the_migration_statement_kinds() {
+        for kind in [
+            "CreateStmt",
+            "AlterTableStmt",
+            "IndexStmt",
+            "ViewStmt",
+            "CreateSeqStmt",
+            "CreateFunctionStmt",
+            "CreateTrigStmt",
+            "CreateEnumStmt",
+            "CreateExtensionStmt",
+            "CreatePolicyStmt",
+            "GrantStmt",
+            "CommentStmt",
+        ] {
+            assert!(ALLOWED_KINDS.contains(&kind), "{kind} is missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fingerprint_sql_runs_against_a_live_database() {
+        let Some(dsn) = std::env::var("OWNPG_TEST_DSN")
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            return;
+        };
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let fingerprint: String = client
+            .query_one(&fingerprint_sql("public"), &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(fingerprint.is_empty() || fingerprint.len() == 32);
     }
 }

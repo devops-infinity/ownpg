@@ -34,6 +34,7 @@ Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `s
 - `pg_merge`: upsert rows with MERGE.
 - `pg_run_write`: run one data statement when the structured tools cannot express it. DDL is refused.
 - `pg_copy`: load or return rows in bulk with COPY.
+- `pg_approval`: request, decide, or list an approval in the `ownpg_approvals` table, so a destructive step can name the approval that allowed it.
 
 ## Transactions
 
@@ -68,6 +69,7 @@ Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `s
 - `pg_reindex`: rebuild indexes.
 - `pg_refresh`: refresh a materialized view.
 - `pg_backend`: cancel or terminate a backend. Cancel before you terminate.
+- `pg_cluster_action`: call the Patroni switchover or failover endpoint for a named candidate. It needs a stated RPO and `confirm: true`, and reads `OWNPG_PATRONI_URL` and an optional `OWNPG_PATRONI_TOKEN`. A failover sends `data_loss: ok`, because the caller's RPO statement is the acceptance of that loss.
 
 ## Monitoring tools
 
@@ -82,7 +84,15 @@ Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `s
 - `pg_settings`: list server settings.
 - `pg_pool_status`: report PgBouncer pool status when OwnPG connects through PgBouncer.
 - `pg_topology`: report the cluster role, the current WAL position, each standby with its state and replay lag, each replication slot, and one verdict on whether a failover target exists and whether it is synchronous.
+- `pg_alerts`: evaluate the rules in `alerts.json` over replication lag, active connections, idle transactions, and the longest transaction, and report the firing and clear rules.
+- `pg_masking_rules`: read or set `masking.json`, the column masking rules (`redact`, `email`, `last4`) applied to `pg_run_query` results and to `pg_sample`. An aliased column is still masked; a projection over a masked column is refused, so a value cannot slip out through an expression.
+- `pg_sample`: return a bounded sample of rows from one table with the masking rules applied.
+- `pg_compliance_report`: check SCRAM password storage, SSL, connection logging, superuser count, row level security, pgaudit, public schema grants, and data checksums, and report pass, fail, or unknown for each.
+- `pg_capacity`: report the database size, the ten largest tables, connection use against `max_connections`, temporary bytes, WAL bytes, and the oldest transaction.
 - `pg_migration_status`: compare a directory of versioned .sql files with the applied history in the schema's `ownpg_migrations` table, and report each version as applied, pending, changed, or missing. It reads files and history only; the apply step creates the table.
+- `pg_migration_plan`: list the pending files in version order with the statement kind and the first line.
+- `pg_migration_drift`: compare the live schema fingerprint with the fingerprint recorded when the last migration was applied.
+- `pg_migration_apply`: apply one .sql file inside a transaction, record its version, checksum, and fingerprint, and accept an approved `approval_id`. It needs `confirm: true`; a dry run writes nothing.
 
 Statement text from the monitoring tools has every string and number literal replaced by `?`, and a statement that mentions a password, secret, or credential is withheld.
 
@@ -95,6 +105,10 @@ Statement text from the monitoring tools has every string and number literal rep
 - `pg_upgrade_check`: run `pg_upgrade --check` against two data directories.
 - `pg_backup_list`: list the backups in the configured output directory with their kind, size, and age, newest first, and warn when the newest is older than a week.
 - `pg_backup_check`: prove that an archive inside the output directory is readable with `pg_restore --list`, and report the object count by type. A plain SQL dump cannot be listed and is reported as unreadable by this check, so restore it with `psql`.
+- `pg_backup_policy_set`: record the backup policy (how often, how many to keep, and the dump format) in the data directory, where `pg_backup_status` reads it.
+- `pg_backup_status`: report the policy, the newest backup and its age, the WAL archive state, and whether a backup is due.
+- `pg_backup_run`: take a dump under the policy, under a UTC epoch name, and report its size and sha256. It needs `confirm: true` and removes backups beyond the policy's kept count.
+- `pg_restore_rehearsal`: restore a named archive into a scratch database, compare the table count with the source, and drop the scratch database. It needs `confirm: true` and a role that can create databases.
 
 These tools need the PostgreSQL programs on the host at the server's major version or newer. Files go into the output directory the operator set. A client that declares the MCP tasks extension runs the host tools and `pg_vacuum` as tasks and polls `tasks/get` for the result.
 

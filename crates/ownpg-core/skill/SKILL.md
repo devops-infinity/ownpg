@@ -40,7 +40,7 @@ The skill itself is the MCP resource `skill://ownpg/SKILL.md` and the REST route
 - Why one query is slow: `pg_explain`, then `pg_top_queries`, `pg_indexes_health`, and `pg_activity` or `pg_locks` when something is waiting.
 - Whether the database is healthy: `pg_health`, then `pg_topology`, `pg_replication`, and `pg_wal`.
 - Before a release, a switchover, or a failover: `pg_topology`, then `pg_health`.
-- Before a backup or an upgrade: `pg_backup_list`, take a dump, then `pg_backup_check`; after the upgrade, `pg_doctor` and `pg_health`.
+- Before a backup or an upgrade: `pg_backup_list`, take a dump, then `pg_backup_check`; after the upgrade, `pg_doctor` and `pg_health`. A restore drill is `pg_restore_rehearsal`; `pg_backup_policy_set` and `pg_backup_run` record and follow a policy.
 - A schema change or a versioned migration: `pg_migration_status` first, then the DDL tools in a transaction, after a dry run and a confirmation.
 - Who can do what: `pg_privileges`, then `pg_role`, `pg_grant`, and `pg_policy`.
 
@@ -67,6 +67,7 @@ Prefer the structured tools over raw SQL: they validate the table, the columns, 
 - `pg_insert`, `pg_update`, `pg_delete`, and `pg_merge` take a table, a filter, and the row values. A `pg_delete` can be repeated safely, so a retry after a timeout does no harm.
 - `pg_run_write` runs one data statement when the structured tools cannot express it. It refuses DDL; use the DDL tools for that.
 - `pg_copy` loads or returns rows in bulk.
+- `pg_approval` requests, decides, or lists an approval, and `pg_migration_apply` can name an approved id.
 - Every write tool takes `dry_run: true`, which returns the exact statement and nothing else. Run it first for anything you did not compose from a schema you just described.
 - A destructive call returns `confirmation.required`. Pass `confirm: true` only after showing the user the dry-run statement and its effect. A confirmation covers one statement, one caller, one host, port, database, and schema, and it expires after 300 seconds.
 - For several writes that must land together, call `pg_transaction` with `operation: begin`, pass the returned handle as `transaction` on each write, then commit or roll back. An idle handle expires after 60 seconds and an open one after 300.
@@ -77,7 +78,7 @@ Prefer the structured tools over raw SQL: they validate the table, the columns, 
 - One tool per object family: `pg_table`, `pg_column`, `pg_constraint`, `pg_index`, `pg_view`, `pg_sequence`, `pg_routine`, `pg_trigger`, `pg_type`, `pg_extension`, and `pg_publication`. Each takes an `operation` and the fields that operation needs.
 - `pg_comment` sets or removes a comment on an object.
 - `DROP ... CASCADE` reports every object it would also drop in its dry run. Read that list to the user before confirming, including the schema, the table, and the column it names.
-- A migration is several DDL calls in a transaction. Begin a handle, make the calls, then commit. If one call fails, roll back and report the failing step. Before you apply a versioned migration, call `pg_migration_status` with the directory of .sql files; it compares each version with the schema's `ownpg_migrations` table and reports applied, pending, changed, and missing.
+- A migration is several DDL calls in a transaction. Begin a handle, make the calls, then commit. If one call fails, roll back and report the failing step. Before you apply a versioned migration, call `pg_migration_status` with the directory of .sql files; it compares each version with the schema's `ownpg_migrations` table and reports applied, pending, changed, and missing. `pg_migration_plan` lists what is pending, `pg_migration_apply` applies one file and records it, and `pg_migration_drift` compares the live schema with the fingerprint recorded at apply.
 
 ## Roles and privileges
 
@@ -90,15 +91,18 @@ Prefer the structured tools over raw SQL: they validate the table, the columns, 
 
 - `pg_vacuum` runs VACUUM or CHECKPOINT, `pg_analyze` runs ANALYZE, `pg_reindex` rebuilds indexes, and `pg_refresh` refreshes a materialized view.
 - `pg_backend` cancels or terminates a backend. Cancel before you terminate, and name the session you are acting on.
+- `pg_cluster_action` calls the Patroni switchover or failover endpoint for a named candidate. It needs a stated RPO and confirmation, and reads `OWNPG_PATRONI_URL`.
 - `pg_activity` lists sessions, `pg_locks` lists lock waits and their blockers, and `pg_top_queries` lists the most expensive statements from `pg_stat_statements`. A missing extension gives `extension.missing`; do not retry.
 - Statement text from these tools has every literal replaced by `?`, and a statement that mentions a password, secret, or credential is withheld. That is intended.
 - `pg_vacuum_needs`, `pg_bloat`, and `pg_indexes_health` show maintenance debt. `pg_replication` and `pg_wal` show standby and WAL state. `pg_settings` lists server settings. `pg_pool_status` reads PgBouncer when OwnPG connects through it.
 - `pg_topology` reports the cluster role, each standby and its replay lag, the replication slots, and whether a synchronous failover target exists. Read it before a switchover or when lag alarms.
+- `pg_alerts` evaluates `alerts.json` on demand. `pg_masking_rules` reads or sets `masking.json` (an alias is masked too, and an expression over a masked column is refused), `pg_sample` returns masked rows, `pg_capacity` reports sizes and connections, and `pg_compliance_report` checks the security settings.
 
 ## Host programs
 
 - `pg_dump`, `pg_dumpall_globals`, and `pg_restore` run the PostgreSQL programs on the host and write files into the output directory the operator set. `pg_basebackup` takes a physical backup and needs the `REPLICATION` attribute. `pg_upgrade_check` runs `pg_upgrade --check`.
 - `pg_backup_list` lists the files in the output directory with their size and age. `pg_backup_check` proves an archive is readable with `pg_restore --list`. Neither one restores anything.
+- `pg_backup_policy_set` records the schedule, the kept count, and the format. `pg_backup_status` says whether a backup is due and reports the WAL archive state. `pg_backup_run` takes a dump under the policy and removes backups beyond its kept count; it needs confirmation. `pg_restore_rehearsal` restores into a scratch database, compares the table count, and drops it; it needs confirmation.
 - When the client declares the MCP tasks extension, the host tools and `pg_vacuum` return a task id; poll `tasks/get`, and send `tasks/cancel` when the user changes their mind.
 - These tools are only present when the operator loaded the `host` group and the program is on the host. A program that is not installed gives `host_binary.missing`, and one that runs and fails gives `subprocess.failed`; report either and stop.
 
@@ -132,7 +136,7 @@ Read `code` and `remedy` in the structured error, and use `nextCalls` when it is
 ## What this server does not do
 
 - It serves one database and one schema. A second database is another server entry, not another argument.
-- It runs no scheduler and sends no alerts. A backup or a maintenance job is a call you make, or a job the operator schedules; never tell the user a scheduled backup ran.
+- It runs no scheduler and sends no alerts. A backup or a maintenance job is a call you make, or a job the operator schedules; never tell the user a scheduled backup ran. `pg_backup_status` tells you a backup is due and `pg_alerts` evaluates rules when called; neither runs on a timer.
 - `pg_backup_check` proves an archive is readable; it does not restore it. A restore rehearsal is a separate run with its own result.
 - `pg_migration_status` reports state; it does not apply files. Apply a migration with the DDL tools, inside a transaction, and record what ran.
 - It has no user or team model. Identity is the token or OAuth claim the operator configured, and the caller policy bounds it.

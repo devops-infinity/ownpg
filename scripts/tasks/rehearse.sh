@@ -102,7 +102,7 @@ rehearsal plan
   binary:      $bin
   server:      $BASE, database $DATABASE, role $ROLE, PostgreSQL port $PG_PORT
   install:     ${BINARY:-scripts/install.sh -- --dir <temporary folder>}$([[ "$SKIP_GATE" -eq 1 ]] && printf ' --skip-gate')
-  cases:       --version, --help, man, skill, skill install, completions bash, doctor, health, a dump, a backup check, the migration status, the Prometheus counters
+  cases:       --version, --help, man, skill, skill install, completions bash, doctor, health, a dump, a backup check, the backup status, the migration status, alerts, capacity, compliance, the Prometheus counters
   smoke:       scripts/smoke.sh -- $BASE
   cleanup:     stop the server and $([[ "$KEEP" -eq 1 ]] && printf 'keep' || printf 'remove') the temporary folder
 PLAN
@@ -229,6 +229,22 @@ curl -fsS -X POST "$BASE/v1/tools/pg_migration_status" \
 	-H 'content-type: application/json' \
 	-d "{\"directory\":\"$WORK/migrations\"}" >"$WORK/migration.json" ||
 	die "the migration status rehearsal failed"
+curl -fsS -X POST "$BASE/v1/tools/pg_backup_status" \
+	-H 'content-type: application/json' \
+	-d '{}' >"$WORK/backup-status.json" ||
+	die "the backup status rehearsal failed"
+curl -fsS -X POST "$BASE/v1/tools/pg_alerts" \
+	-H 'content-type: application/json' \
+	-d '{}' >"$WORK/alerts.json" ||
+	die "the alerts rehearsal failed"
+curl -fsS -X POST "$BASE/v1/tools/pg_capacity" \
+	-H 'content-type: application/json' \
+	-d '{}' >"$WORK/capacity.json" ||
+	die "the capacity rehearsal failed"
+curl -fsS -X POST "$BASE/v1/tools/pg_compliance_report" \
+	-H 'content-type: application/json' \
+	-d '{}' >"$WORK/compliance.json" ||
+	die "the compliance rehearsal failed"
 backup_bad_code=$(curl -sS -o "$WORK/backup-bad.json" -w '%{http_code}' \
 	-X POST "$BASE/v1/tools/pg_backup_check" -H 'content-type: application/json' \
 	-d '{"file":"../outside.dump"}')
@@ -264,6 +280,15 @@ if check.get("readable") is not True or check.get("object_count", 0) < 1:
 migration = content("migration.json")
 if migration.get("pending", 0) < 1:
     raise SystemExit("pg_migration_status did not report the sample file as pending")
+status = content("backup-status.json")
+if "directory" not in status or "archive" not in status:
+    raise SystemExit("pg_backup_status answered without a directory or archive state")
+if "rules" not in content("alerts.json"):
+    raise SystemExit("pg_alerts answered without rules")
+if content("capacity.json").get("database_bytes", 0) <= 0:
+    raise SystemExit("pg_capacity answered without a database size")
+if not content("compliance.json").get("checks"):
+    raise SystemExit("pg_compliance_report answered without checks")
 codes = (root / "bad-status.txt").read_text().split()
 if codes != ["400", "400"]:
     raise SystemExit(f"a bad argument did not answer 400: {codes}")

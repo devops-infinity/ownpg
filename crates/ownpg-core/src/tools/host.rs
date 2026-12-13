@@ -449,7 +449,7 @@ fn staging_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}{PARTIAL_SUFFIX}"))
 }
 
-fn prepared_file(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn prepared_file(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
     let path = dir.join(name);
     refuse_existing(&path)?;
     let staging = staging_path(dir, name);
@@ -470,7 +470,7 @@ fn prepared_file(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
     Ok((path, staging))
 }
 
-fn prepared_directory(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn prepared_directory(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
     let path = dir.join(name);
     refuse_existing(&path)?;
     let staging = staging_path(dir, name);

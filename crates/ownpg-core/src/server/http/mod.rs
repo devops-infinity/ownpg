@@ -27,6 +27,7 @@ use crate::error::{Error, ExitClass, Result};
 
 pub const LIVE_PATH: &str = "/healthz/live";
 pub const METRICS_PATH: &str = "/metrics";
+pub const HISTORY_PATH: &str = "/metrics/history";
 pub const PROMETHEUS_PATH: &str = "/metrics/prometheus";
 pub const READY_PATH: &str = "/healthz/ready";
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -396,7 +397,10 @@ pub async fn guard(
     next: Next,
 ) -> Response {
     let is_rest = request.uri().path().starts_with(rest::REST_PREFIX)
-        || matches!(request.uri().path(), METRICS_PATH | PROMETHEUS_PATH);
+        || matches!(
+            request.uri().path(),
+            METRICS_PATH | PROMETHEUS_PATH | HISTORY_PATH
+        );
     let allowed = is_rest
         || if gatekeeper.allow_older_client_sessions {
             matches!(
@@ -536,6 +540,12 @@ async fn metrics_snapshot(
     axum::Json(gatekeeper.server.counters().snapshot())
 }
 
+async fn metrics_history(
+    State(gatekeeper): State<Arc<Gatekeeper>>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(gatekeeper.server.counters().history())
+}
+
 async fn metrics_prometheus(State(gatekeeper): State<Arc<Gatekeeper>>) -> Response {
     (
         [(
@@ -620,6 +630,7 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
         .route(rest::CAPABILITIES_PATH, get(rest::capabilities))
         .route(rest::SKILL_PATH, get(rest::skill))
         .route(METRICS_PATH, get(metrics_snapshot))
+        .route(HISTORY_PATH, get(metrics_history))
         .route(PROMETHEUS_PATH, get(metrics_prometheus))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&gatekeeper),

@@ -41,7 +41,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 openssh = "0.11.6"
 unicode-segmentation = "1.14.0"
 sha2 = "0.11.3"
-time = { version = "0.3.55", features = ["formatting", "std"] }
+time = { version = "0.3.55", features = ["formatting", "std", "parsing"] }
 rand = "0.10.5"
 ssh-key = { version = "0.7.0-rc.13", default-features = false, features = ["ed25519", "std", "rand_core"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }

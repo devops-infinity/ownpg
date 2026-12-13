@@ -1,0 +1,266 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use futures_util::future::BoxFuture;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::catalog;
+use super::{Call, Outcome, Route, ToolOutput, route};
+use crate::error::{Error, Result};
+use crate::shape::UNTRUSTED_NOTICE;
+use crate::tool_specs;
+
+const ALERTS_DESCRIPTION: &str = "Evaluate the alert rules stored in alerts.json in the data directory against live metrics from this database: replication_lag_bytes (the role-aware replay lag, the receive-to-replay gap on a standby and the largest sent-to-replayed gap across standbys on a primary), active_connections (client backends), idle_in_transaction (sessions holding a transaction open while idle), and longest_transaction_seconds. A rule fires when its metric is greater than its above value. The report carries every rule that fires with its value, and the count that stays clear. A missing rules file means zero rules.";
+
+const RULES_FILE: &str = "alerts.json";
+
+const METRICS_SQL: &str = "SELECT \
+     (CASE WHEN pg_catalog.pg_is_in_recovery() \
+       THEN COALESCE(pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_last_wal_receive_lsn(), pg_catalog.pg_last_wal_replay_lsn()), 0) \
+       ELSE (SELECT COALESCE(max(pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), replay_lsn)), 0) \
+             FROM pg_catalog.pg_stat_replication) \
+     END)::float8, \
+     (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend')::float8, \
+     (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE state = 'idle in transaction')::float8, \
+     COALESCE((SELECT max(EXTRACT(EPOCH FROM pg_catalog.now() - xact_start)) \
+               FROM pg_catalog.pg_stat_activity \
+               WHERE backend_type = 'client backend' AND xact_start IS NOT NULL), 0)::float8";
+
+const METRIC_NAMES: [&str; 4] = [
+    "replication_lag_bytes",
+    "active_connections",
+    "idle_in_transaction",
+    "longest_transaction_seconds",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AlertRule {
+    pub name: String,
+    pub metric: String,
+    pub above: f64,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlertRulesFile {
+    #[serde(default)]
+    pub rules: Vec<AlertRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct AlertRow {
+    pub name: String,
+    pub metric: String,
+    pub value: f64,
+    pub above: f64,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct AlertReport {
+    pub rules: u64,
+    pub firing: Vec<AlertRow>,
+    pub clear: u64,
+    pub unknown: Vec<String>,
+    pub metrics: BTreeMap<String, f64>,
+}
+
+impl AlertReport {
+    fn render(&self, note: &str) -> String {
+        let mut text = format!(
+            "{UNTRUSTED_NOTICE}\n{} rule(s): {} firing, {} clear\n",
+            self.rules,
+            self.firing.len(),
+            self.clear
+        );
+        if !note.is_empty() {
+            text.push_str(note);
+            text.push('\n');
+        }
+        for row in &self.firing {
+            text.push_str(&format!(
+                "FIRING {}  {} = {} (above {}, severity {})\n",
+                row.name, row.metric, row.value, row.above, row.severity
+            ));
+        }
+        for line in &self.unknown {
+            text.push_str(&format!("UNKNOWN {line}\n"));
+        }
+        for (metric, value) in &self.metrics {
+            text.push_str(&format!("metric {metric} = {value}\n"));
+        }
+        text
+    }
+}
+
+fn read_rules(path: &Path) -> Result<Option<Vec<AlertRule>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::ConfigUnreadable {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let file =
+        serde_json::from_slice::<AlertRulesFile>(&bytes).map_err(|error| Error::ConfigInvalid {
+            setting: "alerts".to_owned(),
+            value: path.display().to_string(),
+            detail: error.to_string(),
+        })?;
+    Ok(Some(file.rules))
+}
+
+async fn metrics(call: &Call) -> Result<BTreeMap<String, f64>> {
+    let rows = call.engine().catalog_rows(METRICS_SQL, &[]).await?;
+    let Some(row) = rows.first() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut values = BTreeMap::new();
+    for (index, name) in METRIC_NAMES.iter().enumerate() {
+        values.insert((*name).to_owned(), catalog::read_column::<f64>(row, index)?);
+    }
+    Ok(values)
+}
+
+fn evaluate(
+    rules: &[AlertRule],
+    metrics: &BTreeMap<String, f64>,
+) -> (Vec<AlertRow>, u64, Vec<String>) {
+    let mut firing = Vec::new();
+    let mut unknown = Vec::new();
+    for rule in rules {
+        let Some(value) = metrics.get(&rule.metric) else {
+            unknown.push(format!("{} uses unknown metric {}", rule.name, rule.metric));
+            continue;
+        };
+        if *value > rule.above {
+            firing.push(AlertRow {
+                name: rule.name.clone(),
+                metric: rule.metric.clone(),
+                value: *value,
+                above: rule.above,
+                severity: rule.severity.clone(),
+            });
+        }
+    }
+    let clear = rules
+        .len()
+        .saturating_sub(firing.len())
+        .saturating_sub(unknown.len()) as u64;
+    (firing, clear, unknown)
+}
+
+pub fn alerts(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        let path = call.settings().paths.data_dir.join(RULES_FILE);
+        let (rules, note) = match read_rules(&path)? {
+            Some(rules) => (rules, String::new()),
+            None => (Vec::new(), format!("no alert rules at {}", path.display())),
+        };
+        let metrics = metrics(&call).await?;
+        let (firing, clear, unknown) = evaluate(&rules, &metrics);
+        let payload = AlertReport {
+            rules: rules.len() as u64,
+            firing,
+            clear,
+            unknown,
+            metrics,
+        };
+        let text = payload.render(&note);
+        Ok(ToolOutput::structured(&payload, text)?.into())
+    })
+}
+
+pub fn routes() -> Result<Vec<Route>> {
+    Ok(vec![route::<super::health::NoArgs, AlertReport, _>(
+        &tool_specs::PG_ALERTS,
+        ALERTS_DESCRIPTION,
+        alerts,
+    )?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::verify;
+
+    fn rule(name: &str, metric: &str, above: f64) -> AlertRule {
+        AlertRule {
+            name: name.to_owned(),
+            metric: metric.to_owned(),
+            above,
+            severity: "warning".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_evaluator_fires_only_rules_whose_metric_exceeds_its_threshold() {
+        let rules = vec![
+            rule("lag", "replication_lag_bytes", 1_048_576.0),
+            rule("connections", "active_connections", 100.0),
+            rule("idle", "idle_in_transaction", 0.0),
+            rule("missing metric", "not_a_metric", 0.0),
+        ];
+        let mut metrics = BTreeMap::new();
+        metrics.insert("replication_lag_bytes".to_owned(), 2_097_152.0);
+        metrics.insert("active_connections".to_owned(), 42.0);
+        metrics.insert("idle_in_transaction".to_owned(), 0.0);
+        metrics.insert("longest_transaction_seconds".to_owned(), 5.0);
+        let (firing, clear, unknown) = evaluate(&rules, &metrics);
+        assert_eq!(firing.len(), 1);
+        assert_eq!(firing[0].name, "lag");
+        assert_eq!(firing[0].value, 2_097_152.0);
+        assert_eq!(clear, 2);
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].contains("not_a_metric"));
+    }
+
+    #[test]
+    fn a_rule_above_nothing_fires_at_the_threshold_only_when_strictly_greater() {
+        let rules = vec![rule("idle", "idle_in_transaction", 0.0)];
+        let mut metrics = BTreeMap::new();
+        metrics.insert("idle_in_transaction".to_owned(), 0.0);
+        let (firing, clear, unknown) = evaluate(&rules, &metrics);
+        assert!(firing.is_empty());
+        assert_eq!(clear, 1);
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn the_metrics_statement_parses_as_one_select() {
+        let parsed = verify(METRICS_SQL, &["SelectStmt"]).unwrap();
+        assert!(parsed.refusals.is_empty());
+        assert_eq!(METRIC_NAMES.len(), 4);
+    }
+
+    #[test]
+    fn a_missing_rules_file_means_no_rules_and_malformed_json_is_config_invalid() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(RULES_FILE);
+        assert_eq!(read_rules(&path).unwrap(), None);
+        std::fs::write(&path, b"{ not json").unwrap();
+        let error = read_rules(&path).unwrap_err();
+        assert_eq!(error.id(), crate::error::ErrorId::ConfigInvalid);
+        assert!(error.to_string().contains("alerts"));
+    }
+
+    #[test]
+    fn a_rules_file_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(RULES_FILE);
+        std::fs::write(
+            &path,
+            br#"{"rules":[{"name":"lag","metric":"replication_lag_bytes","above":1048576.0,"severity":"warning"}]}"#,
+        )
+        .unwrap();
+        let rules = read_rules(&path).unwrap().unwrap();
+        assert_eq!(
+            rules,
+            vec![rule("lag", "replication_lag_bytes", 1_048_576.0)]
+        );
+    }
+}

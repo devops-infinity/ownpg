@@ -233,6 +233,12 @@ pub struct Sink {
 }
 
 #[must_use]
+pub fn rfc3339_instant(text: &str) -> Option<i128> {
+    time::OffsetDateTime::parse(text.trim(), &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|moment| moment.unix_timestamp_nanos())
+}
+
 pub fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)

@@ -739,6 +739,7 @@ Usage: ownpg audit [OPTIONS] <COMMAND>
 
 Commands:
   verify  Check that every line of an audit log chains to the one before it
+  export  Keep the audit records inside a time range and write the matching lines
 
 Options:
   -v, --verbose...
@@ -795,6 +796,58 @@ Options:
           
           [default: text]
           [possible values: text, json]
+
+      --log-file <PATH>
+          Also write logs to this file, rotated daily with the newest eight files kept. A bare name
+          lands under the log directory (see `config path`)
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory
+          
+          [env: OWNPG_CONFIG]
+
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version
+
+===== ownpg audit export =====
+Keep the audit records inside a time range and write the matching lines
+
+Usage: ownpg audit export [OPTIONS] --file <FILE>
+
+Options:
+      --file <FILE>
+          The audit log to read
+
+  -v, --verbose...
+          More log detail on stderr; repeat for trace. Composes with RUST_LOG
+
+  -q, --quiet
+          Only errors on stderr
+
+      --since <TIMESTAMP>
+          Keep records at or after this RFC 3339 time; empty keeps every one
+          
+          [default: ""]
+
+      --no-input
+          Never prompt; fail instead. Implied by CI=true [env: OWNPG_NO_INPUT]
+
+      --until <TIMESTAMP>
+          Keep records at or before this RFC 3339 time; empty keeps every one
+          
+          [default: ""]
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr
+          
+          [default: text]
+          [possible values: text, json]
+
+      --out <FILE>
+          Write the kept lines here instead of stdout
 
       --log-file <PATH>
           Also write logs to this file, rotated daily with the newest eight files kept. A bare name

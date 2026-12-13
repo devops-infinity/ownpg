@@ -75,3 +75,10 @@ The caller name is the bearer token name. `tools` restricts the tool list the ca
 - `ownpg skill install --to TARGET` writes the built skill. `TARGET` is `claude` (`~/.claude/skills`), `agents` (`~/.agents/skills`), `auto` (every tool folder that exists), or an absolute skills folder. `--dry-run` reports the path and writes nothing.
 - `serve` and `ownpg` with no command write it at startup. `OWNPG_SKILL_AUTO_INSTALL=off`, or a `skill-auto-install` file in the data directory containing `off`, stops that.
 - An identical copy is left alone; a changed skill replaces it, and a symbolic link in the way is refused.
+
+## Automation files
+
+- `backup-policy.json` holds `schedule_hours`, `keep`, and `format`; `pg_backup_policy_set` writes it and `pg_backup_status` reads it.
+- `alerts.json` holds `{"rules":[{"name":"...","metric":"replication_lag_bytes","above":1048576.0,"severity":"warning"}]}`. The metrics are `replication_lag_bytes`, `active_connections`, `idle_in_transaction`, and `longest_transaction_seconds`.
+- `masking.json` holds `{"columns":[{"column":"email","strategy":"email"}]}` with `redact`, `email`, or `last4`; `pg_masking_rules` writes it.
+- `OWNPG_PATRONI_URL` and `OWNPG_PATRONI_TOKEN` point `pg_cluster_action` at the Patroni REST API.

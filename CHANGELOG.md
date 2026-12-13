@@ -13,6 +13,12 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - `pg_migration_status` compares versioned .sql files with the applied history in `ownpg_migrations`.
 - `GET /metrics/prometheus` serves the process counters in Prometheus text format for a scrape.
 - `ownpg skill install --to claude|agents|auto|FOLDER` writes the built agent skill into an AI tool's skills folder, and `serve` installs it at startup unless it is switched off.
+- Backup lifecycle: `pg_backup_policy_set`, `pg_backup_status`, `pg_backup_run`, and `pg_restore_rehearsal`, which restores into a scratch database, compares the table count, and drops it.
+- Schema lifecycle: `pg_migration_plan`, `pg_migration_apply` with a checksum and fingerprint registry, and `pg_migration_drift`.
+- `pg_approval` records a request, a decision, and the list, and a migration can name an approved id.
+- `pg_alerts`, `pg_masking_rules`, `pg_sample`, `pg_capacity`, and `pg_compliance_report` add rules, masking, samples, capacity, and a security report.
+- `pg_cluster_action` calls the Patroni switchover or failover endpoint with a stated RPO and confirmation.
+- `GET /metrics/history` returns the recent counter samples, and `ownpg audit export` writes the audit lines in a time range.
 
 ## [1.0.1] - 2026-12-13
 

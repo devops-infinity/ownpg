@@ -141,7 +141,7 @@ pub fn run_query(call: Call, args: RunQueryArgs) -> BoxFuture<'static, Outcome> 
                 .fetch(&args.cursor, caps, &call.principal)
                 .await
                 .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-            return rows_reply(fetched, facts);
+            return rows_reply(&call, None, fetched, facts);
         }
         if args.close {
             return Err(Error::ArgumentInvalid {
@@ -166,11 +166,23 @@ pub fn run_query(call: Call, args: RunQueryArgs) -> BoxFuture<'static, Outcome> 
             .run_read_paged(&args.sql, keep_cursor, caps, &call.principal)
             .await
             .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        rows_reply(paged, facts)
+        rows_reply(&call, Some(&args.sql), paged, facts)
     })
 }
 
-fn rows_reply(rows: ResultSet, facts: AuditFacts) -> Outcome {
+fn rows_reply(call: &Call, sql: Option<&str>, mut rows: ResultSet, facts: AuditFacts) -> Outcome {
+    let rules = super::masking::read_rules(&call.settings().paths.data_dir)?;
+    match sql {
+        Some(sql) => super::masking::mask_result_for_sql(&mut rows, &rules, sql)?,
+        None if !rules.is_empty() => {
+            return Err(Error::ArgumentInvalid {
+                argument: "cursor".to_owned(),
+                detail: "a masked read cannot be paged; raise row_cap and run it again".to_owned(),
+            }
+            .into());
+        }
+        None => {}
+    }
     let facts = facts.with_result(&rows);
     let text = rows.render_text();
     Ok(ToolOutput::structured(&rows, text)?

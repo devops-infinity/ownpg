@@ -502,6 +502,44 @@ pub(crate) enum AuditCommand {
         #[arg(value_name = "FILE", value_hint = ValueHint::FilePath, help = "The audit log to check")]
         path: PathBuf,
     },
+
+    #[command(about = "Keep the audit records inside a time range and write the matching lines")]
+    Export(ExportArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ExportArgs {
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        help = "The audit log to read"
+    )]
+    pub file: PathBuf,
+
+    #[arg(
+        long,
+        value_name = "TIMESTAMP",
+        default_value = "",
+        help = "Keep records at or after this RFC 3339 time; empty keeps every one"
+    )]
+    pub since: String,
+
+    #[arg(
+        long,
+        value_name = "TIMESTAMP",
+        default_value = "",
+        help = "Keep records at or before this RFC 3339 time; empty keeps every one"
+    )]
+    pub until: String,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        help = "Write the kept lines here instead of stdout"
+    )]
+    pub out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Args)]
