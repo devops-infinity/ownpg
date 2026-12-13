@@ -123,7 +123,8 @@ jobs:
             win32)
               archive="target/distrib/ownpg-$TARGET.zip"
               binary="ownpg.exe"
-              unzip -q -o -j "$archive" "$binary" -d "$stage/bin"
+              tar_exe="/c/Windows/System32/tar.exe"
+              "$tar_exe" -xf "$archive" -C "$stage/bin" --strip-components=1 "ownpg-$TARGET/$binary"
               ;;
             *)
               archive="target/distrib/ownpg-$TARGET.tar.gz"
