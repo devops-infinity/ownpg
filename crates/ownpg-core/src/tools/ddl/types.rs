@@ -6,7 +6,10 @@ use super::{
     Missing, cascade_suffix, if_exists_clause, if_not_exists_clause, run_ddl, scoped_name,
 };
 use crate::error::{Error, Result};
-use crate::render::{expression, quote_identifier, quote_literal, type_name, validate_identifier};
+use crate::render::{
+    expression, optional_identifier, quote_identifier, quote_literal, type_name,
+    validate_identifier,
+};
 use crate::shape::ResultSet;
 use crate::tool_specs;
 use crate::tools::catalog;
@@ -368,19 +371,12 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
                     "SUBTYPE = {}",
                     type_name("base_type", &args.base_type)?
                 )];
-                if !args.subtype_opclass.trim().is_empty() {
-                    validate_identifier("subtype_opclass", args.subtype_opclass.trim())?;
-                    options.push(format!(
-                        "SUBTYPE_OPCLASS = {}",
-                        quote_identifier(args.subtype_opclass.trim())
-                    ));
+                if let Some(quoted) = optional_identifier("subtype_opclass", &args.subtype_opclass)?
+                {
+                    options.push(format!("SUBTYPE_OPCLASS = {quoted}"));
                 }
-                if !args.collation.trim().is_empty() {
-                    validate_identifier("collation", args.collation.trim())?;
-                    options.push(format!(
-                        "COLLATION = {}",
-                        quote_identifier(args.collation.trim())
-                    ));
+                if let Some(quoted) = optional_identifier("collation", &args.collation)? {
+                    options.push(format!("COLLATION = {quoted}"));
                 }
                 if !args.canonical.trim().is_empty() {
                     let function = scoped_name(&call, "canonical", &args.canonical)?;

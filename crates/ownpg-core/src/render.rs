@@ -42,6 +42,77 @@ pub fn quote_literal(text: &str) -> String {
     }
 }
 
+fn invalid_argument(argument: &str, detail: String) -> Error {
+    Error::ArgumentInvalid {
+        argument: argument.to_owned(),
+        detail,
+    }
+}
+
+fn required_fragment<'a>(argument: &str, text: &'a str, phrase: &str) -> Result<&'a str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_argument(argument, format!("{phrase} is required")));
+    }
+    Ok(trimmed)
+}
+
+fn classified_fragment(
+    argument: &str,
+    trimmed: &str,
+    probe: &str,
+    description: &str,
+) -> Result<Classification> {
+    classify::classify(probe).map_err(|error| {
+        invalid_argument(
+            argument,
+            format!("`{trimmed}` is not {description}: {error}"),
+        )
+    })
+}
+
+fn require_plain_select(
+    argument: &str,
+    trimmed: &str,
+    parsed: &Classification,
+    noun: &str,
+) -> Result<()> {
+    if parsed.kind != "SelectStmt" || !parsed.relations.is_empty() {
+        return Err(invalid_argument(
+            argument,
+            format!("`{trimmed}` is not a plain {noun}"),
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_classified(parsed: &Classification) -> Result<()> {
+    if let Some(rule) = parsed.refusals.first() {
+        return Err(Error::StatementRefused {
+            rule: rule.clone(),
+            mode: "any".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub fn optional_identifier(argument: &str, value: &str) -> Result<Option<String>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    validate_identifier(argument, trimmed)?;
+    Ok(Some(quote_identifier(trimmed)))
+}
+
+pub fn append_indented_lines(out: &mut String, lines: &[String]) {
+    for line in lines {
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualifiedName {
     pub schema: String,
@@ -81,10 +152,10 @@ impl QualifiedName {
 
 pub fn identifier_list(argument: &str, names: &[String]) -> Result<String> {
     if names.is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: "at least one name is required".to_owned(),
-        });
+        return Err(invalid_argument(
+            argument,
+            "at least one name is required".to_owned(),
+        ));
     }
     let mut out = String::new();
     for (index, name) in names.iter().enumerate() {
@@ -98,142 +169,67 @@ pub fn identifier_list(argument: &str, names: &[String]) -> Result<String> {
 }
 
 pub fn type_name(argument: &str, text: &str) -> Result<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: "a type name is required".to_owned(),
-        });
-    }
+    let trimmed = required_fragment(argument, text, "a type name")?;
     let probe = format!("SELECT NULL::{trimmed}");
-    let parsed = classify::classify(&probe).map_err(|error| Error::ArgumentInvalid {
-        argument: argument.to_owned(),
-        detail: format!("`{trimmed}` is not a type name: {error}"),
-    })?;
-    if parsed.kind != "SelectStmt" || !parsed.relations.is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: format!("`{trimmed}` is not a plain type name"),
-        });
-    }
-    if let Some(rule) = parsed.refusals.first() {
-        return Err(Error::StatementRefused {
-            rule: rule.clone(),
-            mode: "any".to_owned(),
-        });
-    }
+    let parsed = classified_fragment(argument, trimmed, &probe, "a type name")?;
+    require_plain_select(argument, trimmed, &parsed, "type name")?;
+    refuse_classified(&parsed)?;
     Ok(trimmed.to_owned())
 }
 
 pub fn operator(argument: &str, text: &str) -> Result<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: "an operator is required".to_owned(),
-        });
-    }
+    let trimmed = required_fragment(argument, text, "an operator")?;
     let probe = format!("SELECT NULL {trimmed} NULL");
-    let parsed = classify::classify(&probe).map_err(|error| Error::ArgumentInvalid {
-        argument: argument.to_owned(),
-        detail: format!("`{trimmed}` is not an operator: {error}"),
-    })?;
-    if parsed.kind != "SelectStmt" || !parsed.relations.is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: format!("`{trimmed}` is not a plain operator"),
-        });
-    }
-    if let Some(rule) = parsed.refusals.first() {
-        return Err(Error::StatementRefused {
-            rule: rule.clone(),
-            mode: "any".to_owned(),
-        });
-    }
+    let parsed = classified_fragment(argument, trimmed, &probe, "an operator")?;
+    require_plain_select(argument, trimmed, &parsed, "operator")?;
+    refuse_classified(&parsed)?;
     Ok(trimmed.to_owned())
 }
 
 pub fn partition_bound(argument: &str, text: &str) -> Result<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: "a partition bound is required".to_owned(),
-        });
-    }
+    let trimmed = required_fragment(argument, text, "a partition bound")?;
     let probe =
         format!("ALTER TABLE ownpg_probe_parent ATTACH PARTITION ownpg_probe_child {trimmed}");
-    let parsed = classify::classify(&probe).map_err(|error| Error::ArgumentInvalid {
-        argument: argument.to_owned(),
-        detail: format!("`{trimmed}` is not a partition bound: {error}"),
-    })?;
+    let parsed = classified_fragment(argument, trimmed, &probe, "a partition bound")?;
     if parsed.kind != "AlterTableStmt" {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: format!("`{trimmed}` is not a plain partition bound"),
-        });
+        return Err(invalid_argument(
+            argument,
+            format!("`{trimmed}` is not a plain partition bound"),
+        ));
     }
     let unexpected = parsed.relations.iter().any(|relation| {
         relation.name != "ownpg_probe_parent" && relation.name != "ownpg_probe_child"
     });
     if unexpected {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: format!("`{trimmed}` names an object; a partition bound may not"),
-        });
+        return Err(invalid_argument(
+            argument,
+            format!("`{trimmed}` names an object; a partition bound may not"),
+        ));
     }
-    if let Some(rule) = parsed.refusals.first() {
-        return Err(Error::StatementRefused {
-            rule: rule.clone(),
-            mode: "any".to_owned(),
-        });
-    }
+    refuse_classified(&parsed)?;
     Ok(trimmed.to_owned())
 }
 
 pub fn returns_type(argument: &str, text: &str) -> Result<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: "a return type is required".to_owned(),
-        });
-    }
+    let trimmed = required_fragment(argument, text, "a return type")?;
     let probe = format!(
         "CREATE FUNCTION ownpg_probe_fn() RETURNS {trimmed} LANGUAGE sql AS $$ SELECT 1 $$"
     );
-    let parsed = classify::classify(&probe).map_err(|error| Error::ArgumentInvalid {
-        argument: argument.to_owned(),
-        detail: format!("`{trimmed}` is not a return type: {error}"),
-    })?;
+    let parsed = classified_fragment(argument, trimmed, &probe, "a return type")?;
     if parsed.kind != "CreateFunctionStmt" {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: format!("`{trimmed}` is not a plain return type"),
-        });
+        return Err(invalid_argument(
+            argument,
+            format!("`{trimmed}` is not a plain return type"),
+        ));
     }
-    if let Some(rule) = parsed.refusals.first() {
-        return Err(Error::StatementRefused {
-            rule: rule.clone(),
-            mode: "any".to_owned(),
-        });
-    }
+    refuse_classified(&parsed)?;
     Ok(trimmed.to_owned())
 }
 
 pub fn expression(argument: &str, text: &str) -> Result<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: "an expression is required".to_owned(),
-        });
-    }
+    let trimmed = required_fragment(argument, text, "an expression")?;
     let probe = format!("SELECT ({trimmed})");
-    let parsed = classify::classify(&probe).map_err(|error| Error::ArgumentInvalid {
-        argument: argument.to_owned(),
-        detail: format!("`{trimmed}` is not a single expression: {error}"),
-    })?;
+    let parsed = classified_fragment(argument, trimmed, &probe, "a single expression")?;
     let single = matches!(
         (
             classify::select_shape(&probe),
@@ -242,19 +238,14 @@ pub fn expression(argument: &str, text: &str) -> Result<String> {
         (Some((1, shape)), Some((1, reference))) if shape == reference
     );
     if parsed.kind != "SelectStmt" || !single {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: format!(
+        return Err(invalid_argument(
+            argument,
+            format!(
                 "`{trimmed}` is not a single expression; FROM, UNION, GROUP BY, ORDER BY, LIMIT, and extra columns are not allowed"
             ),
-        });
+        ));
     }
-    if let Some(rule) = parsed.refusals.first() {
-        return Err(Error::StatementRefused {
-            rule: rule.clone(),
-            mode: "any".to_owned(),
-        });
-    }
+    refuse_classified(&parsed)?;
     Ok(trimmed.to_owned())
 }
 

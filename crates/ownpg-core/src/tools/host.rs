@@ -17,7 +17,7 @@ use crate::config::Settings;
 use crate::config::programs::find_program;
 use crate::connect::{Endpoint, Via};
 use crate::error::{Error, Result};
-use crate::render::quote_identifier;
+use crate::render::{append_indented_lines, quote_identifier};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -269,7 +269,7 @@ async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
                 path: settings.paths.data_dir.clone(),
                 source: error,
             })?;
-        restrict_file(file.path())?;
+        restrict_mode(file.path(), 0o600)?;
         std::io::Write::write_all(
             &mut file,
             format!(
@@ -318,33 +318,19 @@ pub fn sweep_stale_passfiles(data_dir: &Path) {
     }
 }
 
-fn restrict_file(path: &Path) -> Result<()> {
+fn restrict_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |error| Error::ConfigUnwritable {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
+            Error::ConfigUnwritable {
                 path: path.to_path_buf(),
                 source: error,
-            },
-        )?;
+            }
+        })?;
     }
-    let _ = path;
-    Ok(())
-}
-
-fn restrict_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
-            |error| Error::ConfigUnwritable {
-                path: path.to_path_buf(),
-                source: error,
-            },
-        )?;
-    }
-    let _ = path;
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
 }
 
@@ -466,7 +452,7 @@ pub(crate) fn prepared_file(directory: &Path, name: &str) -> Result<(PathBuf, Pa
             path: staging.clone(),
             source: error,
         })?;
-    restrict_file(&staging)?;
+    restrict_mode(&staging, 0o600)?;
     Ok((path, staging))
 }
 
@@ -478,7 +464,7 @@ pub(crate) fn prepared_directory(directory: &Path, name: &str) -> Result<(PathBu
         path: staging.clone(),
         source: error,
     })?;
-    restrict_directory(&staging)?;
+    restrict_mode(&staging, 0o700)?;
     Ok((path, staging))
 }
 
@@ -668,11 +654,7 @@ impl HostRun {
                     .map_or(String::new(), |digest| format!(", sha256 {digest}"))
             ));
         }
-        for line in &self.stderr_tail {
-            text.push_str("  ");
-            text.push_str(line);
-            text.push('\n');
-        }
+        append_indented_lines(&mut text, &self.stderr_tail);
         text
     }
 }

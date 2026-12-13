@@ -6,9 +6,9 @@ use ownpg_core::audit::{Sink, Transport};
 use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server, stdio};
+use ownpg_core::server::{Principal, Server};
+use rmcp::ClientLifecycleMode;
 use rmcp::model::CallToolRequestParams;
-use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use serde_json::{Value, json};
 
 fn parsed_host_and_port(dsn: &str) -> (String, u16) {
@@ -60,14 +60,8 @@ async fn pg_pool_status_reports_pools_and_stats_from_a_running_pgbouncer() {
         .await
         .expect("the server builds"),
     );
-    let (client_side, server_side) = tokio::io::duplex(1 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let server_task = tokio::spawn(stdio::serve(server, server_read, server_write));
-    let (client_read, client_write) = tokio::io::split(client_side);
-    let client =
-        ().serve_with_lifecycle((client_read, client_write), ClientLifecycleMode::Initialize)
-            .await
-            .expect("the client handshake completes");
+    let (client, server_task) =
+        support::connect_stdio(server, (), ClientLifecycleMode::Initialize).await;
 
     let listed = client.list_tools(None).await.unwrap();
     let names: Vec<&str> = listed.tools.iter().map(|tool| tool.name.as_ref()).collect();
@@ -137,14 +131,8 @@ async fn pg_pool_status_fails_clearly_against_a_direct_postgresql_connection() {
         .await
         .expect("the server builds"),
     );
-    let (client_side, server_side) = tokio::io::duplex(1 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let server_task = tokio::spawn(stdio::serve(server, server_read, server_write));
-    let (client_read, client_write) = tokio::io::split(client_side);
-    let client =
-        ().serve_with_lifecycle((client_read, client_write), ClientLifecycleMode::Initialize)
-            .await
-            .expect("the client handshake completes");
+    let (client, server_task) =
+        support::connect_stdio(server, (), ClientLifecycleMode::Initialize).await;
 
     let refused = client
         .call_tool(CallToolRequestParams::new("pg_pool_status".to_owned()))

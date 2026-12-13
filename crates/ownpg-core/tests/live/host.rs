@@ -7,10 +7,10 @@ use ownpg_core::audit::{Sink, Transport};
 use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server, stdio};
+use ownpg_core::server::{Principal, Server};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::RunningService;
-use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
+use rmcp::{ClientLifecycleMode, RoleClient};
 use serde_json::{Value, json};
 
 struct Rig {
@@ -46,14 +46,8 @@ async fn rig(scratch: &support::Scratch, output_directory: Option<PathBuf>) -> R
         .await
         .expect("the server builds"),
     );
-    let (client_side, server_side) = tokio::io::duplex(1 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let server_task = tokio::spawn(stdio::serve(server, server_read, server_write));
-    let (client_read, client_write) = tokio::io::split(client_side);
-    let client =
-        ().serve_with_lifecycle((client_read, client_write), ClientLifecycleMode::Initialize)
-            .await
-            .expect("the client handshake completes");
+    let (client, server_task) =
+        support::connect_stdio(server, (), ClientLifecycleMode::Initialize).await;
     Rig {
         client,
         server_task,

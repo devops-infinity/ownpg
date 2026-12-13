@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Call, Outcome, Route, ToolOutput, route};
 use crate::error::{Error, Result};
-use crate::render::{quote_identifier, quote_literal};
+use crate::render::{append_indented_lines, quote_identifier, quote_literal};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -126,11 +126,7 @@ impl BackupRun {
         if let Some(warning) = &self.warning {
             text.push_str(&format!("warning: {warning}\n"));
         }
-        for line in &self.stderr_tail {
-            text.push_str("  ");
-            text.push_str(line);
-            text.push('\n');
-        }
+        append_indented_lines(&mut text, &self.stderr_tail);
         text
     }
 }
@@ -157,11 +153,7 @@ impl Rehearsal {
             self.is_restored,
             self.is_dropped
         );
-        for line in &self.stderr_tail {
-            text.push_str("  ");
-            text.push_str(line);
-            text.push('\n');
-        }
+        append_indented_lines(&mut text, &self.stderr_tail);
         text
     }
 }

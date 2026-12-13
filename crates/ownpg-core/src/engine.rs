@@ -1083,6 +1083,13 @@ impl Engine {
             return Ok(());
         }
         tracing::warn!("the database connection was lost; reconnecting once");
+        self.drop_lost_write_handle(primary);
+        let fresh = self.connector.connect().await?;
+        primary.lane = Lane::new(fresh);
+        Ok(())
+    }
+
+    fn drop_lost_write_handle(&self, primary: &mut Primary) {
         if let Some(handle) = primary.write_handle.take() {
             self.note_ended(
                 &handle.id,
@@ -1092,9 +1099,6 @@ impl Engine {
             );
             self.note_closed(&mut primary.closed, handle.id, HandleState::Lost);
         }
-        let fresh = self.connector.connect().await?;
-        primary.lane = Lane::new(fresh);
-        Ok(())
     }
 
     async fn expire_write_handle(&self, primary: &mut Primary) -> Result<()> {
@@ -1452,15 +1456,7 @@ impl Engine {
             Self::check_handle(&mut primary, id, principal)?;
             let _tracked = self.track(primary.lane.conn.session())?;
             if primary.lane.conn.client().is_closed() {
-                if let Some(handle) = primary.write_handle.take() {
-                    self.note_ended(
-                        &handle.id,
-                        &handle.principal,
-                        HandleState::Lost,
-                        EndReason::ConnectionLost,
-                    );
-                    self.note_closed(&mut primary.closed, handle.id, HandleState::Lost);
-                }
+                self.drop_lost_write_handle(&mut primary);
                 return Err(lost_handle(id));
             }
             report_backend_pid(primary.lane.conn.client(), backend_pid).await;
@@ -1474,15 +1470,7 @@ impl Engine {
             .await;
             let expiry = self.settings.limits.handle_expiry.value;
             if primary.lane.conn.client().is_closed() {
-                if let Some(handle) = primary.write_handle.take() {
-                    self.note_ended(
-                        &handle.id,
-                        &handle.principal,
-                        HandleState::Lost,
-                        EndReason::ConnectionLost,
-                    );
-                    self.note_closed(&mut primary.closed, handle.id, HandleState::Lost);
-                }
+                self.drop_lost_write_handle(&mut primary);
             } else if let Ok(handle) = Self::check_handle(&mut primary, id, principal) {
                 if statement.is_ok() {
                     handle.statement_count += 1;

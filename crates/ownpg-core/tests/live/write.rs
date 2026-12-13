@@ -6,13 +6,13 @@ use ownpg_core::audit::{Sink, Transport};
 use ownpg_core::config::{FlagLayer, Mode};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server, stdio};
+use ownpg_core::server::{Principal, Server};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ElicitRequestParams,
     ElicitResult, ElicitationAction, Implementation, ProtocolVersion,
 };
 use rmcp::service::{RequestContext, RunningService};
-use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, ErrorData, RoleClient};
+use rmcp::{ClientHandler, ClientLifecycleMode, ErrorData, RoleClient};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
@@ -112,14 +112,7 @@ where
         .await
         .expect("the server builds"),
     );
-    let (client_side, server_side) = tokio::io::duplex(1 << 20);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    let server_task = tokio::spawn(stdio::serve(server, server_read, server_write));
-    let (client_read, client_write) = tokio::io::split(client_side);
-    let client = handler
-        .serve_with_lifecycle((client_read, client_write), lifecycle)
-        .await
-        .expect("the client handshake completes");
+    let (client, server_task) = support::connect_stdio(server, handler, lifecycle).await;
     Rig {
         engine,
         client,

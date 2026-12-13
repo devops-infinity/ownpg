@@ -112,9 +112,7 @@ impl Call {
 
     #[must_use]
     pub fn allows(&self, scope: &str) -> bool {
-        self.scopes
-            .as_ref()
-            .is_none_or(|held| held.iter().any(|granted| granted == scope))
+        crate::server::scope_allowed(self.scopes.as_deref(), scope)
     }
 }
 

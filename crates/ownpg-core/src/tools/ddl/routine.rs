@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use super::{Missing, Toggle, cascade_suffix, decimal, if_exists_clause, run_ddl, scoped_name};
 use crate::error::{Error, Result};
 use crate::render::{
-    expression, quote_identifier, quote_literal, returns_type, type_name, validate_identifier,
+    expression, optional_identifier, quote_identifier, quote_literal, returns_type, type_name,
+    validate_identifier,
 };
 use crate::tool_specs;
 use crate::tools::{Call, Outcome, Route, route};
@@ -618,19 +619,11 @@ pub fn trigger(call: Call, args: TriggerArgs) -> BoxFuture<'static, Outcome> {
                     }
                 }
                 let mut transitions = Vec::new();
-                if !args.old_table.trim().is_empty() {
-                    validate_identifier("old_table", args.old_table.trim())?;
-                    transitions.push(format!(
-                        "OLD TABLE AS {}",
-                        quote_identifier(args.old_table.trim())
-                    ));
+                if let Some(quoted) = optional_identifier("old_table", &args.old_table)? {
+                    transitions.push(format!("OLD TABLE AS {quoted}"));
                 }
-                if !args.new_table.trim().is_empty() {
-                    validate_identifier("new_table", args.new_table.trim())?;
-                    transitions.push(format!(
-                        "NEW TABLE AS {}",
-                        quote_identifier(args.new_table.trim())
-                    ));
+                if let Some(quoted) = optional_identifier("new_table", &args.new_table)? {
+                    transitions.push(format!("NEW TABLE AS {quoted}"));
                 }
                 if !transitions.is_empty() {
                     sql.push_str(&format!(" REFERENCING {}", transitions.join(" ")));

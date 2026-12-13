@@ -3,15 +3,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::confirm::{Verdict, ask};
+use super::ddl::scoped_name;
 use super::read::{classify_checked, facts_for};
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::classify::{self, Classification, SchemaScope, StatementClass};
 use crate::config::Mode;
 use crate::error::Error;
-use crate::render::{
-    QualifiedName, expression, identifier_list, quote_identifier, quote_literal, verify,
-};
+use crate::render::{expression, identifier_list, quote_identifier, quote_literal, verify};
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
@@ -529,8 +528,7 @@ fn rows_reply(rows: ResultSet, facts: AuditFacts) -> Outcome {
 
 pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let scoped = call.settings().schema.value.clone();
-        let table = QualifiedName::parse("table", &args.table, &scoped)?;
+        let table = scoped_name(&call, "table", &args.table)?;
         if args.rows.is_empty() {
             return Err(Error::ArgumentInvalid {
                 argument: "rows".to_owned(),
@@ -607,8 +605,7 @@ pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
 
 pub fn update(call: Call, args: UpdateArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let scoped = call.settings().schema.value.clone();
-        let table = QualifiedName::parse("table", &args.table, &scoped)?;
+        let table = scoped_name(&call, "table", &args.table)?;
         if args.set.is_empty() {
             return Err(Error::ArgumentInvalid {
                 argument: "set".to_owned(),
@@ -669,8 +666,7 @@ pub fn update(call: Call, args: UpdateArgs) -> BoxFuture<'static, Outcome> {
 
 pub fn delete(call: Call, args: DeleteArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let scoped = call.settings().schema.value.clone();
-        let table = QualifiedName::parse("table", &args.table, &scoped)?;
+        let table = scoped_name(&call, "table", &args.table)?;
         let mut sql = format!("DELETE FROM {}", table.sql());
         if !args.filter.trim().is_empty() {
             sql.push_str(&format!(" WHERE {}", expression("filter", &args.filter)?));
@@ -707,8 +703,7 @@ pub fn merge(call: Call, args: MergeArgs) -> BoxFuture<'static, Outcome> {
             }
             .into());
         }
-        let scoped = call.settings().schema.value.clone();
-        let table = QualifiedName::parse("table", &args.table, &scoped)?;
+        let table = scoped_name(&call, "table", &args.table)?;
         if args.rows.is_empty() {
             return Err(Error::ArgumentInvalid {
                 argument: "rows".to_owned(),
@@ -923,7 +918,6 @@ fn copy_options(args: &CopyArgs) -> Result<String, Error> {
 
 pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let scoped = call.settings().schema.value.clone();
         let options = copy_options(&args)?;
         let column_sql = if args.columns.is_empty() {
             String::new()
@@ -939,7 +933,7 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     }
                     .into());
                 }
-                let table = QualifiedName::parse("table", &args.table, &scoped)?;
+                let table = scoped_name(&call, "table", &args.table)?;
                 let sql = format!(
                     "COPY {}{column_sql} FROM STDIN WITH ({options})",
                     table.sql()
@@ -983,7 +977,7 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                         }
                         .into());
                     }
-                    let table = QualifiedName::parse("table", &args.table, &scoped)?;
+                    let table = scoped_name(&call, "table", &args.table)?;
                     format!("{}{column_sql}", table.sql())
                 } else {
                     let inner = classify_checked(&call, args.query.trim()).await?;

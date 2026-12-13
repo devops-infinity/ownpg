@@ -106,33 +106,33 @@ impl<T> Pick<T> {
     }
 }
 
-fn env_bool(env: &Environment, name: &str) -> Result<Option<bool>> {
+pub(crate) fn invalid(setting: &str, setting_value: &str, detail: &str) -> Error {
+    Error::ConfigInvalid {
+        setting: setting.to_owned(),
+        value: setting_value.to_owned(),
+        detail: detail.to_owned(),
+    }
+}
+
+pub(crate) fn env_bool(env: &Environment, name: &str) -> Result<Option<bool>> {
     let Some(raw) = env.var(name) else {
         return Ok(None);
     };
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(Some(true)),
         "0" | "false" | "no" | "off" => Ok(Some(false)),
-        other => Err(Error::ConfigInvalid {
-            setting: name.to_owned(),
-            value: other.to_owned(),
-            detail: "expected true or false".to_owned(),
-        }),
+        other => Err(invalid(name, other, "expected true or false")),
     }
 }
 
-fn env_u64(env: &Environment, name: &str) -> Result<Option<u64>> {
+pub(crate) fn env_u64(env: &Environment, name: &str) -> Result<Option<u64>> {
     let Some(raw) = env.var(name) else {
         return Ok(None);
     };
     raw.trim()
         .parse::<u64>()
         .map(Some)
-        .map_err(|_| Error::ConfigInvalid {
-            setting: name.to_owned(),
-            value: raw.to_owned(),
-            detail: "expected a whole number".to_owned(),
-        })
+        .map_err(|_| invalid(name, raw, "expected a whole number"))
 }
 
 pub fn no_input_from_env(env: &Environment) -> Result<Option<bool>> {
@@ -146,18 +146,17 @@ pub fn ci_no_input(env: &Environment) -> Option<bool> {
     (!matches!(lowered.as_str(), "0" | "false" | "no" | "off")).then_some(true)
 }
 
-fn env_u32(env: &Environment, name: &str) -> Result<Option<u32>> {
+pub(crate) fn env_u32(env: &Environment, name: &str) -> Result<Option<u32>> {
     let Some(raw) = env.var(name) else {
         return Ok(None);
     };
-    raw.trim()
-        .parse::<u32>()
-        .map(Some)
-        .map_err(|_| Error::ConfigInvalid {
-            setting: name.to_owned(),
-            value: raw.to_owned(),
-            detail: format!("expected a whole number of at most {}", u32::MAX),
-        })
+    raw.trim().parse::<u32>().map(Some).map_err(|_| {
+        invalid(
+            name,
+            raw,
+            &format!("expected a whole number of at most {}", u32::MAX),
+        )
+    })
 }
 
 fn env_parsed<T>(
