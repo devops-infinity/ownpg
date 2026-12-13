@@ -3475,5 +3475,230 @@ expression: tools
       "idempotentHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "pg_approval",
+    "title": "Request, decide, or list an approval",
+    "description": "Request, decide, or list an approval in the schema's ownpg_approvals table. operation=request inserts a pending approval for subject and returns its id and timestamps; operation=decide sets an existing pending approval that id names to approved or denied, and refuses when no pending row matches; operation=list returns up to 200 approvals, newest first. The table is created when it is absent, with text columns only.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "default": "",
+          "description": "approved or denied, for decide.",
+          "type": "string"
+        },
+        "id": {
+          "default": "",
+          "description": "The approval id for decide.",
+          "type": "string"
+        },
+        "note": {
+          "default": "",
+          "description": "A free-text note stored with the approval.",
+          "type": "string"
+        },
+        "operation": {
+          "description": "request, decide, or list.",
+          "type": "string"
+        },
+        "subject": {
+          "default": "",
+          "description": "The subject an approval is about, usually a migration version or a tool call.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "ApprovalRow": {
+          "properties": {
+            "decided_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            },
+            "requested_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "subject",
+            "state",
+            "note",
+            "requested_at",
+            "decided_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "approvals": {
+          "items": {
+            "$ref": "#/$defs/ApprovalRow"
+          },
+          "type": "array"
+        },
+        "decided_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "requested_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "subject",
+        "state",
+        "requested_at",
+        "decided_at",
+        "approvals"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Request, decide, or list an approval",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "pg_masking_rules",
+    "title": "Read or set the column masking rules",
+    "description": "Read or set the column masking rules stored in masking.json in the data directory. operation is get to return the stored rules, or set to replace them with columns. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. The rules apply to every column of that name in pg_run_query results, and a null value is left alone. The file is written with mode 0600 and a missing file means no masking.",
+    "inputSchema": {
+      "$defs": {
+        "MaskRule": {
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "strategy": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "column",
+            "strategy"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "columns": {
+          "default": [],
+          "description": "Rules for set: each column name and its strategy, redact, email, or last4.",
+          "items": {
+            "$ref": "#/$defs/MaskRule"
+          },
+          "type": "array"
+        },
+        "operation": {
+          "description": "get to read the stored rules, or set to replace them.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "run_once_key": {
+        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "MaskRule": {
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "strategy": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "column",
+            "strategy"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "applied": {
+          "type": "boolean"
+        },
+        "columns": {
+          "items": {
+            "$ref": "#/$defs/MaskRule"
+          },
+          "type": "array"
+        },
+        "file": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "file",
+        "columns",
+        "applied"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Read or set the column masking rules",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
   }
 ]

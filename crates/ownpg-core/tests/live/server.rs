@@ -3,7 +3,7 @@ use crate::support;
 use std::sync::Arc;
 
 use ownpg_core::audit::{Sink, Transport, verify_chain};
-use ownpg_core::config::{FlagLayer, Mode};
+use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
 use ownpg_core::server::{Principal, Server, stdio};
@@ -49,11 +49,26 @@ async fn rig_with(
     mode: Mode,
     environment_pairs: &[(&str, &str)],
 ) -> Rig {
+    rig_flags(
+        scratch,
+        FlagLayer {
+            mode: Some(mode),
+            ..FlagLayer::default()
+        },
+        environment_pairs,
+    )
+    .await
+}
+
+async fn rig_flags(
+    scratch: &support::Scratch,
+    flags: FlagLayer,
+    environment_pairs: &[(&str, &str)],
+) -> Rig {
     let settings = scratch.settings_with(
         FlagLayer {
             schema: Some("app".to_owned()),
-            mode: Some(mode),
-            ..FlagLayer::default()
+            ..flags
         },
         environment_pairs,
     );
@@ -182,7 +197,9 @@ async fn write_only_mode_hides_the_read_tools() {
             "pg_merge",
             "pg_run_write",
             "pg_copy",
-            "pg_transaction"
+            "pg_transaction",
+            "pg_approval",
+            "pg_masking_rules"
         ]
     );
     let missing = rig
@@ -945,4 +962,183 @@ async fn the_bypass_corpus_is_refused_by_the_live_read_only_server() {
         "statement literals never reach the audit log"
     );
     assert!(log_text.contains("customer = $1"), "{log_text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_roadmap_tools_answer_on_a_read_write_server() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    seed_schema(&scratch).await;
+    let migrations = tempfile::tempdir().expect("a temporary migration folder");
+    std::fs::write(
+        migrations.path().join("0001_add_table.sql"),
+        "CREATE TABLE app.added (id integer)",
+    )
+    .expect("the migration file");
+    let backups = tempfile::tempdir().expect("a temporary backup folder");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(backups.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("the backup folder mode");
+    }
+    let rig = rig_flags(
+        &scratch,
+        FlagLayer {
+            mode: Some(Mode::ReadWrite),
+            tools: Some(vec![
+                ToolGroup::Ddl,
+                ToolGroup::Monitoring,
+                ToolGroup::Host,
+                ToolGroup::Maintenance,
+            ]),
+            output_dir: Some(backups.path().to_path_buf()),
+            ..FlagLayer::default()
+        },
+        &[],
+    )
+    .await;
+    let directory = migrations.path().display().to_string();
+    let plan = rig
+        .call("pg_migration_plan", json!({ "directory": directory }))
+        .await;
+    assert_ne!(plan.is_error, Some(true), "{plan:?}");
+    let apply = rig
+        .call(
+            "pg_migration_apply",
+            json!({
+                "directory": directory,
+                "version": "0001_add_table",
+                "approval_id": "",
+                "dry_run": false,
+                "confirm": true
+            }),
+        )
+        .await;
+    assert_ne!(apply.is_error, Some(true), "{apply:?}");
+    let drift = rig
+        .call("pg_migration_drift", json!({ "directory": directory }))
+        .await;
+    assert_ne!(drift.is_error, Some(true), "{drift:?}");
+    let request = rig
+        .call(
+            "pg_approval",
+            json!({
+                "operation": "request",
+                "subject": "0001_add_table",
+                "note": "test",
+                "id": "",
+                "decision": ""
+            }),
+        )
+        .await;
+    assert_ne!(request.is_error, Some(true), "{request:?}");
+    let id = request
+        .structured_content
+        .as_ref()
+        .and_then(|body| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!id.is_empty(), "{request:?}");
+    let decided = rig
+        .call(
+            "pg_approval",
+            json!({
+                "operation": "decide",
+                "subject": "",
+                "note": "ok",
+                "id": id,
+                "decision": "approved"
+            }),
+        )
+        .await;
+    assert_ne!(decided.is_error, Some(true), "{decided:?}");
+    let listed = rig
+        .call("pg_approval", json!({ "operation": "list" }))
+        .await;
+    assert_ne!(listed.is_error, Some(true), "{listed:?}");
+    for (tool, arguments) in [
+        ("pg_alerts", json!({})),
+        ("pg_capacity", json!({})),
+        ("pg_compliance_report", json!({})),
+    ] {
+        let answer = rig.call(tool, arguments).await;
+        assert_ne!(answer.is_error, Some(true), "{tool}: {answer:?}");
+    }
+    let masking = rig
+        .call(
+            "pg_masking_rules",
+            json!({
+                "operation": "set",
+                "columns": [{ "column": "customer", "strategy": "email" }]
+            }),
+        )
+        .await;
+    assert_ne!(masking.is_error, Some(true), "{masking:?}");
+    let sample = rig
+        .call("pg_sample", json!({ "table": "orders", "limit": 3 }))
+        .await;
+    assert_ne!(sample.is_error, Some(true), "{sample:?}");
+    let policy = rig
+        .call(
+            "pg_backup_policy_set",
+            json!({ "schedule_hours": 24, "keep": 7, "format": "custom" }),
+        )
+        .await;
+    assert_ne!(policy.is_error, Some(true), "{policy:?}");
+    let status = rig.call("pg_backup_status", json!({})).await;
+    assert_ne!(status.is_error, Some(true), "{status:?}");
+    let run = rig.call("pg_backup_run", json!({ "confirm": true })).await;
+    assert_ne!(run.is_error, Some(true), "{run:?}");
+    let file = run
+        .structured_content
+        .as_ref()
+        .and_then(|body| body.get("file"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let name = std::path::Path::new(&file)
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!name.is_empty(), "{run:?}");
+    let listed_backups = rig.call("pg_backup_list", json!({})).await;
+    assert_ne!(listed_backups.is_error, Some(true), "{listed_backups:?}");
+    let check = rig
+        .call("pg_backup_check", json!({ "file": name.clone() }))
+        .await;
+    assert_ne!(check.is_error, Some(true), "{check:?}");
+    let rehearsal = rig
+        .call(
+            "pg_restore_rehearsal",
+            json!({ "file": name, "confirm": true }),
+        )
+        .await;
+    assert_ne!(rehearsal.is_error, Some(true), "{rehearsal:?}");
+    let restored = rehearsal
+        .structured_content
+        .as_ref()
+        .and_then(|body| body.get("restored"))
+        .and_then(Value::as_bool);
+    assert_eq!(restored, Some(true), "{rehearsal:?}");
+    let masking_read = rig
+        .call("pg_masking_rules", json!({ "operation": "get" }))
+        .await;
+    assert_ne!(masking_read.is_error, Some(true), "{masking_read:?}");
+    let cluster = rig
+        .call(
+            "pg_cluster_action",
+            json!({
+                "operation": "switchover",
+                "candidate": "db2",
+                "rpo_statement": "zero",
+                "confirm": true
+            }),
+        )
+        .await;
+    assert_eq!(cluster.is_error, Some(true), "{cluster:?}");
+    rig.finish().await;
 }

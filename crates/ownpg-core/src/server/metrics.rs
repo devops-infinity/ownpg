@@ -1,11 +1,13 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, MeterProvider as _};
 use opentelemetry_otlp::{Protocol, WithExportConfig};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use serde::Serialize;
 
 use crate::audit::{Decision, Sink};
 use crate::engine::Engine;
@@ -261,6 +263,19 @@ mod tests {
     }
 }
 
+const HISTORY_INTERVAL: u64 = 25;
+const HISTORY_CAP: usize = 200;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HistorySample {
+    pub at: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub refusals: u64,
+    pub http_rejections: u64,
+    pub in_flight: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Counters {
     calls: AtomicU64,
@@ -268,17 +283,39 @@ pub struct Counters {
     refusals: AtomicU64,
     http_rejections: AtomicU64,
     in_flight: AtomicU64,
+    history: Mutex<VecDeque<HistorySample>>,
 }
 
 impl Counters {
     pub fn record_call(&self, was_refused: bool, did_fail: bool) {
-        self.calls.fetch_add(1, Ordering::Relaxed);
+        let calls = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         if was_refused {
             self.refusals.fetch_add(1, Ordering::Relaxed);
         }
         if did_fail {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
+        if calls == 1 || calls.is_multiple_of(HISTORY_INTERVAL) {
+            self.record_history();
+        }
+    }
+
+    fn record_history(&self) {
+        let sample = HistorySample {
+            at: crate::audit::now_rfc3339(),
+            calls: self.calls.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            refusals: self.refusals.load(Ordering::Relaxed),
+            http_rejections: self.http_rejections.load(Ordering::Relaxed),
+            in_flight: self.in_flight.load(Ordering::Relaxed),
+        };
+        let Ok(mut history) = self.history.lock() else {
+            return;
+        };
+        if history.len() >= HISTORY_CAP {
+            history.pop_front();
+        }
+        history.push_back(sample);
     }
 
     pub fn record_http_rejection(&self) {
@@ -302,6 +339,16 @@ impl Counters {
             "httpRejections": self.http_rejections.load(Ordering::Relaxed),
             "inFlight": self.in_flight.load(Ordering::Relaxed),
         })
+    }
+
+    #[must_use]
+    pub fn history(&self) -> serde_json::Value {
+        let samples: Vec<HistorySample> = self
+            .history
+            .lock()
+            .map(|history| history.iter().cloned().collect())
+            .unwrap_or_default();
+        serde_json::json!({"samples": samples})
     }
 
     #[must_use]
@@ -365,6 +412,37 @@ mod counter_tests {
         assert_eq!(snapshot["refusals"], 1);
         assert_eq!(snapshot["httpRejections"], 1);
         assert_eq!(snapshot["inFlight"], 0);
+    }
+
+    #[test]
+    fn a_sample_records_the_counters_and_the_history_is_capped() {
+        let counters = Counters::default();
+        counters.record_call(true, true);
+        let first = counters.history();
+        let samples = first["samples"].as_array().expect("samples is an array");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0]["calls"], 1);
+        assert_eq!(samples[0]["errors"], 1);
+        assert_eq!(samples[0]["refusals"], 1);
+        assert_eq!(samples[0]["http_rejections"], 0);
+        assert_eq!(samples[0]["in_flight"], 0);
+        assert!(
+            samples[0]["at"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{first}"
+        );
+        let total = HISTORY_CAP as u64 * HISTORY_INTERVAL;
+        for _ in 0..total {
+            counters.record_call(false, false);
+        }
+        let history = counters.history();
+        let samples = history["samples"].as_array().expect("samples is an array");
+        assert_eq!(samples.len(), HISTORY_CAP);
+        assert_eq!(
+            samples.last().expect("the newest sample")["calls"],
+            HISTORY_CAP as u64 * HISTORY_INTERVAL
+        );
     }
 
     #[test]

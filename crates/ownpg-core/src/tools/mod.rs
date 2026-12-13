@@ -1,11 +1,18 @@
+pub mod alerts;
+pub mod approvals;
 pub mod backup;
+pub mod backup_lifecycle;
+pub mod capacity;
 pub mod cascade;
 pub mod catalog;
+pub mod cluster;
+pub mod compliance;
 pub mod confirm;
 pub mod ddl;
 pub mod health;
 pub mod host;
 pub mod maintenance;
+pub mod masking;
 pub mod migrations;
 pub mod monitoring;
 pub mod objects;
@@ -487,7 +494,14 @@ pub fn all_routes() -> Result<Vec<Route>, Error> {
     routes.extend(triage::routes()?);
     routes.extend(topology::routes()?);
     routes.extend(backup::routes()?);
+    routes.extend(backup_lifecycle::routes()?);
     routes.extend(migrations::routes()?);
+    routes.extend(approvals::routes()?);
+    routes.extend(alerts::routes()?);
+    routes.extend(masking::routes()?);
+    routes.extend(capacity::routes()?);
+    routes.extend(compliance::routes()?);
+    routes.extend(cluster::routes()?);
     Ok(routes)
 }
 

@@ -136,7 +136,7 @@ fn age_seconds(modified: Option<std::time::SystemTime>) -> u64 {
         .map_or(0, |age| age.as_secs())
 }
 
-fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing> {
+pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing> {
     let entries = std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
         path: directory.to_path_buf(),
         source,

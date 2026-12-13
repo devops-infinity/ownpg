@@ -50,7 +50,7 @@ When a client declares the tasks extension (`io.modelcontextprotocol/tasks`), th
 
 With `OTEL_EXPORTER_OTLP_ENDPOINT` set, OwnPG sends OpenTelemetry metrics over OTLP/HTTP every 30 seconds, and exports tracing spans over OTLP/HTTP to the same endpoint at `/v1/traces`. The metrics are: tool calls, refusals, call duration, open handles, dropped audit lines, refused HTTP requests, and the connection pool (`db.client.connection.count`, `.max`, and `.pending_requests`).
 
-`GET /metrics` returns a JSON snapshot of the process counters behind the same authentication as the rest of the HTTP surface: calls, errors, refusals, refused HTTP requests, and in-flight work. `GET /metrics/prometheus` returns the same counters as Prometheus text for a scrape. The same numbers are also pushed over OTLP when an endpoint is set.
+`GET /metrics` returns a JSON snapshot of the process counters behind the same authentication as the rest of the HTTP surface: calls, errors, refusals, refused HTTP requests, and in-flight work. `GET /metrics/prometheus` returns the same counters as Prometheus text for a scrape. The same numbers are also pushed over OTLP when an endpoint is set. `GET /metrics/history` returns the last 200 samples of those counters.
 
 The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, including the preflight request, and carry no CORS header for any other origin.
 
@@ -63,12 +63,22 @@ The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, incl
 - A closed file is removed 366 days after it closes. `audit_keep_days` sets another number of days and `audit_keep_file_count` caps how many files are kept; `0` turns each limit off.
 - While the log cannot be written, OwnPG refuses the tools that can change the database and keeps reads working. `audit_on_failure` set to `refuse-all` or `continue` changes that.
 - The log holds statement hashes and decisions, not row values.
+- `ownpg audit export --file LOG [--since T] [--until T] [--out FILE]` writes the records inside an RFC 3339 range, with both bounds parsed as instants.
 
 ## Backups and upgrades
 
 - `pg_dump` and `pg_dumpall_globals` write a schema dump and a globals dump through the host programs. `pg_restore` restores an archive. `pg_basebackup` takes a physical backup.
 - `pg_upgrade_check` runs `pg_upgrade --check` before an upgrade. Run `ownpg doctor` before and after an upgrade to compare the resolved settings and the role.
 - Files the host tools write go into the output directory the operator set, never into the database.
+`pg_backup_policy_set` records how often to take a backup, how many to keep, and the format in `backup-policy.json` in the data directory. `pg_backup_status` reads it, reports the newest backup and its age, the WAL archive state from `pg_stat_archiver`, and whether a backup is due. `pg_backup_run` takes a dump under the policy. `pg_restore_rehearsal` restores a named archive into a scratch database, compares the table count with the source, and drops the scratch database; it needs `confirm: true` and a role that can create databases.
+
+## Cluster actions
+
+`pg_cluster_action` calls a Patroni switchover or failover. Set `OWNPG_PATRONI_URL` to the Patroni REST base, such as `http://127.0.0.1:8009`, and `OWNPG_PATRONI_TOKEN` when the API needs a bearer token. The tool requires a stated RPO and `confirm: true`, and reports the candidate and the HTTP status.
+
+## Automation files
+
+`backup-policy.json`, `alerts.json`, and `masking.json` live in the data directory that `ownpg config path` prints. `pg_backup_policy_set` and `pg_masking_rules` write the first and the last; `alerts.json` is written by the operator. Each is plain JSON and is read on the call that needs it.
 
 ## Checking for a release
 

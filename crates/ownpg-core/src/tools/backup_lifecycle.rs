@@ -1,0 +1,877 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{Call, Outcome, Route, ToolOutput, route};
+use crate::error::{Error, Result};
+use crate::render::{quote_identifier, quote_literal};
+use crate::shape::UNTRUSTED_NOTICE;
+use crate::tool_specs;
+
+const POLICY_SET_DESCRIPTION: &str = "Write the backup policy into the OwnPG data directory as backup-policy.json with mode 0600: how often a backup is due in schedule_hours, how many recent backups to keep, and the pg_dump format to take (plain, custom, directory, or tar). pg_backup_status reads it to decide whether a backup is due and pg_backup_run uses its format. It writes only that one file and changes no database.";
+
+const STATUS_DESCRIPTION: &str = "Report whether a backup is due: the output_dir path, the stored policy, the number of backup items and their total bytes, the age of the newest one, and the PostgreSQL archiver state from pg_stat_archiver with the last archived time, failure count, and last failure time. due is true when a policy exists and no backup is present or the newest one is at least schedule_hours old. It reads the directory and the archiver only and changes nothing.";
+
+const RUN_DESCRIPTION: &str = "Run pg_dump on the host for the connected database, pinned to the scoped schema, into output_dir as ownpg-backup-<unix seconds>.dump using the stored policy format (custom when no policy exists). It reports the file, byte size, sha256, exit code, and the last stderr lines, and a non-zero exit is an error. The password never reaches the command line.";
+
+const REHEARSAL_DESCRIPTION: &str = "Prove a backup can be restored without touching the live database: create a scratch database named ownpg_rehearsal_<unix seconds>, pg_restore the named archive from output_dir into it with --exit-on-error, compare the table count in the scoped schema against the source database, then drop the scratch database in every path. Needs confirm. restored is true only when the restore succeeded and both table counts match.";
+
+const POLICY_FILE: &str = "backup-policy.json";
+const DEFAULT_FORMAT: &str = "custom";
+const STDERR_TAIL: usize = 10;
+const DUMP_TIMEOUT: Duration = Duration::from_secs(3_600);
+const PROGRAM_TIMEOUT: Duration = Duration::from_secs(3_600);
+
+const ARCHIVE_SQL: &str = "SELECT last_archived_time::text, failed_count::bigint, last_failed_time::text FROM pg_catalog.pg_stat_archiver";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupPolicy {
+    pub schedule_hours: u32,
+    pub keep: u32,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PolicySet {
+    pub file: String,
+    pub policy: BackupPolicy,
+}
+
+impl PolicySet {
+    fn render(&self) -> String {
+        format!(
+            "{UNTRUSTED_NOTICE}\nbackup policy written to {}\nschedule: every {} h, keep {} backup(s), format {}\n",
+            self.file, self.policy.schedule_hours, self.policy.keep, self.policy.format
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ArchiveState {
+    pub last_archived_at: Option<String>,
+    pub failed_count: i64,
+    pub last_failed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct BackupStatus {
+    pub directory: String,
+    pub policy: Option<BackupPolicy>,
+    pub backups: u64,
+    pub total_bytes: u64,
+    pub newest_seconds_ago: Option<u64>,
+    pub due: bool,
+    pub archive: ArchiveState,
+}
+
+fn shown(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or("never")
+}
+
+impl BackupStatus {
+    fn render(&self) -> String {
+        let mut text = format!(
+            "{UNTRUSTED_NOTICE}\n{}\nbackups: {}\ntotal bytes: {}\n",
+            self.directory, self.backups, self.total_bytes
+        );
+        match self.newest_seconds_ago {
+            Some(age) => text.push_str(&format!("newest: {age} s ago\n")),
+            None => text.push_str("newest: none\n"),
+        }
+        text.push_str(&format!("due: {}\n", self.due));
+        match &self.policy {
+            Some(policy) => text.push_str(&format!(
+                "policy: every {} h, keep {} backup(s), format {}\n",
+                policy.schedule_hours, policy.keep, policy.format
+            )),
+            None => text.push_str("policy: none\n"),
+        }
+        text.push_str(&format!(
+            "archiver: last archived {}, {} failure(s), last failure {}\n",
+            shown(&self.archive.last_archived_at),
+            self.archive.failed_count,
+            shown(&self.archive.last_failed_at)
+        ));
+        text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct BackupRun {
+    pub file: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub exit_code: Option<i32>,
+    pub pruned: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    pub stderr_tail: Vec<String>,
+}
+
+impl BackupRun {
+    fn render(&self) -> String {
+        let mut text = format!(
+            "{UNTRUSTED_NOTICE}\n{}\nbytes: {}\nsha256: {}\nexit: {}\n",
+            self.file,
+            self.bytes,
+            self.sha256,
+            self.exit_code
+                .map_or_else(|| "signal".to_owned(), |code| code.to_string())
+        );
+        text.push_str(&format!("pruned: {}\n", self.pruned));
+        if let Some(warning) = &self.warning {
+            text.push_str(&format!("warning: {warning}\n"));
+        }
+        for line in &self.stderr_tail {
+            text.push_str("  ");
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Rehearsal {
+    pub file: String,
+    pub scratch_database: String,
+    pub tables_source: i64,
+    pub tables_restored: i64,
+    pub restored: bool,
+    pub dropped: bool,
+    pub stderr_tail: Vec<String>,
+}
+
+impl Rehearsal {
+    fn render(&self) -> String {
+        let mut text = format!(
+            "{UNTRUSTED_NOTICE}\n{}\nscratch database: {}\ntables in source: {}\ntables restored: {}\nrestored: {}\ndropped: {}\n",
+            self.file,
+            self.scratch_database,
+            self.tables_source,
+            self.tables_restored,
+            self.restored,
+            self.dropped
+        );
+        for line in &self.stderr_tail {
+            text.push_str("  ");
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySetArgs {
+    #[schemars(
+        description = "Hours between backups; the interval pg_backup_status reports against."
+    )]
+    pub schedule_hours: u32,
+    #[schemars(description = "How many recent backups to keep.")]
+    pub keep: u32,
+    #[schemars(description = "pg_dump format: plain, custom, directory, or tar.")]
+    pub format: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RehearsalArgs {
+    #[schemars(
+        description = "Archive file name inside output_dir to restore into the scratch database."
+    )]
+    pub file: String,
+    #[schemars(
+        description = "Confirm the rehearsal; without it the call is refused and nothing runs."
+    )]
+    pub confirm: bool,
+}
+
+fn backup_format(text: &str) -> Result<String> {
+    let format = text.trim();
+    if matches!(format, "plain" | "custom" | "directory" | "tar") {
+        return Ok(format.to_owned());
+    }
+    Err(Error::ArgumentInvalid {
+        argument: "format".to_owned(),
+        detail: "use plain, custom, directory, or tar".to_owned(),
+    })
+}
+
+fn policy_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(POLICY_FILE)
+}
+
+fn read_policy(data_dir: &Path) -> Result<Option<BackupPolicy>> {
+    let path = policy_path(data_dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(Error::ConfigUnreadable { path, source }),
+    };
+    let policy =
+        serde_json::from_slice::<BackupPolicy>(&bytes).map_err(|error| Error::ConfigInvalid {
+            setting: "backup-policy".to_owned(),
+            value: path.display().to_string(),
+            detail: error.to_string(),
+        })?;
+    Ok(Some(policy))
+}
+
+fn write_policy(path: &Path, policy: &BackupPolicy) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(policy).map_err(|error| Error::ProtocolFailed {
+        detail: format!("the backup policy could not be serialized: {error}"),
+    })?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|source| Error::ConfigUnwritable {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    std::io::Write::write_all(&mut file, &bytes).map_err(|source| Error::ConfigUnwritable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |source| Error::ConfigUnwritable {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn backup_file_name(epoch: u128) -> String {
+    format!("ownpg-backup-{epoch}.dump")
+}
+
+fn scratch_database_name(epoch: u128, pid: u32) -> String {
+    format!("ownpg_rehearsal_{epoch}_{pid}")
+}
+
+fn dump_arguments(database: &str, schema: &str, format: &str, path: &Path) -> Vec<String> {
+    vec![
+        format!("--dbname={database}"),
+        format!("--schema={}", quote_identifier(schema)),
+        format!("--format={format}"),
+        format!("--file={}", path.display()),
+    ]
+}
+
+fn restore_arguments(scratch: &str, schema: &str, path: &Path) -> Vec<String> {
+    vec![
+        format!("--dbname={scratch}"),
+        "--exit-on-error".to_owned(),
+        format!("--schema={schema}"),
+        path.display().to_string(),
+    ]
+}
+
+fn create_schema_arguments(database: &str, schema: &str) -> Vec<String> {
+    vec![
+        "-d".to_owned(),
+        database.to_owned(),
+        "-tA".to_owned(),
+        "-c".to_owned(),
+        format!("CREATE SCHEMA IF NOT EXISTS {}", quote_identifier(schema)),
+    ]
+}
+
+fn table_count_arguments(database: &str, schema: &str) -> Vec<String> {
+    vec![
+        "-d".to_owned(),
+        database.to_owned(),
+        "-tA".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = {}",
+            quote_literal(schema)
+        ),
+    ]
+}
+
+fn stderr_tail(text: &str, keep: usize) -> Vec<String> {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if lines.len() > keep {
+        lines.drain(..lines.len().saturating_sub(keep));
+    }
+    lines
+}
+
+fn failure_status(code: Option<i32>, stderr: &str) -> String {
+    let code = code.map_or_else(|| "signal or timeout".to_owned(), |value| value.to_string());
+    format!(
+        "exit {code}: {}",
+        stderr_tail(stderr, STDERR_TAIL).join("; ")
+    )
+}
+
+async fn archive_state(call: &Call) -> Result<ArchiveState> {
+    let rows = call.engine().catalog_rows(ARCHIVE_SQL, &[]).await?;
+    let Some(row) = rows.first() else {
+        return Ok(ArchiveState {
+            last_archived_at: None,
+            failed_count: 0,
+            last_failed_at: None,
+        });
+    };
+    Ok(ArchiveState {
+        last_archived_at: super::catalog::read_column::<Option<String>>(row, 0)?,
+        failed_count: super::catalog::read_column::<i64>(row, 1)?,
+        last_failed_at: super::catalog::read_column::<Option<String>>(row, 2)?,
+    })
+}
+
+fn table_count(captured: &super::host::Captured) -> Result<i64> {
+    captured
+        .stdout
+        .trim()
+        .parse::<i64>()
+        .map_err(|error| Error::ProtocolFailed {
+            detail: format!("the table count could not be read: {error}"),
+        })
+}
+
+async fn drop_scratch(call: &Call, scratch: &str) -> bool {
+    let captured =
+        super::host::capture_program(call, "dropdb", &[scratch.to_owned()], PROGRAM_TIMEOUT).await;
+    match captured {
+        Ok(captured) => captured.exit_code == Some(0),
+        Err(_) => false,
+    }
+}
+
+pub fn policy(call: Call, args: PolicySetArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        let format = backup_format(&args.format)?;
+        let backup_policy = BackupPolicy {
+            schedule_hours: args.schedule_hours,
+            keep: args.keep,
+            format,
+        };
+        let data_dir = call.settings().paths.data_dir.clone();
+        crate::config::profile::create_private_directory(&data_dir).map_err(|source| {
+            Error::ConfigUnwritable {
+                path: data_dir.clone(),
+                source,
+            }
+        })?;
+        let path = policy_path(&data_dir);
+        write_policy(&path, &backup_policy)?;
+        let payload = PolicySet {
+            file: path.display().to_string(),
+            policy: backup_policy,
+        };
+        let text = payload.render();
+        Ok(ToolOutput::structured(&payload, text)?.into())
+    })
+}
+
+pub fn status(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        let directory = super::host::output_dir(&call)?;
+        let listing = super::backup::list_backups(&directory, super::LIST_CAP)?;
+        let policy = read_policy(&call.settings().paths.data_dir)?;
+        let due = policy
+            .as_ref()
+            .is_some_and(|policy| match listing.newest_seconds_ago {
+                None => true,
+                Some(age) => age >= u64::from(policy.schedule_hours).saturating_mul(3_600),
+            });
+        let archive = archive_state(&call).await?;
+        let payload = BackupStatus {
+            directory: listing.directory,
+            policy,
+            backups: listing.entries.len() as u64,
+            total_bytes: listing.total_bytes,
+            newest_seconds_ago: listing.newest_seconds_ago,
+            due,
+            archive,
+        };
+        let text = payload.render();
+        Ok(ToolOutput::structured(&payload, text)?.into())
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "Must be true: the run may remove backups older than the policy's kept count."
+    )]
+    pub confirm: bool,
+}
+
+pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        if !args.confirm {
+            return Err(Error::ConfirmationRequired {
+                operation: "pg_backup_run".to_owned(),
+            }
+            .into());
+        }
+        let directory = super::host::output_dir(&call)?;
+        let policy = read_policy(&call.settings().paths.data_dir)?;
+        let format = match &policy {
+            Some(policy) => policy.format.clone(),
+            None => DEFAULT_FORMAT.to_owned(),
+        };
+        let format = backup_format(&format)?;
+        let name = super::host::output_name("file", &backup_file_name(epoch_nanos()))?;
+        let (path, staging) = if format == "directory" {
+            super::host::prepared_directory(&directory, &name)?
+        } else {
+            super::host::prepared_file(&directory, &name)?
+        };
+        let is_directory = format == "directory";
+        let database = call.settings().database.value.clone();
+        let schema = call.settings().schema.value.clone();
+        let arguments = dump_arguments(&database, &schema, &format, &staging);
+        let captured =
+            super::host::capture_program(&call, "pg_dump", &arguments, DUMP_TIMEOUT).await;
+        let captured = match captured {
+            Ok(captured) if captured.exit_code == Some(0) => captured,
+            Ok(captured) => {
+                discard(&staging, is_directory);
+                return Err(Error::SubprocessFailed {
+                    program: "pg_dump".to_owned(),
+                    status: failure_status(captured.exit_code, &captured.stderr),
+                }
+                .into());
+            }
+            Err(error) => {
+                discard(&staging, is_directory);
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = std::fs::rename(&staging, &path) {
+            discard(&staging, is_directory);
+            return Err(Error::ConfigUnwritable {
+                path: path.clone(),
+                source: error,
+            }
+            .into());
+        }
+        let (bytes, sha256) = digest(&path)?;
+        let (pruned, warning) = match &policy {
+            Some(policy) if policy.keep > 0 => prune(&directory, policy.keep),
+            _ => (0, None),
+        };
+        let payload = BackupRun {
+            file: path.display().to_string(),
+            bytes,
+            sha256,
+            exit_code: captured.exit_code,
+            pruned,
+            warning,
+            stderr_tail: stderr_tail(&captured.stderr, STDERR_TAIL),
+        };
+        let text = payload.render();
+        Ok(ToolOutput::structured(&payload, text)?.into())
+    })
+}
+
+fn discard(path: &Path, is_directory: bool) {
+    let outcome = if is_directory {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    let _ = outcome;
+}
+
+fn epoch_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0)
+}
+
+fn digest(path: &Path) -> Result<(u64, String)> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| Error::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.is_dir() {
+        return directory_digest(path, 0);
+    }
+    let mut file = std::fs::File::open(path).map_err(|source| Error::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    hash_reader(&mut file)
+}
+
+fn hash_reader(reader: &mut impl Read) -> Result<(u64, String)> {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|source| Error::ConfigUnreadable {
+                path: PathBuf::new(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(buffer.get(..read).unwrap_or(&buffer));
+        total = total.saturating_add(read as u64);
+    }
+    Ok((total, format_hex(&hasher.finalize())))
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+fn directory_digest(path: &Path, depth: u32) -> Result<(u64, String)> {
+    use sha2::{Digest as _, Sha256};
+    let mut files = Vec::new();
+    collect_files(path, depth, &mut files);
+    files.sort();
+    let mut hasher = Sha256::new();
+    let mut total = 0_u64;
+    for file_path in files {
+        let mut file =
+            std::fs::File::open(&file_path).map_err(|source| Error::ConfigUnreadable {
+                path: file_path.clone(),
+                source,
+            })?;
+        let (bytes, hash) = hash_reader(&mut file)?;
+        total = total.saturating_add(bytes);
+        let relative = file_path
+            .strip_prefix(path)
+            .unwrap_or(&file_path)
+            .display()
+            .to_string();
+        hasher.update(relative.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(hash.as_bytes());
+        hasher.update(b"\0");
+    }
+    Ok((total, format_hex(&hasher.finalize())))
+}
+
+fn collect_files(directory: &Path, depth: u32, files: &mut Vec<PathBuf>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(std::result::Result::ok) {
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_files(&entry.path(), depth + 1, files);
+        } else {
+            files.push(entry.path());
+        }
+    }
+}
+
+fn prune(directory: &Path, keep: u32) -> (u64, Option<String>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return (
+            0,
+            Some("the output directory could not be read for pruning".to_owned()),
+        );
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("ownpg-backup-"))
+        .collect();
+    names.sort();
+    let excess = names.len().saturating_sub(keep as usize);
+    let mut pruned = 0_u64;
+    let mut warning = None;
+    for name in names.into_iter().take(excess) {
+        let path = directory.join(&name);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let outcome = if metadata.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match outcome {
+            Ok(()) => pruned = pruned.saturating_add(1),
+            Err(error) => warning = Some(format!("could not remove {name}: {error}")),
+        }
+    }
+    (pruned, warning)
+}
+
+pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        if !args.confirm {
+            return Err(Error::ConfirmationRequired {
+                operation: "pg_restore_rehearsal".to_owned(),
+            }
+            .into());
+        }
+        let directory = super::host::output_dir(&call)?;
+        let name = super::host::output_name("file", &args.file)?;
+        let path = super::host::existing_input(&directory, &name)?;
+        let database = call.settings().database.value.clone();
+        let schema = call.settings().schema.value.clone();
+        let scratch = scratch_database_name(epoch_nanos(), std::process::id());
+        let created = super::host::capture_program(
+            &call,
+            "createdb",
+            std::slice::from_ref(&scratch),
+            PROGRAM_TIMEOUT,
+        )
+        .await;
+        match created {
+            Ok(captured) if captured.exit_code == Some(0) => {}
+            Ok(captured) => {
+                let status = failure_status(captured.exit_code, &captured.stderr);
+                return Err(Error::SubprocessFailed {
+                    program: "createdb".to_owned(),
+                    status,
+                }
+                .into());
+            }
+            Err(error) => {
+                return Err(error.into());
+            }
+        }
+        match super::host::capture_program(
+            &call,
+            "psql",
+            &create_schema_arguments(&scratch, &schema),
+            PROGRAM_TIMEOUT,
+        )
+        .await
+        {
+            Ok(captured) if captured.exit_code == Some(0) => {}
+            Ok(captured) => {
+                let status = failure_status(captured.exit_code, &captured.stderr);
+                drop_scratch(&call, &scratch).await;
+                return Err(Error::SubprocessFailed {
+                    program: "psql".to_owned(),
+                    status,
+                }
+                .into());
+            }
+            Err(error) => {
+                drop_scratch(&call, &scratch).await;
+                return Err(error.into());
+            }
+        }
+        let restore = super::host::capture_program(
+            &call,
+            "pg_restore",
+            &restore_arguments(&scratch, &schema, &path),
+            PROGRAM_TIMEOUT,
+        )
+        .await;
+        let restored_count = super::host::capture_program(
+            &call,
+            "psql",
+            &table_count_arguments(&scratch, &schema),
+            PROGRAM_TIMEOUT,
+        )
+        .await;
+        let source_count = super::host::capture_program(
+            &call,
+            "psql",
+            &table_count_arguments(&database, &schema),
+            PROGRAM_TIMEOUT,
+        )
+        .await;
+        let dropped = drop_scratch(&call, &scratch).await;
+        let restore = restore?;
+        let tables_source = table_count(&source_count?)?;
+        let tables_restored = table_count(&restored_count?)?;
+        let payload = Rehearsal {
+            file: path.display().to_string(),
+            scratch_database: scratch,
+            tables_source,
+            tables_restored,
+            restored: restore.exit_code == Some(0)
+                && tables_restored == tables_source
+                && tables_restored >= 0,
+            dropped,
+            stderr_tail: stderr_tail(&restore.stderr, STDERR_TAIL),
+        };
+        let text = payload.render();
+        Ok(ToolOutput::structured(&payload, text)?.into())
+    })
+}
+
+pub fn routes() -> Result<Vec<Route>> {
+    Ok(vec![
+        route::<PolicySetArgs, PolicySet, _>(
+            &tool_specs::PG_BACKUP_POLICY_SET,
+            POLICY_SET_DESCRIPTION,
+            policy,
+        )?,
+        route::<super::health::NoArgs, BackupStatus, _>(
+            &tool_specs::PG_BACKUP_STATUS,
+            STATUS_DESCRIPTION,
+            status,
+        )?,
+        route::<RunArgs, BackupRun, _>(&tool_specs::PG_BACKUP_RUN, RUN_DESCRIPTION, run)?,
+        route::<RehearsalArgs, Rehearsal, _>(
+            &tool_specs::PG_RESTORE_REHEARSAL,
+            REHEARSAL_DESCRIPTION,
+            rehearsal,
+        )?,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_policy_round_trips_through_the_data_dir() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(read_policy(directory.path()).unwrap(), None);
+        let policy = BackupPolicy {
+            schedule_hours: 6,
+            keep: 14,
+            format: "custom".to_owned(),
+        };
+        let path = policy_path(directory.path());
+        write_policy(&path, &policy).unwrap();
+        assert_eq!(read_policy(directory.path()).unwrap(), Some(policy));
+    }
+
+    #[test]
+    fn a_malformed_policy_is_a_config_invalid_error() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(policy_path(directory.path()), b"{ not json").unwrap();
+        let error = read_policy(directory.path()).unwrap_err();
+        assert_eq!(error.id(), crate::error::ErrorId::ConfigInvalid);
+        assert!(error.to_string().contains("backup-policy"));
+    }
+
+    #[test]
+    fn only_the_four_backup_formats_are_accepted() {
+        for format in ["plain", "custom", "directory", "tar"] {
+            assert_eq!(backup_format(format).unwrap(), format);
+        }
+        for bad in ["", "sql", "CUSTOM", "tar.gz", "custom;"] {
+            assert!(backup_format(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn names_and_arguments_are_built_without_a_round_trip() {
+        assert_eq!(
+            backup_file_name(1_700_000_000),
+            "ownpg-backup-1700000000.dump"
+        );
+        assert_eq!(scratch_database_name(42, 7), "ownpg_rehearsal_42_7");
+        let path = Path::new("/backups/ownpg-backup-5.dump");
+        assert_eq!(
+            dump_arguments("app", "it's", "custom", path),
+            vec![
+                "--dbname=app".to_owned(),
+                "--schema=\"it's\"".to_owned(),
+                "--format=custom".to_owned(),
+                "--file=/backups/ownpg-backup-5.dump".to_owned(),
+            ]
+        );
+        assert_eq!(
+            restore_arguments("ownpg_rehearsal_7", "app", path),
+            vec![
+                "--dbname=ownpg_rehearsal_7".to_owned(),
+                "--exit-on-error".to_owned(),
+                "--schema=app".to_owned(),
+                "/backups/ownpg-backup-5.dump".to_owned(),
+            ]
+        );
+        let created = create_schema_arguments("ownpg_rehearsal_7", "it's");
+        assert!(
+            created
+                .iter()
+                .any(|part| part == "CREATE SCHEMA IF NOT EXISTS \"it's\"")
+        );
+        let count = table_count_arguments("ownpg_rehearsal_7", "it's");
+        assert_eq!(count.first().map(String::as_str), Some("-d"));
+        assert_eq!(count.get(1).map(String::as_str), Some("ownpg_rehearsal_7"));
+        assert_eq!(count.get(2).map(String::as_str), Some("-tA"));
+        assert_eq!(
+            count.get(4).map(String::as_str),
+            Some("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'it''s'")
+        );
+    }
+
+    #[test]
+    fn the_scratch_name_carries_the_epoch_suffix() {
+        let name = scratch_database_name(86_400, 7);
+        assert!(name.starts_with("ownpg_rehearsal_"));
+        assert_eq!(name.trim_start_matches("ownpg_rehearsal_"), "86400_7");
+    }
+
+    #[test]
+    fn the_stderr_tail_keeps_the_last_non_empty_lines() {
+        let text = "one\n\n two \nthree\nfour\n";
+        assert_eq!(
+            stderr_tail(text, 2),
+            vec!["three".to_owned(), "four".to_owned()]
+        );
+        assert!(stderr_tail("", 3).is_empty());
+    }
+
+    #[test]
+    fn a_rehearsal_render_names_its_counts_and_flags() {
+        let rehearsal = Rehearsal {
+            file: "/backups/ownpg-backup-1.dump".to_owned(),
+            scratch_database: "ownpg_rehearsal_1".to_owned(),
+            tables_source: 5,
+            tables_restored: 5,
+            restored: true,
+            dropped: true,
+            stderr_tail: vec!["a notice".to_owned()],
+        };
+        let text = rehearsal.render();
+        assert!(text.contains("ownpg_rehearsal_1"));
+        assert!(text.contains("tables in source: 5"));
+        assert!(text.contains("tables restored: 5"));
+        assert!(text.contains("restored: true"));
+        assert!(text.contains("a notice"));
+    }
+}

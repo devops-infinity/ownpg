@@ -46,6 +46,7 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
         Some(Command::Health(health_args)) => health::run(&health_args, &process),
         Some(Command::Config(config)) => config_cmd::run(&args.global, &config, &process),
         Some(Command::Audit(crate::cli::AuditCommand::Verify { path })) => audit_cmd::verify(&path),
+        Some(Command::Audit(crate::cli::AuditCommand::Export(args))) => audit_cmd::export(&args),
         Some(Command::Update(update_args)) => update::run(&update_args),
         Some(
             Command::Man { .. } | Command::Completions { .. } | Command::Skill(..) | Command::Sbom,

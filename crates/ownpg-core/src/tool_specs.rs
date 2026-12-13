@@ -401,6 +401,119 @@ pub const PG_MIGRATION_STATUS: ToolSpec = monitoring_tool(
     "Compare migration files with the applied history",
 );
 
+pub const PG_BACKUP_POLICY_SET: ToolSpec = ToolSpec {
+    name: "pg_backup_policy_set",
+    title: "Set the backup policy",
+    group: Some(ToolGroup::Host),
+    modes: WRITE_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: false,
+    is_destructive: false,
+    is_repeat_safe: true,
+    program: None,
+    deprecated: None,
+};
+
+pub const PG_BACKUP_STATUS: ToolSpec = ToolSpec {
+    name: "pg_backup_status",
+    title: "Report the backup policy, the newest backup, and WAL archiving",
+    group: Some(ToolGroup::Host),
+    modes: ALL_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: true,
+    is_destructive: false,
+    is_repeat_safe: true,
+    program: None,
+    deprecated: None,
+};
+
+pub const PG_BACKUP_RUN: ToolSpec = ToolSpec {
+    name: "pg_backup_run",
+    title: "Take a dump under the backup policy",
+    group: Some(ToolGroup::Host),
+    modes: WRITE_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: false,
+    is_destructive: true,
+    is_repeat_safe: false,
+    program: Some("pg_dump"),
+    deprecated: None,
+};
+
+pub const PG_RESTORE_REHEARSAL: ToolSpec = ToolSpec {
+    name: "pg_restore_rehearsal",
+    title: "Restore a backup into a scratch database and compare it",
+    group: Some(ToolGroup::Host),
+    modes: WRITE_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: false,
+    is_destructive: true,
+    is_repeat_safe: false,
+    program: Some("pg_restore"),
+    deprecated: None,
+};
+
+pub const PG_MIGRATION_PLAN: ToolSpec = monitoring_tool(
+    "pg_migration_plan",
+    "List the migration files that are not applied",
+);
+
+pub const PG_MIGRATION_APPLY: ToolSpec = ToolSpec {
+    name: "pg_migration_apply",
+    title: "Apply one migration file and record it",
+    group: Some(ToolGroup::Ddl),
+    modes: WRITE_MODES,
+    scope: SCOPE_DDL,
+    is_read_only: false,
+    is_destructive: true,
+    is_repeat_safe: false,
+    program: None,
+    deprecated: None,
+};
+
+pub const PG_MIGRATION_DRIFT: ToolSpec = monitoring_tool(
+    "pg_migration_drift",
+    "Compare the live schema with the fingerprint recorded at apply",
+);
+
+pub const PG_APPROVAL: ToolSpec = write_tool(
+    "pg_approval",
+    "Request, decide, or list an approval",
+    ToolGroup::Write,
+    false,
+    false,
+);
+
+pub const PG_ALERTS: ToolSpec =
+    monitoring_tool("pg_alerts", "Evaluate the alert rules against the database");
+
+pub const PG_MASKING_RULES: ToolSpec = write_tool(
+    "pg_masking_rules",
+    "Read or set the column masking rules",
+    ToolGroup::Write,
+    false,
+    true,
+);
+
+pub const PG_SAMPLE: ToolSpec =
+    monitoring_tool("pg_sample", "Sample rows from a table with masking applied");
+
+pub const PG_COMPLIANCE_REPORT: ToolSpec = monitoring_tool(
+    "pg_compliance_report",
+    "Report the security-relevant settings and their state",
+);
+
+pub const PG_CAPACITY: ToolSpec = monitoring_tool(
+    "pg_capacity",
+    "Report sizes, connections, and the oldest transaction",
+);
+
+pub const PG_CLUSTER_ACTION: ToolSpec = maintenance_tool(
+    "pg_cluster_action",
+    "Switch over or fail over the cluster through Patroni",
+    true,
+);
+
 pub const TOOLS: &[ToolSpec] = &[
     PG_LIST_OBJECTS,
     PG_DESCRIBE,
@@ -457,6 +570,20 @@ pub const TOOLS: &[ToolSpec] = &[
     PG_BACKUP_CHECK,
     PG_TOPOLOGY,
     PG_MIGRATION_STATUS,
+    PG_BACKUP_POLICY_SET,
+    PG_BACKUP_STATUS,
+    PG_BACKUP_RUN,
+    PG_RESTORE_REHEARSAL,
+    PG_MIGRATION_PLAN,
+    PG_MIGRATION_APPLY,
+    PG_MIGRATION_DRIFT,
+    PG_APPROVAL,
+    PG_ALERTS,
+    PG_MASKING_RULES,
+    PG_SAMPLE,
+    PG_COMPLIANCE_REPORT,
+    PG_CAPACITY,
+    PG_CLUSTER_ACTION,
 ];
 
 #[must_use]
