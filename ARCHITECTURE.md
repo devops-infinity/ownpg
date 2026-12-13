@@ -18,7 +18,7 @@ OwnPG serves one PostgreSQL database and one schema to an AI client. The same to
 - `crates/ownpg`: the binary. It parses the command line, prints the answer, and holds the runtime glue.
 - `crates/ownpg-core/skill/SKILL.md`: the agent skill, built into the binary.
 - `docs/`: the operator and tool reference.
-- `tools/`: the gate, release, install, and smoke scripts, with Bats tests.
+- `scripts/`: the launchers, `devkit.py`, `devkit.toml`, the task files under `tasks/`, and the Bats tests.
 
 ## Path of a tool call
 
@@ -90,7 +90,7 @@ Tracing goes to stderr and to an optional rotated file. OpenTelemetry metrics sh
 - Unit tests sit beside their modules.
 - Integration tests live in `crates/ownpg-core/tests/live/` and need `OWNPG_TEST_DSN`.
 - Schema and help output are pinned with snapshots.
-- `tools/verify.sh` is the gate, with an 80 percent line-coverage floor.
+- `scripts/verify.sh` is the gate, with an 80 percent line-coverage floor.
 
 ## Adding a tool
 
@@ -98,4 +98,4 @@ Tracing goes to stderr and to an optional rotated file. OpenTelemetry metrics sh
 2. Add an argument type and a handler, and expose them from the group's `routes()` list.
 3. Name the tool in `skill/SKILL.md` and in `docs/tools.md`. A test fails when either misses one.
 4. Pin the schema snapshot with the snapshot test.
-5. Run `tools/verify.sh`.
+5. Run `scripts/verify.sh`.

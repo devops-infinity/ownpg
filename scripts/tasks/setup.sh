@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$REPO/tools/lib.sh"
-require_bash 4.4 "$REPO/tools/set-up-machine.sh" "$@"
+REPO="${DEVKIT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+source "$REPO/scripts/tasks/lib.sh"
+require_bash 4.4 "$REPO/scripts/tasks/setup.sh" "$@"
 shopt -s inherit_errexit
 
 BINARY="${HOME:+$HOME/.local/bin/ownpg}"
@@ -13,7 +13,7 @@ MISSING=0
 
 usage() {
 	cat <<'USAGE'
-Usage: tools/set-up-machine.sh [options]
+Usage: scripts/setup.sh -- [options]
 Prepare this machine to build, verify, and run OwnPG from a checkout. Every
 step is safe to run again.
   git hooks        point git at .githooks, so a commit is scanned and a push runs
@@ -139,7 +139,7 @@ install_tools() {
 
 shell_help() {
 	local data="${XDG_DATA_HOME:-$HOME/.local/share}/ownpg"
-	[[ -x "$BINARY" ]] || die "$BINARY is not executable; run tools/reinstall.sh first or pass --binary"
+	[[ -x "$BINARY" ]] || die "$BINARY is not executable; run scripts/install.sh first or pass --binary"
 	mkdir -p "$data/man" "$data/completions"
 	"$BINARY" man >"$data/man/ownpg.1"
 	"$BINARY" completions bash >"$data/completions/ownpg.bash"
@@ -149,7 +149,7 @@ shell_help() {
 }
 
 if [[ -n "$BINARY" && ! -x "$BINARY" && "$CHECK_ONLY" -eq 0 ]]; then
-	say WARNING "$BINARY is not installed; run tools/reinstall.sh, or pass --binary"
+	say WARNING "$BINARY is not installed; run scripts/install.sh, or pass --binary"
 fi
 report_tools
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
@@ -161,7 +161,7 @@ if [[ "$INSTALL_TOOLS" -eq 1 ]]; then
 	install_tools
 	report_tools
 fi
-"$REPO/tools/install-hooks.sh"
+"$REPO/scripts/tasks/install-hooks.sh"
 shell_help
 if [[ -n "$BINARY" && -x "$BINARY" && ":$PATH:" != *":$(dirname -- "$BINARY"):"* ]]; then
 	say INFO "add $(dirname -- "$BINARY") to PATH to use ownpg by name"

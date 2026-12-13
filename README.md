@@ -335,7 +335,7 @@ The server also offers two resource templates, `postgres://{database}/{schema}` 
 - `ownpg config`: manage connection profiles and local state (`show`, `path`, `init`, `set-password`, `unset-password`, `set-ssh-passphrase`, `unset-ssh-passphrase`).
 - `ownpg audit verify`: check that every line of an audit log chains to the one before it.
 - `ownpg man`: print a manual page, for the whole tool or one named subcommand.
-- `ownpg skill`: print the agent skill that teaches an AI client the tool choice, the safety rules, and every error remedy.
+- `ownpg skill`: print the agent skill that teaches an AI client the tool choice, the safety rules, and every error remedy. `ownpg skill install --to auto` writes it into the skills folder of every AI tool found on this machine, and `serve` does the same at startup unless `OWNPG_SKILL_AUTO_INSTALL=off`.
 - `ownpg sbom`: print a CycloneDX bill of materials for the locked dependencies.
 - `ownpg update`: check for a release newer than the running one and print the upgrade command. It never upgrades itself.
 - `ownpg completions`: print a shell completion script for bash, elvish, fish, powershell, or zsh.
@@ -404,11 +404,11 @@ File an issue at [devops-infinity/ownpg-releases](https://github.com/devops-infi
 
 These commands run on your machine and need no hosted service.
 
-- `tools/set-up-machine.sh --check` reports every tool the gate needs, with its install line for each one that is missing. Run `tools/set-up-machine.sh` to install the git hooks and write the manual page and the shell completions.
-- `tools/reinstall.sh` builds the release profile from this checkout, proves that the installed copy matches the build, and installs it under `~/.local/bin`. `--skip-gate` installs without the gate, and `--prune-only` only drops stale build data.
-- `tools/smoke.sh http://127.0.0.1:8765` checks a running server: the health routes, the MCP handshake and tool list, the REST tool list and one call, the OpenAPI document, the capabilities, and the agent skill.
-- `tools/rehearse.sh` installs the checkout, starts the server on the default port against the local PostgreSQL, runs the smoke test and the CLI cases, then stops the server and removes its temporary folder.
-- `tools/verify.sh` is the gate: formatting, clippy, tests, doc tests, MSRV, docs, advisories, dependency policy, shell checks, secret scans, and the coverage floor.
+- `scripts/setup.sh -- --check` reports every tool the gate needs, with its install line for each one that is missing. Run `scripts/setup.sh` to install the git hooks and write the manual page and the shell completions.
+- `scripts/install.sh` builds the release profile from this checkout, proves that the installed copy matches the build, and installs it under `~/.local/bin`. `-- --skip-gate` installs without the gate, and `-- --prune-only` only drops stale build data.
+- `scripts/smoke.sh -- http://127.0.0.1:8765` checks a running server: the health routes, the MCP handshake and tool list, the REST tool list and one call, the OpenAPI document, the capabilities, and the agent skill.
+- `scripts/rehearse.sh` installs the checkout, starts the server on the default port against the local PostgreSQL, runs the smoke test and the CLI cases, then stops the server and removes its temporary folder.
+- `scripts/verify.sh` is the gate: formatting, clippy, tests, doc tests, MSRV, docs, advisories, dependency policy, shell checks, secret scans, and the coverage floor.
 
 ## Contributing
 

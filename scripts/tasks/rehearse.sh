@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$REPO/tools/lib.sh"
-require_bash 4.4 "$REPO/tools/rehearse.sh" "$@"
+REPO="${DEVKIT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+source "$REPO/scripts/tasks/lib.sh"
+require_bash 4.4 "$REPO/scripts/tasks/rehearse.sh" "$@"
 shopt -s inherit_errexit
 
 PORT=8765
@@ -19,7 +19,7 @@ WORK=""
 
 usage() {
 	cat <<'USAGE'
-Usage: tools/rehearse.sh [options]
+Usage: scripts/rehearse.sh -- [options]
 Rehearse an installed OwnPG on this machine, the way the rehearsal skill says.
 It installs the current checkout into a temporary directory, starts the HTTP
 server on 127.0.0.1:8765 against the local PostgreSQL, runs the smoke test and
@@ -101,9 +101,9 @@ plan() {
 rehearsal plan
   binary:      $bin
   server:      $BASE, database $DATABASE, role $ROLE, PostgreSQL port $PG_PORT
-  install:     ${BINARY:-tools/reinstall.sh --dir <temporary folder>}$([[ "$SKIP_GATE" -eq 1 ]] && printf ' --skip-gate')
-  cases:       --version, --help, man, skill, completions bash, doctor, health
-  smoke:       tools/smoke.sh $BASE
+  install:     ${BINARY:-scripts/install.sh -- --dir <temporary folder>}$([[ "$SKIP_GATE" -eq 1 ]] && printf ' --skip-gate')
+  cases:       --version, --help, man, skill, skill install, completions bash, doctor, health, a dump, a backup check, the migration status, the Prometheus counters
+  smoke:       scripts/smoke.sh -- $BASE
   cleanup:     stop the server and $([[ "$KEEP" -eq 1 ]] && printf 'keep' || printf 'remove') the temporary folder
 PLAN
 }
@@ -146,7 +146,8 @@ port_busy && die "port $PORT is already in use; stop that process first"
 command -v curl >/dev/null 2>&1 || die "curl is not installed; install it with: brew install curl"
 
 WORK="$(mktemp -d /tmp/ownpg-rehearsal.XXXXXX)"
-mkdir -p "$WORK/home" "$WORK/config" "$WORK/data" "$WORK/state" "$WORK/cache" "$WORK/bin"
+mkdir -p "$WORK/home" "$WORK/config" "$WORK/data" "$WORK/state" "$WORK/cache" "$WORK/bin" "$WORK/backups"
+chmod 700 "$WORK/backups"
 export HOME="$WORK/home"
 export XDG_CONFIG_HOME="$WORK/config"
 export XDG_DATA_HOME="$WORK/data"
@@ -156,14 +157,21 @@ export XDG_CACHE_HOME="$WORK/cache"
 if [[ -z "$BINARY" ]]; then
 	INSTALL_ARGS=(--dir "$WORK/bin")
 	[[ "$SKIP_GATE" -eq 0 ]] || INSTALL_ARGS+=(--skip-gate)
-	"$REPO/tools/reinstall.sh" "${INSTALL_ARGS[@]}"
+	"$REPO/scripts/install.sh" -- "${INSTALL_ARGS[@]}"
 	BINARY="$WORK/bin/ownpg"
 fi
 [[ -x "$BINARY" ]] || die "$BINARY is not executable"
 
+"$BINARY" skill install --to "$WORK/skills" >/dev/null || die "the skill install case failed"
+[[ -f "$WORK/skills/ownpg/SKILL.md" ]] || die "the skill install wrote no file"
+cmp <("$BINARY" skill) "$WORK/skills/ownpg/SKILL.md" ||
+	die "the installed skill differs from the printed one"
+say SUCCESS "skill install"
+
 "$BINARY" serve --http --auth none \
 	--database "$DATABASE" --user "$ROLE" \
 	--host 127.0.0.1 --port "$PG_PORT" --bind "127.0.0.1:$PORT" \
+	--tools monitoring,host --output-dir "$WORK/backups" \
 	--audit-path "$WORK/audit.jsonl" >"$WORK/server.out" 2>"$WORK/server.err" &
 SERVER_PID=$!
 for ((attempt = 0; attempt < 30; attempt++)); do
@@ -179,6 +187,11 @@ curl -fsS "$BASE/healthz/live" >/dev/null 2>&1 || {
 	die "the server did not answer at $BASE/healthz/live"
 }
 say SUCCESS "server is ready at $BASE"
+[[ -f "$WORK/home/.claude/skills/ownpg/SKILL.md" ]] ||
+	die "the server did not install the agent skill in HOME"
+cmp <("$BINARY" skill) "$WORK/home/.claude/skills/ownpg/SKILL.md" ||
+	die "the skill installed by the server differs from the printed one"
+say SUCCESS "skill auto install on serve"
 
 case_ok() {
 	local name="$1"
@@ -197,7 +210,72 @@ case_ok "completions bash" "$BINARY" completions bash
 case_ok "doctor" "$BINARY" doctor --database "$DATABASE" --user "$ROLE" --host 127.0.0.1 --port "$PG_PORT"
 case_ok "health" "$BINARY" health --bind "127.0.0.1:$PORT"
 
-"$REPO/tools/smoke.sh" "$BASE"
+say INFO "rehearsing the backup and migration tools"
+mkdir -p "$WORK/migrations"
+printf 'SELECT 1;\n' >"$WORK/migrations/0001_smoke.sql"
+curl -fsS -X POST "$BASE/v1/tools/pg_dump" \
+	-H 'content-type: application/json' \
+	-d '{"file":"rehearse.dump","format":"custom"}' >"$WORK/dump.json" ||
+	die "the backup rehearsal could not take a dump"
+curl -fsS -X POST "$BASE/v1/tools/pg_backup_list" \
+	-H 'content-type: application/json' \
+	-d '{}' >"$WORK/backup-list.json" ||
+	die "the backup rehearsal could not list the backups"
+curl -fsS -X POST "$BASE/v1/tools/pg_backup_check" \
+	-H 'content-type: application/json' \
+	-d '{"file":"rehearse.dump"}' >"$WORK/backup-check.json" ||
+	die "the backup rehearsal could not check the archive"
+curl -fsS -X POST "$BASE/v1/tools/pg_migration_status" \
+	-H 'content-type: application/json' \
+	-d "{\"directory\":\"$WORK/migrations\"}" >"$WORK/migration.json" ||
+	die "the migration status rehearsal failed"
+backup_bad_code=$(curl -sS -o "$WORK/backup-bad.json" -w '%{http_code}' \
+	-X POST "$BASE/v1/tools/pg_backup_check" -H 'content-type: application/json' \
+	-d '{"file":"../outside.dump"}')
+migration_bad_code=$(curl -sS -o "$WORK/migration-bad.json" -w '%{http_code}' \
+	-X POST "$BASE/v1/tools/pg_migration_status" -H 'content-type: application/json' \
+	-d '{"directory":"relative"}')
+printf '%s %s\n' "$backup_bad_code" "$migration_bad_code" >"$WORK/bad-status.txt"
+python3 - "$WORK" <<'PYJSON'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+
+
+def content(name):
+    with (root / name).open() as handle:
+        answer = json.load(handle)
+    if answer.get("isError") is True:
+        raise SystemExit(f"{name} failed: {answer}")
+    return answer.get("structuredContent") or {}
+
+
+dump = content("dump.json")
+if dump.get("exit_code") != 0:
+    raise SystemExit(f"pg_dump did not exit 0: {dump.get('stderr_tail')}")
+listing = content("backup-list.json")
+if not any(item.get("name") == "rehearse.dump" for item in listing.get("entries", [])):
+    raise SystemExit("pg_backup_list does not name rehearse.dump")
+check = content("backup-check.json")
+if check.get("readable") is not True or check.get("object_count", 0) < 1:
+    raise SystemExit(f"pg_backup_check did not read the archive: {check.get('detail')}")
+migration = content("migration.json")
+if migration.get("pending", 0) < 1:
+    raise SystemExit("pg_migration_status did not report the sample file as pending")
+codes = (root / "bad-status.txt").read_text().split()
+if codes != ["400", "400"]:
+    raise SystemExit(f"a bad argument did not answer 400: {codes}")
+for name in ("backup-bad.json", "migration-bad.json"):
+    body = json.loads((root / name).read_text())
+    if body.get("code") != "argument.invalid":
+        raise SystemExit(f"{name} did not carry argument.invalid: {body}")
+print(f"backup holds {check.get('object_count')} objects, migrations pending {migration.get('pending')}")
+PYJSON
+say SUCCESS "backup and migration tools answered"
+
+"$REPO/scripts/smoke.sh" -- "$BASE"
 
 kill -TERM "$SERVER_PID"
 wait "$SERVER_PID"

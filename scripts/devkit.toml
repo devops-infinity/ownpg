@@ -1,0 +1,114 @@
+[project]
+name = "ownpg"
+stack = ["rust", "docker"]
+
+[[tool]]
+name = "cargo"
+hint = "install the Rust toolchain with rustup"
+
+[[tool]]
+name = "rustfmt"
+hint = "rustup component add rustfmt"
+
+[[tool]]
+name = "cargo-clippy"
+hint = "rustup component add clippy"
+
+[[tool]]
+name = "shellcheck"
+hint = "brew install shellcheck"
+
+[[tool]]
+name = "shfmt"
+hint = "brew install shfmt"
+
+[[tool]]
+name = "bats"
+hint = "brew install bats-core"
+
+[[tool]]
+name = "gitleaks"
+hint = "brew install gitleaks"
+
+[[tool]]
+name = "python3"
+hint = "brew install python3"
+
+[[tool]]
+name = "jq"
+hint = "brew install jq"
+
+[[tool]]
+name = "cargo-machete"
+hint = "cargo install --locked cargo-machete"
+
+[[tool]]
+name = "cargo-audit"
+hint = "cargo install --locked cargo-audit"
+
+[[tool]]
+name = "cargo-deny"
+hint = "cargo install --locked cargo-deny"
+
+[[tool]]
+name = "cargo-nextest"
+optional = true
+hint = "cargo install --locked cargo-nextest"
+
+[[tool]]
+name = "cargo-llvm-cov"
+optional = true
+hint = "cargo install --locked cargo-llvm-cov"
+
+[[tool]]
+name = "cargo-about"
+optional = true
+hint = "cargo install --locked cargo-about; the release needs it"
+
+[[service]]
+name = "postgres"
+host = "127.0.0.1"
+port = 5432
+hint = "start the local PostgreSQL server, then run this again"
+
+[[setup]]
+name = "machine"
+run = ["bash", "scripts/tasks/setup.sh"]
+pass_args = true
+hint = "install the missing tool, then run this again"
+
+[[verify]]
+name = "gate"
+run = ["bash", "scripts/tasks/verify.sh"]
+timeout_secs = 14400
+hint = "the failing check and the command that fixes it are in the log"
+
+[[install]]
+name = "build"
+run = ["bash", "scripts/tasks/install.sh"]
+pass_args = true
+timeout_secs = 14400
+hint = "pass --skip-gate after the separator to install without the gate"
+
+[[smoke]]
+name = "server"
+run = ["bash", "scripts/tasks/smoke.sh"]
+pass_args = true
+hint = "start the server first, then pass its base URL after the separator"
+
+[[rehearse]]
+name = "end-to-end"
+run = ["bash", "scripts/tasks/rehearse.sh"]
+pass_args = true
+timeout_secs = 14400
+services = ["postgres"]
+hint = "pass --skip-gate after the separator when the gate already passed on this tree"
+
+[[release]]
+name = "cut"
+run = ["bash", "scripts/tasks/release.sh"]
+pass_args = true
+timeout_secs = 28800
+clean_tree = true
+needs_verify = true
+hint = "run scripts/verify.sh on this clean tree first, then pass the release flags after the separator"
