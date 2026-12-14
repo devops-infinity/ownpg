@@ -11,7 +11,8 @@ With no command, `ownpg` serves over stdio with the default settings.
 Usage: ownpg [OPTIONS] [COMMAND]
 
 Commands:
-  serve        Serve the database to an MCP client over stdio (the default command)
+  serve        Serve the database to an MCP client over stdio or Streamable HTTP (the default
+               command)
   doctor       Check the connection and the settings, and report every attempt
   health       Ask a running HTTP server whether it is ready; exit 0 when it is and 1 when it is not
   config       Manage connection profiles and local state
@@ -21,6 +22,7 @@ Commands:
   sbom         Print a CycloneDX bill of materials for the locked dependencies
   update       Check the latest release; it never upgrades itself
   completions  Write a shell completion script to stdout
+  version      Print the version line, the same as --version
 
 Options:
   -v, --verbose...
@@ -62,14 +64,14 @@ EXAMPLES:
   ownpg completions zsh > ~/.zfunc/_ownpg
 
 EXIT CODES:
-  0 success   1 runtime failure   2 usage or configuration   4 refused by policy
+  0 success   1 runtime failure   2 usage or configuration error   4 refused by policy
   5 external failure   130 interrupted   101 a bug
 
 Documentation: https://github.com/devops-infinity/ownpg-releases
   Report a bug: https://github.com/devops-infinity/ownpg-releases/issues/new
 
 ===== ownpg serve =====
-Serve the database to an MCP client over stdio (the default command)
+Serve the database to an MCP client over stdio or Streamable HTTP (the default command)
 
 Usage: ownpg serve [OPTIONS]
 
@@ -1036,8 +1038,11 @@ Check the latest release; it never upgrades itself
 Usage: ownpg update [OPTIONS]
 
 Options:
-      --json
-          Print JSON instead of text
+      --format <FORMAT>
+          Report shape
+          
+          [default: text]
+          [possible values: text, json]
 
   -v, --verbose...
           More log detail on stderr; repeat for trace. Composes with RUST_LOG
@@ -1079,6 +1084,42 @@ Arguments:
           The shell to generate for
           
           [possible values: bash, elvish, fish, powershell, zsh]
+
+Options:
+  -v, --verbose...
+          More log detail on stderr; repeat for trace. Composes with RUST_LOG
+
+  -q, --quiet
+          Only errors on stderr
+
+      --no-input
+          Never prompt; fail instead. Implied by CI=true [env: OWNPG_NO_INPUT]
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr
+          
+          [default: text]
+          [possible values: text, json]
+
+      --log-file <PATH>
+          Also write logs to this file, rotated daily with the newest eight files kept. A bare name
+          lands under the log directory (see `config path`)
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory
+          
+          [env: OWNPG_CONFIG]
+
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version
+
+===== ownpg version =====
+Print the version line, the same as --version
+
+Usage: ownpg version [OPTIONS]
 
 Options:
   -v, --verbose...

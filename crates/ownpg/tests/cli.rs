@@ -604,9 +604,24 @@ fn an_unknown_manual_command_carries_its_error_id_and_the_usage_class() {
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("error: `nope` is not a command"))
         .stderr(predicate::str::contains(
-            "try: Use one of: serve, doctor, health, config, audit, man, skill, sbom, update, completions.",
+            "try: Use one of: serve, doctor, health, config, audit, man, skill, sbom, update, completions, version.",
         ))
         .stderr(predicate::str::contains("code: command.unknown"));
+}
+
+#[test]
+fn the_version_command_prints_exactly_what_the_version_flag_does() {
+    let flag = ownpg()
+        .arg("--version")
+        .output()
+        .expect("the version flag runs");
+    let command = ownpg()
+        .arg("version")
+        .output()
+        .expect("the version command runs");
+    assert_eq!(command.status.code(), Some(0));
+    assert_eq!(command.stdout, flag.stdout);
+    assert!(command.stderr.is_empty());
 }
 
 #[test]

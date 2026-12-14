@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::cli::UpdateArgs;
+use crate::cli::{OutputFormatOption, UpdateArgs};
 use crate::output::emit;
 use ownpg_core::error::{Error, Result};
 use ownpg_core::{ExitClass, tool_specs};
@@ -15,7 +15,7 @@ pub(crate) fn run(args: &UpdateArgs) -> Result<ExitClass> {
     let latest = fetch(RELEASES_URL)?;
     let current = ownpg_core::VERSION.to_owned();
     let update = newer(&latest, &current);
-    if args.json {
+    if args.format == OutputFormatOption::Json {
         let document = json!({
             "current": current,
             "latest": latest,
