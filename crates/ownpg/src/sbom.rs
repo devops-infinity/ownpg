@@ -144,7 +144,10 @@ fn component(package: &Locked, licenses: &BTreeMap<String, String>) -> Value {
         );
     }
     let key = format!("{}@{}", package.name, package.version);
-    if let Some(expression) = licenses.get(&key)
+    if let Some(expression) = licenses
+        .get(&key)
+        .map(String::as_str)
+        .or_else(|| package.source.is_none().then_some("MIT OR Apache-2.0"))
         && let Some(object) = component.as_object_mut()
     {
         object.insert("licenses".to_owned(), license_choice(expression));
@@ -326,7 +329,9 @@ dependencies = [
                 .as_array()
                 .expect("dependsOn")
                 .iter()
-                .any(|item| item.as_str() == Some("pkg:cargo/ownpg-core@2.0.0"))
+                .any(|item| {
+                    item.as_str() == Some(&format!("pkg:cargo/ownpg-core@{}", ownpg_core::VERSION))
+                })
         );
         let serde = components
             .iter()

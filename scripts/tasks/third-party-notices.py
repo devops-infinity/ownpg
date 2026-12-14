@@ -300,6 +300,8 @@ def render(about, lock_packages, output_name):
 def license_map(metadata):
     mapping = {}
     for package in metadata.get("packages", []):
+        if package.get("source") is None:
+            continue
         license_text = " ".join(str(package.get("license") or "").split())
         if not license_text:
             continue
