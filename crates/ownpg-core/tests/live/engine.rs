@@ -833,6 +833,7 @@ async fn a_call_with_its_own_timeout_outlives_a_shorter_transaction_timeout() {
         .await
         .expect("the engine starts");
     if !engine.features().supports_transaction_timeout() {
+        eprintln!("this server does not support transaction_timeout; the test is skipped");
         return;
     }
     let caps = Caps {

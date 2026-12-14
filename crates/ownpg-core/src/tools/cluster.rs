@@ -123,7 +123,7 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
         let operation = validate(&args)?;
         let base = base_url()?;
         let url = request_url(&base, operation);
-        crate::server::ensure_tls_provider();
+        crate::connect::tls::ensure_tls_provider();
         let client = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
         let client = client.build();
         let client = client.map_err(|error| Error::ConfigInvalid {

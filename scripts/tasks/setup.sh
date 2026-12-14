@@ -30,10 +30,16 @@ Options:
 USAGE
 }
 
+usage_error() {
+	usage >&2
+	say FAILED "$1"
+	exit 2
+}
+
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	--binary)
-		[[ $# -ge 2 ]] || die "--binary needs a path"
+		[[ $# -ge 2 ]] || usage_error "--binary needs a path"
 		BINARY="$2"
 		shift 2
 		;;
@@ -50,8 +56,7 @@ while [[ $# -gt 0 ]]; do
 		exit 0
 		;;
 	*)
-		usage >&2
-		die "unknown option: $1"
+		usage_error "unknown option: $1"
 		;;
 	esac
 done

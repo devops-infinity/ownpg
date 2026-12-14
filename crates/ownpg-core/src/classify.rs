@@ -274,7 +274,7 @@ pub fn classify(sql: &str) -> Result<Classification> {
     let fingerprint = pg_query::fingerprint(sql, 0, 0)
         .map(|integer| integer.hex)
         .unwrap_or_default();
-    let sql_sha256 = crate::audit::sha256_hex(sql.trim().as_bytes());
+    let sql_sha256 = crate::hash::sha256_hex(sql.trim().as_bytes());
     let normalized = pg_query::normalize(sql).unwrap_or_default();
     let top = tree
         .pointer("/stmts/0/stmt/node")
@@ -506,6 +506,10 @@ fn strip_locations(node: &mut Value) {
 }
 
 const DROP_CASCADE: i64 = pg_query::protobuf::DropBehavior::DropCascade as i64;
+const PUBLICATION_DROP_OBJECTS: i64 =
+    pg_query::protobuf::AlterPublicationAction::ApDropObjects as i64;
+const PUBLICATION_SET_OBJECTS: i64 =
+    pg_query::protobuf::AlterPublicationAction::ApSetObjects as i64;
 const ALTER_DROP_COLUMN: i64 = pg_query::protobuf::AlterTableType::AtDropColumn as i64;
 const ALTER_DROP_CONSTRAINT: i64 = pg_query::protobuf::AlterTableType::AtDropConstraint as i64;
 const ALTER_COLUMN_TYPE: i64 = pg_query::protobuf::AlterTableType::AtAlterColumnType as i64;
@@ -1003,11 +1007,11 @@ fn record_key(key: &str, child: &Value, found: &mut Findings) {
             }
         }
         "AlterPublicationStmt" => match child.get("action").and_then(Value::as_i64) {
-            Some(2) => note_destructive(
+            Some(PUBLICATION_DROP_OBJECTS) => note_destructive(
                 found,
                 "ALTER PUBLICATION DROP TABLE stops replicating the named tables",
             ),
-            Some(3) => note_destructive(
+            Some(PUBLICATION_SET_OBJECTS) => note_destructive(
                 found,
                 "ALTER PUBLICATION SET TABLE replaces the whole table list; any table left out stops replicating",
             ),

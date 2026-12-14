@@ -396,10 +396,18 @@ pub const PG_TOPOLOGY: ToolSpec = monitoring_tool(
     "Report the cluster topology and failover readiness",
 );
 
-pub const PG_MIGRATION_STATUS: ToolSpec = monitoring_tool(
-    "pg_migration_status",
-    "Compare migration files with the applied history",
-);
+pub const PG_MIGRATION_STATUS: ToolSpec = ToolSpec {
+    name: "pg_migration_status",
+    title: "Compare migration files with the applied history",
+    group: Some(ToolGroup::Host),
+    modes: READ_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: true,
+    is_destructive: false,
+    is_repeat_safe: true,
+    program: None,
+    deprecated: None,
+};
 
 pub const PG_BACKUP_POLICY_SET: ToolSpec = ToolSpec {
     name: "pg_backup_policy_set",
@@ -453,10 +461,18 @@ pub const PG_RESTORE_REHEARSAL: ToolSpec = ToolSpec {
     deprecated: None,
 };
 
-pub const PG_MIGRATION_PLAN: ToolSpec = monitoring_tool(
-    "pg_migration_plan",
-    "List the migration files that are not applied",
-);
+pub const PG_MIGRATION_PLAN: ToolSpec = ToolSpec {
+    name: "pg_migration_plan",
+    title: "List the migration files that are not applied",
+    group: Some(ToolGroup::Host),
+    modes: READ_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: true,
+    is_destructive: false,
+    is_repeat_safe: true,
+    program: None,
+    deprecated: None,
+};
 
 pub const PG_MIGRATION_APPLY: ToolSpec = ToolSpec {
     name: "pg_migration_apply",
@@ -471,10 +487,18 @@ pub const PG_MIGRATION_APPLY: ToolSpec = ToolSpec {
     deprecated: None,
 };
 
-pub const PG_MIGRATION_DRIFT: ToolSpec = monitoring_tool(
-    "pg_migration_drift",
-    "Compare the live schema with the fingerprint recorded at apply",
-);
+pub const PG_MIGRATION_DRIFT: ToolSpec = ToolSpec {
+    name: "pg_migration_drift",
+    title: "Compare the live schema with the fingerprint recorded at apply",
+    group: Some(ToolGroup::Host),
+    modes: READ_MODES,
+    scope: SCOPE_HOST,
+    is_read_only: true,
+    is_destructive: false,
+    is_repeat_safe: true,
+    program: None,
+    deprecated: None,
+};
 
 pub const PG_APPROVAL: ToolSpec = write_tool(
     "pg_approval",

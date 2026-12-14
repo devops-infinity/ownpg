@@ -10,6 +10,16 @@ use tokio_postgres::NoTls;
 pub(crate) const DSN_VARIABLE: &str = "OWNPG_TEST_DSN";
 pub(crate) const PGBOUNCER_DSN_VARIABLE: &str = "OWNPG_TEST_PGBOUNCER_DSN";
 
+pub(crate) fn requires_tcp_host(host: &str) -> bool {
+    if host.starts_with('/') {
+        eprintln!(
+            "the {DSN_VARIABLE} host is a Unix socket path; the SSH tunnel tests are skipped"
+        );
+        return false;
+    }
+    true
+}
+
 pub(crate) fn pgbouncer_admin_dsn() -> Option<String> {
     std::env::var(PGBOUNCER_DSN_VARIABLE)
         .ok()

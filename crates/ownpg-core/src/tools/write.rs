@@ -856,7 +856,7 @@ pub fn run_write(call: Call, args: RunWriteArgs) -> BoxFuture<'static, Outcome> 
 }
 
 fn unparsed_reply(sql: &str, args: &RunWriteArgs, failure: ToolFailure) -> Outcome {
-    let fingerprint: String = crate::audit::sha256_hex(sql.as_bytes())
+    let fingerprint: String = crate::hash::sha256_hex(sql.as_bytes())
         .chars()
         .take(16)
         .collect();

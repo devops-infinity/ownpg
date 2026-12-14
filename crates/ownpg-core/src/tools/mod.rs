@@ -92,10 +92,10 @@ impl Call {
     }
 
     #[must_use]
-    pub fn principal(&self) -> crate::server::Principal {
-        crate::server::Principal {
+    pub fn principal(&self) -> crate::identity::Principal {
+        crate::identity::Principal {
             name: self.principal.clone(),
-            kind: crate::audit::PrincipalKind::Local,
+            kind: crate::identity::PrincipalKind::Local,
             scopes: self.scopes.clone(),
         }
     }
@@ -112,7 +112,7 @@ impl Call {
 
     #[must_use]
     pub fn allows(&self, scope: &str) -> bool {
-        crate::server::scope_allowed(self.scopes.as_deref(), scope)
+        crate::identity::scope_allowed(self.scopes.as_deref(), scope)
     }
 }
 
@@ -260,6 +260,32 @@ fn summary_text(structured: &serde_json::Value, text: String) -> String {
             parts.join(", ")
         )
     }
+}
+
+pub(crate) const DIRECTORY_WALK_DEPTH: u32 = 16;
+
+pub(crate) fn tail_lines(text: &str, keep: usize) -> Vec<String> {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if lines.len() > keep {
+        lines.drain(..lines.len().saturating_sub(keep));
+    }
+    lines
+}
+
+pub(crate) fn write_private_json<T: Serialize>(
+    path: &std::path::Path,
+    value: &T,
+    label: &str,
+) -> Result<(), Error> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| Error::ProtocolFailed {
+        detail: format!("the {label} could not be serialized: {error}"),
+    })?;
+    crate::config::profile::write_private(path, &bytes)
 }
 
 #[derive(Debug)]
@@ -651,5 +677,15 @@ mod tests {
             );
         }
         assert_eq!(routes.len(), crate::tool_specs::TOOLS.len());
+    }
+
+    #[test]
+    fn the_private_json_file_holds_pretty_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rules.json");
+        let value = serde_json::json!({"columns": [{"column": "email", "strategy": "redact"}]});
+        write_private_json(&path, &value, "test rules").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, serde_json::to_vec_pretty(&value).unwrap());
     }
 }

@@ -732,29 +732,44 @@ impl Connector {
         let search_path = if is_pooled {
             String::new()
         } else {
-            client
-                .query_typed(
+            tokio::time::timeout(
+                self.settings.connection.connect_timeout.value,
+                client.query_typed(
                     "SELECT pg_catalog.set_config('search_path', $1, false)",
                     &[(&schema, tokio_postgres::types::Type::TEXT)],
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                "the session setup query timed out".into()
+            })??;
             schema
         };
-        let row = client
-            .query_typed_one(
+        let row = tokio::time::timeout(
+            self.settings.connection.connect_timeout.value,
+            client.query_typed_one(
                 "SELECT current_setting('server_version_num')::int4, current_setting('server_version'), current_user::text, current_database()::text",
                 &[],
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+            "the session setup query timed out".into()
+        })??;
         let server_version_num: i32 = row.try_get(0)?;
         let server_version: String = row.try_get(1)?;
         let role: String = row.try_get(2)?;
         let database: String = row.try_get(3)?;
         if !is_pooled && server_version_num >= 170_000 {
             let millis = self.settings.limits.transaction_timeout.value.as_millis();
-            client
-                .batch_execute(&format!("SET transaction_timeout = {millis}"))
-                .await?;
+            tokio::time::timeout(
+                self.settings.connection.connect_timeout.value,
+                client.batch_execute(&format!("SET transaction_timeout = {millis}")),
+            )
+            .await
+            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                "the session setup query timed out".into()
+            })??;
         }
         let is_tls_used = tls_used_from(used_ssl);
         let cancel = client.cancel_token();
@@ -866,7 +881,7 @@ pub fn describe_sqlstate(error: &tokio_postgres::Error) -> Error {
     }
 }
 
-fn driver_ssl_mode(mode: SslMode) -> tokio_postgres::config::SslMode {
+pub(crate) fn driver_ssl_mode(mode: SslMode) -> tokio_postgres::config::SslMode {
     match mode {
         SslMode::Disable => tokio_postgres::config::SslMode::Disable,
         SslMode::Allow | SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,

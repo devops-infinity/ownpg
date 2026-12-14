@@ -221,7 +221,7 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
-    if scratch.host.starts_with('/') {
+    if !support::requires_tcp_host(&scratch.host) {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -280,7 +280,7 @@ async fn a_jump_host_chain_reaches_the_bastion_and_then_postgresql() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
-    if scratch.host.starts_with('/') {
+    if !support::requires_tcp_host(&scratch.host) {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -328,7 +328,7 @@ async fn a_wrong_key_is_refused_with_every_method_named() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
-    if scratch.host.starts_with('/') {
+    if !support::requires_tcp_host(&scratch.host) {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -383,7 +383,7 @@ async fn an_ssh_agent_holding_the_key_authenticates_the_tunnel() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
-    if scratch.host.starts_with('/') {
+    if !support::requires_tcp_host(&scratch.host) {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -440,7 +440,7 @@ async fn an_ssh_config_alias_supplies_the_host_port_user_and_key() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
-    if scratch.host.starts_with('/') {
+    if !support::requires_tcp_host(&scratch.host) {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -493,7 +493,7 @@ async fn a_pooled_engine_opens_one_tunnel_per_pooled_connection() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
-    if scratch.host.starts_with('/') {
+    if !support::requires_tcp_host(&scratch.host) {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -552,7 +552,7 @@ async fn a_statement_running_through_a_tunnel_can_be_cancelled() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
-    if scratch.host.starts_with('/') {
+    if !support::requires_tcp_host(&scratch.host) {
         return;
     }
     let directory = tempfile::tempdir().unwrap();

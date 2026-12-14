@@ -55,7 +55,7 @@ pub fn target_digest(settings: &crate::config::Settings) -> String {
         settings.database.value,
         settings.schema.value
     );
-    crate::audit::sha256_hex(identity.as_bytes())
+    crate::hash::sha256_hex(identity.as_bytes())
         .chars()
         .take(TARGET_DIGEST_HEX_CHARS)
         .collect()

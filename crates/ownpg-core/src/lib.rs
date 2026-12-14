@@ -4,6 +4,8 @@ pub mod config;
 pub mod connect;
 pub mod engine;
 pub mod error;
+pub mod hash;
+pub mod identity;
 pub mod render;
 pub mod server;
 pub mod shape;

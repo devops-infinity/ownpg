@@ -43,7 +43,7 @@ pub(crate) fn run(args: &UpdateArgs) -> Result<ExitClass> {
 }
 
 fn fetch(url: &str) -> Result<String> {
-    ownpg_core::server::ensure_tls_provider();
+    ownpg_core::connect::tls::ensure_tls_provider();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -14,6 +14,17 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::config::{ConnectionSettings, SslMode, SslNegotiation};
 use crate::error::{Error, Result};
 
+static TLS_PROVIDER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+#[allow(deprecated)]
+pub fn ensure_tls_provider() {
+    TLS_PROVIDER.get_or_init(|| {
+        if let Err(error) = rustls::crypto::ring::default_provider().install_default() {
+            tracing::warn!(?error, "the ring crypto provider could not be installed");
+        }
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verification {
     None,
@@ -94,13 +105,7 @@ pub fn build(connection: &ConnectionSettings, target: &str) -> Result<Tls> {
         .map(|resolved_path| resolved_path.value.as_path());
     let has_client_certificate = connection.sslcert.is_some();
 
-    let driver_mode = match mode {
-        SslMode::Disable => tokio_postgres::config::SslMode::Disable,
-        SslMode::Allow | SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
-        SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
-            tokio_postgres::config::SslMode::Require
-        }
-    };
+    let driver_mode = super::driver_ssl_mode(mode);
 
     let (verification, roots) = match (mode, rootcert) {
         (SslMode::Disable, _) => (Verification::None, RootSource::NotNeeded),

@@ -2,7 +2,7 @@ use rmcp::model::JsonObject;
 use serde_json::{Value, json};
 
 use crate::error::Error;
-use crate::server::Principal;
+use crate::identity::Principal;
 use crate::tool_specs::{self, ToolSpec};
 
 const RETRY_AFTER_SECS: u64 = 2;
@@ -114,7 +114,7 @@ mod tests {
         };
         let reader = Principal::from_token(
             "reader".to_owned(),
-            crate::audit::PrincipalKind::Bearer,
+            crate::identity::PrincipalKind::Bearer,
             vec![crate::tool_specs::SCOPE_READ.to_owned()],
         );
         let suggestions = suggestions(&PG_RUN_QUERY, &error, &JsonObject::new(), &reader);

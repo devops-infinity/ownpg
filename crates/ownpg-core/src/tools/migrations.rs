@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::ddl::run_ddl;
 use super::{Call, Outcome, Route, ToolOutput, route};
-use crate::audit::sha256_hex;
 use crate::error::{Error, Result};
+use crate::hash::sha256_hex;
 use crate::render::{quote_identifier, quote_literal, verify};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
@@ -1010,6 +1010,7 @@ mod tests {
             .ok()
             .filter(|text| !text.trim().is_empty())
         else {
+            eprintln!("OWNPG_TEST_DSN is not set; the live database test is skipped");
             return;
         };
         let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)

@@ -42,6 +42,12 @@ Environment:
 USAGE
 }
 
+usage_error() {
+	usage >&2
+	say FAILED "$1"
+	exit 2
+}
+
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	--debug)
@@ -49,7 +55,7 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--dir)
-		[[ $# -ge 2 ]] || die "--dir needs a path"
+		[[ $# -ge 2 ]] || usage_error "--dir needs a path"
 		INSTALL_DIR="$2"
 		INSTALL_DIR_EXPLICIT=1
 		shift 2
@@ -67,7 +73,7 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--stale-days)
-		[[ $# -ge 2 ]] || die "--stale-days needs a number of days"
+		[[ $# -ge 2 ]] || usage_error "--stale-days needs a number of days"
 		STALE_DAYS="$2"
 		shift 2
 		;;
@@ -80,8 +86,7 @@ while [[ $# -gt 0 ]]; do
 		exit 0
 		;;
 	*)
-		usage
-		die "unknown option: $1"
+		usage_error "unknown option: $1"
 		;;
 	esac
 done

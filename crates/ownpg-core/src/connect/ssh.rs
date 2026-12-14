@@ -246,8 +246,16 @@ pub fn plan_route(settings: &SshSettings, hints: &Hints) -> Result<Vec<Hop>> {
         };
         if let Some(config) = &alias_config
             && config.is_file()
-            && let Ok(resolved) = russh_config::parse_path(config, host)
         {
+            let resolved = russh_config::parse_path(config, host).map_err(|error| {
+                ssh_error(
+                    host,
+                    format!(
+                        "the SSH config file {} could not be parsed: {error}",
+                        config.display()
+                    ),
+                )
+            })?;
             if let Some(real_host) = resolved.host_config.hostname.clone() {
                 hop.host = real_host;
             }
@@ -747,13 +755,17 @@ async fn open_system(
         )
     })?;
     builder.control_directory(socket_directory.path());
-    let session = builder
-        .connect(&bastion.host)
-        .await
-        .map_err(|error| ssh_error(&bastion.host, format!("the system ssh failed: {error}")))?;
+    let session = tokio::time::timeout(
+        settings.connect_timeout.value,
+        builder.connect(&bastion.host),
+    )
+    .await
+    .map_err(|_| ssh_error(&bastion.host, "the system ssh connect timed out"))?
+    .map_err(|error| ssh_error(&bastion.host, format!("the system ssh failed: {error}")))?;
     let socket_path = socket_directory.path().join("forward.sock");
-    session
-        .request_port_forward(
+    tokio::time::timeout(
+        settings.connect_timeout.value,
+        session.request_port_forward(
             ForwardType::Local,
             Socket::UnixSocket {
                 path: std::borrow::Cow::Borrowed(socket_path.as_path()),
@@ -762,22 +774,28 @@ async fn open_system(
                 host: std::borrow::Cow::Borrowed(target_host),
                 port: target_port,
             },
+        ),
+    )
+    .await
+    .map_err(|_| ssh_error(&bastion.host, "the port forward timed out"))?
+    .map_err(|error| {
+        ssh_error(
+            &bastion.host,
+            format!("the port forward was refused: {error}"),
         )
-        .await
-        .map_err(|error| {
-            ssh_error(
-                &bastion.host,
-                format!("the port forward was refused: {error}"),
-            )
-        })?;
-    let stream = tokio::net::UnixStream::connect(&socket_path)
-        .await
-        .map_err(|error| {
-            ssh_error(
-                &bastion.host,
-                format!("the forward socket did not answer: {error}"),
-            )
-        })?;
+    })?;
+    let stream = tokio::time::timeout(
+        settings.connect_timeout.value,
+        tokio::net::UnixStream::connect(&socket_path),
+    )
+    .await
+    .map_err(|_| ssh_error(&bastion.host, "the forward socket did not answer in time"))?
+    .map_err(|error| {
+        ssh_error(
+            &bastion.host,
+            format!("the forward socket did not answer: {error}"),
+        )
+    })?;
     let mut hop_names = jumps;
     hop_names.push(format!(
         "{}@{}:{} (system ssh)",
@@ -961,6 +979,20 @@ mod tests {
             hops[1].user, "deploy",
             "an explicit user wins over the alias"
         );
+    }
+
+    #[test]
+    fn a_malformed_ssh_config_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        std::fs::write(&config, [0xff, 0xfe, 0x00]).unwrap();
+        let error = plan_route(
+            &settings("bastion", Vec::new(), Some(config)),
+            &Hints::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.id(), crate::error::ErrorId::SshFailed);
+        assert!(error.to_string().contains("could not be parsed"), "{error}");
     }
 
     #[test]

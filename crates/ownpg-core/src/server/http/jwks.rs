@@ -296,7 +296,7 @@ fn max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 impl JwksClient {
     pub fn new(url: String) -> Result<Self, JwksError> {
-        crate::server::ensure_tls_provider();
+        crate::connect::tls::ensure_tls_provider();
         super::announce_proxy("key endpoint");
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)

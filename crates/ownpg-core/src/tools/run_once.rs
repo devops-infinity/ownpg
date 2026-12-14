@@ -104,7 +104,7 @@ pub fn fingerprint(arguments: &Map<String, Value>) -> String {
     let mut copy = arguments.clone();
     copy.remove("run_once_key");
     let canonical = canonical(&Value::Object(copy));
-    crate::audit::sha256_hex(canonical.as_bytes())
+    crate::hash::sha256_hex(canonical.as_bytes())
 }
 
 fn canonical(node: &Value) -> String {

@@ -697,6 +697,7 @@ mod tests {
             .ok()
             .filter(|text| !text.trim().is_empty())
         else {
+            eprintln!("OWNPG_TEST_DSN is not set; the live database test is skipped");
             return;
         };
         let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)

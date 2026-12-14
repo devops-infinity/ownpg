@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use super::Gatekeeper;
 use crate::config::MCP_PATH;
 use crate::error::ErrorId;
-use crate::server::{Principal, RoundTrip};
+use crate::identity::Principal;
+use crate::server::RoundTrip;
 use crate::tools::{Reply, Route, ToolFailure};
 
 pub const REST_PREFIX: &str = "/v1";

@@ -43,7 +43,7 @@ impl Metrics {
     }
 
     pub fn start(endpoint: &str, audit: Arc<Sink>, engine: Arc<Engine>) -> Result<Self> {
-        super::ensure_tls_provider();
+        crate::connect::tls::ensure_tls_provider();
         super::http::announce_proxy("metrics export");
         let exporter = opentelemetry_otlp::MetricExporter::builder()
             .with_http()

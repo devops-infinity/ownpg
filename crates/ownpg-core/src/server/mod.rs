@@ -29,23 +29,13 @@ use rmcp::task_manager::TaskExit;
 use rmcp::{RoleServer, ServerHandler};
 use tracing::Instrument as _;
 
-use crate::audit::{Decision, Entry, PrincipalKind, Sink, Transport};
+use crate::audit::{Decision, Entry, Sink, Transport};
 use crate::config::ToolGroup;
 use crate::engine::{EndedHandle, Engine};
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::identity::{Principal, PrincipalKind};
 use crate::tool_specs;
 use crate::tools::{self, Call, Context, Outcome, Reply, Route};
-
-static TLS_PROVIDER: OnceLock<()> = OnceLock::new();
-
-#[allow(deprecated)]
-pub fn ensure_tls_provider() {
-    TLS_PROVIDER.get_or_init(|| {
-        if let Err(error) = rustls::crypto::ring::default_provider().install_default() {
-            tracing::warn!(?error, "the ring crypto provider could not be installed");
-        }
-    });
-}
 
 pub const LIST_TTL_MS: u64 = 60_000;
 const MAX_TOOL_NAME_CHARS: usize = 64;
@@ -56,49 +46,6 @@ pub const SUPPORTED_VERSIONS: &[ProtocolVersion] =
 pub const WEBSITE_URL: &str = "https://github.com/devops-infinity/ownpg-releases";
 
 static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Principal {
-    pub name: String,
-    pub kind: PrincipalKind,
-    pub scopes: Option<Vec<String>>,
-}
-
-impl Principal {
-    #[must_use]
-    pub fn local(os_user: Option<&str>) -> Self {
-        match os_user {
-            Some(user) if !user.is_empty() => Self {
-                name: user.to_owned(),
-                kind: PrincipalKind::OsUser,
-                scopes: None,
-            },
-            _ => Self {
-                name: "local".to_owned(),
-                kind: PrincipalKind::Local,
-                scopes: None,
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn from_token(name: String, kind: PrincipalKind, scopes: Vec<String>) -> Self {
-        Self {
-            name,
-            kind,
-            scopes: Some(scopes),
-        }
-    }
-
-    #[must_use]
-    pub fn allows(&self, scope: &str) -> bool {
-        scope_allowed(self.scopes.as_deref(), scope)
-    }
-}
-
-pub(crate) fn scope_allowed(scopes: Option<&[String]>, scope: &str) -> bool {
-    scopes.is_none_or(|held| held.iter().any(|granted| granted == scope))
-}
 
 #[derive(Debug, Clone)]
 pub struct RoundTrip {
@@ -133,6 +80,9 @@ pub struct Server {
 
 const PARKED_INVALIDATION_CAP: usize = 64;
 const HANDLE_OWNER_CAP: usize = 256;
+const MAX_OLDER_SUBSCRIPTIONS: usize = 1024;
+const MAX_SUBSCRIPTIONS_PER_PEER: usize = 64;
+const MAX_SUBSCRIPTION_SINKS: usize = 256;
 const SERVER_REQUEST_ID: &str = "server";
 
 #[derive(Clone)]
@@ -245,7 +195,12 @@ impl Server {
     ) -> Result<Self> {
         let is_superuser = engine.role().await?.superuser;
         let settings = Arc::clone(engine.settings());
-        let policy = policy::Policy::load(&settings.paths.data_dir.join("callers.json"))?;
+        let policy_path = settings.paths.data_dir.join("callers.json");
+        let policy = tokio::task::spawn_blocking(move || policy::Policy::load(&policy_path))
+            .await
+            .map_err(|error| Error::ProtocolFailed {
+                detail: format!("the caller policy load panicked: {error}"),
+            })??;
         let loaded_tools: Vec<&'static str> = tool_specs::loaded(&settings)
             .iter()
             .map(|spec| spec.name)
@@ -264,7 +219,12 @@ impl Server {
             .collect();
         let gate = match &settings.http.state_key_file {
             Some(path) if transport == Transport::Http => {
-                tools::confirm::Gate::from_key_file(&path.value)?
+                let path = path.value.clone();
+                tokio::task::spawn_blocking(move || tools::confirm::Gate::from_key_file(&path))
+                    .await
+                    .map_err(|error| Error::ProtocolFailed {
+                        detail: format!("the state key load panicked: {error}"),
+                    })??
             }
             _ => tools::confirm::Gate::new(),
         };
@@ -1017,6 +977,41 @@ fn request_id_from(context: &RequestContext<RoleServer>) -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
+impl Server {
+    async fn require_subscribed_tables(
+        &self,
+        uris: &[String],
+    ) -> std::result::Result<(), ErrorData> {
+        let settings = self.context.settings();
+        for uri in uris {
+            let target =
+                resources::parse_uri(uri, &settings.database.value, &settings.schema.value)?;
+            let resources::ResourceTarget::Table(table) = target else {
+                continue;
+            };
+            let rows = self
+                .context
+                .engine
+                .catalog_rows(
+                    "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = ANY (ARRAY['r','p','v','m','f']) LIMIT 1",
+                    &[
+                        &settings.schema.value as &dyn crate::engine::CatalogParam,
+                        &table as &dyn crate::engine::CatalogParam,
+                    ],
+                )
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            if rows.is_empty() {
+                return Err(ErrorData::resource_not_found(
+                    format!("{uri} is not a table in the served schema"),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         self.initialize_result.clone()
@@ -1411,7 +1406,16 @@ impl ServerHandler for Server {
         &self,
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
-        Some(requested.clone())
+        let settings = self.context.settings();
+        let mut accepted = requested.clone();
+        if let Some(uris) = &requested.resource_subscriptions {
+            accepted.resource_subscriptions = Some(valid_subscription_uris(
+                uris,
+                &settings.database.value,
+                &settings.schema.value,
+            ));
+        }
+        Some(accepted)
     }
 
     async fn subscribe(
@@ -1429,18 +1433,25 @@ impl ServerHandler for Server {
             &request_id,
             started,
         )?;
-        let settings = self.context.settings();
-        resources::parse_uri(
-            &request.uri,
-            &settings.database.value,
-            &settings.schema.value,
-        )?;
+        self.require_subscribed_tables(std::slice::from_ref(&request.uri))
+            .await?;
         if let Ok(mut held) = self.older_subscriptions.lock() {
             held.retain(|(peer, _)| !peer.is_transport_closed());
+            let peer_count = held
+                .iter()
+                .filter(|(peer, _)| same_peer(peer, &context.peer))
+                .count();
             let known = held
                 .iter()
                 .any(|(peer, uri)| *uri == request.uri && same_peer(peer, &context.peer));
             if !known {
+                if peer_count >= MAX_SUBSCRIPTIONS_PER_PEER || held.len() >= MAX_OLDER_SUBSCRIPTIONS
+                {
+                    return Err(ErrorData::invalid_request(
+                        "too many subscriptions; unsubscribe first",
+                        None,
+                    ));
+                }
                 held.push((context.peer.clone(), request.uri.clone()));
             }
         }
@@ -1498,7 +1509,19 @@ impl ServerHandler for Server {
             started,
         )?;
         let sink = context.sink().clone();
+        let subscribed_tables: Vec<String> = sink
+            .accepted()
+            .resource_subscriptions
+            .clone()
+            .unwrap_or_default();
+        self.require_subscribed_tables(&subscribed_tables).await?;
         if let Ok(mut sinks) = self.sinks.lock() {
+            if sinks.len() >= MAX_SUBSCRIPTION_SINKS {
+                return Err(ErrorData::invalid_request(
+                    "too many active subscriptions on this server",
+                    None,
+                ));
+            }
             sinks.push(sink);
         }
         context.cancelled().await;
@@ -1532,6 +1555,13 @@ fn same_peer(left: &Peer<RoleServer>, right: &Peer<RoleServer>) -> bool {
     }
 }
 
+fn valid_subscription_uris(uris: &[String], database: &str, schema: &str) -> Vec<String> {
+    uris.iter()
+        .filter(|uri| resources::parse_uri(uri, database, schema).is_ok())
+        .cloned()
+        .collect()
+}
+
 async fn notify_older_peer(peer: &Peer<RoleServer>, uri: &str) {
     if let Err(error) = peer
         .notify_resource_updated(rmcp::model::ResourceUpdatedNotificationParam::new(
@@ -1557,4 +1587,23 @@ pub fn audit_probe(settings: &crate::config::Settings) -> Result<Option<std::pat
         &settings.paths.data_dir,
         settings.profile.as_deref(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_subscription_uri_is_dropped_from_the_accepted_filter() {
+        let uris = vec![
+            "postgres://app/public/users".to_owned(),
+            "postgres://other/public/users".to_owned(),
+            "postgres://app/other/users".to_owned(),
+            "not-a-uri".to_owned(),
+        ];
+        assert_eq!(
+            valid_subscription_uris(&uris, "app", "public"),
+            vec!["postgres://app/public/users".to_owned()]
+        );
+    }
 }
