@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-14
+
 ### Added
 
 - `pg_topology` reports the cluster role, standby lag, replication slots, and whether a synchronous failover target exists.
@@ -19,6 +21,38 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - `pg_alerts`, `pg_masking_rules`, `pg_sample`, `pg_capacity`, and `pg_compliance_report` add rules, masking, samples, capacity, and a security report.
 - `pg_cluster_action` calls the Patroni switchover or failover endpoint with a stated RPO and confirmation.
 - `GET /metrics/history` returns the recent counter samples, and `ownpg audit export` writes the audit lines in a time range.
+- `ownpg version` prints the version line, the same as `--version`.
+
+### Changed
+
+- `ownpg update` takes `--format text|json` in place of `--json`.
+- The installer leaves another installed copy alone when `--dir` or `OWNPG_INSTALL_DIR` is set, and reads cargo's bin directory from `CARGO_HOME`.
+- Role creation sends only a SCRAM-SHA-256 verifier.
+- The runtime is Rust 1.100.1, with the current rust image, distroless digest, cargo-auditable 0.7.8, cargo-about 0.9.3, and postgres 18.7 in the compose example.
+- The system ssh connect, port forward, and session setup are bounded by `connect_timeout`, and a malformed ssh config is reported.
+- **Breaking:** the migration read tools `pg_migration_status`, `pg_migration_plan`, and `pg_migration_drift` require a token with `ownpg:host` instead of `ownpg:read`.
+
+### Removed
+
+- `ownpg update --json`; use `ownpg update --format json`.
+- The MD5 password path in `pg_role`.
+
+### Fixed
+
+- Masking reads the parse nodes in their real shape, masks an aliased column, and refuses a masked column used outside a plain projection.
+- A stored keychain password and a `.pgpass` entry bind to the address actually dialed.
+- Write-only mode refuses COPY out, the run-once cache and task ledger are bounded, readiness and connections are capped, and an unknown tool name stops before the cache.
+- Migration DDL runs from the bytes that were hashed, a migration directory others can write is refused, a writable pg_upgrade bindir is refused, and the skill staging file is created with `create_new` at 0600.
+- Server error text is stripped of control characters and escaped, and a refused libpq setting or an unknown DSN keyword value is never echoed.
+- Free-form SQL refuses DO bodies, SET and ALTER SYSTEM grants on settings whose context is not user, a quoted identifier that contains a dot, and pg_temp in pooled mode; large-object and WAL functions count as writes.
+- Approvals record the requester and decider, require them to differ, and let one approval authorize exactly one apply.
+- The audit records the operation and target for backup, rehearsal, policy, and triage, and detects a truncated tail.
+- The pooler reports filter to the database this server serves.
+- One `tail_lines` and one atomic private JSON writer replace the duplicates; the subscription stores have caps, and a table URI must exist before it is accepted.
+
+### Security
+
+- The masking, credential-binding, COPY, statement-refusal, and file-permission fixes above close bypasses and unsafe paths.
 
 ## [1.0.1] - 2026-12-13
 
@@ -131,7 +165,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v2.0.0
 [1.0.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v1.0.1
 [1.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v1.0.0
 [0.1.2]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.2

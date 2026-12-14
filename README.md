@@ -247,7 +247,7 @@ A token file holds one token per line: the token (at least 16 characters), then 
 
 ```text
 a-long-random-token-for-client-a read-only client-a
-another-long-random-token ownpg:read,ownpg:write,ownpg:ddl migrations
+another-long-random-token ownpg:read,ownpg:write,ownpg:ddl,ownpg:host migrations
 ```
 
 For OAuth, set `OWNPG_OAUTH_ISSUER`, `OWNPG_OAUTH_JWKS_URL`, and `OWNPG_OAUTH_AUDIENCE`. A client that supports MCP's protected-resource discovery reads `/.well-known/oauth-protected-resource/mcp` to find the authorization server on its own.
@@ -337,7 +337,7 @@ The server also offers two resource templates, `postgres://{database}/{schema}` 
 - `ownpg man`: print a manual page, for the whole tool or one named subcommand.
 - `ownpg skill`: print the agent skill that teaches an AI client the tool choice, the safety rules, and every error remedy. `ownpg skill install --to auto` writes it into the skills folder of every AI tool found on this machine, and `serve` does the same at startup unless `OWNPG_SKILL_AUTO_INSTALL=off`.
 - `ownpg sbom`: print a CycloneDX bill of materials for the locked dependencies.
-- `ownpg update`: check for a release newer than the running one and print the upgrade command. It never upgrades itself.
+- `ownpg update`: check for a release newer than the running one and print the upgrade command, or a JSON document with `--format json`. It never upgrades itself.
 - `ownpg completions`: print a shell completion script for bash, elvish, fish, powershell, or zsh.
 - `ownpg version`: print the version line, the same as `ownpg --version`.
 
