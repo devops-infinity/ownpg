@@ -267,169 +267,193 @@ fn definer_search_path(schema: &str, set_config: &[String]) -> Result<String> {
     ))
 }
 
+fn routine_create(
+    call: &Call,
+    args: &RoutineArgs,
+    word: &str,
+    name: &str,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing
+        .need("language", !args.language.trim().is_empty())
+        .need("body", !args.body.trim().is_empty())
+        .need(
+            "returns",
+            args.kind == RoutineKind::Procedure || !args.returns.trim().is_empty(),
+        );
+    missing.finish("create")?;
+    let language = safe_language("language", &args.language)?;
+    let mut sql = format!(
+        "CREATE{} {word} {name}({})",
+        if args.or_replace { " OR REPLACE" } else { "" },
+        argument_list(&args.arguments, true)?
+    );
+    if args.kind == RoutineKind::Function {
+        sql.push_str(&format!(
+            " RETURNS {}",
+            returns_type("returns", &args.returns)?
+        ));
+    }
+    sql.push_str(&format!(" LANGUAGE {}", quote_identifier(&language)));
+    sql.push_str(match args.volatility {
+        Volatility::Unset => "",
+        Volatility::Volatile => " VOLATILE",
+        Volatility::Stable => " STABLE",
+        Volatility::Immutable => " IMMUTABLE",
+    });
+    if args.strict == Toggle::On {
+        sql.push_str(" STRICT");
+    }
+    sql.push_str(match args.parallel {
+        Parallel::Unset => "",
+        Parallel::Unsafe => " PARALLEL UNSAFE",
+        Parallel::Restricted => " PARALLEL RESTRICTED",
+        Parallel::Safe => " PARALLEL SAFE",
+    });
+    if let Some(cost) = decimal("cost", &args.cost)? {
+        sql.push_str(&format!(" COST {cost}"));
+    }
+    if let Some(rows) = decimal("row_estimate", &args.row_estimate)? {
+        sql.push_str(&format!(" ROWS {rows}"));
+    }
+    let mut settings = config_clauses("set_config", &args.set_config)?;
+    if args.security_definer == Toggle::On {
+        sql.push_str(" SECURITY DEFINER");
+        settings.insert(
+            0,
+            definer_search_path(&call.settings().schema.value, &args.set_config)?,
+        );
+    }
+    for setting in settings {
+        sql.push_str(&format!(" {setting}"));
+    }
+    sql.push_str(&format!(" AS {}", dollar_quote(&args.body)));
+    Ok((sql, &["CreateFunctionStmt"]))
+}
+
+fn routine_alter(
+    call: &Call,
+    args: &RoutineArgs,
+    word: &str,
+    signature: &str,
+) -> Result<(String, &'static [&'static str])> {
+    let mut clauses = Vec::new();
+    match args.volatility {
+        Volatility::Unset => {}
+        Volatility::Volatile => clauses.push("VOLATILE".to_owned()),
+        Volatility::Stable => clauses.push("STABLE".to_owned()),
+        Volatility::Immutable => clauses.push("IMMUTABLE".to_owned()),
+    }
+    if let Some(strict) = args.strict.as_bool() {
+        clauses.push(
+            if strict {
+                "STRICT"
+            } else {
+                "CALLED ON NULL INPUT"
+            }
+            .to_owned(),
+        );
+    }
+    if let Some(definer) = args.security_definer.as_bool() {
+        clauses.push(
+            if definer {
+                "SECURITY DEFINER"
+            } else {
+                "SECURITY INVOKER"
+            }
+            .to_owned(),
+        );
+    }
+    match args.parallel {
+        Parallel::Unset => {}
+        Parallel::Unsafe => clauses.push("PARALLEL UNSAFE".to_owned()),
+        Parallel::Restricted => clauses.push("PARALLEL RESTRICTED".to_owned()),
+        Parallel::Safe => clauses.push("PARALLEL SAFE".to_owned()),
+    }
+    if let Some(cost) = decimal("cost", &args.cost)? {
+        clauses.push(format!("COST {cost}"));
+    }
+    if let Some(rows) = decimal("row_estimate", &args.row_estimate)? {
+        clauses.push(format!("ROWS {rows}"));
+    }
+    clauses.extend(config_clauses("set_config", &args.set_config)?);
+    if args.security_definer == Toggle::On {
+        clauses.push(definer_search_path(
+            &call.settings().schema.value,
+            &args.set_config,
+        )?);
+    }
+    if !args.owner.trim().is_empty() {
+        validate_identifier("owner", args.owner.trim())?;
+        if !clauses.is_empty() {
+            return Err(Error::ArgumentInvalid {
+                argument: "owner".to_owned(),
+                detail: "an owner change is its own alter call".to_owned(),
+            });
+        }
+        return Ok((
+            format!(
+                "ALTER {word} {signature} OWNER TO {}",
+                quote_identifier(args.owner.trim())
+            ),
+            &["AlterOwnerStmt"],
+        ));
+    }
+    if clauses.is_empty() {
+        return Err(Error::ArgumentInvalid {
+            argument: "operation".to_owned(),
+            detail: "alter needs at least one property to change".to_owned(),
+        });
+    }
+    Ok((
+        format!("ALTER {word} {signature} {}", clauses.join(" ")),
+        &["AlterFunctionStmt"],
+    ))
+}
+
+fn routine_rename(
+    args: &RoutineArgs,
+    word: &str,
+    signature: &str,
+) -> Result<(String, &'static [&'static str])> {
+    validate_identifier("new_name", &args.new_name)?;
+    Ok((
+        format!(
+            "ALTER {word} {signature} RENAME TO {}",
+            quote_identifier(&args.new_name)
+        ),
+        &["RenameStmt"],
+    ))
+}
+
+fn routine_drop(
+    args: &RoutineArgs,
+    word: &str,
+    signature: &str,
+) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "DROP {word}{} {signature}{}",
+            if_exists_clause(args.if_exists),
+            cascade_suffix(args.cascade)
+        ),
+        &["DropStmt"],
+    ))
+}
+
 pub fn routine(call: Call, args: RoutineArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let name = scoped_name(&call, "name", &args.name)?;
+        let name = scoped_name(&call, "name", &args.name)?.sql();
         let word = match args.kind {
             RoutineKind::Function => "FUNCTION",
             RoutineKind::Procedure => "PROCEDURE",
         };
-        let signature = format!("{}({})", name.sql(), signature_types(&args.arguments)?);
-        let (sql, kinds): (String, &[&str]) = match args.operation {
-            RoutineOperation::Create => {
-                let mut missing = Missing::new();
-                missing
-                    .need("language", !args.language.trim().is_empty())
-                    .need("body", !args.body.trim().is_empty())
-                    .need(
-                        "returns",
-                        args.kind == RoutineKind::Procedure || !args.returns.trim().is_empty(),
-                    );
-                missing.finish("create")?;
-                let language = safe_language("language", &args.language)?;
-                let mut sql = format!(
-                    "CREATE{} {word} {}({})",
-                    if args.or_replace { " OR REPLACE" } else { "" },
-                    name.sql(),
-                    argument_list(&args.arguments, true)?
-                );
-                if args.kind == RoutineKind::Function {
-                    sql.push_str(&format!(
-                        " RETURNS {}",
-                        returns_type("returns", &args.returns)?
-                    ));
-                }
-                sql.push_str(&format!(" LANGUAGE {}", quote_identifier(&language)));
-                sql.push_str(match args.volatility {
-                    Volatility::Unset => "",
-                    Volatility::Volatile => " VOLATILE",
-                    Volatility::Stable => " STABLE",
-                    Volatility::Immutable => " IMMUTABLE",
-                });
-                if args.strict == Toggle::On {
-                    sql.push_str(" STRICT");
-                }
-                sql.push_str(match args.parallel {
-                    Parallel::Unset => "",
-                    Parallel::Unsafe => " PARALLEL UNSAFE",
-                    Parallel::Restricted => " PARALLEL RESTRICTED",
-                    Parallel::Safe => " PARALLEL SAFE",
-                });
-                if let Some(cost) = decimal("cost", &args.cost)? {
-                    sql.push_str(&format!(" COST {cost}"));
-                }
-                if let Some(rows) = decimal("row_estimate", &args.row_estimate)? {
-                    sql.push_str(&format!(" ROWS {rows}"));
-                }
-                let mut settings = config_clauses("set_config", &args.set_config)?;
-                if args.security_definer == Toggle::On {
-                    sql.push_str(" SECURITY DEFINER");
-                    settings.insert(
-                        0,
-                        definer_search_path(&call.settings().schema.value, &args.set_config)?,
-                    );
-                }
-                for setting in settings {
-                    sql.push_str(&format!(" {setting}"));
-                }
-                sql.push_str(&format!(" AS {}", dollar_quote(&args.body)));
-                (sql, &["CreateFunctionStmt"])
-            }
-            RoutineOperation::Alter => {
-                let mut clauses = Vec::new();
-                match args.volatility {
-                    Volatility::Unset => {}
-                    Volatility::Volatile => clauses.push("VOLATILE".to_owned()),
-                    Volatility::Stable => clauses.push("STABLE".to_owned()),
-                    Volatility::Immutable => clauses.push("IMMUTABLE".to_owned()),
-                }
-                if let Some(strict) = args.strict.as_bool() {
-                    clauses.push(
-                        if strict {
-                            "STRICT"
-                        } else {
-                            "CALLED ON NULL INPUT"
-                        }
-                        .to_owned(),
-                    );
-                }
-                if let Some(definer) = args.security_definer.as_bool() {
-                    clauses.push(
-                        if definer {
-                            "SECURITY DEFINER"
-                        } else {
-                            "SECURITY INVOKER"
-                        }
-                        .to_owned(),
-                    );
-                }
-                match args.parallel {
-                    Parallel::Unset => {}
-                    Parallel::Unsafe => clauses.push("PARALLEL UNSAFE".to_owned()),
-                    Parallel::Restricted => clauses.push("PARALLEL RESTRICTED".to_owned()),
-                    Parallel::Safe => clauses.push("PARALLEL SAFE".to_owned()),
-                }
-                if let Some(cost) = decimal("cost", &args.cost)? {
-                    clauses.push(format!("COST {cost}"));
-                }
-                if let Some(rows) = decimal("row_estimate", &args.row_estimate)? {
-                    clauses.push(format!("ROWS {rows}"));
-                }
-                clauses.extend(config_clauses("set_config", &args.set_config)?);
-                if args.security_definer == Toggle::On {
-                    clauses.push(definer_search_path(
-                        &call.settings().schema.value,
-                        &args.set_config,
-                    )?);
-                }
-                if !args.owner.trim().is_empty() {
-                    validate_identifier("owner", args.owner.trim())?;
-                    if !clauses.is_empty() {
-                        return Err(Error::ArgumentInvalid {
-                            argument: "owner".to_owned(),
-                            detail: "an owner change is its own alter call".to_owned(),
-                        }
-                        .into());
-                    }
-                    (
-                        format!(
-                            "ALTER {word} {signature} OWNER TO {}",
-                            quote_identifier(args.owner.trim())
-                        ),
-                        &["AlterOwnerStmt"],
-                    )
-                } else {
-                    if clauses.is_empty() {
-                        return Err(Error::ArgumentInvalid {
-                            argument: "operation".to_owned(),
-                            detail: "alter needs at least one property to change".to_owned(),
-                        }
-                        .into());
-                    }
-                    (
-                        format!("ALTER {word} {signature} {}", clauses.join(" ")),
-                        &["AlterFunctionStmt"],
-                    )
-                }
-            }
-            RoutineOperation::Rename => {
-                validate_identifier("new_name", &args.new_name)?;
-                (
-                    format!(
-                        "ALTER {word} {signature} RENAME TO {}",
-                        quote_identifier(&args.new_name)
-                    ),
-                    &["RenameStmt"],
-                )
-            }
-            RoutineOperation::Drop => (
-                format!(
-                    "DROP {word}{} {signature}{}",
-                    if_exists_clause(args.if_exists),
-                    cascade_suffix(args.cascade)
-                ),
-                &["DropStmt"],
-            ),
+        let signature = format!("{name}({})", signature_types(&args.arguments)?);
+        let (sql, kinds) = match args.operation {
+            RoutineOperation::Create => routine_create(&call, &args, word, &name)?,
+            RoutineOperation::Alter => routine_alter(&call, &args, word, &signature)?,
+            RoutineOperation::Rename => routine_rename(&args, word, &signature)?,
+            RoutineOperation::Drop => routine_drop(&args, word, &signature)?,
         };
         run_ddl(
             &call,
@@ -556,172 +580,216 @@ pub struct TriggerArgs {
     pub transaction: String,
 }
 
+fn trigger_table(call: &Call, args: &TriggerArgs, field: &str) -> Result<String> {
+    let mut missing = Missing::new();
+    missing.need("table", !args.table.trim().is_empty());
+    missing.finish(field)?;
+    Ok(scoped_name(call, "table", &args.table)?.sql())
+}
+
+fn trigger_create(
+    call: &Call,
+    args: &TriggerArgs,
+    trigger_name: &str,
+) -> Result<(String, &'static [&'static str])> {
+    let table = trigger_table(call, args, "create")?;
+    let mut missing = Missing::new();
+    missing
+        .need("timing", args.timing != Timing::Unset)
+        .need("events", !args.events.is_empty())
+        .need("function", !args.function.trim().is_empty());
+    missing.finish("create")?;
+    let timing = match args.timing {
+        Timing::Before => "BEFORE",
+        Timing::Unset | Timing::After => "AFTER",
+        Timing::InsteadOf => "INSTEAD OF",
+    };
+    let mut events = Vec::new();
+    for event in &args.events {
+        let mut text = match event {
+            TriggerEvent::Insert => "INSERT".to_owned(),
+            TriggerEvent::Update => "UPDATE".to_owned(),
+            TriggerEvent::Delete => "DELETE".to_owned(),
+            TriggerEvent::Truncate => "TRUNCATE".to_owned(),
+        };
+        if *event == TriggerEvent::Update && !args.update_columns.is_empty() {
+            text.push_str(&format!(
+                " OF {}",
+                crate::render::identifier_list("update_columns", &args.update_columns)?
+            ));
+        }
+        events.push(text);
+    }
+    let function = scoped_name(call, "function", &args.function)?;
+    let literals: Vec<String> = args
+        .arguments
+        .iter()
+        .map(|argument| quote_literal(argument))
+        .collect();
+    let mut sql = format!(
+        "CREATE{}{} TRIGGER {trigger_name} {timing} {} ON {table}",
+        if args.or_replace { " OR REPLACE" } else { "" },
+        if args.constraint_trigger {
+            " CONSTRAINT"
+        } else {
+            ""
+        },
+        events.join(" OR ")
+    );
+    if args.constraint_trigger && args.deferrable {
+        sql.push_str(" DEFERRABLE");
+        if args.initially_deferred {
+            sql.push_str(" INITIALLY DEFERRED");
+        }
+    }
+    let mut transitions = Vec::new();
+    if let Some(quoted) = optional_identifier("old_table", &args.old_table)? {
+        transitions.push(format!("OLD TABLE AS {quoted}"));
+    }
+    if let Some(quoted) = optional_identifier("new_table", &args.new_table)? {
+        transitions.push(format!("NEW TABLE AS {quoted}"));
+    }
+    if !transitions.is_empty() {
+        sql.push_str(&format!(" REFERENCING {}", transitions.join(" ")));
+    }
+    sql.push_str(if args.for_each_row {
+        " FOR EACH ROW"
+    } else {
+        " FOR EACH STATEMENT"
+    });
+    if !args.when.trim().is_empty() {
+        sql.push_str(&format!(" WHEN ({})", expression("when", &args.when)?));
+    }
+    sql.push_str(&format!(
+        " EXECUTE FUNCTION {}({})",
+        function.sql(),
+        literals.join(", ")
+    ));
+    Ok((sql, &["CreateTrigStmt"]))
+}
+
+fn trigger_drop(
+    call: &Call,
+    args: &TriggerArgs,
+    trigger_name: &str,
+) -> Result<(String, &'static [&'static str])> {
+    let table = trigger_table(call, args, "drop")?;
+    Ok((
+        format!(
+            "DROP TRIGGER{} {trigger_name} ON {table}{}",
+            if_exists_clause(args.if_exists),
+            cascade_suffix(args.cascade)
+        ),
+        &["DropStmt"],
+    ))
+}
+
+fn trigger_rename(
+    call: &Call,
+    args: &TriggerArgs,
+    trigger_name: &str,
+) -> Result<(String, &'static [&'static str])> {
+    let table = trigger_table(call, args, "rename")?;
+    validate_identifier("new_name", &args.new_name)?;
+    Ok((
+        format!(
+            "ALTER TRIGGER {trigger_name} ON {table} RENAME TO {}",
+            quote_identifier(&args.new_name)
+        ),
+        &["RenameStmt"],
+    ))
+}
+
+fn trigger_enable(
+    call: &Call,
+    args: &TriggerArgs,
+    trigger_name: &str,
+) -> Result<(String, &'static [&'static str])> {
+    let table = trigger_table(call, args, "enable")?;
+    let mode = match args.enable_mode {
+        EnableMode::Origin => "ENABLE",
+        EnableMode::Replica => "ENABLE REPLICA",
+        EnableMode::Always => "ENABLE ALWAYS",
+    };
+    Ok((
+        format!("ALTER TABLE {table} {mode} TRIGGER {trigger_name}"),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn trigger_disable(
+    call: &Call,
+    args: &TriggerArgs,
+    trigger_name: &str,
+) -> Result<(String, &'static [&'static str])> {
+    let table = trigger_table(call, args, "disable")?;
+    Ok((
+        format!("ALTER TABLE {table} DISABLE TRIGGER {trigger_name}"),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn trigger_create_event(
+    call: &Call,
+    args: &TriggerArgs,
+    trigger_name: &str,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing
+        .need("event", !args.event.trim().is_empty())
+        .need("function", !args.function.trim().is_empty());
+    missing.finish("create_event")?;
+    let event = args.event.trim().to_ascii_lowercase();
+    if ![
+        "ddl_command_start",
+        "ddl_command_end",
+        "table_rewrite",
+        "sql_drop",
+    ]
+    .contains(&event.as_str())
+    {
+        return Err(Error::ArgumentInvalid {
+            argument: "event".to_owned(),
+            detail: "event is ddl_command_start, ddl_command_end, table_rewrite, or sql_drop"
+                .to_owned(),
+        });
+    }
+    let function = scoped_name(call, "function", &args.function)?;
+    let mut sql = format!("CREATE EVENT TRIGGER {trigger_name} ON {event}");
+    if !args.tags.is_empty() {
+        let tags: Vec<String> = args.tags.iter().map(|t| quote_literal(t)).collect();
+        sql.push_str(&format!(" WHEN TAG IN ({})", tags.join(", ")));
+    }
+    sql.push_str(&format!(" EXECUTE FUNCTION {}()", function.sql()));
+    Ok((sql, &["CreateEventTrigStmt"]))
+}
+
+fn trigger_drop_event(
+    args: &TriggerArgs,
+    trigger_name: &str,
+) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "DROP EVENT TRIGGER{} {trigger_name}{}",
+            if_exists_clause(args.if_exists),
+            cascade_suffix(args.cascade)
+        ),
+        &["DropStmt"],
+    ))
+}
+
 pub fn trigger(call: Call, args: TriggerArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         validate_identifier("name", &args.name)?;
         let trigger_name = quote_identifier(&args.name);
-        let on_table = |field: &str| -> Result<String> {
-            let mut missing = Missing::new();
-            missing.need("table", !args.table.trim().is_empty());
-            missing.finish(field)?;
-            Ok(scoped_name(&call, "table", &args.table)?.sql())
-        };
-        let (sql, kinds): (String, &[&str]) = match args.operation {
-            TriggerOperation::Create => {
-                let table = on_table("create")?;
-                let mut missing = Missing::new();
-                missing
-                    .need("timing", args.timing != Timing::Unset)
-                    .need("events", !args.events.is_empty())
-                    .need("function", !args.function.trim().is_empty());
-                missing.finish("create")?;
-                let timing = match args.timing {
-                    Timing::Before => "BEFORE",
-                    Timing::Unset | Timing::After => "AFTER",
-                    Timing::InsteadOf => "INSTEAD OF",
-                };
-                let mut events = Vec::new();
-                for event in &args.events {
-                    let mut text = match event {
-                        TriggerEvent::Insert => "INSERT".to_owned(),
-                        TriggerEvent::Update => "UPDATE".to_owned(),
-                        TriggerEvent::Delete => "DELETE".to_owned(),
-                        TriggerEvent::Truncate => "TRUNCATE".to_owned(),
-                    };
-                    if *event == TriggerEvent::Update && !args.update_columns.is_empty() {
-                        text.push_str(&format!(
-                            " OF {}",
-                            crate::render::identifier_list("update_columns", &args.update_columns)?
-                        ));
-                    }
-                    events.push(text);
-                }
-                let function = scoped_name(&call, "function", &args.function)?;
-                let literals: Vec<String> = args
-                    .arguments
-                    .iter()
-                    .map(|argument| quote_literal(argument))
-                    .collect();
-                let mut sql = format!(
-                    "CREATE{}{} TRIGGER {trigger_name} {timing} {} ON {table}",
-                    if args.or_replace { " OR REPLACE" } else { "" },
-                    if args.constraint_trigger {
-                        " CONSTRAINT"
-                    } else {
-                        ""
-                    },
-                    events.join(" OR ")
-                );
-                if args.constraint_trigger && args.deferrable {
-                    sql.push_str(" DEFERRABLE");
-                    if args.initially_deferred {
-                        sql.push_str(" INITIALLY DEFERRED");
-                    }
-                }
-                let mut transitions = Vec::new();
-                if let Some(quoted) = optional_identifier("old_table", &args.old_table)? {
-                    transitions.push(format!("OLD TABLE AS {quoted}"));
-                }
-                if let Some(quoted) = optional_identifier("new_table", &args.new_table)? {
-                    transitions.push(format!("NEW TABLE AS {quoted}"));
-                }
-                if !transitions.is_empty() {
-                    sql.push_str(&format!(" REFERENCING {}", transitions.join(" ")));
-                }
-                sql.push_str(if args.for_each_row {
-                    " FOR EACH ROW"
-                } else {
-                    " FOR EACH STATEMENT"
-                });
-                if !args.when.trim().is_empty() {
-                    sql.push_str(&format!(" WHEN ({})", expression("when", &args.when)?));
-                }
-                sql.push_str(&format!(
-                    " EXECUTE FUNCTION {}({})",
-                    function.sql(),
-                    literals.join(", ")
-                ));
-                (sql, &["CreateTrigStmt"])
-            }
-            TriggerOperation::Drop => {
-                let table = on_table("drop")?;
-                (
-                    format!(
-                        "DROP TRIGGER{} {trigger_name} ON {table}{}",
-                        if_exists_clause(args.if_exists),
-                        cascade_suffix(args.cascade)
-                    ),
-                    &["DropStmt"],
-                )
-            }
-            TriggerOperation::Rename => {
-                let table = on_table("rename")?;
-                validate_identifier("new_name", &args.new_name)?;
-                (
-                    format!(
-                        "ALTER TRIGGER {trigger_name} ON {table} RENAME TO {}",
-                        quote_identifier(&args.new_name)
-                    ),
-                    &["RenameStmt"],
-                )
-            }
-            TriggerOperation::Enable => {
-                let table = on_table("enable")?;
-                let mode = match args.enable_mode {
-                    EnableMode::Origin => "ENABLE",
-                    EnableMode::Replica => "ENABLE REPLICA",
-                    EnableMode::Always => "ENABLE ALWAYS",
-                };
-                (
-                    format!("ALTER TABLE {table} {mode} TRIGGER {trigger_name}"),
-                    &["AlterTableStmt"],
-                )
-            }
-            TriggerOperation::Disable => {
-                let table = on_table("disable")?;
-                (
-                    format!("ALTER TABLE {table} DISABLE TRIGGER {trigger_name}"),
-                    &["AlterTableStmt"],
-                )
-            }
-            TriggerOperation::CreateEvent => {
-                let mut missing = Missing::new();
-                missing
-                    .need("event", !args.event.trim().is_empty())
-                    .need("function", !args.function.trim().is_empty());
-                missing.finish("create_event")?;
-                let event = args.event.trim().to_ascii_lowercase();
-                if ![
-                    "ddl_command_start",
-                    "ddl_command_end",
-                    "table_rewrite",
-                    "sql_drop",
-                ]
-                .contains(&event.as_str())
-                {
-                    return Err(Error::ArgumentInvalid {
-                        argument: "event".to_owned(),
-                        detail: "event is ddl_command_start, ddl_command_end, table_rewrite, or sql_drop".to_owned(),
-                    }
-                    .into());
-                }
-                let function = scoped_name(&call, "function", &args.function)?;
-                let mut sql = format!("CREATE EVENT TRIGGER {trigger_name} ON {event}");
-                if !args.tags.is_empty() {
-                    let tags: Vec<String> = args.tags.iter().map(|t| quote_literal(t)).collect();
-                    sql.push_str(&format!(" WHEN TAG IN ({})", tags.join(", ")));
-                }
-                sql.push_str(&format!(" EXECUTE FUNCTION {}()", function.sql()));
-                (sql, &["CreateEventTrigStmt"])
-            }
-            TriggerOperation::DropEvent => (
-                format!(
-                    "DROP EVENT TRIGGER{} {trigger_name}{}",
-                    if_exists_clause(args.if_exists),
-                    cascade_suffix(args.cascade)
-                ),
-                &["DropStmt"],
-            ),
+        let (sql, kinds) = match args.operation {
+            TriggerOperation::Create => trigger_create(&call, &args, &trigger_name)?,
+            TriggerOperation::Drop => trigger_drop(&call, &args, &trigger_name)?,
+            TriggerOperation::Rename => trigger_rename(&call, &args, &trigger_name)?,
+            TriggerOperation::Enable => trigger_enable(&call, &args, &trigger_name)?,
+            TriggerOperation::Disable => trigger_disable(&call, &args, &trigger_name)?,
+            TriggerOperation::CreateEvent => trigger_create_event(&call, &args, &trigger_name)?,
+            TriggerOperation::DropEvent => trigger_drop_event(&args, &trigger_name)?,
         };
         run_ddl(
             &call,

@@ -1,6 +1,8 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ownpg_core::config::{Settings, Sources, resolve};
+use ownpg_core::connect::SessionDetails;
 use ownpg_core::engine::Engine;
 use ownpg_core::server::audit_probe;
 use ownpg_core::tools::health::{
@@ -265,6 +267,15 @@ async fn run_connected_checks(
     checks: &mut Vec<Check>,
 ) -> Option<DoctorReport> {
     let details = engine.details().await;
+    push_connection_checks(&details, checks);
+    push_role_check(engine, checks).await;
+    push_search_path_check(&details, checks);
+    push_schema_check(engine, checks).await;
+    let audit_path = push_audit_check(settings, checks);
+    push_tool_checks(engine, audit_path.as_deref(), checks).await
+}
+
+fn push_connection_checks(details: &SessionDetails, checks: &mut Vec<Check>) {
     checks.push(check(
         "connection",
         CheckStatus::Ok,
@@ -299,6 +310,9 @@ async fn run_connected_checks(
         ),
         Some(warning) => check("server_version", CheckStatus::Warning, false, warning),
     });
+}
+
+async fn push_role_check(engine: &Engine, checks: &mut Vec<Check>) {
     match engine.role().await {
         Ok(role) => checks.push(match role.warning() {
             Some(warning) => check("role", CheckStatus::Warning, false, warning),
@@ -311,6 +325,9 @@ async fn run_connected_checks(
         }),
         Err(error) => checks.push(check("role", CheckStatus::Failed, true, error.to_string())),
     }
+}
+
+fn push_search_path_check(details: &SessionDetails, checks: &mut Vec<Check>) {
     checks.push(check(
         "search_path",
         CheckStatus::Ok,
@@ -321,6 +338,9 @@ async fn run_connected_checks(
             details.search_path.clone()
         },
     ));
+}
+
+async fn push_schema_check(engine: &Engine, checks: &mut Vec<Check>) {
     checks.push(match public_schema_grants_create(engine).await {
         Ok(true) => check(
             "public_schema",
@@ -342,7 +362,10 @@ async fn run_connected_checks(
             error.to_string(),
         ),
     });
-    let audit_path = match audit_probe(settings) {
+}
+
+fn push_audit_check(settings: &Settings, checks: &mut Vec<Check>) -> Option<PathBuf> {
+    match audit_probe(settings) {
         Ok(path) => {
             checks.push(match &path {
                 Some(path) => {
@@ -373,8 +396,15 @@ async fn run_connected_checks(
             ));
             None
         }
-    };
-    match doctor_report(engine, audit_path.as_deref(), None).await {
+    }
+}
+
+async fn push_tool_checks(
+    engine: &Engine,
+    audit_path: Option<&Path>,
+    checks: &mut Vec<Check>,
+) -> Option<DoctorReport> {
+    match doctor_report(engine, audit_path, None).await {
         Ok(report) => {
             checks.push(check(
                 "tools",

@@ -471,6 +471,178 @@ async fn refuse_privileged_settings(call: &Call, names: &[String]) -> Result<()>
     Ok(())
 }
 
+async fn grant_target_object(
+    call: &Call,
+    args: &GrantArgs,
+    schema: &str,
+    privileges: &str,
+) -> Result<String> {
+    let named = |kind: &str| -> Result<String> {
+        if args.names.is_empty() {
+            return Err(Error::ArgumentInvalid {
+                argument: "names".to_owned(),
+                detail: format!("{kind} needs at least one name"),
+            });
+        }
+        let names: Result<Vec<String>> = args
+            .names
+            .iter()
+            .map(|name| scoped_name(call, "names", name).map(|scoped| scoped.sql()))
+            .collect();
+        Ok(names?.join(", "))
+    };
+    let routine_signatures = |word: &str| -> Result<String> {
+        if args.names.is_empty() {
+            return Err(Error::ArgumentInvalid {
+                argument: "names".to_owned(),
+                detail: format!("{word} needs at least one name"),
+            });
+        }
+        let types: Result<Vec<String>> = args
+            .argument_types
+            .iter()
+            .map(|t| crate::render::type_name("argument_types", t))
+            .collect();
+        let types = types?.join(", ");
+        let names: Result<Vec<String>> = args
+            .names
+            .iter()
+            .map(|name| {
+                scoped_name(call, "names", name).map(|scoped| format!("{}({types})", scoped.sql()))
+            })
+            .collect();
+        Ok(names?.join(", "))
+    };
+    match args.target {
+        GrantTarget::Table => Ok(format!("TABLE {}", named("table")?)),
+        GrantTarget::AllTables => Ok(format!("ALL TABLES IN SCHEMA {schema}")),
+        GrantTarget::Sequence => Ok(format!("SEQUENCE {}", named("sequence")?)),
+        GrantTarget::AllSequences => Ok(format!("ALL SEQUENCES IN SCHEMA {schema}")),
+        GrantTarget::Function => Ok(format!("FUNCTION {}", routine_signatures("function")?)),
+        GrantTarget::Procedure => Ok(format!("PROCEDURE {}", routine_signatures("procedure")?)),
+        GrantTarget::AllRoutines => Ok(format!("ALL ROUTINES IN SCHEMA {schema}")),
+        GrantTarget::Schema => Ok(format!("SCHEMA {schema}")),
+        GrantTarget::Database => Ok(format!(
+            "DATABASE {}",
+            quote_identifier(&call.settings().database.value)
+        )),
+        GrantTarget::Parameter => {
+            identifier_list("names", &args.names)?;
+            let touches_settings = privileges.split(',').any(|privilege| {
+                matches!(
+                    privilege.trim().to_ascii_uppercase().as_str(),
+                    "SET" | "ALTER SYSTEM"
+                )
+            });
+            if touches_settings && matches!(args.operation, GrantOperation::Grant) {
+                refuse_privileged_settings(call, &args.names).await?;
+            }
+            let parameters: Vec<String> = args
+                .names
+                .iter()
+                .map(|name| quote_identifier(name.trim()))
+                .collect();
+            Ok(format!("PARAMETER {}", parameters.join(", ")))
+        }
+        GrantTarget::Type => Ok(format!("TYPE {}", named("type")?)),
+    }
+}
+
+fn grant_statement(
+    args: &GrantArgs,
+    privileges: &str,
+    target_object: &str,
+    roles: &str,
+) -> (String, &'static [&'static str]) {
+    (
+        format!(
+            "GRANT {privileges} ON {target_object} TO {roles}{}",
+            if args.with_grant_option {
+                " WITH GRANT OPTION"
+            } else {
+                ""
+            }
+        ),
+        &["GrantStmt"],
+    )
+}
+
+fn revoke_statement(
+    args: &GrantArgs,
+    privileges: &str,
+    target_object: &str,
+    roles: &str,
+) -> (String, &'static [&'static str]) {
+    (
+        format!(
+            "REVOKE {}{privileges} ON {target_object} FROM {roles}{}",
+            if args.with_grant_option {
+                "GRANT OPTION FOR "
+            } else {
+                ""
+            },
+            cascade_suffix(args.cascade)
+        ),
+        &["GrantStmt"],
+    )
+}
+
+fn default_grant_statement(
+    args: &GrantArgs,
+    privileges: &str,
+    roles: &str,
+    schema: &str,
+) -> Result<(String, &'static [&'static str])> {
+    default_privileges_statement(args, privileges, roles, schema, true)
+}
+
+fn default_revoke_statement(
+    args: &GrantArgs,
+    privileges: &str,
+    roles: &str,
+    schema: &str,
+) -> Result<(String, &'static [&'static str])> {
+    default_privileges_statement(args, privileges, roles, schema, false)
+}
+
+fn default_privileges_statement(
+    args: &GrantArgs,
+    privileges: &str,
+    roles: &str,
+    schema: &str,
+    is_grant: bool,
+) -> Result<(String, &'static [&'static str])> {
+    let kind = match args.target {
+        GrantTarget::Table | GrantTarget::AllTables => "TABLES",
+        GrantTarget::Sequence | GrantTarget::AllSequences => "SEQUENCES",
+        GrantTarget::Function | GrantTarget::Procedure | GrantTarget::AllRoutines => "ROUTINES",
+        GrantTarget::Type => "TYPES",
+        GrantTarget::Schema | GrantTarget::Database | GrantTarget::Parameter => {
+            return Err(Error::ArgumentInvalid {
+                argument: "target".to_owned(),
+                detail: "default privileges cover tables, sequences, routines, and types"
+                    .to_owned(),
+            });
+        }
+    };
+    let for_role = if args.for_role.trim().is_empty() {
+        String::new()
+    } else {
+        validate_identifier("for_role", args.for_role.trim())?;
+        format!("FOR ROLE {} ", quote_identifier(args.for_role.trim()))
+    };
+    let sql = if is_grant {
+        format!(
+            "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA {schema} GRANT {privileges} ON {kind} TO {roles}"
+        )
+    } else {
+        format!(
+            "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA {schema} REVOKE {privileges} ON {kind} FROM {roles}"
+        )
+    };
+    Ok((sql, &["AlterDefaultPrivilegesStmt"]))
+}
+
 pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let scoped = call.settings().schema.value.clone();
@@ -480,136 +652,15 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
             call.engine().features().supports_maintain_privilege(),
         )?;
         let roles = role_list(&args.roles)?;
-        let named = |kind: &str| -> Result<String> {
-            if args.names.is_empty() {
-                return Err(Error::ArgumentInvalid {
-                    argument: "names".to_owned(),
-                    detail: format!("{kind} needs at least one name"),
-                });
+        let target_object = grant_target_object(&call, &args, &schema, &privileges).await?;
+        let (sql, kinds) = match args.operation {
+            GrantOperation::Grant => grant_statement(&args, &privileges, &target_object, &roles),
+            GrantOperation::Revoke => revoke_statement(&args, &privileges, &target_object, &roles),
+            GrantOperation::DefaultGrant => {
+                default_grant_statement(&args, &privileges, &roles, &schema)?
             }
-            let names: Result<Vec<String>> = args
-                .names
-                .iter()
-                .map(|name| scoped_name(&call, "names", name).map(|scoped| scoped.sql()))
-                .collect();
-            Ok(names?.join(", "))
-        };
-        let routine_signatures = |word: &str| -> Result<String> {
-            if args.names.is_empty() {
-                return Err(Error::ArgumentInvalid {
-                    argument: "names".to_owned(),
-                    detail: format!("{word} needs at least one name"),
-                });
-            }
-            let types: Result<Vec<String>> = args
-                .argument_types
-                .iter()
-                .map(|t| crate::render::type_name("argument_types", t))
-                .collect();
-            let types = types?.join(", ");
-            let names: Result<Vec<String>> = args
-                .names
-                .iter()
-                .map(|name| {
-                    scoped_name(&call, "names", name)
-                        .map(|scoped| format!("{}({types})", scoped.sql()))
-                })
-                .collect();
-            Ok(names?.join(", "))
-        };
-        let target_object = match args.target {
-            GrantTarget::Table => format!("TABLE {}", named("table")?),
-            GrantTarget::AllTables => format!("ALL TABLES IN SCHEMA {schema}"),
-            GrantTarget::Sequence => format!("SEQUENCE {}", named("sequence")?),
-            GrantTarget::AllSequences => format!("ALL SEQUENCES IN SCHEMA {schema}"),
-            GrantTarget::Function => format!("FUNCTION {}", routine_signatures("function")?),
-            GrantTarget::Procedure => format!("PROCEDURE {}", routine_signatures("procedure")?),
-            GrantTarget::AllRoutines => format!("ALL ROUTINES IN SCHEMA {schema}"),
-            GrantTarget::Schema => format!("SCHEMA {schema}"),
-            GrantTarget::Database => {
-                format!(
-                    "DATABASE {}",
-                    quote_identifier(&call.settings().database.value)
-                )
-            }
-            GrantTarget::Parameter => {
-                identifier_list("names", &args.names)?;
-                let touches_settings = privileges.split(',').any(|privilege| {
-                    matches!(
-                        privilege.trim().to_ascii_uppercase().as_str(),
-                        "SET" | "ALTER SYSTEM"
-                    )
-                });
-                if touches_settings && matches!(args.operation, GrantOperation::Grant) {
-                    refuse_privileged_settings(&call, &args.names).await?;
-                }
-                let parameters: Vec<String> = args
-                    .names
-                    .iter()
-                    .map(|name| quote_identifier(name.trim()))
-                    .collect();
-                format!("PARAMETER {}", parameters.join(", "))
-            }
-            GrantTarget::Type => format!("TYPE {}", named("type")?),
-        };
-        let (sql, kinds): (String, &[&str]) = match args.operation {
-            GrantOperation::Grant => (
-                format!(
-                    "GRANT {privileges} ON {target_object} TO {roles}{}",
-                    if args.with_grant_option {
-                        " WITH GRANT OPTION"
-                    } else {
-                        ""
-                    }
-                ),
-                &["GrantStmt"],
-            ),
-            GrantOperation::Revoke => (
-                format!(
-                    "REVOKE {}{privileges} ON {target_object} FROM {roles}{}",
-                    if args.with_grant_option {
-                        "GRANT OPTION FOR "
-                    } else {
-                        ""
-                    },
-                    cascade_suffix(args.cascade)
-                ),
-                &["GrantStmt"],
-            ),
-            GrantOperation::DefaultGrant | GrantOperation::DefaultRevoke => {
-                let kind = match args.target {
-                    GrantTarget::Table | GrantTarget::AllTables => "TABLES",
-                    GrantTarget::Sequence | GrantTarget::AllSequences => "SEQUENCES",
-                    GrantTarget::Function | GrantTarget::Procedure | GrantTarget::AllRoutines => {
-                        "ROUTINES"
-                    }
-                    GrantTarget::Type => "TYPES",
-                    GrantTarget::Schema | GrantTarget::Database | GrantTarget::Parameter => {
-                        return Err(Error::ArgumentInvalid {
-                            argument: "target".to_owned(),
-                            detail:
-                                "default privileges cover tables, sequences, routines, and types"
-                                    .to_owned(),
-                        }
-                        .into());
-                    }
-                };
-                let for_role = if args.for_role.trim().is_empty() {
-                    String::new()
-                } else {
-                    validate_identifier("for_role", args.for_role.trim())?;
-                    format!("FOR ROLE {} ", quote_identifier(args.for_role.trim()))
-                };
-                let sql = if args.operation == GrantOperation::DefaultGrant {
-                    format!(
-                        "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA {schema} GRANT {privileges} ON {kind} TO {roles}"
-                    )
-                } else {
-                    format!(
-                        "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA {schema} REVOKE {privileges} ON {kind} FROM {roles}"
-                    )
-                };
-                (sql, &["AlterDefaultPrivilegesStmt"])
+            GrantOperation::DefaultRevoke => {
+                default_revoke_statement(&args, &privileges, &roles, &schema)?
             }
         };
         run_ddl(
