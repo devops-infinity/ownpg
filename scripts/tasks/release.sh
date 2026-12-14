@@ -721,8 +721,8 @@ build_distribution_artifacts() {
 	sign_macos_binaries "${built[@]}"
 	sign_windows_binaries "${built[@]}"
 	build_mcpb_bundles "${built[@]}"
-	write_sbom
 	run "dist build --artifacts=global" dist build --tag="v$VERSION" --artifacts=global --no-local-paths
+	write_sbom
 	cp -- "$ATTRIBUTION" target/distrib/ || die "could not place $ATTRIBUTION next to the archives"
 }
 
