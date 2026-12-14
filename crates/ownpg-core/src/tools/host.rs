@@ -753,64 +753,45 @@ fn push_tail(lines: &mut VecDeque<String>, line: String) {
     lines.push_back(line);
 }
 
-async fn run_program(call: &Call, job: Job) -> Outcome {
-    let _staging = StagingGuard {
-        path: job.staging.clone(),
-        is_directory: job.is_output_directory,
-    };
-    let settings = call.settings();
-    let Some(path) = find_program(settings, job.program) else {
-        return Err(Error::HostBinaryMissing {
-            name: job.program.to_owned(),
-        }
-        .into());
-    };
-    let command = command_line(&path, &job.arguments);
-    let classification =
-        synthetic_classification(job.tool, &command, job.destructive_reason.clone());
-    let mut facts = AuditFacts {
-        operation: Some(job.tool.to_owned()),
+fn audit_facts(tool: &str, classification: &Classification, command: &str) -> AuditFacts {
+    AuditFacts {
+        operation: Some(tool.to_owned()),
         statement_class: Some("host".to_owned()),
         statement_hash: Some(classification.fingerprint.clone()),
         statement: Some(crate::shape::cut_graphemes(
-            &command,
+            command,
             crate::audit::SHORT_STATEMENT_CAP,
         )),
         ..AuditFacts::default()
-    };
-    let output_text = job.output.as_ref().map(|path| path.display().to_string());
-    if job.dry_run {
-        facts.decision = Some(Decision::DryRun);
-        let run = HostRun {
-            program: job.program.to_owned(),
-            path: path.display().to_string(),
-            arguments: job.arguments,
-            output_path: output_text,
-            output_bytes: None,
-            output_sha256: None,
-            dry_run: true,
-            exit_code: None,
-            duration_ms: 0,
-            stdout_tail: Vec::new(),
-            stderr_tail: Vec::new(),
-            notice: UNTRUSTED_NOTICE,
-        };
-        let text = run.render();
-        return Ok(ToolOutput::structured(&run, text)?.with_facts(facts).into());
     }
-    let decision = match call
-        .context
-        .gate
-        .check(call, job.tool, &classification, job.confirm)?
-    {
-        Verdict::Proceed(decision) => decision,
-        Verdict::Ask(result) => return Ok(super::Reply::InputRequired(*result)),
+}
+
+fn dry_run_outcome(
+    job: Job,
+    path: &Path,
+    output_text: Option<String>,
+    facts: AuditFacts,
+) -> Outcome {
+    let run = HostRun {
+        program: job.program.to_owned(),
+        path: path.display().to_string(),
+        arguments: job.arguments,
+        output_path: output_text,
+        output_bytes: None,
+        output_sha256: None,
+        dry_run: true,
+        exit_code: None,
+        duration_ms: 0,
+        stdout_tail: Vec::new(),
+        stderr_tail: Vec::new(),
+        notice: UNTRUSTED_NOTICE,
     };
-    facts.decision = Some(decision);
-    let env = connection_env(call)
-        .await
-        .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    let mut command = base_command(&path);
+    let text = run.render();
+    Ok(ToolOutput::structured(&run, text)?.with_facts(facts).into())
+}
+
+fn configured_command(path: &Path, job: &Job, env: &ConnectionEnv) -> tokio::process::Command {
+    let mut command = base_command(path);
     command.args(&job.arguments);
     command.envs(
         env.vars
@@ -822,14 +803,21 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    let started = Instant::now();
-    let mut child = command.spawn().map_err(|error| {
-        ToolFailure::from(Error::SubprocessFailed {
-            program: job.program.to_owned(),
-            status: format!("could not start: {error}"),
-        })
-        .with_facts(facts.clone())
-    })?;
+    command
+}
+
+struct Supervised {
+    status: Result<std::process::ExitStatus>,
+    stdout_tail: VecDeque<String>,
+    stderr_tail: VecDeque<String>,
+}
+
+async fn supervise_child(
+    child: &mut tokio::process::Child,
+    program: &str,
+    call: &Call,
+    timeout_seconds: u64,
+) -> Supervised {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut stdout_lines = VecDeque::with_capacity(TAIL_LINES);
@@ -838,7 +826,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     let mut sent = 0usize;
     let mut out_reader = stdout.map(|pipe| BufReader::new(pipe).lines());
     let mut stderr_reader = stderr.map(|pipe| BufReader::new(pipe).lines());
-    let deadline = tokio::time::sleep(Duration::from_secs(job.timeout_seconds.clamp(1, 86_400)));
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds.clamp(1, 86_400)));
     tokio::pin!(deadline);
     let status = loop {
         tokio::select! {
@@ -870,70 +858,82 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
             },
             status = child.wait(), if out_reader.is_none() && stderr_reader.is_none() => {
                 break status.map_err(|error| Error::SubprocessFailed {
-                    program: job.program.to_owned(),
+                    program: program.to_owned(),
                     status: format!("could not be waited for: {error}"),
                 });
             }
             () = call.cancel.cancelled() => {
                 let _ = child.kill().await;
                 break Err(Error::SubprocessFailed {
-                    program: job.program.to_owned(),
+                    program: program.to_owned(),
                     status: "killed after the client cancelled the request".to_owned(),
                 });
             }
             () = &mut deadline => {
                 let _ = child.kill().await;
                 break Err(Error::SubprocessFailed {
-                    program: job.program.to_owned(),
-                    status: format!("killed after {} seconds", job.timeout_seconds),
+                    program: program.to_owned(),
+                    status: format!("killed after {timeout_seconds} seconds"),
                 });
             }
         }
     };
-    drop(env);
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let succeeded = status.as_ref().is_ok_and(std::process::ExitStatus::success);
-    if let Some(staging) = &job.staging {
-        if succeeded {
-            if let (Some(output), Err(error)) = (
-                &job.output,
-                std::fs::rename(staging, job.output.as_deref().unwrap_or(staging)),
-            ) {
-                discard_staging(staging, job.is_output_directory);
-                return Err(ToolFailure::from(Error::ConfigUnwritable {
-                    path: output.clone(),
-                    source: error,
-                })
-                .with_facts(facts));
-            }
-        } else {
+    Supervised {
+        status,
+        stdout_tail: stdout_lines,
+        stderr_tail: stderr_lines,
+    }
+}
+
+fn settle_staging(job: &Job, succeeded: bool) -> Result<()> {
+    let Some(staging) = &job.staging else {
+        return Ok(());
+    };
+    if succeeded {
+        if let (Some(output), Err(error)) = (
+            &job.output,
+            std::fs::rename(staging, job.output.as_deref().unwrap_or(staging)),
+        ) {
             discard_staging(staging, job.is_output_directory);
+            return Err(Error::ConfigUnwritable {
+                path: output.clone(),
+                source: error,
+            });
         }
+    } else {
+        discard_staging(staging, job.is_output_directory);
     }
-    let status = status.map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    if !status.success() {
-        let last = stderr_lines
-            .iter()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .cloned()
-            .unwrap_or_default();
-        return Err(ToolFailure::from(Error::SubprocessFailed {
-            program: job.program.to_owned(),
-            status: format!(
-                "{}{}",
-                status
-                    .code()
-                    .map_or("a signal".to_owned(), |code| format!("code {code}")),
-                if last.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {last}")
-                }
-            ),
-        })
-        .with_facts(facts));
-    }
+    Ok(())
+}
+
+fn subprocess_failure(
+    program: &str,
+    status: &std::process::ExitStatus,
+    stderr_lines: &VecDeque<String>,
+) -> ToolFailure {
+    let last = stderr_lines
+        .iter()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .cloned()
+        .unwrap_or_default();
+    ToolFailure::from(Error::SubprocessFailed {
+        program: program.to_owned(),
+        status: format!(
+            "{}{}",
+            status
+                .code()
+                .map_or("a signal".to_owned(), |code| format!("code {code}")),
+            if last.is_empty() {
+                String::new()
+            } else {
+                format!(": {last}")
+            }
+        ),
+    })
+}
+
+async fn output_measurements(job: &Job) -> (Option<u64>, Option<String>) {
     let output_bytes = job.output.as_ref().and_then(|path| {
         if job.is_output_directory {
             directory_size(path)
@@ -948,6 +948,69 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
             .flatten(),
         None => None,
     };
+    (output_bytes, output_sha256)
+}
+
+async fn run_program(call: &Call, job: Job) -> Outcome {
+    let _staging = StagingGuard {
+        path: job.staging.clone(),
+        is_directory: job.is_output_directory,
+    };
+    let Some(path) = find_program(call.settings(), job.program) else {
+        return Err(Error::HostBinaryMissing {
+            name: job.program.to_owned(),
+        }
+        .into());
+    };
+    let command = command_line(&path, &job.arguments);
+    let classification =
+        synthetic_classification(job.tool, &command, job.destructive_reason.clone());
+    let mut facts = audit_facts(job.tool, &classification, &command);
+    let output_text = job.output.as_ref().map(|path| path.display().to_string());
+    if job.dry_run {
+        facts.decision = Some(Decision::DryRun);
+        return dry_run_outcome(job, &path, output_text, facts);
+    }
+    let decision = match call
+        .context
+        .gate
+        .check(call, job.tool, &classification, job.confirm)?
+    {
+        Verdict::Proceed(decision) => decision,
+        Verdict::Ask(result) => return Ok(super::Reply::InputRequired(*result)),
+    };
+    facts.decision = Some(decision);
+    let env = connection_env(call)
+        .await
+        .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+    let mut command = configured_command(&path, &job, &env);
+    let started = Instant::now();
+    let mut child = command.spawn().map_err(|error| {
+        ToolFailure::from(Error::SubprocessFailed {
+            program: job.program.to_owned(),
+            status: format!("could not start: {error}"),
+        })
+        .with_facts(facts.clone())
+    })?;
+    let supervised = supervise_child(&mut child, job.program, call, job.timeout_seconds).await;
+    drop(env);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let succeeded = supervised
+        .status
+        .as_ref()
+        .is_ok_and(std::process::ExitStatus::success);
+    if let Err(error) = settle_staging(&job, succeeded) {
+        return Err(ToolFailure::from(error).with_facts(facts));
+    }
+    let status = supervised
+        .status
+        .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+    if !status.success() {
+        return Err(
+            subprocess_failure(job.program, &status, &supervised.stderr_tail).with_facts(facts),
+        );
+    }
+    let (output_bytes, output_sha256) = output_measurements(&job).await;
     let run = HostRun {
         program: job.program.to_owned(),
         path: path.display().to_string(),
@@ -958,8 +1021,8 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         dry_run: false,
         exit_code: status.code(),
         duration_ms,
-        stdout_tail: tail(&stdout_lines),
-        stderr_tail: tail(&stderr_lines),
+        stdout_tail: tail(&supervised.stdout_tail),
+        stderr_tail: tail(&supervised.stderr_tail),
         notice: UNTRUSTED_NOTICE,
     };
     let text = run.render();

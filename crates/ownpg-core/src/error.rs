@@ -411,6 +411,50 @@ impl Error {
     #[must_use]
     pub fn remedy(&self) -> String {
         match self {
+            Self::CommandUnknown { .. }
+            | Self::OutputUnwritable { .. }
+            | Self::InputUnreadable { .. }
+            | Self::ArgumentInvalid { .. } => self.remedy_cli(),
+            Self::StatementUnparsable { .. }
+            | Self::StatementMultiple { .. }
+            | Self::StatementRefused { .. } => self.remedy_statement(),
+            Self::ConfigUnreadable { .. }
+            | Self::ConfigTooLarge { .. }
+            | Self::ConfigPermissions { .. }
+            | Self::ConfigMalformed { .. }
+            | Self::ConfigFormat { .. }
+            | Self::ConfigInvalid { .. }
+            | Self::ConfigUnwritable { .. }
+            | Self::ProfileUnknown { .. } => self.remedy_config(),
+            Self::DatabaseMissing
+            | Self::DsnInvalid { .. }
+            | Self::ConnectFailed { .. }
+            | Self::TlsFailed { .. }
+            | Self::RoleRefused { .. }
+            | Self::SshFailed { .. }
+            | Self::SshHostKeyUnknown { .. }
+            | Self::PoolExhausted { .. } => self.remedy_connection(),
+            Self::AuditTampered { .. }
+            | Self::AuditUnwritable { .. }
+            | Self::AuditDegraded { .. } => self.remedy_audit(),
+            Self::HandleState { .. }
+            | Self::ProtocolFailed { .. }
+            | Self::SqlFailed { .. }
+            | Self::ExtensionMissing { .. }
+            | Self::ExtensionOutdated { .. }
+            | Self::CommitOutcomeUnknown { .. }
+            | Self::ServerNotReady { .. }
+            | Self::CallCancelled => self.remedy_runtime(),
+            Self::HostBinaryMissing { .. } | Self::SubprocessFailed { .. } => self.remedy_host(),
+            Self::ConfirmationRequired { .. }
+            | Self::ScopeInsufficient { .. }
+            | Self::UpdateCheckFailed { .. }
+            | Self::PolicyRefused { .. } => self.remedy_policy(),
+        }
+    }
+
+    fn remedy_cli(&self) -> String {
+        match self {
             Self::CommandUnknown { known_names, .. } => {
                 if known_names.is_empty() {
                     "Run `ownpg --help` to see every command.".to_owned()
@@ -425,10 +469,15 @@ impl Error {
                 "Pipe the value on stdin, or run the command in a terminal that can prompt for it."
                     .to_owned()
             }
-            Self::AuditTampered { .. } => {
-                "Treat every line from the named one onward as unverified; a rotated or edited file breaks the chain there."
-                    .to_owned()
+            Self::ArgumentInvalid { .. } => {
+                "Check the tool's input schema for the accepted shape.".to_owned()
             }
+            _ => String::new(),
+        }
+    }
+
+    fn remedy_statement(&self) -> String {
+        match self {
             Self::StatementUnparsable { .. } => {
                 "Check the statement against the PostgreSQL manual, and send one statement per call."
                     .to_owned()
@@ -440,6 +489,12 @@ impl Error {
             Self::StatementRefused { mode, .. } => {
                 format!("Follow the rule above: it names the tool family that runs this, or the mode that allows it. This server runs in {mode} mode.")
             }
+            _ => String::new(),
+        }
+    }
+
+    fn remedy_config(&self) -> String {
+        match self {
             Self::ConfigUnreadable { .. } => {
                 "Check that the file exists and that you can read it.".to_owned()
             }
@@ -447,7 +502,10 @@ impl Error {
                 "A profile file this large is not one OwnPG wrote; check the path.".to_owned()
             }
             Self::ConfigPermissions { path, .. } => {
-                format!("Run `chmod 600 {}` so only you can read it.", path.display())
+                format!(
+                    "Run `chmod 600 {}` so only you can read it.",
+                    path.display()
+                )
             }
             Self::ConfigMalformed { .. } => {
                 "Fix the line named above; `ownpg config init` writes a fresh example.".to_owned()
@@ -468,6 +526,12 @@ impl Error {
                     format!("Use one of: {}.", known_names.join(", "))
                 }
             }
+            _ => String::new(),
+        }
+    }
+
+    fn remedy_connection(&self) -> String {
+        match self {
             Self::DatabaseMissing => {
                 "Pass `--database <name>`, set OWNPG_DATABASE or PGDATABASE, or name it in the profile."
                     .to_owned()
@@ -498,12 +562,34 @@ impl Error {
                 "Connect once with `ssh` to record the key, or pass `--ssh-trust-new-host` to accept this fingerprint."
                     .to_owned()
             }
-            Self::HandleState { .. } => {
-                "Open a new handle with `begin`; a handle in this state cannot be used again.".to_owned()
+            Self::PoolExhausted { .. } => {
+                "Retry in a moment, close transaction handles that are no longer needed, or raise the pool size.".to_owned()
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn remedy_audit(&self) -> String {
+        match self {
+            Self::AuditTampered { .. } => {
+                "Treat every line from the named one onward as unverified; a rotated or edited file breaks the chain there."
+                    .to_owned()
             }
             Self::AuditUnwritable { .. } => {
                 "Check the audit path and its permissions, or set `audit = false` to turn the log off."
                     .to_owned()
+            }
+            Self::AuditDegraded { detail, .. } => {
+                format!("Fix the audit log ({detail}); calls resume on their own once a line can be written.")
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn remedy_runtime(&self) -> String {
+        match self {
+            Self::HandleState { .. } => {
+                "Open a new handle with `begin`; a handle in this state cannot be used again.".to_owned()
             }
             Self::ProtocolFailed { .. } => {
                 "Check the client's protocol version and the request shape.".to_owned()
@@ -517,35 +603,38 @@ impl Error {
             Self::ExtensionOutdated { name, .. } => {
                 format!("Run `ALTER EXTENSION {name} UPDATE` as a role that may alter extensions.")
             }
+            Self::CommitOutcomeUnknown { .. } => {
+                "Read the affected rows before you retry: the transaction may have committed, and running it again could apply it twice.".to_owned()
+            }
+            Self::ServerNotReady { .. } => {
+                "Start `ownpg serve --http`, or point --bind or OWNPG_BIND at the address it listens on; a 503 answer names the part that is not ready.".to_owned()
+            }
+            Self::CallCancelled => {
+                "Call the tool again if the work is still wanted; statements that finished before the cancel keep their effect.".to_owned()
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn remedy_host(&self) -> String {
+        match self {
             Self::HostBinaryMissing { name } => {
-                format!("Install the PostgreSQL client tools, or set `pg_bindir` to the directory that holds `{name}`.")
+                format!(
+                    "Install the PostgreSQL client tools, or set `pg_bindir` to the directory that holds `{name}`."
+                )
             }
-            Self::SubprocessFailed { .. } => {
-                "Read the program's own message above.".to_owned()
-            }
-            Self::ArgumentInvalid { .. } => {
-                "Check the tool's input schema for the accepted shape.".to_owned()
-            }
+            Self::SubprocessFailed { .. } => "Read the program's own message above.".to_owned(),
+            _ => String::new(),
+        }
+    }
+
+    fn remedy_policy(&self) -> String {
+        match self {
             Self::ConfirmationRequired { operation } => {
                 format!("Call again with `confirm: true` to run `{operation}`, or with `dry_run: true` to see the SQL first.")
             }
             Self::ScopeInsufficient { scope } => {
                 format!("Ask the identity provider for a token that carries the `{scope}` scope, or use a bearer token bound to a mode that allows this tool.")
-            }
-            Self::CallCancelled => {
-                "Call the tool again if the work is still wanted; statements that finished before the cancel keep their effect.".to_owned()
-            }
-            Self::CommitOutcomeUnknown { .. } => {
-                "Read the affected rows before you retry: the transaction may have committed, and running it again could apply it twice.".to_owned()
-            }
-            Self::PoolExhausted { .. } => {
-                "Retry in a moment, close transaction handles that are no longer needed, or raise the pool size.".to_owned()
-            }
-            Self::AuditDegraded { detail, .. } => {
-                format!("Fix the audit log ({detail}); calls resume on their own once a line can be written.")
-            }
-            Self::ServerNotReady { .. } => {
-                "Start `ownpg serve --http`, or point --bind or OWNPG_BIND at the address it listens on; a 503 answer names the part that is not ready.".to_owned()
             }
             Self::UpdateCheckFailed { .. } => {
                 "Check the network and the release page, then run `ownpg update` again.".to_owned()
@@ -553,6 +642,7 @@ impl Error {
             Self::PolicyRefused { .. } => {
                 "Ask the operator to widen the caller policy for this token, or call a tool it allows.".to_owned()
             }
+            _ => String::new(),
         }
     }
 }

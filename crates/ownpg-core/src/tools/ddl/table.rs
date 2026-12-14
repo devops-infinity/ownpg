@@ -6,10 +6,11 @@ use super::{
     GeneratedKind, Identity, Missing, ReferentialAction, Toggle, cascade_suffix, if_exists_clause,
     if_not_exists_clause, run_ddl, scoped_name,
 };
+use crate::engine::Features;
 use crate::error::{Error, Result};
 use crate::render::{
-    expression, identifier_list, operator, optional_identifier, partition_bound, quote_identifier,
-    type_name, validate_identifier,
+    QualifiedName, expression, identifier_list, operator, optional_identifier, partition_bound,
+    quote_identifier, type_name, validate_identifier,
 };
 use crate::tool_specs;
 use crate::tools::ddl::index::index_expression;
@@ -216,163 +217,209 @@ pub struct TableArgs {
     pub transaction: String,
 }
 
+fn table_create(
+    call: &Call,
+    name: &QualifiedName,
+    args: &TableArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need(
+        "columns",
+        !args.columns.is_empty() || !args.like.trim().is_empty(),
+    );
+    missing.finish("create")?;
+    let mut terms = Vec::new();
+    if !args.like.trim().is_empty() {
+        let source = scoped_name(call, "like", &args.like)?;
+        terms.push(format!("LIKE {} INCLUDING ALL", source.sql()));
+    }
+    for column in &args.columns {
+        terms.push(column_definition(call, column, "columns")?);
+    }
+    if !args.primary_key.is_empty() {
+        terms.push(format!(
+            "PRIMARY KEY ({})",
+            identifier_list("primary_key", &args.primary_key)?
+        ));
+    }
+    let target = if args.temporary {
+        crate::render::quote_identifier(&name.name)
+    } else {
+        name.sql()
+    };
+    let mut sql = format!(
+        "CREATE{}{} TABLE{} {target} ({})",
+        if args.temporary { " TEMPORARY" } else { "" },
+        if args.unlogged { " UNLOGGED" } else { "" },
+        if_not_exists_clause(args.if_not_exists),
+        terms.join(", ")
+    );
+    if !args.inherits.is_empty() {
+        let parents: Result<Vec<String>> = args
+            .inherits
+            .iter()
+            .map(|parent| scoped_name(call, "inherits", parent).map(|name| name.sql()))
+            .collect();
+        sql.push_str(&format!(" INHERITS ({})", parents?.join(", ")));
+    }
+    if args.partition_by != PartitionMethod::None {
+        let keys: Result<Vec<String>> = args
+            .partition_key
+            .iter()
+            .map(|key| expression("partition_key", key))
+            .collect();
+        let keys = keys?;
+        if keys.is_empty() {
+            return Err(Error::ArgumentInvalid {
+                argument: "partition_key".to_owned(),
+                detail: "partition_by needs at least one key".to_owned(),
+            });
+        }
+        let method = match args.partition_by {
+            PartitionMethod::None | PartitionMethod::Range => "RANGE",
+            PartitionMethod::List => "LIST",
+            PartitionMethod::Hash => "HASH",
+        };
+        sql.push_str(&format!(" PARTITION BY {method} ({})", keys.join(", ")));
+    }
+    Ok((sql, &["CreateStmt"]))
+}
+
+fn table_drop(name: &QualifiedName, args: &TableArgs) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "DROP TABLE{} {}{}",
+            if_exists_clause(args.if_exists),
+            name.sql(),
+            cascade_suffix(args.cascade)
+        ),
+        &["DropStmt"],
+    ))
+}
+
+fn table_rename(
+    name: &QualifiedName,
+    args: &TableArgs,
+) -> Result<(String, &'static [&'static str])> {
+    validate_identifier("new_name", &args.new_name)?;
+    Ok((
+        format!(
+            "ALTER TABLE {} RENAME TO {}",
+            name.sql(),
+            quote_identifier(&args.new_name)
+        ),
+        &["RenameStmt"],
+    ))
+}
+
+fn table_truncate(
+    name: &QualifiedName,
+    args: &TableArgs,
+) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "TRUNCATE TABLE {}{}{}",
+            name.sql(),
+            if args.restart_identity {
+                " RESTART IDENTITY"
+            } else {
+                ""
+            },
+            cascade_suffix(args.cascade)
+        ),
+        &["TruncateStmt"],
+    ))
+}
+
+fn table_set_logged(name: &QualifiedName) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!("ALTER TABLE {} SET LOGGED", name.sql()),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn table_set_unlogged(name: &QualifiedName) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!("ALTER TABLE {} SET UNLOGGED", name.sql()),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn table_set_owner(
+    name: &QualifiedName,
+    args: &TableArgs,
+) -> Result<(String, &'static [&'static str])> {
+    validate_identifier("owner", &args.owner)?;
+    Ok((
+        format!(
+            "ALTER TABLE {} OWNER TO {}",
+            name.sql(),
+            quote_identifier(&args.owner)
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn table_attach_partition(
+    call: &Call,
+    name: &QualifiedName,
+    args: &TableArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing
+        .need("partition", !args.partition.trim().is_empty())
+        .need("bound", !args.bound.trim().is_empty());
+    missing.finish("attach_partition")?;
+    let partition = scoped_name(call, "partition", &args.partition)?;
+    Ok((
+        format!(
+            "ALTER TABLE {} ATTACH PARTITION {} {}",
+            name.sql(),
+            partition.sql(),
+            partition_bound("bound", &args.bound)?
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn table_detach_partition(
+    call: &Call,
+    name: &QualifiedName,
+    args: &TableArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("partition", !args.partition.trim().is_empty());
+    missing.finish("detach_partition")?;
+    let partition = scoped_name(call, "partition", &args.partition)?;
+    Ok((
+        format!(
+            "ALTER TABLE {} DETACH PARTITION {}{}",
+            name.sql(),
+            partition.sql(),
+            if args.concurrently {
+                " CONCURRENTLY"
+            } else {
+                ""
+            }
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
 pub fn table(call: Call, args: TableArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let name = scoped_name(&call, "name", &args.name)?;
-        let (sql, kinds): (String, &[&str]) = match args.operation {
-            TableOperation::Create => {
-                let mut missing = Missing::new();
-                missing.need(
-                    "columns",
-                    !args.columns.is_empty() || !args.like.trim().is_empty(),
-                );
-                missing.finish("create")?;
-                let mut terms = Vec::new();
-                if !args.like.trim().is_empty() {
-                    let source = scoped_name(&call, "like", &args.like)?;
-                    terms.push(format!("LIKE {} INCLUDING ALL", source.sql()));
-                }
-                for column in &args.columns {
-                    terms.push(column_definition(&call, column, "columns")?);
-                }
-                if !args.primary_key.is_empty() {
-                    terms.push(format!(
-                        "PRIMARY KEY ({})",
-                        identifier_list("primary_key", &args.primary_key)?
-                    ));
-                }
-                let target = if args.temporary {
-                    crate::render::quote_identifier(&name.name)
-                } else {
-                    name.sql()
-                };
-                let mut sql = format!(
-                    "CREATE{}{} TABLE{} {target} ({})",
-                    if args.temporary { " TEMPORARY" } else { "" },
-                    if args.unlogged { " UNLOGGED" } else { "" },
-                    if_not_exists_clause(args.if_not_exists),
-                    terms.join(", ")
-                );
-                if !args.inherits.is_empty() {
-                    let parents: Result<Vec<String>> = args
-                        .inherits
-                        .iter()
-                        .map(|parent| scoped_name(&call, "inherits", parent).map(|name| name.sql()))
-                        .collect();
-                    sql.push_str(&format!(" INHERITS ({})", parents?.join(", ")));
-                }
-                if args.partition_by != PartitionMethod::None {
-                    let keys: Result<Vec<String>> = args
-                        .partition_key
-                        .iter()
-                        .map(|key| expression("partition_key", key))
-                        .collect();
-                    let keys = keys?;
-                    if keys.is_empty() {
-                        return Err(Error::ArgumentInvalid {
-                            argument: "partition_key".to_owned(),
-                            detail: "partition_by needs at least one key".to_owned(),
-                        }
-                        .into());
-                    }
-                    let method = match args.partition_by {
-                        PartitionMethod::None | PartitionMethod::Range => "RANGE",
-                        PartitionMethod::List => "LIST",
-                        PartitionMethod::Hash => "HASH",
-                    };
-                    sql.push_str(&format!(" PARTITION BY {method} ({})", keys.join(", ")));
-                }
-                (sql, &["CreateStmt"])
-            }
-            TableOperation::Drop => (
-                format!(
-                    "DROP TABLE{} {}{}",
-                    if_exists_clause(args.if_exists),
-                    name.sql(),
-                    cascade_suffix(args.cascade)
-                ),
-                &["DropStmt"],
-            ),
-            TableOperation::Rename => {
-                validate_identifier("new_name", &args.new_name)?;
-                (
-                    format!(
-                        "ALTER TABLE {} RENAME TO {}",
-                        name.sql(),
-                        quote_identifier(&args.new_name)
-                    ),
-                    &["RenameStmt"],
-                )
-            }
-            TableOperation::Truncate => (
-                format!(
-                    "TRUNCATE TABLE {}{}{}",
-                    name.sql(),
-                    if args.restart_identity {
-                        " RESTART IDENTITY"
-                    } else {
-                        ""
-                    },
-                    cascade_suffix(args.cascade)
-                ),
-                &["TruncateStmt"],
-            ),
-            TableOperation::SetLogged => (
-                format!("ALTER TABLE {} SET LOGGED", name.sql()),
-                &["AlterTableStmt"],
-            ),
-            TableOperation::SetUnlogged => (
-                format!("ALTER TABLE {} SET UNLOGGED", name.sql()),
-                &["AlterTableStmt"],
-            ),
-            TableOperation::SetOwner => {
-                validate_identifier("owner", &args.owner)?;
-                (
-                    format!(
-                        "ALTER TABLE {} OWNER TO {}",
-                        name.sql(),
-                        quote_identifier(&args.owner)
-                    ),
-                    &["AlterTableStmt"],
-                )
-            }
-            TableOperation::AttachPartition => {
-                let mut missing = Missing::new();
-                missing
-                    .need("partition", !args.partition.trim().is_empty())
-                    .need("bound", !args.bound.trim().is_empty());
-                missing.finish("attach_partition")?;
-                let partition = scoped_name(&call, "partition", &args.partition)?;
-                (
-                    format!(
-                        "ALTER TABLE {} ATTACH PARTITION {} {}",
-                        name.sql(),
-                        partition.sql(),
-                        partition_bound("bound", &args.bound)?
-                    ),
-                    &["AlterTableStmt"],
-                )
-            }
-            TableOperation::DetachPartition => {
-                let mut missing = Missing::new();
-                missing.need("partition", !args.partition.trim().is_empty());
-                missing.finish("detach_partition")?;
-                let partition = scoped_name(&call, "partition", &args.partition)?;
-                (
-                    format!(
-                        "ALTER TABLE {} DETACH PARTITION {}{}",
-                        name.sql(),
-                        partition.sql(),
-                        if args.concurrently {
-                            " CONCURRENTLY"
-                        } else {
-                            ""
-                        }
-                    ),
-                    &["AlterTableStmt"],
-                )
-            }
-        };
+        let (sql, kinds) = match args.operation {
+            TableOperation::Create => table_create(&call, &name, &args),
+            TableOperation::Drop => table_drop(&name, &args),
+            TableOperation::Rename => table_rename(&name, &args),
+            TableOperation::Truncate => table_truncate(&name, &args),
+            TableOperation::SetLogged => table_set_logged(&name),
+            TableOperation::SetUnlogged => table_set_unlogged(&name),
+            TableOperation::SetOwner => table_set_owner(&name, &args),
+            TableOperation::AttachPartition => table_attach_partition(&call, &name, &args),
+            TableOperation::DetachPartition => table_detach_partition(&call, &name, &args),
+        }?;
         run_ddl(
             &call,
             "pg_table",
@@ -466,148 +513,224 @@ pub struct ColumnArgs {
     pub transaction: String,
 }
 
+fn column_add(
+    call: &Call,
+    head: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut spec = args.definition.clone();
+    spec.name.clone_from(&args.column);
+    if spec.data_type.trim().is_empty() {
+        spec.data_type.clone_from(&args.data_type);
+    }
+    let mut missing = Missing::new();
+    missing.need("data_type", !spec.data_type.trim().is_empty());
+    missing.finish("add")?;
+    Ok((
+        format!(
+            "{head}ADD COLUMN{} {}",
+            if_not_exists_clause(args.if_not_exists),
+            column_definition(call, &spec, "definition")?
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_drop(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "{head}DROP COLUMN{} {column}{}",
+            if_exists_clause(args.if_exists),
+            cascade_suffix(args.cascade)
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_rename(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    validate_identifier("new_name", &args.new_name)?;
+    Ok((
+        format!(
+            "{head}RENAME COLUMN {column} TO {}",
+            quote_identifier(&args.new_name)
+        ),
+        &["RenameStmt"],
+    ))
+}
+
+fn column_alter_type(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("data_type", !args.data_type.trim().is_empty());
+    missing.finish("alter_type")?;
+    let mut sql = format!(
+        "{head}ALTER COLUMN {column} TYPE {}",
+        type_name("data_type", &args.data_type)?
+    );
+    if !args.using.trim().is_empty() {
+        sql.push_str(&format!(" USING {}", expression("using", &args.using)?));
+    }
+    Ok((sql, &["AlterTableStmt"]))
+}
+
+fn column_set_default(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("default", !args.default.trim().is_empty());
+    missing.finish("set_default")?;
+    Ok((
+        format!(
+            "{head}ALTER COLUMN {column} SET DEFAULT {}",
+            expression("default", &args.default)?
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_drop_default(head: &str, column: &str) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!("{head}ALTER COLUMN {column} DROP DEFAULT"),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_set_not_null(head: &str, column: &str) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!("{head}ALTER COLUMN {column} SET NOT NULL"),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_drop_not_null(head: &str, column: &str) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!("{head}ALTER COLUMN {column} DROP NOT NULL"),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_add_identity(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    if args.identity == Identity::None {
+        return Err(Error::ArgumentInvalid {
+            argument: "identity".to_owned(),
+            detail: "add_identity needs identity: always or by_default".to_owned(),
+        });
+    }
+    Ok((
+        format!("{head}ALTER COLUMN {column} ADD {}", args.identity.sql()),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_drop_identity(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "{head}ALTER COLUMN {column} DROP IDENTITY{}",
+            if_exists_clause(args.if_exists)
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_set_statistics(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "{head}ALTER COLUMN {column} SET STATISTICS {}",
+            args.statistics.max(-1)
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_set_storage(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let word = match args.storage {
+        Storage::Unset => {
+            return Err(Error::ArgumentInvalid {
+                argument: "storage".to_owned(),
+                detail: "set_storage needs storage: plain, external, extended, main, or default"
+                    .to_owned(),
+            });
+        }
+        Storage::Plain => "PLAIN",
+        Storage::External => "EXTERNAL",
+        Storage::Extended => "EXTENDED",
+        Storage::Main => "MAIN",
+        Storage::Default => "DEFAULT",
+    };
+    Ok((
+        format!("{head}ALTER COLUMN {column} SET STORAGE {word}"),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn column_set_compression(
+    head: &str,
+    column: &str,
+    args: &ColumnArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let method = args.compression.trim().to_ascii_lowercase();
+    if !["pglz", "lz4", "default"].contains(&method.as_str()) {
+        return Err(Error::ArgumentInvalid {
+            argument: "compression".to_owned(),
+            detail: "set_compression needs pglz, lz4, or default".to_owned(),
+        });
+    }
+    Ok((
+        format!("{head}ALTER COLUMN {column} SET COMPRESSION {method}"),
+        &["AlterTableStmt"],
+    ))
+}
+
 pub fn column(call: Call, args: ColumnArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let table = scoped_name(&call, "table", &args.table)?;
         validate_identifier("column", &args.column)?;
         let column = quote_identifier(&args.column);
         let head = format!("ALTER TABLE {} ", table.sql());
-        let (sql, kinds): (String, &[&str]) = match args.operation {
-            ColumnOperation::Add => {
-                let mut spec = args.definition.clone();
-                spec.name.clone_from(&args.column);
-                if spec.data_type.trim().is_empty() {
-                    spec.data_type.clone_from(&args.data_type);
-                }
-                let mut missing = Missing::new();
-                missing.need("data_type", !spec.data_type.trim().is_empty());
-                missing.finish("add")?;
-                (
-                    format!(
-                        "{head}ADD COLUMN{} {}",
-                        if_not_exists_clause(args.if_not_exists),
-                        column_definition(&call, &spec, "definition")?
-                    ),
-                    &["AlterTableStmt"],
-                )
-            }
-            ColumnOperation::Drop => (
-                format!(
-                    "{head}DROP COLUMN{} {column}{}",
-                    if_exists_clause(args.if_exists),
-                    cascade_suffix(args.cascade)
-                ),
-                &["AlterTableStmt"],
-            ),
-            ColumnOperation::Rename => {
-                validate_identifier("new_name", &args.new_name)?;
-                (
-                    format!(
-                        "{head}RENAME COLUMN {column} TO {}",
-                        quote_identifier(&args.new_name)
-                    ),
-                    &["RenameStmt"],
-                )
-            }
-            ColumnOperation::AlterType => {
-                let mut missing = Missing::new();
-                missing.need("data_type", !args.data_type.trim().is_empty());
-                missing.finish("alter_type")?;
-                let mut sql = format!(
-                    "{head}ALTER COLUMN {column} TYPE {}",
-                    type_name("data_type", &args.data_type)?
-                );
-                if !args.using.trim().is_empty() {
-                    sql.push_str(&format!(" USING {}", expression("using", &args.using)?));
-                }
-                (sql, &["AlterTableStmt"])
-            }
-            ColumnOperation::SetDefault => {
-                let mut missing = Missing::new();
-                missing.need("default", !args.default.trim().is_empty());
-                missing.finish("set_default")?;
-                (
-                    format!(
-                        "{head}ALTER COLUMN {column} SET DEFAULT {}",
-                        expression("default", &args.default)?
-                    ),
-                    &["AlterTableStmt"],
-                )
-            }
-            ColumnOperation::DropDefault => (
-                format!("{head}ALTER COLUMN {column} DROP DEFAULT"),
-                &["AlterTableStmt"],
-            ),
-            ColumnOperation::SetNotNull => (
-                format!("{head}ALTER COLUMN {column} SET NOT NULL"),
-                &["AlterTableStmt"],
-            ),
-            ColumnOperation::DropNotNull => (
-                format!("{head}ALTER COLUMN {column} DROP NOT NULL"),
-                &["AlterTableStmt"],
-            ),
-            ColumnOperation::AddIdentity => {
-                if args.identity == Identity::None {
-                    return Err(Error::ArgumentInvalid {
-                        argument: "identity".to_owned(),
-                        detail: "add_identity needs identity: always or by_default".to_owned(),
-                    }
-                    .into());
-                }
-                (
-                    format!("{head}ALTER COLUMN {column} ADD {}", args.identity.sql()),
-                    &["AlterTableStmt"],
-                )
-            }
-            ColumnOperation::DropIdentity => (
-                format!(
-                    "{head}ALTER COLUMN {column} DROP IDENTITY{}",
-                    if_exists_clause(args.if_exists)
-                ),
-                &["AlterTableStmt"],
-            ),
-            ColumnOperation::SetStatistics => (
-                format!(
-                    "{head}ALTER COLUMN {column} SET STATISTICS {}",
-                    args.statistics.max(-1)
-                ),
-                &["AlterTableStmt"],
-            ),
-            ColumnOperation::SetStorage => {
-                let word = match args.storage {
-                    Storage::Unset => {
-                        return Err(Error::ArgumentInvalid {
-                            argument: "storage".to_owned(),
-                            detail: "set_storage needs storage: plain, external, extended, main, or default".to_owned(),
-                        }
-                        .into());
-                    }
-                    Storage::Plain => "PLAIN",
-                    Storage::External => "EXTERNAL",
-                    Storage::Extended => "EXTENDED",
-                    Storage::Main => "MAIN",
-                    Storage::Default => "DEFAULT",
-                };
-                (
-                    format!("{head}ALTER COLUMN {column} SET STORAGE {word}"),
-                    &["AlterTableStmt"],
-                )
-            }
-            ColumnOperation::SetCompression => {
-                let method = args.compression.trim().to_ascii_lowercase();
-                if !["pglz", "lz4", "default"].contains(&method.as_str()) {
-                    return Err(Error::ArgumentInvalid {
-                        argument: "compression".to_owned(),
-                        detail: "set_compression needs pglz, lz4, or default".to_owned(),
-                    }
-                    .into());
-                }
-                (
-                    format!("{head}ALTER COLUMN {column} SET COMPRESSION {method}"),
-                    &["AlterTableStmt"],
-                )
-            }
-        };
+        let (sql, kinds) = match args.operation {
+            ColumnOperation::Add => column_add(&call, &head, &args),
+            ColumnOperation::Drop => column_drop(&head, &column, &args),
+            ColumnOperation::Rename => column_rename(&head, &column, &args),
+            ColumnOperation::AlterType => column_alter_type(&head, &column, &args),
+            ColumnOperation::SetDefault => column_set_default(&head, &column, &args),
+            ColumnOperation::DropDefault => column_drop_default(&head, &column),
+            ColumnOperation::SetNotNull => column_set_not_null(&head, &column),
+            ColumnOperation::DropNotNull => column_drop_not_null(&head, &column),
+            ColumnOperation::AddIdentity => column_add_identity(&head, &column, &args),
+            ColumnOperation::DropIdentity => column_drop_identity(&head, &column, &args),
+            ColumnOperation::SetStatistics => column_set_statistics(&head, &column, &args),
+            ColumnOperation::SetStorage => column_set_storage(&head, &column, &args),
+            ColumnOperation::SetCompression => column_set_compression(&head, &column, &args),
+        }?;
         run_ddl(
             &call,
             "pg_column",
@@ -755,133 +878,135 @@ fn exclude_method(method: &str) -> Result<String> {
     Ok(format!("USING {} ", quote_identifier(trimmed)))
 }
 
-fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
-    let features = call.engine().features();
-    let kind = args.kind;
-    let body = match kind {
-        ConstraintKind::Unset => {
+fn constraint_key(
+    features: Features,
+    kind: ConstraintKind,
+    args: &ConstraintArgs,
+) -> Result<String> {
+    let mut missing = Missing::new();
+    missing.need("columns", !args.columns.is_empty());
+    missing.finish("add")?;
+    let mut columns = identifier_list("columns", &args.columns)?;
+    if !args.without_overlaps.trim().is_empty() {
+        if !features.supports_without_overlaps() {
             return Err(Error::ArgumentInvalid {
-                argument: "kind".to_owned(),
-                detail:
-                    "add needs kind: primary_key, unique, check, foreign_key, exclude, or not_null"
-                        .to_owned(),
+                argument: "without_overlaps".to_owned(),
+                detail: "WITHOUT OVERLAPS needs PostgreSQL 18 or later".to_owned(),
             });
         }
-        ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
-            let mut missing = Missing::new();
-            missing.need("columns", !args.columns.is_empty());
-            missing.finish("add")?;
-            let mut columns = identifier_list("columns", &args.columns)?;
-            if !args.without_overlaps.trim().is_empty() {
-                if !features.supports_without_overlaps() {
-                    return Err(Error::ArgumentInvalid {
-                        argument: "without_overlaps".to_owned(),
-                        detail: "WITHOUT OVERLAPS needs PostgreSQL 18 or later".to_owned(),
-                    });
-                }
-                validate_identifier("without_overlaps", args.without_overlaps.trim())?;
-                columns.push_str(&format!(
-                    ", {} WITHOUT OVERLAPS",
-                    quote_identifier(args.without_overlaps.trim())
-                ));
-            }
-            let nulls = if kind == ConstraintKind::Unique && args.nulls_not_distinct {
-                if !features.supports_nulls_not_distinct() {
-                    return Err(Error::ArgumentInvalid {
-                        argument: "nulls_not_distinct".to_owned(),
-                        detail: "NULLS NOT DISTINCT needs PostgreSQL 15 or later".to_owned(),
-                    });
-                }
-                " NULLS NOT DISTINCT"
-            } else {
-                ""
-            };
-            let word = if kind == ConstraintKind::PrimaryKey {
-                "PRIMARY KEY"
-            } else {
-                "UNIQUE"
-            };
-            format!("{word}{nulls} ({columns})")
+        validate_identifier("without_overlaps", args.without_overlaps.trim())?;
+        columns.push_str(&format!(
+            ", {} WITHOUT OVERLAPS",
+            quote_identifier(args.without_overlaps.trim())
+        ));
+    }
+    let nulls = if kind == ConstraintKind::Unique && args.nulls_not_distinct {
+        if !features.supports_nulls_not_distinct() {
+            return Err(Error::ArgumentInvalid {
+                argument: "nulls_not_distinct".to_owned(),
+                detail: "NULLS NOT DISTINCT needs PostgreSQL 15 or later".to_owned(),
+            });
         }
-        ConstraintKind::Check => {
-            let mut missing = Missing::new();
-            missing.need("expression", !args.expression.trim().is_empty());
-            missing.finish("add")?;
-            format!("CHECK ({})", expression("expression", &args.expression)?)
-        }
-        ConstraintKind::NotNull => {
-            let mut missing = Missing::new();
-            missing.need("columns", args.columns.len() == 1);
-            missing.finish("add")?;
-            format!("NOT NULL {}", identifier_list("columns", &args.columns)?)
-        }
-        ConstraintKind::ForeignKey => {
-            let mut missing = Missing::new();
-            missing
-                .need("columns", !args.columns.is_empty())
-                .need("references", !args.references.trim().is_empty());
-            missing.finish("add")?;
-            let target = scoped_name(call, "references", &args.references)?;
-            let mut local = identifier_list("columns", &args.columns)?;
-            let mut remote = if args.references_columns.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " ({})",
-                    identifier_list("references_columns", &args.references_columns)?
-                )
-            };
-            if !args.period.trim().is_empty() {
-                if !features.supports_without_overlaps() {
-                    return Err(Error::ArgumentInvalid {
-                        argument: "period".to_owned(),
-                        detail: "PERIOD foreign keys need PostgreSQL 18 or later".to_owned(),
-                    });
-                }
-                validate_identifier("period", args.period.trim())?;
-                let period = quote_identifier(args.period.trim());
-                local.push_str(&format!(", PERIOD {period}"));
-                if remote.is_empty() {
-                    return Err(Error::ArgumentInvalid {
-                        argument: "references_columns".to_owned(),
-                        detail: "a PERIOD foreign key names the referenced columns".to_owned(),
-                    });
-                }
-                remote.insert_str(remote.len() - 1, &format!(", PERIOD {period}"));
-            }
-            let mut body = format!("FOREIGN KEY ({local}) REFERENCES {}{remote}", target.sql());
-            if args.match_full {
-                body.push_str(" MATCH FULL");
-            }
-            if args.on_delete != ReferentialAction::Unset {
-                body.push_str(&format!(" ON DELETE {}", args.on_delete.sql()));
-            }
-            if args.on_update != ReferentialAction::Unset {
-                body.push_str(&format!(" ON UPDATE {}", args.on_update.sql()));
-            }
-            body
-        }
-        ConstraintKind::Exclude => {
-            let mut missing = Missing::new();
-            missing.need("elements", !args.elements.is_empty());
-            missing.finish("add")?;
-            let method = exclude_method(&args.method)?;
-            let excluded_terms: Result<Vec<String>> = args
-                .elements
-                .iter()
-                .map(|element_text| exclude_element(element_text))
-                .collect();
-            let mut body = format!("EXCLUDE {method}({})", excluded_terms?.join(", "));
-            if !args.where_clause.trim().is_empty() {
-                body.push_str(&format!(
-                    " WHERE ({})",
-                    expression("where_clause", &args.where_clause)?
-                ));
-            }
-            body
-        }
+        " NULLS NOT DISTINCT"
+    } else {
+        ""
     };
-    let mut body = body;
+    let word = if kind == ConstraintKind::PrimaryKey {
+        "PRIMARY KEY"
+    } else {
+        "UNIQUE"
+    };
+    Ok(format!("{word}{nulls} ({columns})"))
+}
+
+fn constraint_check(args: &ConstraintArgs) -> Result<String> {
+    let mut missing = Missing::new();
+    missing.need("expression", !args.expression.trim().is_empty());
+    missing.finish("add")?;
+    let checked = expression("expression", &args.expression)?;
+    Ok(format!("CHECK ({checked})"))
+}
+
+fn constraint_not_null(args: &ConstraintArgs) -> Result<String> {
+    let mut missing = Missing::new();
+    missing.need("columns", args.columns.len() == 1);
+    missing.finish("add")?;
+    let columns = identifier_list("columns", &args.columns)?;
+    Ok(format!("NOT NULL {columns}"))
+}
+
+fn constraint_foreign_key(
+    call: &Call,
+    features: Features,
+    args: &ConstraintArgs,
+) -> Result<String> {
+    let mut missing = Missing::new();
+    missing
+        .need("columns", !args.columns.is_empty())
+        .need("references", !args.references.trim().is_empty());
+    missing.finish("add")?;
+    let target = scoped_name(call, "references", &args.references)?;
+    let mut local = identifier_list("columns", &args.columns)?;
+    let mut remote = if args.references_columns.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ({})",
+            identifier_list("references_columns", &args.references_columns)?
+        )
+    };
+    if !args.period.trim().is_empty() {
+        if !features.supports_without_overlaps() {
+            return Err(Error::ArgumentInvalid {
+                argument: "period".to_owned(),
+                detail: "PERIOD foreign keys need PostgreSQL 18 or later".to_owned(),
+            });
+        }
+        validate_identifier("period", args.period.trim())?;
+        let period = quote_identifier(args.period.trim());
+        local.push_str(&format!(", PERIOD {period}"));
+        if remote.is_empty() {
+            return Err(Error::ArgumentInvalid {
+                argument: "references_columns".to_owned(),
+                detail: "a PERIOD foreign key names the referenced columns".to_owned(),
+            });
+        }
+        remote.insert_str(remote.len() - 1, &format!(", PERIOD {period}"));
+    }
+    let mut body = format!("FOREIGN KEY ({local}) REFERENCES {}{remote}", target.sql());
+    if args.match_full {
+        body.push_str(" MATCH FULL");
+    }
+    if args.on_delete != ReferentialAction::Unset {
+        body.push_str(&format!(" ON DELETE {}", args.on_delete.sql()));
+    }
+    if args.on_update != ReferentialAction::Unset {
+        body.push_str(&format!(" ON UPDATE {}", args.on_update.sql()));
+    }
+    Ok(body)
+}
+
+fn constraint_exclude(args: &ConstraintArgs) -> Result<String> {
+    let mut missing = Missing::new();
+    missing.need("elements", !args.elements.is_empty());
+    missing.finish("add")?;
+    let method = exclude_method(&args.method)?;
+    let excluded_terms: Result<Vec<String>> = args
+        .elements
+        .iter()
+        .map(|element_text| exclude_element(element_text))
+        .collect();
+    let mut body = format!("EXCLUDE {method}({})", excluded_terms?.join(", "));
+    if !args.where_clause.trim().is_empty() {
+        body.push_str(&format!(
+            " WHERE ({})",
+            expression("where_clause", &args.where_clause)?
+        ));
+    }
+    Ok(body)
+}
+
+fn constraint_suffix(features: Features, args: &ConstraintArgs, body: &mut String) -> Result<()> {
     if let Some(enforced) = args.enforced.as_bool() {
         if !features.supports_not_enforced_constraints() {
             return Err(Error::ArgumentInvalid {
@@ -904,6 +1029,29 @@ fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
     if args.not_valid {
         body.push_str(" NOT VALID");
     }
+    Ok(())
+}
+
+fn constraint_body(call: &Call, args: &ConstraintArgs) -> Result<String> {
+    let features = call.engine().features();
+    let mut body = match args.kind {
+        ConstraintKind::Unset => {
+            return Err(Error::ArgumentInvalid {
+                argument: "kind".to_owned(),
+                detail:
+                    "add needs kind: primary_key, unique, check, foreign_key, exclude, or not_null"
+                        .to_owned(),
+            });
+        }
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
+            constraint_key(features, args.kind, args)?
+        }
+        ConstraintKind::Check => constraint_check(args)?,
+        ConstraintKind::NotNull => constraint_not_null(args)?,
+        ConstraintKind::ForeignKey => constraint_foreign_key(call, features, args)?,
+        ConstraintKind::Exclude => constraint_exclude(args)?,
+    };
+    constraint_suffix(features, args, &mut body)?;
     Ok(body)
 }
 

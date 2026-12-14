@@ -136,127 +136,133 @@ pub(crate) fn index_expression(term: &str) -> Result<String> {
     Ok(format!("{rendered}{}", suffix.to_ascii_uppercase()))
 }
 
+fn index_create(call: &Call, args: &IndexArgs) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing
+        .need("table", !args.table.trim().is_empty())
+        .need("columns", !args.columns.is_empty());
+    missing.finish("create")?;
+    let table = scoped_name(call, "table", &args.table)?;
+    let expressions: Result<Vec<String>> = args
+        .columns
+        .iter()
+        .map(|column| index_expression(column))
+        .collect();
+    let name = if args.name.trim().is_empty() {
+        if args.if_not_exists {
+            return Err(Error::ArgumentInvalid {
+                argument: "if_not_exists".to_owned(),
+                detail: "if_not_exists needs the index name, because PostgreSQL can only skip an index it can find by name".to_owned(),
+            });
+        }
+        String::new()
+    } else {
+        validate_identifier("name", args.name.trim())?;
+        format!(" {}", quote_identifier(args.name.trim()))
+    };
+    let method = match args.method {
+        IndexMethod::Btree => "btree",
+        IndexMethod::Hash => "hash",
+        IndexMethod::Gist => "gist",
+        IndexMethod::Spgist => "spgist",
+        IndexMethod::Gin => "gin",
+        IndexMethod::Brin => "brin",
+    };
+    let mut sql = format!(
+        "CREATE{} INDEX{}{}{} ON {} USING {method} ({})",
+        if args.unique { " UNIQUE" } else { "" },
+        if args.concurrently {
+            " CONCURRENTLY"
+        } else {
+            ""
+        },
+        if_not_exists_clause(args.if_not_exists),
+        name,
+        table.sql(),
+        expressions?.join(", ")
+    );
+    if !args.include_columns.is_empty() {
+        sql.push_str(&format!(
+            " INCLUDE ({})",
+            identifier_list("include_columns", &args.include_columns)?
+        ));
+    }
+    if args.nulls_not_distinct {
+        if !call.engine().features().supports_nulls_not_distinct() {
+            return Err(Error::ArgumentInvalid {
+                argument: "nulls_not_distinct".to_owned(),
+                detail: "NULLS NOT DISTINCT needs PostgreSQL 15 or later".to_owned(),
+            });
+        }
+        sql.push_str(" NULLS NOT DISTINCT");
+    }
+    if !args.where_clause.trim().is_empty() {
+        sql.push_str(&format!(
+            " WHERE {}",
+            expression("where_clause", &args.where_clause)?
+        ));
+    }
+    Ok((sql, &["IndexStmt"]))
+}
+
+fn index_drop(call: &Call, args: &IndexArgs) -> Result<(String, &'static [&'static str])> {
+    let name = scoped_name(call, "name", &args.name)?;
+    Ok((
+        format!(
+            "DROP INDEX{}{} {}{}",
+            if args.concurrently {
+                " CONCURRENTLY"
+            } else {
+                ""
+            },
+            if_exists_clause(args.if_exists),
+            name.sql(),
+            cascade_suffix(args.cascade)
+        ),
+        &["DropStmt"],
+    ))
+}
+
+fn index_rename(call: &Call, args: &IndexArgs) -> Result<(String, &'static [&'static str])> {
+    let name = scoped_name(call, "name", &args.name)?;
+    validate_identifier("new_name", &args.new_name)?;
+    Ok((
+        format!(
+            "ALTER INDEX {} RENAME TO {}",
+            name.sql(),
+            quote_identifier(&args.new_name)
+        ),
+        &["RenameStmt"],
+    ))
+}
+
+fn index_reindex(call: &Call, args: &IndexArgs) -> Result<(String, &'static [&'static str])> {
+    let (word, name) = match args.target {
+        ReindexTarget::Index => ("INDEX", scoped_name(call, "name", &args.name)?),
+        ReindexTarget::Table => ("TABLE", scoped_name(call, "table", &args.table)?),
+    };
+    Ok((
+        format!(
+            "REINDEX {word}{} {}",
+            if args.concurrently {
+                " CONCURRENTLY"
+            } else {
+                ""
+            },
+            name.sql()
+        ),
+        &["ReindexStmt"],
+    ))
+}
+
 pub fn index(call: Call, args: IndexArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let (sql, kinds): (String, &[&str]) = match args.operation {
-            IndexOperation::Create => {
-                let mut missing = Missing::new();
-                missing
-                    .need("table", !args.table.trim().is_empty())
-                    .need("columns", !args.columns.is_empty());
-                missing.finish("create")?;
-                let table = scoped_name(&call, "table", &args.table)?;
-                let expressions: Result<Vec<String>> = args
-                    .columns
-                    .iter()
-                    .map(|column| index_expression(column))
-                    .collect();
-                let name = if args.name.trim().is_empty() {
-                    if args.if_not_exists {
-                        return Err(Error::ArgumentInvalid {
-                            argument: "if_not_exists".to_owned(),
-                            detail: "if_not_exists needs the index name, because PostgreSQL can only skip an index it can find by name".to_owned(),
-                        }
-                        .into());
-                    }
-                    String::new()
-                } else {
-                    validate_identifier("name", args.name.trim())?;
-                    format!(" {}", quote_identifier(args.name.trim()))
-                };
-                let method = match args.method {
-                    IndexMethod::Btree => "btree",
-                    IndexMethod::Hash => "hash",
-                    IndexMethod::Gist => "gist",
-                    IndexMethod::Spgist => "spgist",
-                    IndexMethod::Gin => "gin",
-                    IndexMethod::Brin => "brin",
-                };
-                let mut sql = format!(
-                    "CREATE{} INDEX{}{}{} ON {} USING {method} ({})",
-                    if args.unique { " UNIQUE" } else { "" },
-                    if args.concurrently {
-                        " CONCURRENTLY"
-                    } else {
-                        ""
-                    },
-                    if_not_exists_clause(args.if_not_exists),
-                    name,
-                    table.sql(),
-                    expressions?.join(", ")
-                );
-                if !args.include_columns.is_empty() {
-                    sql.push_str(&format!(
-                        " INCLUDE ({})",
-                        identifier_list("include_columns", &args.include_columns)?
-                    ));
-                }
-                if args.nulls_not_distinct {
-                    if !call.engine().features().supports_nulls_not_distinct() {
-                        return Err(Error::ArgumentInvalid {
-                            argument: "nulls_not_distinct".to_owned(),
-                            detail: "NULLS NOT DISTINCT needs PostgreSQL 15 or later".to_owned(),
-                        }
-                        .into());
-                    }
-                    sql.push_str(" NULLS NOT DISTINCT");
-                }
-                if !args.where_clause.trim().is_empty() {
-                    sql.push_str(&format!(
-                        " WHERE {}",
-                        expression("where_clause", &args.where_clause)?
-                    ));
-                }
-                (sql, &["IndexStmt"])
-            }
-            IndexOperation::Drop => {
-                let name = scoped_name(&call, "name", &args.name)?;
-                (
-                    format!(
-                        "DROP INDEX{}{} {}{}",
-                        if args.concurrently {
-                            " CONCURRENTLY"
-                        } else {
-                            ""
-                        },
-                        if_exists_clause(args.if_exists),
-                        name.sql(),
-                        cascade_suffix(args.cascade)
-                    ),
-                    &["DropStmt"],
-                )
-            }
-            IndexOperation::Rename => {
-                let name = scoped_name(&call, "name", &args.name)?;
-                validate_identifier("new_name", &args.new_name)?;
-                (
-                    format!(
-                        "ALTER INDEX {} RENAME TO {}",
-                        name.sql(),
-                        quote_identifier(&args.new_name)
-                    ),
-                    &["RenameStmt"],
-                )
-            }
-            IndexOperation::Reindex => {
-                let (word, name) = match args.target {
-                    ReindexTarget::Index => ("INDEX", scoped_name(&call, "name", &args.name)?),
-                    ReindexTarget::Table => ("TABLE", scoped_name(&call, "table", &args.table)?),
-                };
-                (
-                    format!(
-                        "REINDEX {word}{} {}",
-                        if args.concurrently {
-                            " CONCURRENTLY"
-                        } else {
-                            ""
-                        },
-                        name.sql()
-                    ),
-                    &["ReindexStmt"],
-                )
-            }
-        };
+        let (sql, kinds) = match args.operation {
+            IndexOperation::Create => index_create(&call, &args),
+            IndexOperation::Drop => index_drop(&call, &args),
+            IndexOperation::Rename => index_rename(&call, &args),
+            IndexOperation::Reindex => index_reindex(&call, &args),
+        }?;
         run_ddl(
             &call,
             "pg_index",

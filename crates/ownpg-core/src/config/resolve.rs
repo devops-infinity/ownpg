@@ -282,6 +282,31 @@ pub fn resolve_bind(flag_layer: &FlagLayer, sources: &Sources<'_>) -> Result<std
     .value)
 }
 
+struct ConnectionValues {
+    mode: Resolved<Mode>,
+    database: Resolved<String>,
+    schema: Resolved<String>,
+    host: Option<Resolved<String>>,
+    hostaddr: Option<Resolved<String>>,
+    port: Resolved<u16>,
+    user: Resolved<String>,
+}
+
+struct TlsValues {
+    sslmode: Resolved<SslMode>,
+    sslrootcert: Option<Resolved<PathBuf>>,
+    sslcert: Option<Resolved<PathBuf>>,
+    sslkey: Option<Resolved<PathBuf>>,
+    channel_binding: Resolved<ChannelBinding>,
+    ssl_negotiation: Resolved<SslNegotiation>,
+}
+
+struct PathValues {
+    no_input: Resolved<bool>,
+    pg_bindir: Option<Resolved<PathBuf>>,
+    output_dir: Option<Resolved<PathBuf>>,
+}
+
 pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings, Vec<Warning>)> {
     let env = sources.env;
     let mut warnings = Vec::new();
@@ -308,72 +333,15 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
     };
     let libpq_layer = dsn_layer.over(service_layer.over(env_layer));
 
-    let mode = Pick::new(
-        flag_layer.mode,
-        env_parsed(
-            env,
-            "OWNPG_MODE",
-            Mode::parse,
-            "read-only, write-only, or read-write",
-        )?,
-        profile.mode,
-    )
-    .or_preset(Mode::ReadOnly);
-
-    let database = Pick::new(
-        flag_layer.database.clone(),
-        env.var("OWNPG_DATABASE").map(str::to_owned),
-        profile.database.clone(),
-    )
-    .with_libpq(libpq_layer.dbname.clone())
-    .resolve()
-    .ok_or(Error::DatabaseMissing)?;
-
-    let schema = Pick::new(
-        flag_layer.schema.clone(),
-        env.var("OWNPG_SCHEMA").map(str::to_owned),
-        profile.schema.clone(),
-    )
-    .or_preset(DEFAULT_SCHEMA.to_owned());
-
-    let host = Pick::new(
-        flag_layer.host.clone(),
-        env.var("OWNPG_HOST").map(str::to_owned),
-        profile.host.clone(),
-    )
-    .with_libpq(libpq_layer.host.clone())
-    .resolve();
-    let hostaddr = Pick::new(None, None, profile.hostaddr.clone())
-        .with_libpq(libpq_layer.hostaddr.clone())
-        .resolve();
-    let port = Pick::new(
-        flag_layer.port,
-        env_u64(env, "OWNPG_PORT")?
-            .map(|raw_port| {
-                u16::try_from(raw_port)
-                    .ok()
-                    .filter(|port| *port != 0)
-                    .ok_or_else(|| Error::ConfigInvalid {
-                        setting: "OWNPG_PORT".to_owned(),
-                        value: raw_port.to_string(),
-                        detail: "expected a number from 1 to 65535".to_owned(),
-                    })
-            })
-            .transpose()?,
-        profile.port,
-    )
-    .with_libpq(libpq_layer.port)
-    .or_preset(DEFAULT_PORT);
-    let user = Pick::new(
-        flag_layer.user.clone(),
-        env.var("OWNPG_USER").map(str::to_owned),
-        profile.user.clone(),
-    )
-    .with_libpq(libpq_layer.user.clone())
-    .or_preset(
-        env.os_user()
-            .map_or_else(|| libpq::DEFAULT_USER.to_owned(), str::to_owned),
-    );
+    let ConnectionValues {
+        mode,
+        database,
+        schema,
+        host,
+        hostaddr,
+        port,
+        user,
+    } = resolve_connection(&flag_layer, env, &profile, &libpq_layer)?;
 
     if profile.password.is_some() && env.var("OWNPG_PASSWORD").is_none() {
         warnings.push(Warning {
@@ -530,6 +498,238 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
         }
     };
 
+    let TlsValues {
+        sslmode,
+        sslrootcert,
+        sslcert,
+        sslkey,
+        channel_binding,
+        ssl_negotiation,
+    } = resolve_tls(&flag_layer, env, &profile, &libpq_layer)?;
+    for keyword in &libpq_layer.ignored_keys {
+        warnings.push(Warning {
+            code: "libpq_setting_ignored",
+            message: format!("the libpq setting `{keyword}` has no effect in OwnPG and is ignored"),
+        });
+    }
+    let connect_timeout = Pick::new(
+        None,
+        seconds(env_u64(env, "OWNPG_CONNECT_TIMEOUT")?),
+        seconds(profile.connect_timeout_seconds),
+    )
+    .with_libpq(libpq_layer.connect_timeout)
+    .or_preset(DEFAULT_CONNECT_TIMEOUT);
+    let application_name = Pick::new(None, None, profile.application_name.clone())
+        .with_libpq(libpq_layer.application_name.clone())
+        .or_preset(format!("ownpg/{}", crate::VERSION));
+    let options = Pick::new(None, None, profile.options.clone())
+        .with_libpq(libpq_layer.options.clone())
+        .resolve();
+    let pooled = Pick::new(None, env_bool(env, "OWNPG_POOLED")?, profile.pooled)
+        .resolve()
+        .map_or(Resolved::preset(None), |profile_value| {
+            Resolved::new(Some(profile_value.value), profile_value.origin)
+        });
+
+    let limits = resolve_limits(env, &profile)?;
+
+    let strict_role = Pick::new(
+        flag_layer.strict_role,
+        env_bool(env, "OWNPG_STRICT_ROLE")?,
+        profile.strict_role,
+    )
+    .or_preset(flag_layer.http.enabled);
+
+    let tools = Pick::new(
+        flag_layer.tools.clone(),
+        env.var("OWNPG_TOOLS").map(parse_tool_groups).transpose()?,
+        profile.tools.clone(),
+    )
+    .or_preset(Vec::new());
+    for group in &tools.value {
+        if !group.allowed_in(mode.value) {
+            return Err(Error::ConfigInvalid {
+                setting: "tools".to_owned(),
+                value: group.to_string(),
+                detail: format!(
+                    "the `{group}` group is not available in {} mode",
+                    mode.value
+                ),
+            });
+        }
+    }
+
+    if cfg!(windows)
+        && (profile.password.is_some()
+            || profile.sslkey.is_some()
+            || profile
+                .ssh
+                .as_ref()
+                .is_some_and(|ssh| ssh.key_file.is_some())
+            || profile
+                .http
+                .as_ref()
+                .is_some_and(|http| http.tokens_file.is_some() || http.state_key_file.is_some()))
+    {
+        warnings.push(Warning {
+            code: "permissions_unchecked",
+            message: "file permissions are not checked on Windows; keep the profile and token files under your own user profile directory".to_owned(),
+        });
+    }
+    let audit = resolve_audit(&flag_layer, env, &profile, &mut warnings)?;
+
+    let PathValues {
+        no_input,
+        pg_bindir,
+        output_dir,
+    } = resolve_paths(&flag_layer, env, &profile)?;
+
+    for (name, path) in [
+        ("pg_bindir", pg_bindir.as_ref()),
+        ("audit_path", audit.path.as_ref()),
+        ("output_dir", output_dir.as_ref()),
+    ] {
+        if let Some(path) = path
+            && !path.value.is_absolute()
+        {
+            return Err(Error::ConfigInvalid {
+                setting: name.to_owned(),
+                value: path.value.display().to_string(),
+                detail: "an absolute path is required; a relative path would depend on the directory the client started the server in".to_owned(),
+            });
+        }
+    }
+    let http = super::http::resolve_http(&flag_layer.http, env, profile.http.as_ref(), mode.value)?;
+    let settings = Settings {
+        profile: profile_name,
+        mode,
+        database,
+        schema,
+        connection: ConnectionSettings {
+            dsn: dsn_text.map(|dsn| Resolved::new(Secret::new(dsn.value), dsn.origin)),
+            service: service_name,
+            host,
+            hostaddr,
+            port,
+            user,
+            password,
+            fallback_password,
+            sslmode,
+            sslrootcert,
+            sslcert,
+            sslkey,
+            channel_binding,
+            ssl_negotiation,
+            connect_timeout,
+            application_name,
+            options,
+            pooled,
+        },
+        limits,
+        strict_role,
+        tools,
+        result_text,
+        ssh,
+        keychain_scope,
+        audit,
+        pg_bindir,
+        output_dir,
+        no_input,
+        http,
+        paths: sources.paths,
+    };
+    Ok((settings, warnings))
+}
+
+fn resolve_connection(
+    flag_layer: &FlagLayer,
+    env: &Environment,
+    profile: &ProfileEntry,
+    libpq_layer: &LibpqLayer,
+) -> Result<ConnectionValues> {
+    let mode = Pick::new(
+        flag_layer.mode,
+        env_parsed(
+            env,
+            "OWNPG_MODE",
+            Mode::parse,
+            "read-only, write-only, or read-write",
+        )?,
+        profile.mode,
+    )
+    .or_preset(Mode::ReadOnly);
+
+    let database = Pick::new(
+        flag_layer.database.clone(),
+        env.var("OWNPG_DATABASE").map(str::to_owned),
+        profile.database.clone(),
+    )
+    .with_libpq(libpq_layer.dbname.clone())
+    .resolve()
+    .ok_or(Error::DatabaseMissing)?;
+
+    let schema = Pick::new(
+        flag_layer.schema.clone(),
+        env.var("OWNPG_SCHEMA").map(str::to_owned),
+        profile.schema.clone(),
+    )
+    .or_preset(DEFAULT_SCHEMA.to_owned());
+
+    let host = Pick::new(
+        flag_layer.host.clone(),
+        env.var("OWNPG_HOST").map(str::to_owned),
+        profile.host.clone(),
+    )
+    .with_libpq(libpq_layer.host.clone())
+    .resolve();
+    let hostaddr = Pick::new(None, None, profile.hostaddr.clone())
+        .with_libpq(libpq_layer.hostaddr.clone())
+        .resolve();
+    let port = Pick::new(
+        flag_layer.port,
+        env_u64(env, "OWNPG_PORT")?
+            .map(|raw_port| {
+                u16::try_from(raw_port)
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| Error::ConfigInvalid {
+                        setting: "OWNPG_PORT".to_owned(),
+                        value: raw_port.to_string(),
+                        detail: "expected a number from 1 to 65535".to_owned(),
+                    })
+            })
+            .transpose()?,
+        profile.port,
+    )
+    .with_libpq(libpq_layer.port)
+    .or_preset(DEFAULT_PORT);
+    let user = Pick::new(
+        flag_layer.user.clone(),
+        env.var("OWNPG_USER").map(str::to_owned),
+        profile.user.clone(),
+    )
+    .with_libpq(libpq_layer.user.clone())
+    .or_preset(
+        env.os_user()
+            .map_or_else(|| libpq::DEFAULT_USER.to_owned(), str::to_owned),
+    );
+    Ok(ConnectionValues {
+        mode,
+        database,
+        schema,
+        host,
+        hostaddr,
+        port,
+        user,
+    })
+}
+
+fn resolve_tls(
+    flag_layer: &FlagLayer,
+    env: &Environment,
+    profile: &ProfileEntry,
+    libpq_layer: &LibpqLayer,
+) -> Result<TlsValues> {
     let sslmode = Pick::new(
         flag_layer.sslmode,
         env_parsed(
@@ -580,31 +780,17 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             ),
         });
     }
-    for keyword in &libpq_layer.ignored_keys {
-        warnings.push(Warning {
-            code: "libpq_setting_ignored",
-            message: format!("the libpq setting `{keyword}` has no effect in OwnPG and is ignored"),
-        });
-    }
-    let connect_timeout = Pick::new(
-        None,
-        seconds(env_u64(env, "OWNPG_CONNECT_TIMEOUT")?),
-        seconds(profile.connect_timeout_seconds),
-    )
-    .with_libpq(libpq_layer.connect_timeout)
-    .or_preset(DEFAULT_CONNECT_TIMEOUT);
-    let application_name = Pick::new(None, None, profile.application_name.clone())
-        .with_libpq(libpq_layer.application_name.clone())
-        .or_preset(format!("ownpg/{}", crate::VERSION));
-    let options = Pick::new(None, None, profile.options.clone())
-        .with_libpq(libpq_layer.options.clone())
-        .resolve();
-    let pooled = Pick::new(None, env_bool(env, "OWNPG_POOLED")?, profile.pooled)
-        .resolve()
-        .map_or(Resolved::preset(None), |profile_value| {
-            Resolved::new(Some(profile_value.value), profile_value.origin)
-        });
+    Ok(TlsValues {
+        sslmode,
+        sslrootcert,
+        sslcert,
+        sslkey,
+        channel_binding,
+        ssl_negotiation,
+    })
+}
 
+fn resolve_limits(env: &Environment, profile: &ProfileEntry) -> Result<LimitSettings> {
     let limits = LimitSettings {
         statement_timeout: Pick::new(
             None,
@@ -667,50 +853,15 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             ),
         });
     }
+    Ok(limits)
+}
 
-    let strict_role = Pick::new(
-        flag_layer.strict_role,
-        env_bool(env, "OWNPG_STRICT_ROLE")?,
-        profile.strict_role,
-    )
-    .or_preset(flag_layer.http.enabled);
-
-    let tools = Pick::new(
-        flag_layer.tools.clone(),
-        env.var("OWNPG_TOOLS").map(parse_tool_groups).transpose()?,
-        profile.tools.clone(),
-    )
-    .or_preset(Vec::new());
-    for group in &tools.value {
-        if !group.allowed_in(mode.value) {
-            return Err(Error::ConfigInvalid {
-                setting: "tools".to_owned(),
-                value: group.to_string(),
-                detail: format!(
-                    "the `{group}` group is not available in {} mode",
-                    mode.value
-                ),
-            });
-        }
-    }
-
-    if cfg!(windows)
-        && (profile.password.is_some()
-            || profile.sslkey.is_some()
-            || profile
-                .ssh
-                .as_ref()
-                .is_some_and(|ssh| ssh.key_file.is_some())
-            || profile
-                .http
-                .as_ref()
-                .is_some_and(|http| http.tokens_file.is_some() || http.state_key_file.is_some()))
-    {
-        warnings.push(Warning {
-            code: "permissions_unchecked",
-            message: "file permissions are not checked on Windows; keep the profile and token files under your own user profile directory".to_owned(),
-        });
-    }
+fn resolve_audit(
+    flag_layer: &FlagLayer,
+    env: &Environment,
+    profile: &ProfileEntry,
+    warnings: &mut Vec<Warning>,
+) -> Result<AuditSettings> {
     let audit = AuditSettings {
         enabled: Pick::new(
             flag_layer.audit,
@@ -760,14 +911,20 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             message: "audit_on_failure = continue: tool calls keep running while the audit log cannot be written, so changes can go unrecorded".to_owned(),
         });
     }
+    Ok(audit)
+}
 
+fn resolve_paths(
+    flag_layer: &FlagLayer,
+    env: &Environment,
+    profile: &ProfileEntry,
+) -> Result<PathValues> {
     let no_input = Pick::new(
         flag_layer.no_input,
         no_input_from_env(env)?,
         profile.no_input,
     )
     .or_preset(false);
-
     let pg_bindir = Pick::new(
         flag_layer.pg_bindir.clone(),
         env_path(env, "OWNPG_PG_BINDIR"),
@@ -780,62 +937,11 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
         profile.output_dir.clone(),
     )
     .resolve();
-
-    for (name, path) in [
-        ("pg_bindir", pg_bindir.as_ref()),
-        ("audit_path", audit.path.as_ref()),
-        ("output_dir", output_dir.as_ref()),
-    ] {
-        if let Some(path) = path
-            && !path.value.is_absolute()
-        {
-            return Err(Error::ConfigInvalid {
-                setting: name.to_owned(),
-                value: path.value.display().to_string(),
-                detail: "an absolute path is required; a relative path would depend on the directory the client started the server in".to_owned(),
-            });
-        }
-    }
-    let http = super::http::resolve_http(&flag_layer.http, env, profile.http.as_ref(), mode.value)?;
-    let settings = Settings {
-        profile: profile_name,
-        mode,
-        database,
-        schema,
-        connection: ConnectionSettings {
-            dsn: dsn_text.map(|dsn| Resolved::new(Secret::new(dsn.value), dsn.origin)),
-            service: service_name,
-            host,
-            hostaddr,
-            port,
-            user,
-            password,
-            fallback_password,
-            sslmode,
-            sslrootcert,
-            sslcert,
-            sslkey,
-            channel_binding,
-            ssl_negotiation,
-            connect_timeout,
-            application_name,
-            options,
-            pooled,
-        },
-        limits,
-        strict_role,
-        tools,
-        result_text,
-        ssh,
-        keychain_scope,
-        audit,
+    Ok(PathValues {
+        no_input,
         pg_bindir,
         output_dir,
-        no_input,
-        http,
-        paths: sources.paths,
-    };
-    Ok((settings, warnings))
+    })
 }
 
 fn missing_keychain_entry(profile: &str, account: &str, setting: &str, command: &str) -> Warning {

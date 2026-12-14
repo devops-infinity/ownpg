@@ -225,7 +225,46 @@ pub async fn describe_relation(
     engine: &Engine,
     relation: &ResolvedRelation,
 ) -> Result<TableDescription> {
-    let head = engine
+    let head = describe_relation_head(engine, relation).await?;
+    Ok(TableDescription {
+        schema: relation.schema.clone(),
+        name: relation.name.clone(),
+        kind: relation.kind,
+        persistence: head.persistence,
+        comment: head.comment,
+        estimated_rows: head.estimated_rows,
+        total_size_bytes: head.total_size_bytes,
+        table_size_bytes: head.table_size_bytes,
+        row_security: head.row_security,
+        columns: describe_relation_columns(engine, relation.oid).await?,
+        constraints: describe_relation_constraints(engine, relation.oid).await?,
+        indexes: describe_relation_indexes(engine, relation.oid).await?,
+        triggers: describe_relation_triggers(engine, relation.oid).await?,
+        policies: describe_relation_policies(engine, relation.oid).await?,
+        partition_key: head.partition_key,
+        partitions: describe_relation_partitions(engine, relation).await?,
+        view_definition: head.view_definition,
+        populated: head.populated,
+    })
+}
+
+struct RelationHead {
+    persistence: String,
+    comment: Option<String>,
+    estimated_rows: Option<i64>,
+    total_size_bytes: i64,
+    table_size_bytes: i64,
+    row_security: bool,
+    partition_key: Option<String>,
+    view_definition: Option<String>,
+    populated: Option<bool>,
+}
+
+async fn describe_relation_head(
+    engine: &Engine,
+    relation: &ResolvedRelation,
+) -> Result<RelationHead> {
+    let rows = engine
         .catalog_rows(
             "SELECT c.relpersistence::text, pg_catalog.obj_description(c.oid, 'pg_class'), c.reltuples::float8, \
              pg_catalog.pg_total_relation_size(c.oid), pg_catalog.pg_relation_size(c.oid), c.relrowsecurity, \
@@ -236,7 +275,7 @@ pub async fn describe_relation(
             &[&relation.oid, &relation.schema],
         )
         .await?;
-    let head = head.first().ok_or_else(|| Error::ArgumentInvalid {
+    let head = rows.first().ok_or_else(|| Error::ArgumentInvalid {
         argument: "name".to_owned(),
         detail: "the relation vanished while it was being described".to_owned(),
     })?;
@@ -248,8 +287,26 @@ pub async fn describe_relation(
     let row_security: bool = read_column(head, 5)?;
     let partition_key: Option<String> = read_column(head, 6)?;
     let view_definition: Option<String> = read_column(head, 7)?;
-    let is_populated: Option<bool> = read_column(head, 8)?;
+    let populated: Option<bool> = read_column(head, 8)?;
+    Ok(RelationHead {
+        persistence: match persistence.as_str() {
+            "p" => "permanent".to_owned(),
+            "u" => "unlogged".to_owned(),
+            "t" => "temporary".to_owned(),
+            other => other.to_owned(),
+        },
+        comment,
+        estimated_rows: (reltuples >= 0.0).then(|| reltuples.round() as i64),
+        total_size_bytes,
+        table_size_bytes,
+        row_security,
+        partition_key,
+        view_definition,
+        populated,
+    })
+}
 
+async fn describe_relation_columns(engine: &Engine, oid: u32) -> Result<Vec<CatalogColumn>> {
     let mut columns = Vec::new();
     for row in engine
         .catalog_rows(
@@ -258,7 +315,7 @@ pub async fn describe_relation(
              pg_catalog.col_description(a.attrelid, a.attnum) \
              FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
              WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
-            &[&relation.oid],
+            &[&oid],
         )
         .await?
     {
@@ -282,13 +339,19 @@ pub async fn describe_relation(
             comment: read_column(&row, 6)?,
         });
     }
+    Ok(columns)
+}
 
+async fn describe_relation_constraints(
+    engine: &Engine,
+    oid: u32,
+) -> Result<Vec<CatalogConstraint>> {
     let mut constraints = Vec::new();
     for row in engine
         .catalog_rows(
             "SELECT conname::text, contype::text, pg_catalog.pg_get_constraintdef(oid, true), convalidated \
              FROM pg_catalog.pg_constraint WHERE conrelid = $1::oid ORDER BY contype, conname",
-            &[&relation.oid],
+            &[&oid],
         )
         .await?
     {
@@ -310,7 +373,10 @@ pub async fn describe_relation(
             validated: read_column(&row, 3)?,
         });
     }
+    Ok(constraints)
+}
 
+async fn describe_relation_indexes(engine: &Engine, oid: u32) -> Result<Vec<CatalogIndex>> {
     let mut indexes = Vec::new();
     for row in engine
         .catalog_rows(
@@ -318,7 +384,7 @@ pub async fn describe_relation(
              pg_catalog.pg_get_indexdef(i.indexrelid, 0, true), pg_catalog.pg_relation_size(i.indexrelid) \
              FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c2 ON c2.oid = i.indexrelid \
              WHERE i.indrelid = $1::oid ORDER BY i.indisprimary DESC, c2.relname",
-            &[&relation.oid],
+            &[&oid],
         )
         .await?
     {
@@ -331,13 +397,16 @@ pub async fn describe_relation(
             size_bytes: read_column(&row, 5)?,
         });
     }
+    Ok(indexes)
+}
 
+async fn describe_relation_triggers(engine: &Engine, oid: u32) -> Result<Vec<CatalogTrigger>> {
     let mut triggers = Vec::new();
     for row in engine
         .catalog_rows(
             "SELECT tgname::text, pg_catalog.pg_get_triggerdef(oid, true), tgenabled::text \
              FROM pg_catalog.pg_trigger WHERE tgrelid = $1::oid AND NOT tgisinternal ORDER BY tgname",
-            &[&relation.oid],
+            &[&oid],
         )
         .await?
     {
@@ -354,7 +423,10 @@ pub async fn describe_relation(
             },
         });
     }
+    Ok(triggers)
+}
 
+async fn describe_relation_policies(engine: &Engine, oid: u32) -> Result<Vec<CatalogPolicy>> {
     let mut policies = Vec::new();
     for row in engine
         .catalog_rows(
@@ -362,7 +434,7 @@ pub async fn describe_relation(
              COALESCE((SELECT pg_catalog.array_agg(r.rolname::text ORDER BY r.rolname) FROM pg_catalog.pg_roles r WHERE r.oid = ANY(p.polroles)), ARRAY[]::text[]), \
              pg_catalog.pg_get_expr(p.polqual, p.polrelid, true), pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid, true) \
              FROM pg_catalog.pg_policy p WHERE p.polrelid = $1::oid ORDER BY p.polname",
-            &[&relation.oid],
+            &[&oid],
         )
         .await?
     {
@@ -383,7 +455,13 @@ pub async fn describe_relation(
             with_check: read_column(&row, 5)?,
         });
     }
+    Ok(policies)
+}
 
+async fn describe_relation_partitions(
+    engine: &Engine,
+    relation: &ResolvedRelation,
+) -> Result<Vec<CatalogPartition>> {
     let mut partitions = Vec::new();
     if relation.relkind == "p" {
         for row in engine
@@ -401,32 +479,7 @@ pub async fn describe_relation(
             });
         }
     }
-
-    Ok(TableDescription {
-        schema: relation.schema.clone(),
-        name: relation.name.clone(),
-        kind: relation.kind,
-        persistence: match persistence.as_str() {
-            "p" => "permanent".to_owned(),
-            "u" => "unlogged".to_owned(),
-            "t" => "temporary".to_owned(),
-            other => other.to_owned(),
-        },
-        comment,
-        estimated_rows: (reltuples >= 0.0).then(|| reltuples.round() as i64),
-        total_size_bytes,
-        table_size_bytes,
-        row_security,
-        columns,
-        constraints,
-        indexes,
-        triggers,
-        policies,
-        partition_key,
-        partitions,
-        view_definition,
-        populated: is_populated,
-    })
+    Ok(partitions)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]

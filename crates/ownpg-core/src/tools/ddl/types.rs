@@ -7,7 +7,7 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::render::{
-    expression, optional_identifier, quote_identifier, quote_literal, type_name,
+    QualifiedName, expression, optional_identifier, quote_identifier, quote_literal, type_name,
     validate_identifier,
 };
 use crate::shape::ResultSet;
@@ -178,260 +178,321 @@ fn attribute_sql(attribute: &Attribute) -> Result<String> {
     Ok(out)
 }
 
+fn required_attribute(args: &TypeArgs, field: &str) -> Result<Attribute> {
+    if args.attribute.name.trim().is_empty() {
+        return Err(Error::ArgumentInvalid {
+            argument: "attribute".to_owned(),
+            detail: format!("{field} needs attribute with a name"),
+        });
+    }
+    Ok(args.attribute.clone())
+}
+
+fn required_constraint(args: &TypeArgs, field: &str) -> Result<String> {
+    let mut missing = Missing::new();
+    missing.need("constraint_name", !args.constraint_name.trim().is_empty());
+    missing.finish(field)?;
+    validate_identifier("constraint_name", args.constraint_name.trim())?;
+    Ok(quote_identifier(args.constraint_name.trim()))
+}
+
+fn create_enum(name: &QualifiedName, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    let labels: Vec<String> = args
+        .labels
+        .iter()
+        .map(|label| quote_literal(label))
+        .collect();
+    Ok((
+        format!("CREATE TYPE {} AS ENUM ({})", name.sql(), labels.join(", ")),
+        &["CreateEnumStmt"],
+    ))
+}
+
+fn add_value(head: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("value", !args.label.is_empty());
+    missing.finish("add_value")?;
+    let mut sql = format!(
+        "{head}ADD VALUE{} {}",
+        if_not_exists_clause(args.if_not_exists),
+        quote_literal(&args.label)
+    );
+    if !args.before.is_empty() {
+        sql.push_str(&format!(" BEFORE {}", quote_literal(&args.before)));
+    } else if !args.after.is_empty() {
+        sql.push_str(&format!(" AFTER {}", quote_literal(&args.after)));
+    }
+    Ok((sql, &["AlterEnumStmt"]))
+}
+
+fn rename_value(head: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing
+        .need("value", !args.label.is_empty())
+        .need("new_value", !args.new_label.is_empty());
+    missing.finish("rename_value")?;
+    Ok((
+        format!(
+            "{head}RENAME VALUE {} TO {}",
+            quote_literal(&args.label),
+            quote_literal(&args.new_label)
+        ),
+        &["AlterEnumStmt"],
+    ))
+}
+
+fn create_composite(
+    name: &QualifiedName,
+    args: &TypeArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("attributes", !args.attributes.is_empty());
+    missing.finish("create_composite")?;
+    let attributes: Result<Vec<String>> = args.attributes.iter().map(attribute_sql).collect();
+    Ok((
+        format!("CREATE TYPE {} AS ({})", name.sql(), attributes?.join(", ")),
+        &["CompositeTypeStmt"],
+    ))
+}
+
+fn add_attribute(head: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "{head}ADD ATTRIBUTE {}",
+            attribute_sql(&required_attribute(args, "add_attribute")?)?
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn drop_attribute(head: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    let attribute = required_attribute(args, "drop_attribute")?;
+    validate_identifier("attribute", &attribute.name)?;
+    Ok((
+        format!(
+            "{head}DROP ATTRIBUTE{} {}{}",
+            if_exists_clause(args.if_exists),
+            quote_identifier(&attribute.name),
+            cascade_suffix(args.cascade)
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn alter_attribute(head: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    let attribute = required_attribute(args, "alter_attribute")?;
+    validate_identifier("attribute", &attribute.name)?;
+    Ok((
+        format!(
+            "{head}ALTER ATTRIBUTE {} SET DATA TYPE {}{}",
+            quote_identifier(&attribute.name),
+            type_name("attribute", &attribute.data_type)?,
+            cascade_suffix(args.cascade)
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+fn create_domain(
+    name: &QualifiedName,
+    args: &TypeArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("base_type", !args.base_type.trim().is_empty());
+    missing.finish("create_domain")?;
+    let mut sql = format!(
+        "CREATE DOMAIN {} AS {}",
+        name.sql(),
+        type_name("base_type", &args.base_type)?
+    );
+    if !args.collation.trim().is_empty() {
+        validate_identifier("collation", args.collation.trim())?;
+        sql.push_str(&format!(
+            " COLLATE {}",
+            quote_identifier(args.collation.trim())
+        ));
+    }
+    if !args.default.trim().is_empty() {
+        sql.push_str(&format!(
+            " DEFAULT {}",
+            expression("default", &args.default)?
+        ));
+    }
+    if args.not_null {
+        sql.push_str(" NOT NULL");
+    }
+    if !args.check.trim().is_empty() {
+        if !args.constraint_name.trim().is_empty() {
+            validate_identifier("constraint_name", args.constraint_name.trim())?;
+            sql.push_str(&format!(
+                " CONSTRAINT {}",
+                quote_identifier(args.constraint_name.trim())
+            ));
+        }
+        sql.push_str(&format!(" CHECK ({})", expression("check", &args.check)?));
+    }
+    Ok((sql, &["CreateDomainStmt"]))
+}
+
+fn set_default(domain: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("default", !args.default.trim().is_empty());
+    missing.finish("set_default")?;
+    Ok((
+        format!(
+            "{domain}SET DEFAULT {}",
+            expression("default", &args.default)?
+        ),
+        &["AlterDomainStmt"],
+    ))
+}
+
+fn drop_default(domain: &str) -> Result<(String, &'static [&'static str])> {
+    Ok((format!("{domain}DROP DEFAULT"), &["AlterDomainStmt"]))
+}
+
+fn set_not_null(domain: &str) -> Result<(String, &'static [&'static str])> {
+    Ok((format!("{domain}SET NOT NULL"), &["AlterDomainStmt"]))
+}
+
+fn drop_not_null(domain: &str) -> Result<(String, &'static [&'static str])> {
+    Ok((format!("{domain}DROP NOT NULL"), &["AlterDomainStmt"]))
+}
+
+fn add_check(domain: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("check", !args.check.trim().is_empty());
+    missing.finish("add_check")?;
+    let label = if args.constraint_name.trim().is_empty() {
+        String::new()
+    } else {
+        format!("CONSTRAINT {} ", required_constraint(args, "add_check")?)
+    };
+    Ok((
+        format!(
+            "{domain}ADD {label}CHECK ({})",
+            expression("check", &args.check)?
+        ),
+        &["AlterDomainStmt"],
+    ))
+}
+
+fn drop_constraint(domain: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "{domain}DROP CONSTRAINT{} {}{}",
+            if_exists_clause(args.if_exists),
+            required_constraint(args, "drop_constraint")?,
+            cascade_suffix(args.cascade)
+        ),
+        &["AlterDomainStmt"],
+    ))
+}
+
+fn validate_constraint(domain: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "{domain}VALIDATE CONSTRAINT {}",
+            required_constraint(args, "validate_constraint")?
+        ),
+        &["AlterDomainStmt"],
+    ))
+}
+
+fn create_range(
+    call: &Call,
+    name: &QualifiedName,
+    args: &TypeArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("base_type", !args.base_type.trim().is_empty());
+    missing.finish("create_range")?;
+    let mut options = vec![format!(
+        "SUBTYPE = {}",
+        type_name("base_type", &args.base_type)?
+    )];
+    if let Some(quoted) = optional_identifier("subtype_opclass", &args.subtype_opclass)? {
+        options.push(format!("SUBTYPE_OPCLASS = {quoted}"));
+    }
+    if let Some(quoted) = optional_identifier("collation", &args.collation)? {
+        options.push(format!("COLLATION = {quoted}"));
+    }
+    if !args.canonical.trim().is_empty() {
+        let function = scoped_name(call, "canonical", &args.canonical)?;
+        options.push(format!("CANONICAL = {}", function.sql()));
+    }
+    if !args.subtype_diff.trim().is_empty() {
+        let function = scoped_name(call, "subtype_diff", &args.subtype_diff)?;
+        options.push(format!("SUBTYPE_DIFF = {}", function.sql()));
+    }
+    if !args.multirange_type_name.trim().is_empty() {
+        let multirange = scoped_name(call, "multirange_type_name", &args.multirange_type_name)?;
+        options.push(format!("MULTIRANGE_TYPE_NAME = {}", multirange.sql()));
+    }
+    Ok((
+        format!(
+            "CREATE TYPE {} AS RANGE ({})",
+            name.sql(),
+            options.join(", ")
+        ),
+        &["CreateRangeStmt"],
+    ))
+}
+
+fn rename_type(head: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    validate_identifier("new_name", &args.new_name)?;
+    Ok((
+        format!("{head}RENAME TO {}", quote_identifier(&args.new_name)),
+        &["RenameStmt"],
+    ))
+}
+
+fn set_owner(head: &str, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    validate_identifier("owner", &args.owner)?;
+    Ok((
+        format!("{head}OWNER TO {}", quote_identifier(&args.owner)),
+        &["AlterOwnerStmt"],
+    ))
+}
+
+fn drop_type(name: &QualifiedName, args: &TypeArgs) -> Result<(String, &'static [&'static str])> {
+    Ok((
+        format!(
+            "DROP TYPE{} {}{}",
+            if_exists_clause(args.if_exists),
+            name.sql(),
+            cascade_suffix(args.cascade)
+        ),
+        &["DropStmt"],
+    ))
+}
+
 pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let name = scoped_name(&call, "name", &args.name)?;
         let head = format!("ALTER TYPE {} ", name.sql());
         let domain = format!("ALTER DOMAIN {} ", name.sql());
-        let attribute = |field: &str| -> Result<Attribute> {
-            if args.attribute.name.trim().is_empty() {
-                return Err(Error::ArgumentInvalid {
-                    argument: "attribute".to_owned(),
-                    detail: format!("{field} needs attribute with a name"),
-                });
-            }
-            Ok(args.attribute.clone())
-        };
-        let constraint = |field: &str| -> Result<String> {
-            let mut missing = Missing::new();
-            missing.need("constraint_name", !args.constraint_name.trim().is_empty());
-            missing.finish(field)?;
-            validate_identifier("constraint_name", args.constraint_name.trim())?;
-            Ok(quote_identifier(args.constraint_name.trim()))
-        };
-        let (sql, kinds): (String, &[&str]) = match args.operation {
-            TypeOperation::CreateEnum => {
-                let labels: Vec<String> = args
-                    .labels
-                    .iter()
-                    .map(|label| quote_literal(label))
-                    .collect();
-                (
-                    format!("CREATE TYPE {} AS ENUM ({})", name.sql(), labels.join(", ")),
-                    &["CreateEnumStmt"],
-                )
-            }
-            TypeOperation::AddValue => {
-                let mut missing = Missing::new();
-                missing.need("value", !args.label.is_empty());
-                missing.finish("add_value")?;
-                let mut sql = format!(
-                    "{head}ADD VALUE{} {}",
-                    if_not_exists_clause(args.if_not_exists),
-                    quote_literal(&args.label)
-                );
-                if !args.before.is_empty() {
-                    sql.push_str(&format!(" BEFORE {}", quote_literal(&args.before)));
-                } else if !args.after.is_empty() {
-                    sql.push_str(&format!(" AFTER {}", quote_literal(&args.after)));
-                }
-                (sql, &["AlterEnumStmt"])
-            }
-            TypeOperation::RenameValue => {
-                let mut missing = Missing::new();
-                missing
-                    .need("value", !args.label.is_empty())
-                    .need("new_value", !args.new_label.is_empty());
-                missing.finish("rename_value")?;
-                (
-                    format!(
-                        "{head}RENAME VALUE {} TO {}",
-                        quote_literal(&args.label),
-                        quote_literal(&args.new_label)
-                    ),
-                    &["AlterEnumStmt"],
-                )
-            }
-            TypeOperation::CreateComposite => {
-                let mut missing = Missing::new();
-                missing.need("attributes", !args.attributes.is_empty());
-                missing.finish("create_composite")?;
-                let attributes: Result<Vec<String>> =
-                    args.attributes.iter().map(attribute_sql).collect();
-                (
-                    format!("CREATE TYPE {} AS ({})", name.sql(), attributes?.join(", ")),
-                    &["CompositeTypeStmt"],
-                )
-            }
-            TypeOperation::AddAttribute => (
-                format!(
-                    "{head}ADD ATTRIBUTE {}",
-                    attribute_sql(&attribute("add_attribute")?)?
-                ),
-                &["AlterTableStmt"],
-            ),
-            TypeOperation::DropAttribute => {
-                let attribute = attribute("drop_attribute")?;
-                validate_identifier("attribute", &attribute.name)?;
-                (
-                    format!(
-                        "{head}DROP ATTRIBUTE{} {}{}",
-                        if_exists_clause(args.if_exists),
-                        quote_identifier(&attribute.name),
-                        cascade_suffix(args.cascade)
-                    ),
-                    &["AlterTableStmt"],
-                )
-            }
-            TypeOperation::AlterAttribute => {
-                let attribute = attribute("alter_attribute")?;
-                validate_identifier("attribute", &attribute.name)?;
-                (
-                    format!(
-                        "{head}ALTER ATTRIBUTE {} SET DATA TYPE {}{}",
-                        quote_identifier(&attribute.name),
-                        type_name("attribute", &attribute.data_type)?,
-                        cascade_suffix(args.cascade)
-                    ),
-                    &["AlterTableStmt"],
-                )
-            }
-            TypeOperation::CreateDomain => {
-                let mut missing = Missing::new();
-                missing.need("base_type", !args.base_type.trim().is_empty());
-                missing.finish("create_domain")?;
-                let mut sql = format!(
-                    "CREATE DOMAIN {} AS {}",
-                    name.sql(),
-                    type_name("base_type", &args.base_type)?
-                );
-                if !args.collation.trim().is_empty() {
-                    validate_identifier("collation", args.collation.trim())?;
-                    sql.push_str(&format!(
-                        " COLLATE {}",
-                        quote_identifier(args.collation.trim())
-                    ));
-                }
-                if !args.default.trim().is_empty() {
-                    sql.push_str(&format!(
-                        " DEFAULT {}",
-                        expression("default", &args.default)?
-                    ));
-                }
-                if args.not_null {
-                    sql.push_str(" NOT NULL");
-                }
-                if !args.check.trim().is_empty() {
-                    if !args.constraint_name.trim().is_empty() {
-                        validate_identifier("constraint_name", args.constraint_name.trim())?;
-                        sql.push_str(&format!(
-                            " CONSTRAINT {}",
-                            quote_identifier(args.constraint_name.trim())
-                        ));
-                    }
-                    sql.push_str(&format!(" CHECK ({})", expression("check", &args.check)?));
-                }
-                (sql, &["CreateDomainStmt"])
-            }
-            TypeOperation::SetDefault => {
-                let mut missing = Missing::new();
-                missing.need("default", !args.default.trim().is_empty());
-                missing.finish("set_default")?;
-                (
-                    format!(
-                        "{domain}SET DEFAULT {}",
-                        expression("default", &args.default)?
-                    ),
-                    &["AlterDomainStmt"],
-                )
-            }
-            TypeOperation::DropDefault => (format!("{domain}DROP DEFAULT"), &["AlterDomainStmt"]),
-            TypeOperation::SetNotNull => (format!("{domain}SET NOT NULL"), &["AlterDomainStmt"]),
-            TypeOperation::DropNotNull => (format!("{domain}DROP NOT NULL"), &["AlterDomainStmt"]),
-            TypeOperation::AddCheck => {
-                let mut missing = Missing::new();
-                missing.need("check", !args.check.trim().is_empty());
-                missing.finish("add_check")?;
-                let label = if args.constraint_name.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("CONSTRAINT {} ", constraint("add_check")?)
-                };
-                (
-                    format!(
-                        "{domain}ADD {label}CHECK ({})",
-                        expression("check", &args.check)?
-                    ),
-                    &["AlterDomainStmt"],
-                )
-            }
-            TypeOperation::DropConstraint => (
-                format!(
-                    "{domain}DROP CONSTRAINT{} {}{}",
-                    if_exists_clause(args.if_exists),
-                    constraint("drop_constraint")?,
-                    cascade_suffix(args.cascade)
-                ),
-                &["AlterDomainStmt"],
-            ),
-            TypeOperation::ValidateConstraint => (
-                format!(
-                    "{domain}VALIDATE CONSTRAINT {}",
-                    constraint("validate_constraint")?
-                ),
-                &["AlterDomainStmt"],
-            ),
-            TypeOperation::CreateRange => {
-                let mut missing = Missing::new();
-                missing.need("base_type", !args.base_type.trim().is_empty());
-                missing.finish("create_range")?;
-                let mut options = vec![format!(
-                    "SUBTYPE = {}",
-                    type_name("base_type", &args.base_type)?
-                )];
-                if let Some(quoted) = optional_identifier("subtype_opclass", &args.subtype_opclass)?
-                {
-                    options.push(format!("SUBTYPE_OPCLASS = {quoted}"));
-                }
-                if let Some(quoted) = optional_identifier("collation", &args.collation)? {
-                    options.push(format!("COLLATION = {quoted}"));
-                }
-                if !args.canonical.trim().is_empty() {
-                    let function = scoped_name(&call, "canonical", &args.canonical)?;
-                    options.push(format!("CANONICAL = {}", function.sql()));
-                }
-                if !args.subtype_diff.trim().is_empty() {
-                    let function = scoped_name(&call, "subtype_diff", &args.subtype_diff)?;
-                    options.push(format!("SUBTYPE_DIFF = {}", function.sql()));
-                }
-                if !args.multirange_type_name.trim().is_empty() {
-                    let multirange =
-                        scoped_name(&call, "multirange_type_name", &args.multirange_type_name)?;
-                    options.push(format!("MULTIRANGE_TYPE_NAME = {}", multirange.sql()));
-                }
-                (
-                    format!(
-                        "CREATE TYPE {} AS RANGE ({})",
-                        name.sql(),
-                        options.join(", ")
-                    ),
-                    &["CreateRangeStmt"],
-                )
-            }
-            TypeOperation::Rename => {
-                validate_identifier("new_name", &args.new_name)?;
-                (
-                    format!("{head}RENAME TO {}", quote_identifier(&args.new_name)),
-                    &["RenameStmt"],
-                )
-            }
-            TypeOperation::SetOwner => {
-                validate_identifier("owner", &args.owner)?;
-                (
-                    format!("{head}OWNER TO {}", quote_identifier(&args.owner)),
-                    &["AlterOwnerStmt"],
-                )
-            }
-            TypeOperation::Drop => (
-                format!(
-                    "DROP TYPE{} {}{}",
-                    if_exists_clause(args.if_exists),
-                    name.sql(),
-                    cascade_suffix(args.cascade)
-                ),
-                &["DropStmt"],
-            ),
-        };
+        let (sql, kinds) = match args.operation {
+            TypeOperation::CreateEnum => create_enum(&name, &args),
+            TypeOperation::AddValue => add_value(&head, &args),
+            TypeOperation::RenameValue => rename_value(&head, &args),
+            TypeOperation::CreateComposite => create_composite(&name, &args),
+            TypeOperation::AddAttribute => add_attribute(&head, &args),
+            TypeOperation::DropAttribute => drop_attribute(&head, &args),
+            TypeOperation::AlterAttribute => alter_attribute(&head, &args),
+            TypeOperation::CreateDomain => create_domain(&name, &args),
+            TypeOperation::SetDefault => set_default(&domain, &args),
+            TypeOperation::DropDefault => drop_default(&domain),
+            TypeOperation::SetNotNull => set_not_null(&domain),
+            TypeOperation::DropNotNull => drop_not_null(&domain),
+            TypeOperation::AddCheck => add_check(&domain, &args),
+            TypeOperation::DropConstraint => drop_constraint(&domain, &args),
+            TypeOperation::ValidateConstraint => validate_constraint(&domain, &args),
+            TypeOperation::CreateRange => create_range(&call, &name, &args),
+            TypeOperation::Rename => rename_type(&head, &args),
+            TypeOperation::SetOwner => set_owner(&head, &args),
+            TypeOperation::Drop => drop_type(&name, &args),
+        }?;
         run_ddl(
             &call,
             "pg_type",

@@ -285,13 +285,31 @@ pub(crate) fn pick_bind(
     }))
 }
 
-pub fn resolve_http(
+struct HttpBindingValues {
+    bind: Resolved<std::net::SocketAddr>,
+    public_url: Resolved<String>,
+    allowed_hosts: Resolved<Vec<String>>,
+    allowed_origins: Resolved<Vec<String>>,
+}
+
+struct HttpCapValues {
+    body_cap: Resolved<usize>,
+    rate_limit_per_minute: Resolved<u32>,
+    allow_older_client_sessions: Resolved<bool>,
+    shutdown: Resolved<Duration>,
+    pool_size: Resolved<u32>,
+}
+
+struct HttpAuthValues {
+    auth: AuthSettings,
+    auth_origin: Origin,
+}
+
+fn resolve_http_bindings(
     http_flags: &HttpFlags,
     env: &Environment,
-    profile: Option<&HttpEntry>,
-    mode: Mode,
-) -> Result<HttpSettings> {
-    let http_entry = profile.cloned().unwrap_or_default();
+    http_entry: &HttpEntry,
+) -> Result<HttpBindingValues> {
     let bind = pick_bind(http_flags.bind.as_deref(), env, http_entry.bind.as_deref())?;
     let public_url = pick(
         None,
@@ -372,6 +390,15 @@ pub fn resolve_http(
     )
     .filter(|resolved| !resolved.value.is_empty())
     .unwrap_or_else(|| Resolved::preset(default_origins));
+    Ok(HttpBindingValues {
+        bind,
+        public_url,
+        allowed_hosts,
+        allowed_origins,
+    })
+}
+
+fn resolve_http_caps(env: &Environment, http_entry: &HttpEntry) -> Result<HttpCapValues> {
     let body_cap = pick(
         None,
         env_u64(env, "OWNPG_BODY_CAP_BYTES")?,
@@ -419,6 +446,21 @@ pub fn resolve_http(
             &format!("the pool size must be between 1 and {MAX_POOL_SIZE}"),
         ));
     }
+    Ok(HttpCapValues {
+        body_cap,
+        rate_limit_per_minute,
+        allow_older_client_sessions,
+        shutdown,
+        pool_size,
+    })
+}
+
+fn resolve_http_auth(
+    http_flags: &HttpFlags,
+    env: &Environment,
+    http_entry: &HttpEntry,
+    public_url: &str,
+) -> Result<HttpAuthValues> {
     let auth_mode = pick(
         http_flags.auth,
         env.var("OWNPG_AUTH")
@@ -454,79 +496,109 @@ pub fn resolve_http(
                 has_environment_tokens,
             }
         }
-        AuthMode::Oauth => {
-            let issuer = pick(
-                None,
-                env.var("OWNPG_OAUTH_ISSUER").map(str::to_owned),
-                http_entry.oauth_issuer.clone(),
-            )
-            .ok_or_else(|| {
-                invalid(
-                    "auth",
-                    "oauth",
-                    "oauth mode needs OWNPG_OAUTH_ISSUER (or http.oauth_issuer)",
-                )
-            })?;
-            let issuer_url = url::Url::parse(issuer.value.trim()).map_err(|error| {
-                invalid(
-                    "http.oauth_issuer",
-                    &issuer.value,
-                    &format!("not a URL: {error}"),
-                )
-            })?;
-            if issuer_url.scheme() != "https" {
-                return Err(invalid(
-                    "http.oauth_issuer",
-                    &issuer.value,
-                    "the issuer must use https",
-                ));
-            }
-            let jwks_url = pick(
-                None,
-                env.var("OWNPG_OAUTH_JWKS_URL").map(str::to_owned),
-                http_entry.oauth_jwks_url.clone(),
-            )
-            .unwrap_or_else(|| {
-                Resolved::preset(format!(
-                    "{}/.well-known/jwks.json",
-                    issuer.value.trim_end_matches('/')
-                ))
-            });
-            let jwks_parsed = url::Url::parse(jwks_url.value.trim()).map_err(|error| {
-                invalid(
-                    "http.oauth_jwks_url",
-                    &jwks_url.value,
-                    &format!("not a URL: {error}"),
-                )
-            })?;
-            let jwks_loopback = jwks_parsed.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host
-                        .trim_matches(['[', ']'])
-                        .parse::<IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            });
-            if jwks_parsed.scheme() != "https" && !(jwks_parsed.scheme() == "http" && jwks_loopback)
-            {
-                return Err(invalid(
-                    "http.oauth_jwks_url",
-                    &jwks_url.value,
-                    "the JWKS URL must use https unless it points at the loopback interface",
-                ));
-            }
-            let audience = pick(
-                None,
-                env.var("OWNPG_OAUTH_AUDIENCE").map(str::to_owned),
-                http_entry.oauth_audience.clone(),
-            )
-            .unwrap_or_else(|| Resolved::preset(public_url.value.clone()));
-            AuthSettings::Oauth(OauthSettings {
-                issuer: Resolved::new(issuer.value.trim().to_owned(), issuer.origin),
-                jwks_url,
-                audience,
-            })
-        }
+        AuthMode::Oauth => AuthSettings::Oauth(resolve_oauth(env, http_entry, public_url)?),
     };
+    Ok(HttpAuthValues { auth, auth_origin })
+}
+
+fn resolve_oauth(
+    env: &Environment,
+    http_entry: &HttpEntry,
+    public_url: &str,
+) -> Result<OauthSettings> {
+    let issuer = pick(
+        None,
+        env.var("OWNPG_OAUTH_ISSUER").map(str::to_owned),
+        http_entry.oauth_issuer.clone(),
+    )
+    .ok_or_else(|| {
+        invalid(
+            "auth",
+            "oauth",
+            "oauth mode needs OWNPG_OAUTH_ISSUER (or http.oauth_issuer)",
+        )
+    })?;
+    let issuer_url = url::Url::parse(issuer.value.trim()).map_err(|error| {
+        invalid(
+            "http.oauth_issuer",
+            &issuer.value,
+            &format!("not a URL: {error}"),
+        )
+    })?;
+    if issuer_url.scheme() != "https" {
+        return Err(invalid(
+            "http.oauth_issuer",
+            &issuer.value,
+            "the issuer must use https",
+        ));
+    }
+    let jwks_url = pick(
+        None,
+        env.var("OWNPG_OAUTH_JWKS_URL").map(str::to_owned),
+        http_entry.oauth_jwks_url.clone(),
+    )
+    .unwrap_or_else(|| {
+        Resolved::preset(format!(
+            "{}/.well-known/jwks.json",
+            issuer.value.trim_end_matches('/')
+        ))
+    });
+    let jwks_parsed = url::Url::parse(jwks_url.value.trim()).map_err(|error| {
+        invalid(
+            "http.oauth_jwks_url",
+            &jwks_url.value,
+            &format!("not a URL: {error}"),
+        )
+    })?;
+    let jwks_loopback = jwks_parsed.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    if jwks_parsed.scheme() != "https" && !(jwks_parsed.scheme() == "http" && jwks_loopback) {
+        return Err(invalid(
+            "http.oauth_jwks_url",
+            &jwks_url.value,
+            "the JWKS URL must use https unless it points at the loopback interface",
+        ));
+    }
+    let audience = pick(
+        None,
+        env.var("OWNPG_OAUTH_AUDIENCE").map(str::to_owned),
+        http_entry.oauth_audience.clone(),
+    )
+    .unwrap_or_else(|| Resolved::preset(public_url.to_owned()));
+    Ok(OauthSettings {
+        issuer: Resolved::new(issuer.value.trim().to_owned(), issuer.origin),
+        jwks_url,
+        audience,
+    })
+}
+
+pub fn resolve_http(
+    http_flags: &HttpFlags,
+    env: &Environment,
+    profile: Option<&HttpEntry>,
+    mode: Mode,
+) -> Result<HttpSettings> {
+    let http_entry = profile.cloned().unwrap_or_default();
+    let HttpBindingValues {
+        bind,
+        public_url,
+        allowed_hosts,
+        allowed_origins,
+    } = resolve_http_bindings(http_flags, env, &http_entry)?;
+    let HttpCapValues {
+        body_cap,
+        rate_limit_per_minute,
+        allow_older_client_sessions,
+        shutdown,
+        pool_size,
+    } = resolve_http_caps(env, &http_entry)?;
+    let HttpAuthValues { auth, auth_origin } =
+        resolve_http_auth(http_flags, env, &http_entry, &public_url.value)?;
     let state_key_file = pick(
         None,
         env.var("OWNPG_STATE_KEY_FILE").map(PathBuf::from),

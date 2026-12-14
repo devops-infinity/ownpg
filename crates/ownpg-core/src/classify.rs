@@ -252,7 +252,27 @@ pub fn statement_count(sql: &str) -> Result<usize> {
     Ok(statements.len())
 }
 
-pub fn classify(sql: &str) -> Result<Classification> {
+struct ParsedSql {
+    tree: Value,
+    fingerprint: String,
+    sql_sha256: String,
+    normalized: String,
+    kind: String,
+    body: Value,
+}
+
+fn top_statement(tree: &Value) -> Result<(String, Value)> {
+    let top = tree
+        .pointer("/stmts/0/stmt/node")
+        .and_then(Value::as_object)
+        .and_then(|mapping| mapping.iter().next())
+        .ok_or_else(|| Error::StatementUnparsable {
+            reason: "the input holds no statement".to_owned(),
+        })?;
+    Ok((top.0.clone(), top.1.clone()))
+}
+
+fn parse_sql(sql: &str) -> Result<ParsedSql> {
     let statement_total = statement_count(sql)?;
     if statement_total == 0 {
         return Err(Error::StatementUnparsable {
@@ -276,14 +296,26 @@ pub fn classify(sql: &str) -> Result<Classification> {
         .unwrap_or_default();
     let sql_sha256 = crate::hash::sha256_hex(sql.trim().as_bytes());
     let normalized = pg_query::normalize(sql).unwrap_or_default();
-    let top = tree
-        .pointer("/stmts/0/stmt/node")
-        .and_then(Value::as_object)
-        .and_then(|mapping| mapping.iter().next())
-        .ok_or_else(|| Error::StatementUnparsable {
-            reason: "the input holds no statement".to_owned(),
-        })?;
-    let (kind, body) = (top.0.clone(), top.1.clone());
+    let (kind, body) = top_statement(&tree)?;
+    Ok(ParsedSql {
+        tree,
+        fingerprint,
+        sql_sha256,
+        normalized,
+        kind,
+        body,
+    })
+}
+
+pub fn classify(sql: &str) -> Result<Classification> {
+    let ParsedSql {
+        tree,
+        fingerprint,
+        sql_sha256,
+        normalized,
+        kind,
+        body,
+    } = parse_sql(sql)?;
 
     let mut found = Findings::default();
     walk(&tree, &mut found);
@@ -296,7 +328,7 @@ pub fn classify(sql: &str) -> Result<Classification> {
         kind: kind.clone(),
         destructive_reason: None,
         refusals: Vec::new(),
-        relations: found.relations,
+        relations: Vec::new(),
         functions: found.functions.clone(),
         fingerprint,
         sql_sha256,
@@ -308,6 +340,22 @@ pub fn classify(sql: &str) -> Result<Classification> {
         cascade_targets: Vec::new(),
     };
 
+    let strongest = assess_statement(&found, &kind, &body, &mut classification);
+    let strongest = note_side_effects(&found, &kind, &body, &mut classification, strongest);
+    classification.class = strongest;
+    classification.returning = found.is_returning;
+    classification.runs_outside_transaction = found.is_outside_transaction;
+    finish_destructive_reason(&mut classification, &found);
+    classification.relations = found.relations;
+    Ok(classification)
+}
+
+fn assess_statement(
+    found: &Findings,
+    kind: &str,
+    body: &Value,
+    classification: &mut Classification,
+) -> StatementClass {
     let mut strongest = StatementClass::Read;
     for statement_kind in &found.statement_kinds {
         match class_of(statement_kind) {
@@ -316,29 +364,52 @@ pub fn classify(sql: &str) -> Result<Classification> {
         }
     }
     if kind == "ExplainStmt" {
-        let analyze = explain_analyzes(&body);
-        classification.explain_analyze = analyze;
-        let inner_kind = body
-            .pointer("/query/node")
-            .and_then(Value::as_object)
-            .and_then(|mapping| mapping.keys().next().cloned())
-            .unwrap_or_default();
-        let inner_class = match class_of(&inner_kind) {
-            Verdict::Class(class) => class,
-            Verdict::Refuse(rule) => {
-                classification.refusals.push(rule.to_owned());
-                StatementClass::Read
-            }
-        };
-        strongest = if analyze {
-            strongest.max(inner_class)
-        } else {
-            StatementClass::Read
-        };
-        if !analyze {
-            classification.destructive_reason = None;
-        }
+        strongest = assess_explain(body, strongest, classification);
     }
+    let mut strongest = apply_function_classes(found, strongest, classification);
+    let does_execute = kind != "ExplainStmt" || classification.explain_analyze;
+    if does_execute && contains_key(body, "LockingClause") {
+        strongest = strongest.max(StatementClass::Write);
+    }
+    classification.returns_rows = kind == "SelectStmt";
+    strongest
+}
+
+fn assess_explain(
+    body: &Value,
+    strongest: StatementClass,
+    classification: &mut Classification,
+) -> StatementClass {
+    let analyze = explain_analyzes(body);
+    classification.explain_analyze = analyze;
+    let inner_kind = body
+        .pointer("/query/node")
+        .and_then(Value::as_object)
+        .and_then(|mapping| mapping.keys().next().cloned())
+        .unwrap_or_default();
+    let inner_class = match class_of(&inner_kind) {
+        Verdict::Class(class) => class,
+        Verdict::Refuse(rule) => {
+            classification.refusals.push(rule.to_owned());
+            StatementClass::Read
+        }
+    };
+    let strongest = if analyze {
+        strongest.max(inner_class)
+    } else {
+        StatementClass::Read
+    };
+    if !analyze {
+        classification.destructive_reason = None;
+    }
+    strongest
+}
+
+fn apply_function_classes(
+    found: &Findings,
+    mut strongest: StatementClass,
+    classification: &mut Classification,
+) -> StatementClass {
     for function in &found.functions {
         let bare = function
             .rsplit('.')
@@ -360,12 +431,17 @@ pub fn classify(sql: &str) -> Result<Classification> {
             strongest = strongest.max(StatementClass::Write);
         }
     }
-    let does_execute = kind != "ExplainStmt" || classification.explain_analyze;
-    if does_execute && contains_key(&body, "LockingClause") {
-        strongest = strongest.max(StatementClass::Write);
-    }
-    classification.returns_rows = kind == "SelectStmt";
-    match cascade_targets(&kind, &body) {
+    strongest
+}
+
+fn note_side_effects(
+    found: &Findings,
+    kind: &str,
+    body: &Value,
+    classification: &mut Classification,
+    mut strongest: StatementClass,
+) -> StatementClass {
+    match cascade_targets(kind, body) {
         Ok(targets) => classification.cascade_targets = targets,
         Err(rule) => classification.refusals.push(rule),
     }
@@ -386,9 +462,10 @@ pub fn classify(sql: &str) -> Result<Classification> {
     if found.has_dotted_name {
         classification.refusals.push(DOTTED_NAME_REFUSAL.to_owned());
     }
-    classification.class = strongest;
-    classification.returning = found.is_returning;
-    classification.runs_outside_transaction = found.is_outside_transaction;
+    strongest
+}
+
+fn finish_destructive_reason(classification: &mut Classification, found: &Findings) {
     if classification.destructive_reason.is_none() && classification.class != StatementClass::Read {
         classification.destructive_reason = found.destructive_reason.clone();
     }
@@ -402,7 +479,6 @@ pub fn classify(sql: &str) -> Result<Classification> {
             "the body is a procedural language block the classifier cannot see inside".to_owned(),
         );
     }
-    Ok(classification)
 }
 
 pub fn authorize(
@@ -936,6 +1012,50 @@ fn record_key(key: &str, child: &Value, found: &mut Findings) {
             }
         }
         "CopyStmt" => found.copies.push(copy_details(child)),
+        "CreateFunctionStmt" | "AlterFunctionStmt" => record_function_name(child, found),
+        _ => record_statement_key(key, child, found),
+    }
+}
+
+fn record_function_name(child: &Value, found: &mut Findings) {
+    let names = child
+        .get("funcname")
+        .or_else(|| child.pointer("/func/objname"));
+    if name_contains_dot(names) {
+        found.has_dotted_name = true;
+    } else if let Some(name) = dotted_name(names)
+        && let Some(relation) = split_qualified(&name)
+    {
+        found.relations.push(relation);
+    }
+}
+
+fn record_statement_key(key: &str, child: &Value, found: &mut Findings) {
+    match key {
+        "IndexStmt" | "ReindexStmt" => {
+            if child
+                .get("concurrent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || child.pointer("/params").is_some()
+            {
+                found.is_outside_transaction = true;
+            }
+        }
+        "VacuumStmt"
+        | "CreatedbStmt"
+        | "CreateTableSpaceStmt"
+        | "DropTableSpaceStmt"
+        | "AlterSystemStmt"
+        | "CreateSubscriptionStmt" => {
+            found.is_outside_transaction = true;
+        }
+        _ => record_destructive_key(key, child, found),
+    }
+}
+
+fn record_destructive_key(key: &str, child: &Value, found: &mut Findings) {
+    match key {
         "DropStmt" => {
             note_destructive(found, "DROP removes an object");
             for object_name in child
@@ -1017,36 +1137,6 @@ fn record_key(key: &str, child: &Value, found: &mut Findings) {
             ),
             _ => {}
         },
-        "IndexStmt" | "ReindexStmt" => {
-            if child
-                .get("concurrent")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || child.pointer("/params").is_some()
-            {
-                found.is_outside_transaction = true;
-            }
-        }
-        "VacuumStmt"
-        | "CreatedbStmt"
-        | "CreateTableSpaceStmt"
-        | "DropTableSpaceStmt"
-        | "AlterSystemStmt"
-        | "CreateSubscriptionStmt" => {
-            found.is_outside_transaction = true;
-        }
-        "CreateFunctionStmt" | "AlterFunctionStmt" => {
-            let names = child
-                .get("funcname")
-                .or_else(|| child.pointer("/func/objname"));
-            if name_contains_dot(names) {
-                found.has_dotted_name = true;
-            } else if let Some(name) = dotted_name(names)
-                && let Some(relation) = split_qualified(&name)
-            {
-                found.relations.push(relation);
-            }
-        }
         _ => {}
     }
 }
