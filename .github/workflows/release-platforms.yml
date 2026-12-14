@@ -223,6 +223,11 @@ jobs:
           mkdir -p target/distrib
           cp THIRD_PARTY_NOTICES target/distrib/THIRD_PARTY_NOTICES
         shell: bash
+      - name: Build the global artifacts
+        run: dist build --tag="$TAG" --artifacts=global --no-local-paths
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
       - name: Generate the SBOM
         run: |
           cargo cyclonedx --format xml --spec-version 1.7
@@ -230,11 +235,6 @@ jobs:
           mv crates/ownpg/ownpg.cdx.xml target/distrib/ownpg.cdx.xml
           mv crates/ownpg-core/ownpg-core.cdx.xml "$RUNNER_TEMP/ownpg-core.cdx.xml"
         shell: bash
-      - name: Build the global artifacts
-        run: dist build --tag="$TAG" --artifacts=global --no-local-paths
-        shell: bash
-        env:
-          TAG: ${{ inputs.tag }}
       - name: Sign the checksum manifest
         run: |
           printf '%s' "$MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
