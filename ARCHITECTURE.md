@@ -53,7 +53,7 @@ Each fact lives in one place, and every surface reads it from there.
   - `GET /v1/capabilities` reports the version, protocol versions, and routes.
   - `GET /v1/skill` returns the agent skill as Markdown.
 - Skills: MCP `skills/list` and `skills/get`, the resource `skill://ownpg/SKILL.md`, the REST route, and `ownpg skill`.
-- Command line: `serve`, `doctor`, `health`, `config`, `audit`, `man`, `skill`, `sbom`, `update`, and `completions`.
+- Command line: `serve`, `doctor`, `health`, `config`, `audit`, `man`, `skill`, `sbom`, `update`, `completions`, and `version`.
 
 ## Boundaries
 
@@ -83,14 +83,14 @@ Each tool call writes one hash-chained line with the caller, the tool, the decis
 
 ### Observability
 
-Tracing goes to stderr and to an optional rotated file. OpenTelemetry metrics ship over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set: calls, refusals, HTTP rejections, duration, open handles, audit drops, and the connection pool.
+Tracing goes to stderr and to an optional rotated file; with `OTEL_EXPORTER_OTLP_ENDPOINT` set, tracing spans go over OTLP/HTTP to `/v1/traces`, and HTTP mode sends OpenTelemetry metrics over OTLP/HTTP: calls, refusals, HTTP rejections, duration, open handles, audit drops, and the connection pool.
 
 ### Testing
 
 - Unit tests sit beside their modules.
-- Integration tests live in `crates/ownpg-core/tests/live/` and need `OWNPG_TEST_DSN`.
+- Live database integration tests live in `crates/ownpg-core/tests/live/` and need `OWNPG_TEST_DSN`. Command-line integration tests live in `crates/ownpg/tests/cli.rs` and need no DSN.
 - Schema and help output are pinned with snapshots.
-- `scripts/verify.sh` is the gate, with an 80 percent line-coverage floor.
+- `scripts/verify.sh` is the gate, with an 80 percent line-coverage floor when `cargo-llvm-cov` is installed and the live tests run.
 
 ## Adding a tool
 

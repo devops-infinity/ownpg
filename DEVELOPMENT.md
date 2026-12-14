@@ -1,0 +1,77 @@
+# Development
+
+How to build, test, and run OwnPG from a checkout. [README.md](README.md) covers installing a released binary and using OwnPG; this page covers work on the code. [ARCHITECTURE.md](ARCHITECTURE.md) maps the crates and the boundaries a change must respect.
+
+## Requirements
+
+- Rust through rustup. `rust-toolchain.toml` names the toolchain the workspace uses, and `Cargo.toml` declares 1.89 as the minimum supported version.
+- Git, bash 4.4 or newer, python3 3.11 or newer, and jq.
+- A PostgreSQL server, version 14 through 18, for the live database tests. The role in `OWNPG_TEST_DSN` needs permission to create databases.
+- The PostgreSQL client programs (`pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, `pg_upgrade`) for the host tools.
+- The gate uses shellcheck, shfmt, bats, gitleaks, cargo-machete, cargo-audit, and cargo-deny. cargo-nextest and cargo-llvm-cov are optional, and releases also need cargo-about. `scripts/setup.sh -- --check` reports which are missing, and `scripts/setup.sh -- --install-tools` installs the missing tools with Homebrew or cargo.
+
+## First setup
+
+```bash
+git clone https://github.com/devops-infinity/ownpg.git
+cd ownpg
+scripts/setup.sh -- --check
+scripts/setup.sh -- --install-tools
+scripts/setup.sh
+```
+
+`scripts/setup.sh` points git at `.githooks/`, so `.githooks/pre-commit` scans staged changes for secrets with gitleaks and `.githooks/pre-push` runs `scripts/verify.sh`. It also writes the manual page and the shell completions.
+
+## Test database
+
+The gate runs the live database tests when `OWNPG_TEST_DSN` holds a libpq connection string or URI:
+
+```bash
+export OWNPG_TEST_DSN='host=127.0.0.1 port=5432 user=<role> dbname=postgres'
+```
+
+Replace `<role>` with a local role that can create databases. `scripts/verify.sh` stops when the variable is unset. Set `OWNPG_SKIP_LIVE_TESTS=1` for the reduced run without the live tests.
+
+## Build and install
+
+```bash
+cargo build --workspace --all-targets --all-features --locked
+cargo check --workspace --all-targets --all-features --locked
+```
+
+`scripts/install.sh` builds the release profile, checks that the installed copy matches the build, and installs `ownpg` under `~/.local/bin`. Pass `-- --skip-gate` to install without the gate, or `-- --prune-only` to drop stale build data.
+
+## Run
+
+```bash
+ownpg doctor --database app --user app_reader
+ownpg serve --database app --user app_reader
+```
+
+`ownpg serve` serves the MCP protocol over stdio by default. Add `--http` for Streamable HTTP on `127.0.0.1:8765`.
+
+- `scripts/smoke.sh -- http://127.0.0.1:8765` checks a running server: the health routes, the MCP handshake and tool list, the REST tool list and one call, the OpenAPI document, the capabilities, the agent skill, `/metrics`, the Prometheus counters, and the topology, backup, and migration checks the loaded groups allow.
+- `scripts/rehearse.sh` installs the checkout, starts the server on the default port against the local PostgreSQL, runs the smoke test and the CLI cases, then stops the server and removes its temporary folder. Pass `-- --skip-gate` when the gate already passed on the tree.
+
+## Tests and checks
+
+- `cargo nextest run --workspace --all-features --locked`, or `cargo test --workspace --all-features --locked` when `cargo-nextest` is missing.
+- One test: `cargo test --workspace --all-features --locked <name>`.
+- Doc tests: `cargo test --workspace --all-features --locked --doc`.
+- Formatting: `cargo fmt --all -- --check`.
+- Lint: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`.
+- Documentation: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`.
+- Dependencies: `cargo machete`, `cargo audit --deny warnings --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372`, and `cargo deny check`.
+- Shell checks: `shellcheck -x -P . scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push`, `shfmt -d scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push`, and `bats scripts/tests/toolset.bats`.
+- Full gate: `scripts/verify.sh`. It runs every check above, the secret scans, and the coverage floor. When `cargo-llvm-cov` is installed and `OWNPG_TEST_DSN` is set, it fails under 80 percent line coverage.
+
+## Source layout
+
+[ARCHITECTURE.md](ARCHITECTURE.md) holds the code map, the path of a tool call, the single registries, and the boundaries. `crates/ownpg-core` holds all business and protocol logic, and `crates/ownpg` is the thin CLI shell.
+
+## Documentation and releases
+
+- User documentation lives in [README.md](README.md), [docs/README.md](docs/README.md), and the pages linked there.
+- [CHANGELOG.md](CHANGELOG.md) follows Keep a Changelog 2.0.0.
+- [RELEASING.md](RELEASING.md) holds the release checklist.
+- [CONTRIBUTING.md](CONTRIBUTING.md) holds the contribution rules.

@@ -7,7 +7,7 @@
 .idea/
 .vscode/
 /mutants.out*
-/THIRD-PARTY.txt
+/THIRD_PARTY_NOTICES
 .env
 .env.*
 !.env.example

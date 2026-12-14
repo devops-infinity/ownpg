@@ -62,7 +62,7 @@ subtle = "2.6.1"
 http = "1.6.0"
 url = "2.5.9"
 http-body-util = "0.1.5"
-rmcp = { version = "3.13.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "elicitation", "request-state", "schemars"] }
+rmcp = { version = "3.14.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "elicitation", "request-state", "schemars"] }
 schemars = "1.2.3"
 tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }
 pin-project-lite = "0.2.19"
@@ -132,7 +132,7 @@ npm-scope = "@devops-infinity"
 unix-archive = ".tar.gz"
 cargo-auditable = true
 cargo-cyclonedx = true
-include = ["THIRD-PARTY.txt"]
+include = ["THIRD_PARTY_NOTICES"]
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",

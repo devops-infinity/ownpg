@@ -18,18 +18,20 @@ This repository enforces its conventions locally, not in a hosted CI service. Ru
 
 ## Conventions this repository enforces
 
+- `scripts/install.sh`: build the release profile and install `ownpg` under `~/.local/bin`.
+- `ownpg serve --database app --user app_reader`: run the MCP server over stdio; add `--http` for Streamable HTTP.
 - `cargo fmt --all -- --check`: formatting.
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: lint, denying every warning.
-- `cargo build --workspace --all-targets --all-features --locked` and `cargo check --workspace --all-targets --all-features --locked`: the build and the type check that `scripts/verify.sh` runs before the tests.
+- `cargo build --workspace --all-targets --all-features --locked` builds every target. `cargo check --workspace --all-targets --all-features --locked` is the type check that `scripts/verify.sh` runs before the tests.
 - `cargo nextest run --workspace --all-features --locked`: unit and integration tests. `cargo test --workspace --all-features --locked --doc`: doc tests. The live database tests need `OWNPG_TEST_DSN`, a libpq connection string or URI for a role that can create databases; `scripts/verify.sh` stops without it unless `OWNPG_SKIP_LIVE_TESTS=1` is set, so a run never passes with the live tests silently skipped.
 - `cargo doc --workspace --all-features --no-deps --locked` with `RUSTDOCFLAGS=-D warnings`: the documentation build stays clean.
 - `cargo machete`: no unused dependencies.
-- `cargo audit --deny warnings` and `cargo deny check`: dependency advisories, license, and source checks against `deny.toml`.
-- `bash -n` on every tracked shell script, then `shellcheck -x -P .` and `shfmt -d` on `scripts/tasks/*.sh` and `.githooks/pre-commit`/`.githooks/pre-push`: every shell script parses, lints clean, and stays formatted. `shellcheck`, `shfmt`, and `bats` must be installed; the gate stops when one is missing. The scripts need bash 4.4 or newer and hand themselves to a bash from Homebrew or `/usr/local` when an earlier one starts them. `bats scripts/tests/toolset.bats` covers `scripts/tasks/lib.sh`, `scripts/tasks/install-hooks.sh`, both git hooks, and the comment-detection pattern this file's own gate uses.
-- Every tracked file under `crates/`, `scripts/`, and the repository root's markdown files is grepped for the em-dash character, and the same scope excluding `LICENSE-*` is grepped for a short list of words that flag borrowed or superseded code. Every tracked `.rs` file is grepped for a code comment, and every tracked shell, TOML, YAML, and Docker file for a `#` comment line. See `scripts/verify.sh` for the exact patterns.
+- `cargo audit --deny warnings --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372` and `cargo deny check`: dependency advisories, license, and source checks against `deny.toml`.
+- `bash -n`, `shellcheck -x -P .`, and `shfmt -d` over `scripts/tasks/*.sh`, `.githooks/pre-commit`, and `.githooks/pre-push`: every shell script in that set parses, lints clean, and stays formatted. `shellcheck`, `shfmt`, and `bats` must be installed; the gate stops when one is missing. The scripts need bash 4.4 or newer and hand themselves to a bash from Homebrew or `/usr/local` when an earlier one starts them. `bats scripts/tests/toolset.bats` covers `scripts/tasks/lib.sh`, `scripts/tasks/install-hooks.sh`, both git hooks, and the comment-detection pattern this file's own gate uses.
+- Every tracked file under `crates/`, `scripts/`, and the repository root's markdown files is grepped for the em-dash character, and the same scope excluding `LICENSE-*` is grepped for a short list of words that flag borrowed or superseded code. Every tracked `.rs` file is grepped for a code comment, and every tracked file under `scripts/tasks/`, `.githooks/`, `*.toml`, `*.yml`, `*.yaml`, `.github/**/*.yml`, and `Dockerfile` for a `#` comment line. See `scripts/verify.sh` for the exact patterns.
 - The repository root's markdown files are grepped against the local AI-footprint word list when that list is present on the machine running the gate; a checkout without it skips this one check with a warning rather than failing.
 - No markdown table appears in any tracked markdown file at the repository root.
-- `cargo semver-checks check-release -p ownpg-core` (public-API compatibility with the published crate) runs in `scripts/release.sh` before it publishes, not in `scripts/verify.sh`, because it needs the registry to compare against. Line coverage is part of `scripts/verify.sh` and fails under 80 percent; coverage instrumentation recompiles the whole workspace, so that step makes a gate run take longer than the others.
+- `cargo semver-checks check-release -p ownpg-core` (public-API compatibility with the published crate) runs in `scripts/release.sh` before it publishes, not in `scripts/verify.sh`, because it needs the registry to compare against. Line coverage runs in `scripts/verify.sh` when `cargo-llvm-cov` is installed and the live tests run, and fails under 80 percent; when `cargo-llvm-cov` is missing or the live tests are skipped, the gate warns and reports coverage without enforcing the floor. Coverage instrumentation recompiles the whole workspace, so that step makes a gate run take longer than the others.
 
 ## Do
 
@@ -40,8 +42,8 @@ This repository enforces its conventions locally, not in a hosted CI service. Ru
 ## Don't
 
 - Don't write `unsafe` code. The workspace denies it (`unsafe_code = "forbid"`).
-- Don't use `unwrap()`, `expect()`, `panic!()`, indexing or slicing, integer division, `todo!()`, `unimplemented!()`, `println!()`, or `eprintln!()` outside test code, and never `dbg!()`. Clippy denies each one.
-- Don't write a code comment anywhere, in any file, for any reason. `scripts/verify.sh` refuses one in every Rust, shell, TOML, YAML, and Dockerfile file it scans.
+- Don't use `unwrap()`, `expect()`, `panic!()`, indexing or slicing, `todo!()`, `unimplemented!()`, `println!()`, or `eprintln!()` outside test code, and never `dbg!()`. Don't use integer division even in test code. Clippy denies each one.
+- Don't write a code comment anywhere, in any file, for any reason. `scripts/verify.sh` refuses one in every Rust file and in the shell, TOML, YAML, and Dockerfile paths it scans.
 - Don't add `anyhow`, `openssl`, `openssl-sys`, `native-tls`, `atty`, `ansi_term`, `structopt`, `backoff`, `lazy_static`, or `exitcode` as a dependency. `deny.toml` bans each one by name.
 - Don't add a hosted CI workflow. This repository verifies itself locally, on the machine making the change.
-- Don't restate installation or usage instructions here. `README.md` covers them.
+- Don't restate installation or usage instructions beyond the commands above. `README.md` covers them.

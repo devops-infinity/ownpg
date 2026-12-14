@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest a change to OwnPG
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: "What cannot be done today, or what is hard to do"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact
+      description: "Which tools, modes, or docs change"
+    validations:
+      required: false

@@ -4,19 +4,20 @@ ARG SOURCE_DATE_EPOCH=
 ENV OWNPG_BUILD_COMMIT=$OWNPG_BUILD_COMMIT \
     SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang libclang-dev \
+    && apt-get install -y --no-install-recommends clang libclang-dev python3 \
     && rm -rf /var/lib/apt/lists/*
 RUN cargo install --locked cargo-auditable@0.7.8 \
     && cargo install --locked cargo-about@0.9.3 --features cli
 RUN install -d -m 0700 /out/var/lib/ownpg /out/var/lib/ownpg/config /out/var/lib/ownpg/data /out/var/lib/ownpg/state
 WORKDIR /src
-COPY Cargo.toml Cargo.lock about.toml about.hbs LICENSE-MIT LICENSE-APACHE ./
+COPY Cargo.toml Cargo.lock about.toml LICENSE-MIT LICENSE-APACHE ./
 COPY crates ./crates
+COPY scripts/tasks/third-party-notices.py ./scripts/tasks/third-party-notices.py
 RUN cargo auditable build --profile dist --locked -p ownpg \
-    && cargo about generate about.hbs -o THIRD-PARTY.txt \
+    && python3 scripts/tasks/third-party-notices.py THIRD_PARTY_NOTICES \
     && install -m 0755 target/dist/ownpg /ownpg \
     && mkdir -p /doc \
-    && install -m 0644 THIRD-PARTY.txt LICENSE-MIT LICENSE-APACHE /doc/
+    && install -m 0644 THIRD_PARTY_NOTICES LICENSE-MIT LICENSE-APACHE /doc/
 
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG OWNPG_VERSION=0.0.0-local

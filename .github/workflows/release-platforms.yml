@@ -6,11 +6,11 @@ on:
       version:
         description: Release version without the leading v
         required: true
-        default: 1.0.0
+        default: 2.0.0
       tag:
         description: Release tag to fill
         required: true
-        default: v1.0.0
+        default: v2.0.0
       publish_only:
         description: Skip the builds and publish artifacts from an earlier run
         type: boolean
@@ -85,11 +85,16 @@ jobs:
         shell: bash
       - name: Install the build tools
         run: |
-          cargo install --locked cargo-auditable@0.7.6 cargo-cyclonedx@0.5.10
-          cargo install --locked cargo-about@0.9.2 --features cli
+          cargo install --locked cargo-auditable@0.7.8 cargo-cyclonedx@0.5.10
+          cargo install --locked cargo-about@0.9.3 --features cli
         shell: bash
       - name: Generate the attribution file
-        run: cargo about generate about.hbs -o THIRD-PARTY.txt
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 scripts/tasks/third-party-notices.py THIRD_PARTY_NOTICES
+          else
+            python scripts/tasks/third-party-notices.py THIRD_PARTY_NOTICES
+          fi
         shell: bash
       - name: Build the target
         run: |
@@ -188,8 +193,8 @@ jobs:
         shell: bash
       - name: Install the build tools
         run: |
-          cargo install --locked cargo-auditable@0.7.6 cargo-cyclonedx@0.5.10
-          cargo install --locked cargo-about@0.9.2 --features cli
+          cargo install --locked cargo-auditable@0.7.8 cargo-cyclonedx@0.5.10
+          cargo install --locked cargo-about@0.9.3 --features cli
         shell: bash
       - name: Download the target artifacts
         if: ${{ !inputs.publish_only }}
@@ -206,7 +211,21 @@ jobs:
           path: target/distrib
           merge-multiple: true
       - name: Generate the attribution file
-        run: cargo about generate about.hbs -o THIRD-PARTY.txt
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 scripts/tasks/third-party-notices.py THIRD_PARTY_NOTICES
+          else
+            python scripts/tasks/third-party-notices.py THIRD_PARTY_NOTICES
+          fi
+          mkdir -p target/distrib
+          cp THIRD_PARTY_NOTICES target/distrib/THIRD_PARTY_NOTICES
+        shell: bash
+      - name: Generate the SBOM
+        run: |
+          cargo cyclonedx --format xml --spec-version 1.7
+          mkdir -p target/distrib
+          mv crates/ownpg/ownpg.cdx.xml target/distrib/ownpg.cdx.xml
+          mv crates/ownpg-core/ownpg-core.cdx.xml "$RUNNER_TEMP/ownpg-core.cdx.xml"
         shell: bash
       - name: Build the global artifacts
         run: dist build --tag="$TAG" --artifacts=global --no-local-paths

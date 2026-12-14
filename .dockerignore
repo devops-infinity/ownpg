@@ -14,4 +14,4 @@ secrets
 **/*.profraw
 **/*.rs.bk
 mutants.out*
-THIRD-PARTY.txt
+THIRD_PARTY_NOTICES
