@@ -6,8 +6,11 @@ pub mod resources;
 pub mod stdio;
 pub mod tasks;
 
+mod audit_writer;
+mod invalidation;
+
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -31,7 +34,7 @@ use tracing::Instrument as _;
 
 use crate::audit::{Decision, Entry, Sink, Transport};
 use crate::config::ToolGroup;
-use crate::engine::{EndedHandle, Engine};
+use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::identity::{Principal, PrincipalKind};
 use crate::tool_specs;
@@ -75,7 +78,7 @@ pub struct Server {
     run_once: tools::run_once::RunOnce,
     tasks: tasks::TaskHub,
     self_ref: OnceLock<Weak<Server>>,
-    writer: AuditWriter,
+    writer: audit_writer::AuditWriter,
 }
 
 const PARKED_INVALIDATION_CAP: usize = 64;
@@ -84,92 +87,6 @@ const MAX_OLDER_SUBSCRIPTIONS: usize = 1024;
 const MAX_SUBSCRIPTIONS_PER_PEER: usize = 64;
 const MAX_SUBSCRIPTION_SINKS: usize = 256;
 const SERVER_REQUEST_ID: &str = "server";
-
-#[derive(Clone)]
-struct AuditWriter {
-    sink: Arc<Sink>,
-    writes: tokio_util::task::TaskTracker,
-    handle_owners: Arc<std::sync::Mutex<VecDeque<(String, PrincipalKind)>>>,
-    settings: Arc<crate::config::Settings>,
-    transport: Transport,
-    is_superuser: bool,
-    fallback_kind: PrincipalKind,
-}
-
-impl AuditWriter {
-    fn write(&self, audit_entry: Entry) {
-        let sink = Arc::clone(&self.sink);
-        self.writes.spawn_blocking(move || {
-            if let Err(error) = sink.record(&audit_entry) {
-                tracing::error!(%error, "the audit line could not be written");
-            }
-        });
-    }
-
-    fn follow_transaction(&self, outcome: &Outcome, kind: PrincipalKind) {
-        let facts = match outcome {
-            Ok(Reply::Output(output)) => &output.facts,
-            Ok(Reply::InputRequired(_)) => return,
-            Err(failure) => failure.facts(),
-        };
-        let Some(handle) = &facts.handle_id else {
-            return;
-        };
-        let Ok(mut owners) = self.handle_owners.lock() else {
-            return;
-        };
-        match facts.operation.as_deref() {
-            Some("begin") if outcome.is_ok() => {
-                while owners.len() >= HANDLE_OWNER_CAP {
-                    owners.pop_front();
-                }
-                owners.push_back((handle.clone(), kind));
-            }
-            Some("commit" | "rollback") => owners.retain(|(id, _)| id != handle),
-            _ => {}
-        }
-    }
-
-    fn record_ended(&self, ended_handles: Vec<EndedHandle>) {
-        for handle in ended_handles {
-            let kind = self
-                .handle_owners
-                .lock()
-                .ok()
-                .and_then(|mut owners| {
-                    let index = owners.iter().position(|(id, _)| *id == handle.id)?;
-                    owners.remove(index).map(|(_, kind)| kind)
-                })
-                .unwrap_or(self.fallback_kind);
-            self.write(Entry {
-                request_id: SERVER_REQUEST_ID.to_owned(),
-                call_id: None,
-                tool: tool_specs::PG_TRANSACTION.name.to_owned(),
-                operation: Some(handle.state.as_str().to_owned()),
-                mode: self.settings.mode.value,
-                transport: self.transport,
-                principal: handle.principal,
-                principal_kind: kind,
-                database: self.settings.database.value.clone(),
-                schema: self.settings.schema.value.clone(),
-                statement_class: None,
-                statement_hash: None,
-                statement: None,
-                relations: Vec::new(),
-                decision: Decision::Allowed,
-                rule: Some(handle.reason.as_str().to_owned()),
-                handle_id: Some(handle.id),
-                cursor_id: None,
-                duration_ms: 0,
-                row_count: None,
-                rows_affected: None,
-                truncated: false,
-                outcome: None,
-                superuser: self.is_superuser,
-            });
-        }
-    }
-}
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -243,15 +160,13 @@ impl Server {
             )?),
             _ => None,
         };
-        let writer = AuditWriter {
-            sink: Arc::clone(&audit),
-            writes: tokio_util::task::TaskTracker::new(),
-            handle_owners: Arc::new(std::sync::Mutex::new(VecDeque::new())),
-            settings: Arc::clone(&settings),
+        let writer = audit_writer::AuditWriter::new(
+            Arc::clone(&audit),
+            Arc::clone(&settings),
             transport,
             is_superuser,
-            fallback_kind: principal.kind,
-        };
+            principal.kind,
+        );
         let sweeper = {
             let engine = Arc::clone(&context.engine);
             let interval = engine.sweep_interval();
@@ -675,116 +590,6 @@ impl Server {
             .unwrap_or_default()
     }
 
-    async fn invalidate_resources(
-        &self,
-        relations: &[String],
-        older_peer: Option<Peer<RoleServer>>,
-        is_full_invalidation: bool,
-    ) {
-        let scoped = self.context.settings().schema.value.clone();
-        let table_prefix = format!("{}/", self.schema_resource_uri());
-        let mut resource_uris = vec![self.schema_resource_uri()];
-        for relation in relations {
-            let (schema, name) = relation
-                .split_once('.')
-                .map_or((scoped.as_str(), relation.as_str()), |(schema, name)| {
-                    (schema, name)
-                });
-            if schema == scoped {
-                resource_uris.push(self.table_resource_uri(name));
-            }
-        }
-        let sinks: Vec<SubscriptionSink> = self
-            .sinks
-            .lock()
-            .map(|sinks| sinks.clone())
-            .unwrap_or_default();
-        let mut closed_sinks = Vec::new();
-        for sink in &sinks {
-            let accepted = sink.accepted();
-            let subscribed_tables: Vec<String> = if is_full_invalidation {
-                accepted
-                    .resource_subscriptions
-                    .iter()
-                    .flatten()
-                    .filter(|uri| uri.starts_with(&table_prefix))
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let matched_uris: Vec<&String> = resource_uris
-                .iter()
-                .filter(|uri| {
-                    accepted
-                        .resource_subscriptions
-                        .as_ref()
-                        .is_some_and(|subscribed| subscribed.contains(uri))
-                })
-                .chain(subscribed_tables.iter())
-                .collect();
-            let mut is_closed = false;
-            for uri in matched_uris {
-                match sink.notify_resource_updated(uri.clone()).await {
-                    Ok(()) => {}
-                    Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => {
-                        is_closed = true;
-                        break;
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, uri, "a resource update was not delivered");
-                    }
-                }
-            }
-            if !is_closed && accepted.resources_list_changed == Some(true) {
-                match sink.notify_resource_list_changed().await {
-                    Ok(())
-                    | Err(rmcp::service::SubscriptionSendError::NotificationNotAccepted(_)) => {}
-                    Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) => {
-                        is_closed = true
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, "a resource list change was not delivered");
-                    }
-                }
-            }
-            if is_closed {
-                closed_sinks.push(sink.id().clone());
-            }
-        }
-        if !closed_sinks.is_empty()
-            && let Ok(mut held) = self.sinks.lock()
-        {
-            held.retain(|sink| !closed_sinks.contains(sink.id()));
-        }
-        if let Some(peer) = &older_peer {
-            for uri in resource_uris.iter().skip(1) {
-                notify_older_peer(peer, uri).await;
-            }
-            if let Err(error) = peer.notify_resource_list_changed().await {
-                tracing::debug!(%error, "a resource list change was not delivered");
-            }
-        }
-        let subscriptions: Vec<(Peer<RoleServer>, String)> = match self.older_subscriptions.lock() {
-            Ok(mut held) => {
-                held.retain(|(peer, _)| !peer.is_transport_closed());
-                held.iter()
-                    .filter(|(peer, uri)| {
-                        resource_uris.contains(uri)
-                            && !older_peer
-                                .as_ref()
-                                .is_some_and(|caller| same_peer(caller, peer))
-                    })
-                    .cloned()
-                    .collect()
-            }
-            Err(_) => Vec::new(),
-        };
-        for (peer, uri) in &subscriptions {
-            notify_older_peer(peer, uri).await;
-        }
-    }
-
     fn record_tool_call(
         &self,
         tool: &str,
@@ -889,8 +694,8 @@ impl Server {
         {
             tracing::warn!("the shutdown deadline passed before the handles were released");
         }
-        self.writer.writes.close();
-        if tokio::time::timeout(SHUTDOWN_DEADLINE, self.writer.writes.wait())
+        self.writer.close();
+        if tokio::time::timeout(SHUTDOWN_DEADLINE, self.writer.wait())
             .await
             .is_err()
         {
