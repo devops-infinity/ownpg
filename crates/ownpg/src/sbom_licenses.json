@@ -229,8 +229,6 @@
   "opentelemetry@0.33.1": "Apache-2.0",
   "opentelemetry_sdk@0.33.1": "Apache-2.0",
   "ordered-stream@0.2.0": "MIT OR Apache-2.0",
-  "ownpg-core@2.0.0": "MIT OR Apache-2.0",
-  "ownpg@2.0.0": "MIT OR Apache-2.0",
   "pageant@0.2.5": "Apache-2.0",
   "parking@2.2.1": "Apache-2.0 OR MIT",
   "parking_lot@0.12.5": "MIT OR Apache-2.0",
