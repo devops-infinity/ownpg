@@ -8,6 +8,8 @@ shopt -s inherit_errexit
 BIN="ownpg"
 PROFILE="release"
 INSTALL_DIR="${OWNPG_INSTALL_DIR:-$HOME/.local/bin}"
+INSTALL_DIR_EXPLICIT=0
+[[ -z "${OWNPG_INSTALL_DIR:-}" ]] || INSTALL_DIR_EXPLICIT=1
 SKIP_GATE=0
 FULL_CLEAN=0
 KEEP_BUILD=0
@@ -22,7 +24,7 @@ usage() {
 Usage: scripts/install.sh -- [options]
 
   --debug           build the debug profile instead of release
-  --dir <path>      install into this directory (default ~/.local/bin)
+  --dir <path>      install into this directory instead of ~/.local/bin, and leave every copy in a system directory alone
   --skip-gate       install without running the verification gate first
   --full-clean      empty target/ first, so the next build starts cold
   --keep-build      leave target/ alone this run
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
 	--dir)
 		[[ $# -ge 2 ]] || die "--dir needs a path"
 		INSTALL_DIR="$2"
+		INSTALL_DIR_EXPLICIT=1
 		shift 2
 		;;
 	--skip-gate)
@@ -427,25 +430,33 @@ INSTALLED_SUM="$(checksum "$INSTALL_DIR/$BIN")"
 [[ "$BUILT_SUM" == "$INSTALLED_SUM" ]] || die "the installed binary does not match the built one"
 say SUCCESS "installed copy matches the build"
 
-REMOVED=0
-for CANDIDATE in /usr/local/bin/"$BIN" /opt/homebrew/bin/"$BIN" "$HOME/.cargo/bin/$BIN"; do
-	if [[ ! -e "$CANDIDATE" || "$CANDIDATE" -ef "$INSTALL_DIR/$BIN" ]]; then
-		continue
+if [[ $INSTALL_DIR_EXPLICIT -eq 1 ]]; then
+	for CANDIDATE in /usr/local/bin/"$BIN" /opt/homebrew/bin/"$BIN" "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/$BIN"; do
+		if [[ -e "$CANDIDATE" && ! "$CANDIDATE" -ef "$INSTALL_DIR/$BIN" ]]; then
+			say INFO "left $CANDIDATE alone, because this install went into a chosen directory"
+		fi
+	done
+else
+	REMOVED=0
+	for CANDIDATE in /usr/local/bin/"$BIN" /opt/homebrew/bin/"$BIN" "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/$BIN"; do
+		if [[ ! -e "$CANDIDATE" || "$CANDIDATE" -ef "$INSTALL_DIR/$BIN" ]]; then
+			continue
+		fi
+		if rm -f "$CANDIDATE"; then
+			say INFO "removed $CANDIDATE"
+			REMOVED=$((REMOVED + 1))
+		else
+			say WARNING "could not remove $CANDIDATE"
+		fi
+	done
+	if [[ "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin" -ef "$INSTALL_DIR" ]]; then
+		say INFO "left cargo's record of $BIN alone, since $INSTALL_DIR is cargo's own bin directory"
+	elif command -v cargo-uninstall >/dev/null 2>&1 || cargo uninstall --help >/dev/null 2>&1; then
+		cargo uninstall "${BIN%.exe}" >/dev/null 2>&1 && say INFO "removed the cargo-installed copy" || true
 	fi
-	if rm -f "$CANDIDATE"; then
-		say INFO "removed $CANDIDATE"
-		REMOVED=$((REMOVED + 1))
-	else
-		say WARNING "could not remove $CANDIDATE"
+	if [[ $REMOVED -eq 0 ]]; then
+		say INFO "no other installed copy found"
 	fi
-done
-if [[ "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin" -ef "$INSTALL_DIR" ]]; then
-	say INFO "left cargo's record of $BIN alone, since $INSTALL_DIR is cargo's own bin directory"
-elif command -v cargo-uninstall >/dev/null 2>&1 || cargo uninstall --help >/dev/null 2>&1; then
-	cargo uninstall "${BIN%.exe}" >/dev/null 2>&1 && say INFO "removed the cargo-installed copy" || true
-fi
-if [[ $REMOVED -eq 0 ]]; then
-	say INFO "no other installed copy found"
 fi
 
 RESOLVED="$(command -v "$BIN" 2>/dev/null || true)"

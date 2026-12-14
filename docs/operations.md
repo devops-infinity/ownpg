@@ -83,7 +83,7 @@ The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, incl
 
 ## Checking for a release
 
-`ownpg update` asks the GitHub releases API for the newest tag, compares it with the running version, and prints the running and available versions and the upgrade command. `--json` prints the same facts as JSON. It never upgrades itself; a failed check exits 5 with the code `update.failed`.
+`ownpg update` asks the GitHub releases API for the newest tag, compares it with the running version, and prints the running and available versions and the upgrade command. `--format json` prints the same facts as JSON. It never upgrades itself; a failed check exits 5 with the code `update.failed`.
 
 ## The container
 

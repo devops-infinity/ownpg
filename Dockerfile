@@ -1,4 +1,4 @@
-FROM rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS build
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
 ARG OWNPG_BUILD_COMMIT=unknown
 ARG SOURCE_DATE_EPOCH=
 ENV OWNPG_BUILD_COMMIT=$OWNPG_BUILD_COMMIT \
@@ -6,8 +6,8 @@ ENV OWNPG_BUILD_COMMIT=$OWNPG_BUILD_COMMIT \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends clang libclang-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN cargo install --locked cargo-auditable@0.7.6 \
-    && cargo install --locked cargo-about@0.9.2 --features cli
+RUN cargo install --locked cargo-auditable@0.7.8 \
+    && cargo install --locked cargo-about@0.9.3 --features cli
 RUN install -d -m 0700 /out/var/lib/ownpg /out/var/lib/ownpg/config /out/var/lib/ownpg/data /out/var/lib/ownpg/state
 WORKDIR /src
 COPY Cargo.toml Cargo.lock about.toml about.hbs LICENSE-MIT LICENSE-APACHE ./
@@ -18,7 +18,7 @@ RUN cargo auditable build --profile dist --locked -p ownpg \
     && mkdir -p /doc \
     && install -m 0644 THIRD-PARTY.txt LICENSE-MIT LICENSE-APACHE /doc/
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:54df941ed0d06a1bd95ef5e0ce391fd8d9f94b64782dc9a60062727849ee3f97
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG OWNPG_VERSION=0.0.0-local
 ARG OWNPG_BUILD_COMMIT=unknown
 LABEL org.opencontainers.image.title="OwnPG" \

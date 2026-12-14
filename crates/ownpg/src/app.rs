@@ -22,6 +22,7 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
         Some(Command::Skill(skill_args)) => return run_skill(skill_args),
         Some(Command::Sbom) => return show_sbom(),
         Some(Command::Completions { shell }) => return show_completions(*shell),
+        Some(Command::Version) => return show_version(),
         _ => {}
     }
     let process = context::detect(&args.global)?;
@@ -49,9 +50,21 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
         Some(Command::Audit(crate::cli::AuditCommand::Export(args))) => audit_cmd::export(&args),
         Some(Command::Update(update_args)) => update::run(&update_args),
         Some(
-            Command::Man { .. } | Command::Completions { .. } | Command::Skill(..) | Command::Sbom,
+            Command::Man { .. }
+            | Command::Completions { .. }
+            | Command::Skill(..)
+            | Command::Sbom
+            | Command::Version,
         ) => Ok(ExitClass::Success),
     }
+}
+
+fn show_version() -> Result<ExitClass> {
+    let text = Cli::command()
+        .version(crate::build_info::version_line())
+        .render_version();
+    emit(|out| out.write_all(text.as_bytes())).map_err(crate::output::stdout_error)?;
+    Ok(ExitClass::Success)
 }
 
 fn show_manual(command_words: &[String]) -> Result<ExitClass> {

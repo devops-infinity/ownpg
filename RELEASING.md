@@ -23,11 +23,11 @@ Do this once per machine. `scripts/release.sh` checks the tools it invokes, the 
   brew install zig jq minisign gh mcp-publisher gitleaks shellcheck shfmt bats-core
   ```
 
-- Cargo tools. `dist` has to match `cargo-dist-version` in `Cargo.toml` exactly, which is 0.32.0:
+- Cargo tools. `dist` has to match `cargo-dist-version` in `Cargo.toml` exactly, which is 0.34.0:
 
   ```bash
   cargo install --locked cargo-nextest cargo-audit cargo-deny cargo-machete cargo-about cargo-auditable cargo-cyclonedx cargo-semver-checks cargo-zigbuild cargo-xwin
-  cargo install --locked cargo-dist --version 0.32.0
+  cargo install --locked cargo-dist --version 0.34.0
   ```
 
 - The MCPB bundle tool: `npm install -g @anthropic-ai/mcpb`

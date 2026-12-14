@@ -26,7 +26,7 @@ OwnPG is an MCP server. Connect an AI assistant such as Claude Code, Claude Desk
 
 ## Status
 
-OwnPG is pre-1.0 software. Until 1.0, a minor release can change or remove behavior, and [CHANGELOG.md](https://github.com/devops-infinity/ownpg/blob/main/CHANGELOG.md) lists every change. Releases, installers, and issue reports live in the public [devops-infinity/ownpg-releases](https://github.com/devops-infinity/ownpg-releases) repository. The [MCP Registry](https://registry.modelcontextprotocol.io) lists OwnPG under `mcp-name: io.github.devops-infinity/ownpg`.
+OwnPG releases use semantic versioning, and [CHANGELOG.md](https://github.com/devops-infinity/ownpg/blob/main/CHANGELOG.md) lists every change. Releases, installers, and issue reports live in the public [devops-infinity/ownpg-releases](https://github.com/devops-infinity/ownpg-releases) repository. The [MCP Registry](https://registry.modelcontextprotocol.io) lists OwnPG under `mcp-name: io.github.devops-infinity/ownpg`.
 
 ## How it keeps the database safe
 
@@ -40,7 +40,7 @@ OwnPG is pre-1.0 software. Until 1.0, a minor release can change or remove behav
 
 - An MCP client, local or remote.
 - A reachable PostgreSQL server, version 14 through 18.
-- Rust 1.89 or newer to build and install with `cargo`. The workspace pins Rust 1.98.1 for its own build and tests.
+- Rust 1.89 or newer to build and install with `cargo`. The workspace pins Rust 1.100.1 for its own build and tests.
 - For the dump, restore, backup, and upgrade-check tools, the PostgreSQL client programs (`pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, `pg_upgrade`) on the machine running OwnPG, at the server's major version or newer.
 
 ## Install
@@ -339,8 +339,9 @@ The server also offers two resource templates, `postgres://{database}/{schema}` 
 - `ownpg sbom`: print a CycloneDX bill of materials for the locked dependencies.
 - `ownpg update`: check for a release newer than the running one and print the upgrade command. It never upgrades itself.
 - `ownpg completions`: print a shell completion script for bash, elvish, fish, powershell, or zsh.
+- `ownpg version`: print the version line, the same as `ownpg --version`.
 
-Run `ownpg man` for the full reference to every command, flag, and environment variable. Exit codes: 0 success, 1 runtime failure, 2 usage or configuration error, 4 refused by policy, 5 external failure, 101 a bug in OwnPG, 130 interrupted.
+Run `ownpg man` for the full reference to every command, flag, and environment variable. Exit codes: 0 success, 1 runtime failure, 2 usage or configuration error, 4 refused by policy, 5 external failure, 130 interrupted, 101 a bug in OwnPG.
 
 ## Configuration
 

@@ -1,4 +1,3 @@
-# Copied byte for byte into projects, so their lint and format rules must skip it.
 # ruff: noqa
 # fmt: off
 import sys
@@ -73,6 +72,7 @@ STEP_KEYS = {
     "background": bool,
     "ready_port": int,
     "services": list,
+    "stop_secs": int,
 }
 TAIL_LINES = 40
 LINE_LIMIT = 400
@@ -104,8 +104,12 @@ class Interrupted(BaseException):
         self.signum = signum
 
 
+def plain(line):
+    return redact(TERMINAL_CODES.sub("", line).rstrip("\n"))
+
+
 def clean(line):
-    line = redact(TERMINAL_CODES.sub("", line).rstrip("\n"))
+    line = plain(line)
     return line if len(line) <= LINE_LIMIT else line[:LINE_LIMIT] + " [cut]"
 
 
@@ -235,6 +239,22 @@ def stop_group(process):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+
+
+def signal_group(process, number):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, number)
+
+
+def group_alive(process):
+    process.poll()
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
 def read_tail(path):
@@ -513,7 +533,7 @@ class Run:
             if not command_exists(self.root, step):
                 self.missing_command(step)
             elif self.guard(step) and "ready_port" in step and port_answers("localhost", step["ready_port"]):
-                self.fail(EXIT_PORT_BUSY, step["name"], f"port {step['ready_port']} is already in use", "leave that process alone and stop your own copy first")
+                self.fail(EXIT_PORT_BUSY, step["name"], f"port {step['ready_port']} is already in use", step.get("hint", "leave that process alone and stop your own copy first"))
         if self.failures:
             return
         finished = threading.Event()
@@ -521,7 +541,7 @@ class Run:
 
         def pump(name, stream):
             for raw in iter(stream.readline, b""):
-                sys.stderr.write(f"[{name}] {clean(raw.decode('utf-8', 'replace').rstrip())}\n")
+                sys.stderr.write(f"[{name}] {plain(raw.decode('utf-8', 'replace').rstrip())}\n")
                 sys.stderr.flush()
             finished.set()
 
@@ -537,12 +557,30 @@ class Run:
             time.sleep(0.2)
             for step, process in processes:
                 status = process.poll()
-                if status is not None and status != 0:
+                if status == 0:
+                    self.warn(f"{step['name']} stopped, stopping the others")
+                elif status is not None:
                     self.fail(EXIT_FAILURE, step["name"], f"exited with status {status}", step.get("hint", ""), step.get("fix", ""))
         finally:
-            for _, process in processes:
-                stop_group(process)
+            self.stop_dev(processes)
             self.steps += [{"name": step["name"], "status": "failed" if any(f["step"] == step["name"] for f in self.failures) else "passed"} for step, _ in processes]
+
+    def stop_dev(self, processes):
+        for _, process in processes:
+            signal_group(process, signal.SIGTERM)
+        started = time.monotonic()
+        waiting = list(processes)
+        while waiting:
+            time.sleep(0.1)
+            for step, process in list(waiting):
+                grace = step.get("stop_secs", STOP_GRACE)
+                if not group_alive(process):
+                    waiting.remove((step, process))
+                elif time.monotonic() - started >= grace:
+                    self.warn(f"{step['name']} ignored SIGTERM for {grace}s, sending SIGKILL")
+                    signal_group(process, signal.SIGKILL)
+                    process.wait()
+                    waiting.remove((step, process))
 
     def execute(self):
         if self.options.dry_run:
@@ -561,6 +599,9 @@ class Run:
         if self.verb == "doctor":
             self.doctor_checks()
         steps = self.selected()
+        configured = self.config.get(self.verb, [])
+        if not steps and configured and all(step.get("manual") for step in configured):
+            raise Stop(EXIT_USAGE, f"every {self.verb} step is manual, so name the one to run", f"steps: {', '.join(step['name'] for step in configured)}")
         if not steps and self.verb != "doctor":
             raise Stop(EXIT_CONFIG, f"no {self.verb} step is configured", f"add a [[{self.verb}]] step to scripts/devkit.toml")
         keep_going = self.options.keep_going or self.verb == "doctor"

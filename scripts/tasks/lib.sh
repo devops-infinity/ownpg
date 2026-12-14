@@ -117,6 +117,13 @@ sweep_stale_install_temps() {
 	find "$directory" -maxdepth 1 -type f \( -name ".$bin.??????" -o -name ".$bin.exe.??????" \) -mmin +1440 -delete
 }
 
+isolate_home() {
+	local new_home="$1" real_home="$HOME"
+	export HOME="$new_home"
+	export RUSTUP_HOME="${RUSTUP_HOME:-$real_home/.rustup}"
+	export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"
+}
+
 json_version_filter() {
 	local filter="." path
 	for path in "$@"; do

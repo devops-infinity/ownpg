@@ -13,7 +13,7 @@ use clap::{
                   the Model Context Protocol, in read-only, write-only, or read-write mode.\n\n\
                   With no command, `ownpg` serves over stdio with the default settings.",
     after_help = "EXIT CODES:\n  \
-        0 success   1 runtime failure   2 usage or configuration   4 refused by policy\n  \
+        0 success   1 runtime failure   2 usage or configuration error   4 refused by policy\n  \
         5 external failure   130 interrupted   101 a bug\n\n\
         Documentation: https://github.com/devops-infinity/ownpg-releases\n  \
         Report a bug: https://github.com/devops-infinity/ownpg-releases/issues/new",
@@ -96,7 +96,7 @@ pub(crate) const ROOT_EXAMPLES: &str = "EXAMPLES:\n  \
     ownpg config init && ownpg config set-password local\n  \
     ownpg completions zsh > ~/.zfunc/_ownpg\n\n\
     EXIT CODES:\n  \
-    0 success   1 runtime failure   2 usage or configuration   4 refused by policy\n  \
+    0 success   1 runtime failure   2 usage or configuration error   4 refused by policy\n  \
     5 external failure   130 interrupted   101 a bug\n\n\
     Documentation: https://github.com/devops-infinity/ownpg-releases\n  \
     Report a bug: https://github.com/devops-infinity/ownpg-releases/issues/new";
@@ -129,7 +129,7 @@ pub(crate) const SKILL_EXAMPLES: &str = "EXAMPLES:\n  \
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     #[command(
-        about = "Serve the database to an MCP client over stdio (the default command)",
+        about = "Serve the database to an MCP client over stdio or Streamable HTTP (the default command)",
         after_long_help = SERVE_EXAMPLES
     )]
     Serve(ServeArgs),
@@ -182,6 +182,9 @@ pub(crate) enum Command {
         #[arg(value_enum, help = "The shell to generate for")]
         shell: ShellOption,
     },
+
+    #[command(about = "Print the version line, the same as --version")]
+    Version,
 }
 
 #[derive(Debug, Clone, Default, Args)]
@@ -353,8 +356,14 @@ pub(crate) struct ServeArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct UpdateArgs {
-    #[arg(long, help = "Print JSON instead of text")]
-    pub json: bool,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "FORMAT",
+        default_value_t = OutputFormatOption::Text,
+        help = "Report shape"
+    )]
+    pub format: OutputFormatOption,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -837,6 +846,28 @@ mod tests {
         }
         normalized.push_str(rest);
         insta::assert_snapshot!("command-surface-help", normalized);
+    }
+
+    #[test]
+    fn the_version_command_parses_alone_and_refuses_arguments() {
+        let version = parse(&["version"]).expect("the version command parses");
+        assert!(matches!(version.command, Some(Command::Version)));
+        assert!(parse(&["version", "extra"]).is_err());
+    }
+
+    #[test]
+    fn update_takes_the_shared_output_format_flag_only() {
+        let json_update = parse(&["update", "--format", "json"]).expect("update takes --format");
+        let Some(Command::Update(args)) = json_update.command else {
+            panic!("update was expected");
+        };
+        assert_eq!(args.format, OutputFormatOption::Json);
+        let text_update = parse(&["update"]).expect("update defaults to text");
+        let Some(Command::Update(args)) = text_update.command else {
+            panic!("update was expected");
+        };
+        assert_eq!(args.format, OutputFormatOption::Text);
+        assert!(parse(&["update", "--json"]).is_err());
     }
 
     #[test]

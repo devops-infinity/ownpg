@@ -148,7 +148,7 @@ command -v curl >/dev/null 2>&1 || die "curl is not installed; install it with: 
 WORK="$(mktemp -d /tmp/ownpg-rehearsal.XXXXXX)"
 mkdir -p "$WORK/home" "$WORK/config" "$WORK/data" "$WORK/state" "$WORK/cache" "$WORK/bin" "$WORK/backups"
 chmod 700 "$WORK/backups"
-export HOME="$WORK/home"
+isolate_home "$WORK/home"
 export XDG_CONFIG_HOME="$WORK/config"
 export XDG_DATA_HOME="$WORK/data"
 export XDG_STATE_HOME="$WORK/state"

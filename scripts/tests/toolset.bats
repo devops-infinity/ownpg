@@ -161,6 +161,21 @@ setup() {
 	[ "$status" -eq 0 ]
 }
 
+@test "isolate_home moves HOME and keeps the machine's rustup and cargo folders" {
+	run bash -c 'source scripts/tasks/lib.sh; export HOME=/machine/home; unset RUSTUP_HOME CARGO_HOME; isolate_home /scratch/home; printf "%s\n%s\n%s\n" "$HOME" "$RUSTUP_HOME" "$CARGO_HOME"'
+	[ "$status" -eq 0 ]
+	[ "${lines[0]}" = "/scratch/home" ]
+	[ "${lines[1]}" = "/machine/home/.rustup" ]
+	[ "${lines[2]}" = "/machine/home/.cargo" ]
+}
+
+@test "isolate_home keeps rustup and cargo folders that are already set" {
+	run bash -c 'source scripts/tasks/lib.sh; export HOME=/machine/home RUSTUP_HOME=/opt/rust CARGO_HOME=/opt/cargo; isolate_home /scratch/home; printf "%s\n%s\n" "$RUSTUP_HOME" "$CARGO_HOME"'
+	[ "$status" -eq 0 ]
+	[ "${lines[0]}" = "/opt/rust" ]
+	[ "${lines[1]}" = "/opt/cargo" ]
+}
+
 @test "install-hooks.sh points core.hooksPath at .githooks and makes the hooks executable" {
 	chmod -x .githooks/pre-commit .githooks/pre-push
 	printf '#!/usr/bin/env bash\n' >scripts/verify.sh

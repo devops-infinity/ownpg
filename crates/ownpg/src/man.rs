@@ -201,7 +201,7 @@ fn render_bug_reporting(writer: &mut dyn Write) -> std::io::Result<()> {
     let mut roff = Roff::default();
     roff.control("SH", ["REPORTING BUGS"]);
     roff.text([roman(format!(
-        "Open an issue at {} and attach the writer of `ownpg --version` and `ownpg doctor --format json`; secrets are shown as `set` in that report.",
+        "Open an issue at {} and attach the output of `ownpg version` and `ownpg doctor --format json`; secrets are shown as `set` in that report.",
         crate::build_info::ISSUES_URL
     ))]);
     roff.to_writer(writer)
