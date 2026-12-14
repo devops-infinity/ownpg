@@ -16,9 +16,9 @@ services:
       OWNPG_MODE: read-only
       OWNPG_AUTH: bearer
       OWNPG_BEARER_TOKENS_FILE: /run/secrets/ownpg_tokens
-      OWNPG_PUBLIC_URL: https://db.example.com/mcp
-      OWNPG_ALLOWED_HOSTS: db.example.com
-      OWNPG_ALLOWED_ORIGINS: https://claude.ai,https://db.example.com
+      OWNPG_PUBLIC_URL: "${OWNPG_PUBLIC_URL:-https://db.example.com/mcp}"
+      OWNPG_ALLOWED_HOSTS: "${OWNPG_ALLOWED_HOSTS:-db.example.com}"
+      OWNPG_ALLOWED_ORIGINS: "${OWNPG_ALLOWED_ORIGINS:-https://claude.ai,https://db.example.com}"
       PGPASSFILE: /run/secrets/pgpass
     secrets:
       - ownpg_tokens

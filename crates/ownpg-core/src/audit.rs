@@ -6,10 +6,11 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::config::{AuditFailure, AuditSettings, Mode};
 use crate::error::{Error, Result};
+use crate::hash::sha256_hex;
+use crate::identity::PrincipalKind;
 
 pub const FORMAT_VERSION: u32 = 1;
 const CHAIN_START: &str = "chain-start";
@@ -18,6 +19,8 @@ const PRUNED: &str = "pruned";
 const TAIL_SCAN_BYTES: u64 = 65_536;
 const SECONDS_PER_DAY: u64 = 86_400;
 const DEFAULT_LABEL: &str = "default";
+const PRIVATE_FILE_MODE: u32 = 0o600;
+const READONLY_FILE_MODE: u32 = 0o400;
 const LABEL_DIGEST_HEX_CHARS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -43,15 +46,6 @@ impl Decision {
             Self::Unparsed => "unparsed",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrincipalKind {
-    Local,
-    OsUser,
-    TokenSubject,
-    Bearer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -249,15 +243,6 @@ pub fn now_rfc3339() -> String {
 }
 
 #[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
-}
-
 fn family_label(profile: Option<&str>) -> String {
     let Some(name) = profile.filter(|name| !name.is_empty()) else {
         return DEFAULT_LABEL.to_owned();
@@ -753,7 +738,7 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(PRIVATE_FILE_MODE);
     }
     let mut file = options.open(path).map_err(unwritable)?;
     file.try_lock().map_err(|error| match error {
@@ -840,7 +825,7 @@ fn write_head(open: &OpenLog) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(PRIVATE_FILE_MODE);
     }
     let mut file = options.open(&temporary)?;
     file.write_all(body.as_bytes())?;
@@ -892,7 +877,9 @@ fn rotate(open: &mut OpenLog) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o400)) {
+        if let Err(error) =
+            fs::set_permissions(&rotated, fs::Permissions::from_mode(READONLY_FILE_MODE))
+        {
             tracing::warn!(%error, file = %rotated_name, "a rotated audit file could not be made read-only");
         }
     }

@@ -20,6 +20,8 @@ use crate::shape::{Caps, Collector, Column, ResultSet};
 
 pub const CURSOR_CAP: usize = 8;
 const SAVEPOINT_NAME: &str = "ownpg_call";
+const HANDLE_UNKNOWN: &str = "unknown or expired";
+const SECOND_CONNECTION_MISSING: &str = "the second connection is missing";
 
 pub trait CatalogParam: ToSql + Sync {
     fn pg_type(&self) -> Type;
@@ -892,7 +894,7 @@ impl Engine {
         }
         Err(Error::HandleState {
             handle: id.to_owned(),
-            state: "unknown or expired".to_owned(),
+            state: HANDLE_UNKNOWN.to_owned(),
         })
     }
 
@@ -1059,7 +1061,7 @@ impl Engine {
         }
         Err(Error::HandleState {
             handle: id.to_owned(),
-            state: "unknown or expired".to_owned(),
+            state: HANDLE_UNKNOWN.to_owned(),
         })
     }
 
@@ -1523,7 +1525,7 @@ impl Engine {
         let mut slot = self.secondary.lock().await;
         self.ensure_secondary(&mut slot).await?;
         let lane = slot.as_mut().ok_or_else(|| Error::ProtocolFailed {
-            detail: "the second connection is missing".to_owned(),
+            detail: SECOND_CONNECTION_MISSING.to_owned(),
         })?;
         sweep_expired(lane).await?;
         finish_if_idle(lane).await?;
@@ -1644,7 +1646,7 @@ impl Engine {
         let mut slot = self.secondary.lock().await;
         self.ensure_secondary(&mut slot).await?;
         let lane = slot.as_mut().ok_or_else(|| Error::ProtocolFailed {
-            detail: "the second connection is missing".to_owned(),
+            detail: SECOND_CONNECTION_MISSING.to_owned(),
         })?;
         sweep_expired(lane).await?;
         finish_if_idle(lane).await?;
@@ -2038,7 +2040,7 @@ impl LaneHold<'_> {
             Self::Pooled(lane) => Ok(lane),
             Self::Primary(primary) => Ok(&mut primary.lane),
             Self::Secondary(slot) => slot.as_mut().ok_or_else(|| Error::ProtocolFailed {
-                detail: "the second connection is missing".to_owned(),
+                detail: SECOND_CONNECTION_MISSING.to_owned(),
             }),
         }
     }
@@ -2288,13 +2290,10 @@ fn truncate_savepoints(handle: &mut WriteHandle, name: &str) {
 fn check_cursor_owner(lane: &Lane, id: &str, principal: &str) -> Result<()> {
     match lane.cursors.get(id) {
         Some(cursor) if cursor.principal == principal => Ok(()),
-        Some(_) => Err(Error::HandleState {
-            handle: id.to_owned(),
-            state: "owned by another principal".to_owned(),
-        }),
+        Some(_) => Err(owned_by_another(id)),
         None => Err(Error::HandleState {
             handle: id.to_owned(),
-            state: "unknown or expired".to_owned(),
+            state: HANDLE_UNKNOWN.to_owned(),
         }),
     }
 }
@@ -2592,7 +2591,7 @@ async fn fetch_on_lane(
     let Some(cursor) = lane.cursors.get_mut(id) else {
         return Err(Error::HandleState {
             handle: id.to_owned(),
-            state: "unknown or expired".to_owned(),
+            state: HANDLE_UNKNOWN.to_owned(),
         });
     };
     let name = cursor.name.clone();

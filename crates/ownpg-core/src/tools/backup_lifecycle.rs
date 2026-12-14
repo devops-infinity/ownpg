@@ -6,7 +6,10 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
+use super::{
+    AuditFacts, Call, DIRECTORY_WALK_DEPTH, Outcome, Route, ToolOutput, route, tail_lines,
+    write_private_json,
+};
 use crate::error::{Error, Result};
 use crate::render::{append_indented_lines, quote_identifier, quote_literal};
 use crate::shape::UNTRUSTED_NOTICE;
@@ -215,40 +218,6 @@ fn read_policy(data_dir: &Path) -> Result<Option<BackupPolicy>> {
     Ok(Some(policy))
 }
 
-fn write_policy(path: &Path, policy: &BackupPolicy) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(policy).map_err(|error| Error::ProtocolFailed {
-        detail: format!("the backup policy could not be serialized: {error}"),
-    })?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|source| Error::ConfigUnwritable {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    std::io::Write::write_all(&mut file, &bytes).map_err(|source| Error::ConfigUnwritable {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |source| Error::ConfigUnwritable {
-                path: path.to_path_buf(),
-                source,
-            },
-        )?;
-    }
-    Ok(())
-}
-
 fn backup_file_name(epoch: u128) -> String {
     format!("ownpg-backup-{epoch}.dump")
 }
@@ -298,19 +267,6 @@ fn table_count_arguments(database: &str, schema: &str) -> Vec<String> {
     ]
 }
 
-fn stderr_tail(text: &str, keep: usize) -> Vec<String> {
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if lines.len() > keep {
-        lines.drain(..lines.len().saturating_sub(keep));
-    }
-    lines
-}
-
 fn failure_status(code: Option<i32>, stderr: &str) -> String {
     let code = code.map_or_else(
         || "signal or timeout".to_owned(),
@@ -318,7 +274,7 @@ fn failure_status(code: Option<i32>, stderr: &str) -> String {
     );
     format!(
         "exit {code}: {}",
-        stderr_tail(stderr, STDERR_TAIL).join("; ")
+        tail_lines(stderr, STDERR_TAIL).join("; ")
     )
 }
 
@@ -373,7 +329,7 @@ pub fn policy(call: Call, args: PolicySetArgs) -> BoxFuture<'static, Outcome> {
             }
         })?;
         let path = policy_path(&data_dir);
-        write_policy(&path, &backup_policy)?;
+        write_private_json(&path, &backup_policy, "backup policy")?;
         let payload = PolicySet {
             file: path.display().to_string(),
             policy: backup_policy,
@@ -487,7 +443,7 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
             exit_code: captured.exit_code,
             pruned,
             warning,
-            stderr_tail: stderr_tail(&captured.stderr, STDERR_TAIL),
+            stderr_tail: tail_lines(&captured.stderr, STDERR_TAIL),
         };
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?
@@ -590,7 +546,7 @@ fn directory_digest(path: &Path, depth: u32) -> Result<(u64, String)> {
 }
 
 fn collect_files(directory: &Path, depth: u32, files: &mut Vec<PathBuf>) {
-    if depth > 16 {
+    if depth > DIRECTORY_WALK_DEPTH {
         return;
     }
     let Ok(directory_entries) = std::fs::read_dir(directory) else {
@@ -740,7 +696,7 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
                 && tables_restored == tables_source
                 && tables_restored >= 0,
             is_dropped: dropped,
-            stderr_tail: stderr_tail(&restore.stderr, STDERR_TAIL),
+            stderr_tail: tail_lines(&restore.stderr, STDERR_TAIL),
         };
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?
@@ -789,7 +745,7 @@ mod tests {
             format: "custom".to_owned(),
         };
         let path = policy_path(directory.path());
-        write_policy(&path, &policy).unwrap();
+        write_private_json(&path, &policy, "backup policy").unwrap();
         assert_eq!(read_policy(directory.path()).unwrap(), Some(policy));
     }
 
@@ -868,10 +824,10 @@ mod tests {
     fn the_stderr_tail_keeps_the_last_non_empty_lines() {
         let text = "one\n\n two \nthree\nfour\n";
         assert_eq!(
-            stderr_tail(text, 2),
+            tail_lines(text, 2),
             vec!["three".to_owned(), "four".to_owned()]
         );
-        assert!(stderr_tail("", 3).is_empty());
+        assert!(tail_lines("", 3).is_empty());
     }
 
     #[test]

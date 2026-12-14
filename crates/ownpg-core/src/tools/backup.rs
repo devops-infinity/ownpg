@@ -6,7 +6,7 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::{Call, Outcome, Route, ToolOutput, route};
+use super::{Call, DIRECTORY_WALK_DEPTH, Outcome, Route, ToolOutput, route, tail_lines};
 use crate::error::{Error, Result};
 use crate::render::append_indented_lines;
 use crate::shape::UNTRUSTED_NOTICE;
@@ -18,7 +18,6 @@ const CHECK_DESCRIPTION: &str = "Check that a backup file or directory inside ou
 
 const LIST_CAP: usize = 200;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
-const SIZE_DEPTH: u32 = 16;
 const OLD_AFTER_SECONDS: u64 = 7 * 24 * 60 * 60;
 const STDERR_TAIL: usize = 12;
 
@@ -110,7 +109,7 @@ impl BackupCheck {
 }
 
 fn recursive_size(path: &Path, depth: u32) -> u64 {
-    if depth >= SIZE_DEPTH {
+    if depth > DIRECTORY_WALK_DEPTH {
         return 0;
     }
     let Ok(directory_entries) = std::fs::read_dir(path) else {
@@ -238,42 +237,57 @@ fn toc_counts(text: &str) -> Vec<ObjectCount> {
     object_counts
 }
 
-fn tail_lines(text: &str, keep: usize) -> Vec<String> {
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if lines.len() > keep {
-        lines.drain(..lines.len().saturating_sub(keep));
-    }
-    lines
-}
-
 fn is_physical_backup(path: &Path) -> bool {
     path.join("PG_VERSION").is_file() && path.join("base").is_dir()
 }
 
+fn directory_stats(path: &Path, depth: u32) -> std::io::Result<(u64, u64)> {
+    if depth > DIRECTORY_WALK_DEPTH {
+        return Ok((0, 0));
+    }
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    for entry in std::fs::read_dir(path)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            if let Ok((child_files, child_bytes)) = directory_stats(&entry.path(), depth + 1) {
+                files = files.saturating_add(child_files);
+                bytes = bytes.saturating_add(child_bytes);
+            }
+        } else {
+            files = files.saturating_add(1);
+            bytes = bytes.saturating_add(metadata.len());
+        }
+    }
+    Ok((files, bytes))
+}
+
 fn physical_backup(path: &Path) -> BackupCheck {
-    let file_count = std::fs::read_dir(path)
-        .map(|directory_entries| {
-            directory_entries
-                .filter_map(std::result::Result::ok)
-                .count()
-        })
-        .unwrap_or(0);
+    let stats = directory_stats(path, 0);
+    let readable = stats.is_ok();
+    let (file_count, size_bytes) = stats.unwrap_or((0, 0));
     BackupCheck {
         file: path.display().to_string(),
         kind: "physical".to_owned(),
-        readable: true,
+        readable,
         timed_out: false,
         object_count: 0,
         object_counts: Vec::new(),
-        file_count: file_count as u64,
-        size_bytes: recursive_size(path, 0),
-        detail: "a physical base backup; this check counts its files and does not replay it"
-            .to_owned(),
+        file_count,
+        size_bytes,
+        detail: if readable {
+            "a physical base backup; this check counts its files and does not replay it".to_owned()
+        } else {
+            "the base backup directory could not be read".to_owned()
+        },
         stderr_tail: Vec::new(),
     }
 }
@@ -301,17 +315,23 @@ pub fn backup_check(call: Call, args: CheckArgs) -> BoxFuture<'static, Outcome> 
             if is_physical_backup(&path) {
                 physical_backup(&path)
             } else {
-                check_archive(&call, &path, recursive_size(&path, 0)).await?
+                let (file_count, size_bytes) = directory_stats(&path, 0).unwrap_or((0, 0));
+                check_archive(&call, &path, size_bytes, file_count).await?
             }
         } else {
-            check_archive(&call, &path, metadata.len()).await?
+            check_archive(&call, &path, metadata.len(), 1).await?
         };
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?.into())
     })
 }
 
-async fn check_archive(call: &Call, path: &Path, size_bytes: u64) -> Result<BackupCheck> {
+async fn check_archive(
+    call: &Call,
+    path: &Path,
+    size_bytes: u64,
+    file_count: u64,
+) -> Result<BackupCheck> {
     let captured = super::host::capture_program(
         call,
         "pg_restore",
@@ -340,7 +360,7 @@ async fn check_archive(call: &Call, path: &Path, size_bytes: u64) -> Result<Back
         timed_out: captured.timed_out,
         object_count,
         object_counts,
-        file_count: 1,
+        file_count,
         size_bytes,
         detail,
         stderr_tail: tail_lines(&captured.stderr, STDERR_TAIL),
@@ -375,13 +395,18 @@ pub fn routes() -> Result<Vec<Route>> {
 mod tests {
     use super::*;
 
-    fn backup_entry(name: &str, kind: &str, size_bytes: u64, age: u64) -> BackupEntry {
-        BackupEntry {
-            name: name.to_owned(),
-            kind: kind.to_owned(),
-            size_bytes,
-            modified_seconds_ago: age,
-        }
+    #[test]
+    fn a_physical_backup_counts_every_nested_file() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("PG_VERSION"), b"18").unwrap();
+        std::fs::create_dir(directory.path().join("base")).unwrap();
+        std::fs::create_dir(directory.path().join("base/1")).unwrap();
+        std::fs::write(directory.path().join("base/1/1"), b"").unwrap();
+        std::fs::write(directory.path().join("base/1/2"), b"xy").unwrap();
+        let check = physical_backup(directory.path());
+        assert!(check.readable);
+        assert_eq!(check.file_count, 3);
+        assert_eq!(check.size_bytes, 4);
     }
 
     #[test]
@@ -483,9 +508,12 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_entry_carries_its_kind_and_age() {
-        let sample = backup_entry("app.dump", "file", 10, 5);
-        assert_eq!(sample.kind, "file");
-        assert_eq!(sample.modified_seconds_ago, 5);
+    fn a_physical_backup_needs_pg_version_and_a_base_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(!is_physical_backup(directory.path()));
+        std::fs::write(directory.path().join("PG_VERSION"), b"18").unwrap();
+        assert!(!is_physical_backup(directory.path()));
+        std::fs::create_dir(directory.path().join("base")).unwrap();
+        assert!(is_physical_backup(directory.path()));
     }
 }

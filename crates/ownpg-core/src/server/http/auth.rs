@@ -7,10 +7,11 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::jwks::{Algorithm, JwksClient, JwksError, decode_base64url};
-use crate::audit::{PrincipalKind, sha256_hex};
 use crate::config::{AuthSettings, Mode, OauthSettings, Settings};
 use crate::error::{Error, Result};
-use crate::server::Principal;
+use crate::hash::sha256_hex;
+use crate::identity::Principal;
+use crate::identity::PrincipalKind;
 use crate::tool_specs::{
     SCOPE_DDL, SCOPE_HOST, SCOPE_MAINTENANCE, SCOPE_READ, SCOPE_ROLES, SCOPE_WRITE,
 };

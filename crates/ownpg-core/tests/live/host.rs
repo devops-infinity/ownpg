@@ -7,7 +7,8 @@ use ownpg_core::audit::{Sink, Transport};
 use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server};
+use ownpg_core::identity::Principal;
+use ownpg_core::server::Server;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::RunningService;
 use rmcp::{ClientLifecycleMode, RoleClient};
@@ -280,7 +281,7 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
     assert_eq!(dumped["output_path"], dump_file.display().to_string());
     assert_eq!(
         dumped["output_sha256"],
-        ownpg_core::audit::sha256_hex(&std::fs::read(&dump_file).unwrap())
+        ownpg_core::hash::sha256_hex(&std::fs::read(&dump_file).unwrap())
     );
     assert!(!rig.output_directory.join("app.dump.ownpg-partial").exists());
     #[cfg(unix)]

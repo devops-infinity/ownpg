@@ -6,7 +6,8 @@ use ownpg_core::audit::{Sink, Transport, verify_chain};
 use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server, stdio};
+use ownpg_core::identity::Principal;
+use ownpg_core::server::{Server, stdio};
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
@@ -342,6 +343,7 @@ async fn publications_event_triggers_and_default_privileges_can_be_read() {
         .unwrap()
         .get(0);
     if version < 150_000 {
+        eprintln!("the server is older than PostgreSQL 15; the publication test is skipped");
         return;
     }
     client

@@ -20,10 +20,11 @@ use tokio_util::sync::CancellationToken;
 
 use self::auth::{Authenticator, Rejection};
 use self::limit::Limiter;
+use super::Server;
 use super::stdio::StopReason;
-use super::{Principal, Server};
 use crate::config::{AuthMode, MCP_PATH, Settings};
 use crate::error::{Error, ExitClass, Result};
+use crate::identity::Principal;
 
 pub const LIVE_PATH: &str = "/healthz/live";
 pub const METRICS_PATH: &str = "/metrics";
@@ -43,7 +44,7 @@ pub fn probe_url(bind: SocketAddr, path: &str) -> String {
 }
 
 pub async fn probe(bind: SocketAddr, path: &str, timeout: Duration) -> Result<String> {
-    super::ensure_tls_provider();
+    crate::connect::tls::ensure_tls_provider();
     let url = probe_url(bind, path);
     let not_ready = |detail: String| Error::ServerNotReady {
         url: url.clone(),

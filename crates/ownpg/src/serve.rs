@@ -4,7 +4,8 @@ use std::sync::Arc;
 use ownpg_core::audit::Transport;
 use ownpg_core::config::{Settings, Sources, resolve};
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server, audit_sink, http, stdio};
+use ownpg_core::identity::Principal;
+use ownpg_core::server::{Server, audit_sink, http, stdio};
 use ownpg_core::skill::{self, SkillChange, SkillTarget};
 use ownpg_core::{Error, ExitClass, Result};
 
@@ -83,12 +84,24 @@ pub(crate) fn run(
                 .await?,
             );
             server.bind_self();
-            let gatekeeper = Arc::new(http::Gatekeeper::build(
-                Arc::clone(&server),
-                &settings,
-                environment_token_text.as_deref(),
-                Principal::local(None),
-            )?);
+            let gatekeeper = {
+                let server = Arc::clone(&server);
+                let settings = Arc::clone(&settings);
+                let environment_token_text = environment_token_text.clone();
+                tokio::task::spawn_blocking(move || {
+                    http::Gatekeeper::build(
+                        server,
+                        &settings,
+                        environment_token_text.as_deref(),
+                        Principal::local(None),
+                    )
+                })
+                .await
+                .map_err(|error| Error::ProtocolFailed {
+                    detail: format!("the HTTP gatekeeper build panicked: {error}"),
+                })?
+                .map(Arc::new)?
+            };
             let router = http::router(Arc::clone(&gatekeeper), &settings);
             let listening = http::Listening::bind(settings.http.bind.value).await?;
             tracing::info!(

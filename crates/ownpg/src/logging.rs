@@ -160,7 +160,7 @@ pub(crate) fn init(
     };
     let (otel_layer, tracer) = match std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
         Ok(endpoint) if !endpoint.trim().is_empty() => {
-            ownpg_core::server::ensure_tls_provider();
+            ownpg_core::connect::tls::ensure_tls_provider();
             match opentelemetry_otlp::SpanExporter::builder()
                 .with_http()
                 .with_endpoint(trace_url(&endpoint))

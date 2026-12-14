@@ -14,7 +14,7 @@ use crate::render::{
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const ROLE_DESCRIPTION: &str = "Create, alter, rename, or drop a role, grant or revoke membership in another role, and set or reset a configuration parameter for a role. Attributes cover login, createdb, createrole, inherit, replication, bypassrls, superuser, connection limit, password, and validity. A password is hashed on this side with the server's password_encryption method (SCRAM-SHA-256, or MD5 where the server still uses it) before it is sent, so the clear text never reaches the server, its logs, or the audit trail; a value that is already a SCRAM or MD5 hash is stored as given. drop is destructive and needs confirm: true or the confirmation prompt.";
+const ROLE_DESCRIPTION: &str = "Create, alter, rename, or drop a role, grant or revoke membership in another role, and set or reset a configuration parameter for a role. Attributes cover login, createdb, createrole, inherit, replication, bypassrls, superuser, connection limit, password, and validity. A password is hashed on this side with SCRAM-SHA-256 before it is sent, so the clear text never reaches the server, its logs, or the audit trail; a value that is already a SCRAM-SHA-256 hash is stored as given. drop is destructive and needs confirm: true or the confirmation prompt.";
 
 const GRANT_DESCRIPTION: &str = "Grant or revoke privileges on tables, sequences, routines, the scoped schema, the served database, or configuration parameters, including every table or sequence in the scoped schema, and set default privileges for objects created later. revoke can cascade to dependent grants.";
 
@@ -111,39 +111,21 @@ const REDACTED_PASSWORD: &str = "'***'";
 
 fn is_stored_form(password: &str) -> bool {
     password.starts_with("SCRAM-SHA-256$")
-        || (password.len() == 35
-            && password.starts_with("md5")
-            && password
-                .get(3..)
-                .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit())))
 }
 
-async fn password_literal(call: &Call, args: &RoleArgs) -> Result<Option<String>> {
+fn password_literal(args: &RoleArgs) -> Option<String> {
     if args.clear_password || args.password.is_empty() {
-        return Ok(None);
+        return None;
     }
     if args.dry_run {
-        return Ok(Some(REDACTED_PASSWORD.to_owned()));
+        return Some(REDACTED_PASSWORD.to_owned());
     }
-    if is_stored_form(&args.password) {
-        return Ok(Some(quote_literal(&args.password)));
-    }
-    let rows = call
-        .engine()
-        .catalog_rows(
-            "SELECT pg_catalog.current_setting('password_encryption')",
-            &[],
-        )
-        .await?;
-    let method: String = rows
-        .first()
-        .map_or(Ok(String::new()), |row| super::catalog::read_column(row, 0))?;
-    let stored = if method == "md5" {
-        postgres_protocol::password::md5(args.password.as_bytes(), &args.name)
+    let stored = if is_stored_form(&args.password) {
+        args.password.clone()
     } else {
         postgres_protocol::password::scram_sha_256(args.password.as_bytes())
     };
-    Ok(Some(quote_literal(&stored)))
+    Some(quote_literal(&stored))
 }
 
 fn role_options(args: &RoleArgs, password: Option<&str>) -> Result<Vec<String>> {
@@ -190,7 +172,7 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
         validate_identifier("name", &args.name)?;
         let name = quote_identifier(&args.name);
         let password = if matches!(args.operation, RoleOperation::Create | RoleOperation::Alter) {
-            password_literal(&call, &args).await?
+            password_literal(&args)
         } else {
             None
         };
@@ -1189,7 +1171,7 @@ mod tests {
         assert!(is_stored_form(&scram));
         let md5 = postgres_protocol::password::md5(b"s3cret", "app_reader");
         assert_eq!(md5.len(), 35);
-        assert!(is_stored_form(&md5));
+        assert!(!is_stored_form(&md5));
         for plain in [
             "s3cret",
             "md5",

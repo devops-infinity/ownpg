@@ -125,14 +125,14 @@ fn scope_line(scope: KeychainScope, profile_file: &Path) -> String {
                 std::fs::canonicalize(profile_file).unwrap_or_else(|_| profile_file.to_path_buf());
             format!(
                 "scope=file:{}",
-                crate::audit::sha256_hex(canonical.to_string_lossy().as_bytes())
+                crate::hash::sha256_hex(canonical.to_string_lossy().as_bytes())
             )
         }
     }
 }
 
 fn account(kind: &str, endpoint: &str, fields: &[String]) -> String {
-    let digest: String = crate::audit::sha256_hex(fields.join("\n").as_bytes())
+    let digest: String = crate::hash::sha256_hex(fields.join("\n").as_bytes())
         .chars()
         .take(DIGEST_HEX_CHARS)
         .collect();

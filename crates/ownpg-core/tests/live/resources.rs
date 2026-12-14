@@ -8,7 +8,8 @@ use ownpg_core::audit::{Sink, Transport};
 use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
-use ownpg_core::server::{Principal, Server, resources};
+use ownpg_core::identity::Principal;
+use ownpg_core::server::{Server, resources};
 use rmcp::model::{
     CallToolRequestParams, ClientConfig, CompletionContext, ErrorCode, GetPromptRequestParams,
     ProtocolVersion, ReadResourceRequestParams, ResourceUpdatedNotificationParam,

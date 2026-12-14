@@ -318,21 +318,27 @@ fn failure_error(uri: &str, failure: &ToolFailure) -> ErrorData {
 pub fn comment_description(comment: &str) -> Option<String> {
     let mut text = String::with_capacity(comment.len().min(COMMENT_CAP));
     let mut has_pending_space = false;
+    let mut characters = 0_usize;
     for character in comment.chars() {
         if character.is_whitespace() || character.is_control() {
             has_pending_space = !text.is_empty();
             continue;
         }
+        if characters > COMMENT_CAP + 3 {
+            break;
+        }
         if has_pending_space {
             text.push(' ');
+            characters += 1;
             has_pending_space = false;
         }
         text.push(character);
+        characters += 1;
     }
     if text.is_empty() {
         return None;
     }
-    if text.chars().count() > COMMENT_CAP {
+    if characters > COMMENT_CAP {
         text = crate::shape::cut_graphemes(&text, COMMENT_CAP + 3);
     }
     Some(format!("{COMMENT_PREFIX}{text}"))

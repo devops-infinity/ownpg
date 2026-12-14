@@ -4,7 +4,7 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Call, Outcome, Route, ToolFailure, ToolOutput, route};
+use super::{Call, Outcome, Route, ToolFailure, ToolOutput, route, write_private_json};
 use crate::error::{Error, Result};
 use crate::shape::{Cell, ResultSet};
 use crate::tool_specs;
@@ -145,37 +145,7 @@ fn write_rules(path: &Path, columns: &[MaskRule]) -> Result<()> {
     let file = MaskingFile {
         columns: columns.to_vec(),
     };
-    let bytes = serde_json::to_vec_pretty(&file).map_err(|error| Error::ProtocolFailed {
-        detail: format!("the masking rules could not be serialized: {error}"),
-    })?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut written = options
-        .open(path)
-        .map_err(|source| Error::ConfigUnwritable {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    std::io::Write::write_all(&mut written, &bytes).map_err(|source| Error::ConfigUnwritable {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |source| Error::ConfigUnwritable {
-                path: path.to_path_buf(),
-                source,
-            },
-        )?;
-    }
-    Ok(())
+    write_private_json(path, &file, "masking rules")
 }
 
 #[cfg(test)]

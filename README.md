@@ -409,7 +409,7 @@ These commands run on your machine and need no hosted service.
 - `scripts/install.sh` builds the release profile from this checkout, proves that the installed copy matches the build, and installs it under `~/.local/bin`. `-- --skip-gate` installs without the gate, and `-- --prune-only` only drops stale build data.
 - `scripts/smoke.sh -- http://127.0.0.1:8765` checks a running server: the health routes, the MCP handshake and tool list, the REST tool list and one call, the OpenAPI document, the capabilities, and the agent skill.
 - `scripts/rehearse.sh` installs the checkout, starts the server on the default port against the local PostgreSQL, runs the smoke test and the CLI cases, then stops the server and removes its temporary folder.
-- `scripts/verify.sh` is the gate: formatting, clippy, tests, doc tests, MSRV, docs, advisories, dependency policy, shell checks, secret scans, and the coverage floor.
+- `scripts/verify.sh` is the gate: formatting, clippy, tests, doc tests, MSRV, docs, advisories, dependency policy, shell checks, secret scans, and the coverage floor. Set `OWNPG_TEST_DSN` to a libpq connection string for the enforced run, which runs the live database tests and enforces the 80 percent coverage floor; set `OWNPG_SKIP_LIVE_TESTS=1` for the reduced run.
 
 ## Contributing
 
