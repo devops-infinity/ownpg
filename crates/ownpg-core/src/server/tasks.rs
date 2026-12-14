@@ -7,6 +7,7 @@ use rmcp::task_manager::{TaskContext, TaskFuture, TaskManager, TaskOptions};
 
 const TTL_MS: u64 = 3_600_000;
 const POLL_MS: u64 = 2_000;
+const MAX_OWNED_TASKS: usize = 1024;
 const TASK_TOOLS: [&str; 6] = [
     "pg_dump",
     "pg_dumpall_globals",
@@ -56,6 +57,16 @@ impl TaskHub {
             .with_status_message("running");
         let task = self.manager.spawn(options, work);
         if let Ok(mut owners) = self.owners.lock() {
+            if owners.len() >= MAX_OWNED_TASKS {
+                let finished: Vec<String> = owners
+                    .keys()
+                    .filter(|task_id| self.manager.get_task(task_id).is_err())
+                    .cloned()
+                    .collect();
+                for task_id in finished {
+                    owners.remove(&task_id);
+                }
+            }
             owners.insert(task.task_id.clone(), caller.to_owned());
         }
         task

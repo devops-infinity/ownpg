@@ -76,7 +76,7 @@ pub const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 pub const HEADER_MCP_METHOD: &str = "mcp-method";
 pub const HEADER_MCP_NAME: &str = "mcp-name";
 pub const HEADER_MCP_SESSION: &str = "mcp-session-id";
-const READINESS_CALLS_PER_MINUTE: u32 = 0;
+const READINESS_CALLS_PER_MINUTE: u32 = 600;
 
 pub struct Gatekeeper {
     pub server: Arc<Server>,
@@ -799,22 +799,7 @@ pub async fn serve(
     stop.cancel();
     limiter_sweeper.abort();
     drop(listener);
-    let mut has_second_signal = false;
-    let drained = tokio::select! {
-        drained = tokio::time::timeout(deadline, graceful.shutdown()) => drained.is_ok(),
-        _ = shutdown_signal() => {
-            has_second_signal = true;
-            false
-        }
-    };
-    if has_second_signal {
-        tracing::warn!("a second signal arrived; releasing handles and flushing the audit log now");
-    } else if !drained {
-        tracing::warn!(
-            "in-flight calls did not finish within {} ms; closing them",
-            deadline.as_millis()
-        );
-    }
+    let has_second_signal = drain_in_flight(graceful, deadline).await;
     gatekeeper.cancel.cancel();
     let teardown = if has_second_signal {
         Duration::from_secs(2)
@@ -831,6 +816,29 @@ pub async fn serve(
         );
     }
     Ok(super::stdio::exit_for(reason))
+}
+
+async fn drain_in_flight(
+    graceful: hyper_util::server::graceful::GracefulShutdown,
+    deadline: Duration,
+) -> bool {
+    let mut has_second_signal = false;
+    let drained = tokio::select! {
+        drained = tokio::time::timeout(deadline, graceful.shutdown()) => drained.is_ok(),
+        _ = shutdown_signal() => {
+            has_second_signal = true;
+            false
+        }
+    };
+    if has_second_signal {
+        tracing::warn!("a second signal arrived; releasing handles and flushing the audit log now");
+    } else if !drained {
+        tracing::warn!(
+            "in-flight calls did not finish within {} ms; closing them",
+            deadline.as_millis()
+        );
+    }
+    has_second_signal
 }
 
 #[cfg(test)]

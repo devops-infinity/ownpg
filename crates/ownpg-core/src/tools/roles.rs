@@ -459,6 +459,36 @@ fn role_list(roles: &[String]) -> Result<String> {
     Ok(buffer.join(", "))
 }
 
+async fn refuse_privileged_settings(call: &Call, names: &[String]) -> Result<()> {
+    let requested: Vec<String> = names.iter().map(|name| name.trim().to_owned()).collect();
+    let rows = call
+        .engine()
+        .catalog_rows(
+            "SELECT name::text, context::text FROM pg_catalog.pg_settings WHERE name = ANY($1)",
+            &[&requested],
+        )
+        .await?;
+    if rows.len() != requested.len() {
+        return Err(Error::StatementRefused {
+            rule: "a named setting is not listed in pg_settings, so its security context cannot be checked; check its spelling".to_owned(),
+            mode: call.settings().mode.value.to_string(),
+        });
+    }
+    for row in &rows {
+        let name: String = catalog::read_column(row, 0)?;
+        let context: String = catalog::read_column(row, 1)?;
+        if context != "user" {
+            return Err(Error::StatementRefused {
+                rule: format!(
+                    "`{name}` is a {context} setting, so SET or ALTER SYSTEM on it changes behavior beyond this database; grant on a setting whose context is user"
+                ),
+                mode: call.settings().mode.value.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let scoped = call.settings().schema.value.clone();
@@ -522,6 +552,15 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
             }
             GrantTarget::Parameter => {
                 identifier_list("names", &args.names)?;
+                let touches_settings = privileges.split(',').any(|privilege| {
+                    matches!(
+                        privilege.trim().to_ascii_uppercase().as_str(),
+                        "SET" | "ALTER SYSTEM"
+                    )
+                });
+                if touches_settings && matches!(args.operation, GrantOperation::Grant) {
+                    refuse_privileged_settings(&call, &args.names).await?;
+                }
                 let parameters: Vec<String> = args
                     .names
                     .iter()

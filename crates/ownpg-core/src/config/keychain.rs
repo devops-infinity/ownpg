@@ -12,6 +12,7 @@ const READABLE_CHARS: usize = 200;
 pub struct Target<'a> {
     pub user: &'a str,
     pub host: Option<&'a str>,
+    pub hostaddr: Option<&'a str>,
     pub port: u16,
 }
 
@@ -29,6 +30,13 @@ pub fn password_account(
         scope_line(scope, profile_file),
         format!("target=postgresql://{endpoint}"),
     ];
+    if let Some(address) = target
+        .hostaddr
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        fields.push(format!("address={address}"));
+    }
     if let Some(ssh) = ssh {
         fields.extend(route_lines(ssh));
     }
@@ -62,6 +70,10 @@ pub fn password_account_for(settings: &Settings) -> String {
         Target {
             user: &connection.user.value,
             host: connection.host.as_ref().map(|host| host.value.as_str()),
+            hostaddr: connection
+                .hostaddr
+                .as_ref()
+                .map(|address| address.value.as_str()),
             port: connection.port.value,
         },
         settings.ssh.as_ref(),
@@ -155,6 +167,7 @@ mod tests {
         Target {
             user: "alice",
             host: Some(host),
+            hostaddr: None,
             port: 5432,
         }
     }
@@ -185,6 +198,15 @@ mod tests {
                 &file,
                 target("db.example.com"),
                 Some(&ssh("bastion", Vec::new())),
+            ),
+            password_account(
+                KeychainScope::File,
+                &file,
+                Target {
+                    hostaddr: Some("10.0.0.7"),
+                    ..target("db.example.com")
+                },
+                None,
             ),
         ] {
             assert_ne!(account, different);

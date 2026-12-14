@@ -120,6 +120,22 @@ const DENIED_FUNCTIONS: [&str; 30] = [
     "pg_logdir_ls",
 ];
 
+const WRITE_FUNCTIONS: [&str; 13] = [
+    "lo_create",
+    "lo_unlink",
+    "lo_put",
+    "lowrite",
+    "lo_truncate",
+    "lo_from_bytea",
+    "pg_logical_emit_message",
+    "pg_switch_wal",
+    "pg_create_restore_point",
+    "pg_backup_start",
+    "pg_replication_origin_create",
+    "pg_import_system_collations",
+    "pg_stat_force_next_flush",
+];
+
 const NOTIFY_AND_LOCK_FUNCTIONS: [&str; 8] = [
     "pg_notify",
     "pg_advisory_lock",
@@ -339,6 +355,7 @@ pub fn classify(sql: &str) -> Result<Classification> {
             ));
         } else if STATISTICS_RESET_FUNCTIONS.contains(&bare.as_str())
             || TRANSACTION_LOCK_FUNCTIONS.contains(&bare.as_str())
+            || WRITE_FUNCTIONS.contains(&bare.as_str())
         {
             strongest = strongest.max(StatementClass::Write);
         }
@@ -365,6 +382,9 @@ pub fn classify(sql: &str) -> Result<Classification> {
                 .refusals
                 .push("COPY to or from a file touches the database host's filesystem".to_owned());
         }
+    }
+    if found.has_dotted_name {
+        classification.refusals.push(DOTTED_NAME_REFUSAL.to_owned());
     }
     classification.class = strongest;
     classification.returning = found.is_returning;
@@ -400,6 +420,12 @@ pub fn authorize(
     for relation in &classification.relations {
         match &relation.schema {
             Some(schema) => {
+                if scope.require_qualified_names && schema == "pg_temp" {
+                    return Err(refuse(
+                        "a temporary relation is private to one server session, and a pooled connection shares its session, so a temporary relation cannot be named in pooled mode"
+                            .to_owned(),
+                    ));
+                }
                 if schema != scope.schema && !CATALOG_SCHEMAS.contains(&schema.as_str()) {
                     return Err(refuse(format!(
                         "object outside scoped schema: `{}.{}` (this server serves `{}`)",
@@ -484,6 +510,10 @@ const ALTER_DROP_COLUMN: i64 = pg_query::protobuf::AlterTableType::AtDropColumn 
 const ALTER_DROP_CONSTRAINT: i64 = pg_query::protobuf::AlterTableType::AtDropConstraint as i64;
 const ALTER_COLUMN_TYPE: i64 = pg_query::protobuf::AlterTableType::AtAlterColumnType as i64;
 const ALTER_SET_UNLOGGED: i64 = pg_query::protobuf::AlterTableType::AtSetUnLogged as i64;
+const ALTER_DISABLE_ROW_SECURITY: i64 =
+    pg_query::protobuf::AlterTableType::AtDisableRowSecurity as i64;
+const ALTER_NO_FORCE_ROW_SECURITY: i64 =
+    pg_query::protobuf::AlterTableType::AtNoForceRowSecurity as i64;
 const ALTER_DETACH_PARTITION: i64 = pg_query::protobuf::AlterTableType::AtDetachPartition as i64;
 const ALTER_DETACH_PARTITION_FINALIZE: i64 =
     pg_query::protobuf::AlterTableType::AtDetachPartitionFinalize as i64;
@@ -654,6 +684,7 @@ struct Findings {
     destructive_reason: Option<String>,
     is_returning: bool,
     is_outside_transaction: bool,
+    has_dotted_name: bool,
 }
 
 #[derive(Debug)]
@@ -797,6 +828,24 @@ fn explain_analyzes(body: &Value) -> bool {
         })
 }
 
+fn copy_details(child: &Value) -> CopyDetails {
+    CopyDetails {
+        is_program: child
+            .get("is_program")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        is_from: child
+            .get("is_from")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        filename: child
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
 fn argument_is_false(argument: Option<&Value>) -> bool {
     let Some(argument) = argument else {
         return false;
@@ -843,161 +892,7 @@ fn walk(node: &Value, found: &mut Findings) {
                 {
                     continue;
                 }
-                match key.as_str() {
-                    "FuncCall" => {
-                        if let Some(name) = dotted_name(child.get("funcname")) {
-                            found.functions.push(name);
-                        }
-                    }
-                    "CallStmt" => {
-                        if let Some(name) = child
-                            .get("funccall")
-                            .and_then(|funccall| dotted_name(funccall.get("funcname")))
-                        {
-                            found.functions.push(name);
-                        }
-                    }
-                    "TypeCast" => {
-                        if let Some(name) = dotted_name(child.pointer("/type_name/names")) {
-                            found.functions.push(name);
-                        }
-                    }
-                    "AExpr" => {
-                        if let Some(name) = dotted_name(child.get("name")) {
-                            found.functions.push(name);
-                        }
-                    }
-                    "CommonTableExpr" => {
-                        if let Some(name) = child.get("ctename").and_then(Value::as_str) {
-                            found.cte_names.push(name.to_owned());
-                        }
-                    }
-                    "CopyStmt" => found.copies.push(CopyDetails {
-                        is_program: child
-                            .get("is_program")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        is_from: child
-                            .get("is_from")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        filename: child
-                            .get("filename")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                    }),
-                    "DropStmt" => {
-                        note_destructive(found, "DROP removes an object");
-                        for object_name in child
-                            .get("objects")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                        {
-                            if let Some(name) = qualified_name(object_name) {
-                                found.relations.push(name);
-                            }
-                        }
-                    }
-                    "TruncateStmt" => note_destructive(found, "TRUNCATE removes every row"),
-                    "DropdbStmt" => {
-                        note_destructive(found, "DROP DATABASE removes a database");
-                        found.is_outside_transaction = true;
-                    }
-                    "SelectStmt" => {
-                        if child.get("into_clause").is_some_and(|into| !into.is_null()) {
-                            found.statement_kinds.push("CreateTableAsStmt".to_owned());
-                        }
-                    }
-                    "DropRoleStmt" => note_destructive(found, "DROP ROLE removes a role"),
-                    "DropOwnedStmt" => {
-                        note_destructive(found, "DROP OWNED removes everything a role owns");
-                    }
-                    "ReassignOwnedStmt" => {
-                        note_destructive(
-                            found,
-                            "REASSIGN OWNED changes the owner of everything a role owns",
-                        );
-                    }
-                    "DeleteStmt" => {
-                        if where_is_absent_or_constant(child) {
-                            note_destructive(
-                                found,
-                                "DELETE without a narrowing WHERE clause removes every row",
-                            );
-                        }
-                    }
-                    "UpdateStmt" => {
-                        if where_is_absent_or_constant(child) {
-                            note_destructive(
-                                found,
-                                "UPDATE without a narrowing WHERE clause changes every row",
-                            );
-                        }
-                    }
-                    "MergeStmt" => {
-                        if merge_matches_every_row(child) && merge_has_mutating_clause(child) {
-                            note_destructive(
-                                found,
-                                "MERGE with no narrowing ON condition updates or deletes every matched row",
-                            );
-                        }
-                    }
-                    "AlterTableCmd" => {
-                        if let Some(reason) = destructive_alter(child) {
-                            note_destructive(found, reason);
-                        }
-                    }
-                    "CreatePublicationStmt" => {
-                        if child.get("for_all_tables").and_then(Value::as_bool) == Some(true) {
-                            note_destructive(
-                                found,
-                                "CREATE PUBLICATION FOR ALL TABLES publishes every table in every schema, including tables created later, and UPDATE and DELETE then fail on any published table without a replica identity",
-                            );
-                        }
-                    }
-                    "AlterPublicationStmt" => match child.get("action").and_then(Value::as_i64) {
-                        Some(2) => note_destructive(
-                            found,
-                            "ALTER PUBLICATION DROP TABLE stops replicating the named tables",
-                        ),
-                        Some(3) => note_destructive(
-                            found,
-                            "ALTER PUBLICATION SET TABLE replaces the whole table list; any table left out stops replicating",
-                        ),
-                        _ => {}
-                    },
-                    "IndexStmt" | "ReindexStmt" => {
-                        if child
-                            .get("concurrent")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                            || child.pointer("/params").is_some()
-                        {
-                            found.is_outside_transaction = true;
-                        }
-                    }
-                    "VacuumStmt"
-                    | "CreatedbStmt"
-                    | "CreateTableSpaceStmt"
-                    | "DropTableSpaceStmt"
-                    | "AlterSystemStmt"
-                    | "CreateSubscriptionStmt" => {
-                        found.is_outside_transaction = true;
-                    }
-                    "CreateFunctionStmt" | "AlterFunctionStmt" => {
-                        if let Some(name) = dotted_name(
-                            child
-                                .get("funcname")
-                                .or_else(|| child.pointer("/func/objname")),
-                        ) && let Some(relation) = split_qualified(&name)
-                        {
-                            found.relations.push(relation);
-                        }
-                    }
-                    _ => {}
-                }
+                record_key(key, child, found);
                 if key.ends_with("Stmt") && child.is_object() {
                     found.statement_kinds.push(key.clone());
                 }
@@ -1021,10 +916,163 @@ fn walk(node: &Value, found: &mut Findings) {
     }
 }
 
+fn record_key(key: &str, child: &Value, found: &mut Findings) {
+    match key {
+        "FuncCall" => push_function(found, child.get("funcname")),
+        "CallStmt" => {
+            if let Some(funccall) = child.get("funccall") {
+                push_function(found, funccall.get("funcname"));
+            }
+        }
+        "TypeCast" => push_function(found, child.pointer("/type_name/names")),
+        "AExpr" => push_function(found, child.get("name")),
+        "CommonTableExpr" => {
+            if let Some(name) = child.get("ctename").and_then(Value::as_str) {
+                found.cte_names.push(name.to_owned());
+            }
+        }
+        "CopyStmt" => found.copies.push(copy_details(child)),
+        "DropStmt" => {
+            note_destructive(found, "DROP removes an object");
+            for object_name in child
+                .get("objects")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = qualified_name(object_name) {
+                    found.relations.push(name);
+                }
+            }
+        }
+        "TruncateStmt" => note_destructive(found, "TRUNCATE removes every row"),
+        "DropdbStmt" => {
+            note_destructive(found, "DROP DATABASE removes a database");
+            found.is_outside_transaction = true;
+        }
+        "SelectStmt" => {
+            if child.get("into_clause").is_some_and(|into| !into.is_null()) {
+                found.statement_kinds.push("CreateTableAsStmt".to_owned());
+            }
+        }
+        "DropRoleStmt" => note_destructive(found, "DROP ROLE removes a role"),
+        "DropOwnedStmt" => {
+            note_destructive(found, "DROP OWNED removes everything a role owns");
+        }
+        "ReassignOwnedStmt" => {
+            note_destructive(
+                found,
+                "REASSIGN OWNED changes the owner of everything a role owns",
+            );
+        }
+        "DeleteStmt" => {
+            if where_is_absent_or_constant(child) {
+                note_destructive(
+                    found,
+                    "DELETE without a narrowing WHERE clause removes every row",
+                );
+            }
+        }
+        "UpdateStmt" => {
+            if where_is_absent_or_constant(child) {
+                note_destructive(
+                    found,
+                    "UPDATE without a narrowing WHERE clause changes every row",
+                );
+            }
+        }
+        "MergeStmt" => {
+            if merge_matches_every_row(child) && merge_has_mutating_clause(child) {
+                note_destructive(
+                    found,
+                    "MERGE with no narrowing ON condition updates or deletes every matched row",
+                );
+            }
+        }
+        "AlterTableCmd" => {
+            if let Some(reason) = destructive_alter(child) {
+                note_destructive(found, reason);
+            }
+        }
+        "CreatePublicationStmt" => {
+            if child.get("for_all_tables").and_then(Value::as_bool) == Some(true) {
+                note_destructive(
+                    found,
+                    "CREATE PUBLICATION FOR ALL TABLES publishes every table in every schema, including tables created later, and UPDATE and DELETE then fail on any published table without a replica identity",
+                );
+            }
+        }
+        "AlterPublicationStmt" => match child.get("action").and_then(Value::as_i64) {
+            Some(2) => note_destructive(
+                found,
+                "ALTER PUBLICATION DROP TABLE stops replicating the named tables",
+            ),
+            Some(3) => note_destructive(
+                found,
+                "ALTER PUBLICATION SET TABLE replaces the whole table list; any table left out stops replicating",
+            ),
+            _ => {}
+        },
+        "IndexStmt" | "ReindexStmt" => {
+            if child
+                .get("concurrent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || child.pointer("/params").is_some()
+            {
+                found.is_outside_transaction = true;
+            }
+        }
+        "VacuumStmt"
+        | "CreatedbStmt"
+        | "CreateTableSpaceStmt"
+        | "DropTableSpaceStmt"
+        | "AlterSystemStmt"
+        | "CreateSubscriptionStmt" => {
+            found.is_outside_transaction = true;
+        }
+        "CreateFunctionStmt" | "AlterFunctionStmt" => {
+            let names = child
+                .get("funcname")
+                .or_else(|| child.pointer("/func/objname"));
+            if name_contains_dot(names) {
+                found.has_dotted_name = true;
+            } else if let Some(name) = dotted_name(names)
+                && let Some(relation) = split_qualified(&name)
+            {
+                found.relations.push(relation);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn note_destructive(found: &mut Findings, reason: &str) {
     if found.destructive_reason.is_none() {
         found.destructive_reason = Some(reason.to_owned());
     }
+}
+
+const DOTTED_NAME_REFUSAL: &str = "a quoted identifier that contains a dot cannot be checked against the served schema, so it is refused";
+
+fn push_function(found: &mut Findings, names: Option<&Value>) {
+    if name_contains_dot(names) {
+        found.has_dotted_name = true;
+        return;
+    }
+    if let Some(name) = dotted_name(names) {
+        found.functions.push(name);
+    }
+}
+
+fn name_contains_dot(node: Option<&Value>) -> bool {
+    node.and_then(Value::as_array).is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part.pointer("/node/String/sval")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains('.'))
+        })
+    })
 }
 
 fn dotted_name(node: Option<&Value>) -> Option<String> {
@@ -1161,6 +1209,12 @@ fn destructive_alter(command: &Value) -> Option<&'static str> {
             .filter(|using| !using.is_null())
             .map(|_| "ALTER TABLE ... TYPE ... USING rewrites a column's data"),
         ALTER_SET_UNLOGGED => Some("ALTER TABLE ... SET UNLOGGED drops crash safety for the table"),
+        ALTER_DISABLE_ROW_SECURITY => {
+            Some("ALTER TABLE ... DISABLE ROW LEVEL SECURITY removes a row access boundary")
+        }
+        ALTER_NO_FORCE_ROW_SECURITY => Some(
+            "ALTER TABLE ... NO FORCE ROW LEVEL SECURITY stops applying the policy to the owner",
+        ),
         ALTER_DETACH_PARTITION | ALTER_DETACH_PARTITION_FINALIZE => {
             Some("ALTER TABLE ... DETACH PARTITION removes a partition from the table")
         }
@@ -1554,6 +1608,20 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_name_with_a_dot_is_refused_because_the_schema_cannot_be_checked() {
+        let message = refused("SELECT other.\"app.f\"()", Mode::ReadOnly);
+        assert!(message.contains("contains a dot"), "{message}");
+    }
+
+    #[test]
+    fn a_function_that_writes_is_a_write_statement_not_a_read() {
+        let classification = classify_ok("SELECT pg_logical_emit_message(false, 'x', 'y')");
+        assert_eq!(classification.class, StatementClass::Write);
+        let classification = classify_ok("SELECT lo_unlink(1)");
+        assert_eq!(classification.class, StatementClass::Write);
+    }
+
+    #[test]
     fn a_procedural_body_the_classifier_cannot_see_inside_is_always_flagged() {
         for sql in [
             "DO $$ BEGIN DELETE FROM other_schema.customers; END $$",
@@ -1605,6 +1673,9 @@ mod tests {
         authorize(&qualified, Mode::ReadOnly, &scope).unwrap();
         let catalog = classify_ok("SELECT * FROM pg_catalog.pg_class");
         authorize(&catalog, Mode::ReadOnly, &scope).unwrap();
+        let temporary = classify_ok("SELECT * FROM pg_temp.orders");
+        let error = authorize(&temporary, Mode::ReadOnly, &scope).unwrap_err();
+        assert!(error.to_string().contains("pooled mode"), "{error}");
     }
 
     #[test]

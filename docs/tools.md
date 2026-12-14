@@ -32,9 +32,9 @@ Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `s
 - `pg_update`: update the rows a filter matches.
 - `pg_delete`: delete the rows a filter matches. It can be repeated safely, so a retry after a timeout does no harm.
 - `pg_merge`: upsert rows with MERGE.
-- `pg_run_write`: run one data statement when the structured tools cannot express it. DDL is refused.
+- `pg_run_write`: run one data statement when the structured tools cannot express it. DDL is refused, and a DO block is refused because its body cannot be checked against the served schema or the refused statements.
 - `pg_copy`: load or return rows in bulk with COPY.
-- `pg_approval`: request, decide, or list an approval in the `ownpg_approvals` table, so a destructive step can name the approval that allowed it.
+- `pg_approval`: request, decide, or list an approval in the `ownpg_approvals` table, so a destructive step can name the approval that allowed it. The principal that decides an approval must differ from the one that requested it, and one approval authorizes exactly one apply.
 
 ## Transactions
 
@@ -82,7 +82,7 @@ Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `s
 - `pg_replication`: report standby and slot state.
 - `pg_wal`: report WAL and checkpoint activity.
 - `pg_settings`: list server settings.
-- `pg_pool_status`: report PgBouncer pool status when OwnPG connects through PgBouncer.
+- `pg_pool_status`: report PgBouncer pool status when OwnPG connects through PgBouncer. The database, client, and server reports show only the database this server serves; the pool, statistics, list, and version reports describe the whole instance.
 - `pg_topology`: report the cluster role, the current WAL position, each standby with its state and replay lag, each replication slot, and one verdict on whether a failover target exists and whether it is synchronous.
 - `pg_alerts`: evaluate the rules in `alerts.json` over replication lag, active connections, idle transactions, and the longest transaction, and report the firing and clear rules.
 - `pg_masking_rules`: read or set `masking.json`, the column masking rules (`redact`, `email`, `last4`) applied to `pg_run_query` results and to `pg_sample`. An aliased column is still masked; a projection over a masked column is refused, so a value cannot slip out through an expression.

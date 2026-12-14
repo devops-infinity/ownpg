@@ -540,262 +540,301 @@ fn render_description(description: &ObjectDescription) -> String {
         ObjectDescription::Table { relation, .. }
         | ObjectDescription::View { relation, .. }
         | ObjectDescription::MaterializedView { relation, .. }
-        | ObjectDescription::Index { relation, .. } => {
-            out.push_str(&format!(
-                "{} {}.{} ({}, {}, {} bytes total)\n",
-                relation.kind.as_str(),
-                relation.schema,
-                relation.name,
-                relation.persistence,
-                relation.estimated_rows.map_or_else(
-                    || "row count not yet analyzed".to_owned(),
-                    |rows| format!("about {rows} rows")
-                ),
-                relation.total_size_bytes
-            ));
-            if let Some(comment) = &relation.comment {
-                out.push_str(&format!("comment: {comment}\n"));
-            }
-            for column in &relation.columns {
-                let mut line = format!("  column {} {}", column.name, column.data_type);
-                if column.not_null {
-                    line.push_str(" not null");
-                }
-                if let Some(default) = &column.default {
-                    line.push_str(&format!(" default {default}"));
-                }
-                if let Some(identity) = &column.identity {
-                    line.push_str(&format!(" identity {identity}"));
-                }
-                if let Some(generated) = &column.generated {
-                    line.push_str(&format!(" generated {generated}"));
-                }
-                if let Some(comment) = &column.comment {
-                    line.push_str(&format!(" ({comment})"));
-                }
-                out.push_str(&line);
-                out.push('\n');
-            }
-            for constraint in &relation.constraints {
-                out.push_str(&format!(
-                    "  constraint {} {}: {}{}\n",
-                    constraint.name,
-                    constraint.kind,
-                    constraint.definition,
-                    if constraint.validated {
-                        ""
-                    } else {
-                        " (not validated)"
-                    }
-                ));
-            }
-            for index in &relation.indexes {
-                out.push_str(&format!(
-                    "  index {} ({} bytes){}: {}\n",
-                    index.name,
-                    index.size_bytes,
-                    if index.valid { "" } else { " INVALID" },
-                    index.definition
-                ));
-            }
-            for trigger in &relation.triggers {
-                out.push_str(&format!(
-                    "  trigger {} [{}]: {}\n",
-                    trigger.name, trigger.enable_mode, trigger.definition
-                ));
-            }
-            for policy in &relation.policies {
-                out.push_str(&format!(
-                    "  policy {} for {} ({}) roles {}\n",
-                    policy.name,
-                    policy.command,
-                    if policy.permissive {
-                        "permissive"
-                    } else {
-                        "restrictive"
-                    },
-                    if policy.roles.is_empty() {
-                        "public".to_owned()
-                    } else {
-                        policy.roles.join(", ")
-                    }
-                ));
-            }
-            if let Some(key) = &relation.partition_key {
-                out.push_str(&format!("  partition key: {key}\n"));
-                for partition in &relation.partitions {
-                    out.push_str(&format!(
-                        "  partition {}: {}\n",
-                        partition.name,
-                        partition.bound.as_deref().unwrap_or("default")
-                    ));
-                }
-            }
-            if let Some(definition) = &relation.view_definition {
-                out.push_str("  definition:\n");
-                out.push_str(definition);
-                out.push('\n');
-            }
-            if let Some(populated) = relation.populated {
-                out.push_str(&format!("  populated: {populated}\n"));
-            }
-        }
-        ObjectDescription::Sequence { sequence, .. } => {
-            out.push_str(&format!(
-                "sequence {}.{} {} start {} min {} max {} increment {} cache {}{}\n",
-                sequence.schema,
-                sequence.name,
-                sequence.data_type,
-                sequence.start,
-                sequence.min_value,
-                sequence.max_value,
-                sequence.increment,
-                sequence.cache,
-                if sequence.cycle { " cycle" } else { "" }
-            ));
-            if let Some(last) = sequence.last_value {
-                out.push_str(&format!("  last value: {last}\n"));
-            }
-            if let Some(owner) = &sequence.owned_by {
-                out.push_str(&format!("  owned by: {owner}\n"));
-            }
-        }
-        ObjectDescription::Routine { routines, .. } => {
-            for routine in routines {
-                out.push_str(&format!(
-                    "{} {} language {}{}{}\n",
-                    routine.kind,
-                    routine.signature,
-                    routine.language,
-                    routine
-                        .returns
-                        .as_ref()
-                        .map_or(String::new(), |returns| format!(" returns {returns}")),
-                    if routine.security_definer {
-                        " security definer"
-                    } else {
-                        ""
-                    }
-                ));
-                if let Some(comment) = &routine.comment {
-                    out.push_str(&format!("  comment: {comment}\n"));
-                }
-                for setting in &routine.config {
-                    out.push_str(&format!("  set {setting}\n"));
-                }
-                if let Some(definition) = &routine.definition {
-                    out.push_str(definition);
-                    if !definition.ends_with('\n') {
-                        out.push('\n');
-                    }
-                }
-            }
-        }
+        | ObjectDescription::Index { relation, .. } => out.push_str(&render_relation(relation)),
+        ObjectDescription::Sequence { sequence, .. } => out.push_str(&render_sequence(sequence)),
+        ObjectDescription::Routine { routines, .. } => out.push_str(&render_routines(routines)),
         ObjectDescription::Type {
             type_description, ..
-        } => {
-            out.push_str(&format!(
-                "type {}.{} ({})\n",
-                type_description.schema, type_description.name, type_description.kind
-            ));
-            if let Some(comment) = &type_description.comment {
-                out.push_str(&format!("  comment: {comment}\n"));
-            }
-            if !type_description.enum_labels.is_empty() {
-                out.push_str(&format!(
-                    "  labels: {}\n",
-                    type_description.enum_labels.join(", ")
-                ));
-            }
-            for attribute in &type_description.attributes {
-                out.push_str(&format!(
-                    "  attribute {} {}\n",
-                    attribute.name, attribute.data_type
-                ));
-            }
-            if let Some(base) = &type_description.base_type {
-                out.push_str(&format!("  base type: {base}\n"));
-            }
-            for constraint in &type_description.constraints {
-                out.push_str(&format!("  constraint: {constraint}\n"));
-            }
-            if let Some(subtype) = &type_description.range_subtype {
-                out.push_str(&format!("  range of: {subtype}\n"));
-            }
-        }
+        } => out.push_str(&render_type(type_description)),
         ObjectDescription::Extension { extension, .. } => {
-            out.push_str(&format!(
-                "extension {} version {} in schema {}{}\n",
-                extension.name,
-                extension.version,
-                extension.schema,
-                if extension.relocatable {
-                    " (relocatable)"
-                } else {
-                    ""
-                }
-            ));
-            if let Some(comment) = &extension.comment {
-                out.push_str(&format!("  comment: {comment}\n"));
-            }
+            out.push_str(&render_extension(extension))
         }
-        ObjectDescription::Role { role, .. } => {
-            let mut attributes = Vec::new();
-            if role.superuser {
-                attributes.push("superuser");
-            }
-            if role.create_db {
-                attributes.push("createdb");
-            }
-            if role.create_role {
-                attributes.push("createrole");
-            }
-            if role.can_login {
-                attributes.push("login");
-            }
-            if role.replication {
-                attributes.push("replication");
-            }
-            if role.bypass_rls {
-                attributes.push("bypassrls");
-            }
-            if !role.inherit {
-                attributes.push("noinherit");
-            }
-            out.push_str(&format!(
-                "role {} [{}] connection limit {}\n",
-                role.name,
-                attributes.join(", "),
-                role.connection_limit
-            ));
-            if let Some(until) = &role.valid_until {
-                out.push_str(&format!("  valid until: {until}\n"));
-            }
-            if !role.member_roles.is_empty() {
-                out.push_str(&format!("  member of: {}\n", role.member_roles.join(", ")));
-            }
-            for setting in &role.config {
-                out.push_str(&format!("  set {setting}\n"));
-            }
-        }
+        ObjectDescription::Role { role, .. } => out.push_str(&render_role(role)),
         ObjectDescription::Privileges { privileges, .. } => {
-            if privileges.is_empty() {
-                out.push_str("  no privileges are granted on this object\n");
+            out.push_str(&render_privileges(privileges))
+        }
+    }
+    out
+}
+
+fn render_relation(relation: &TableDescription) -> String {
+    let mut out = String::new();
+
+    out.push_str(&format!(
+        "{} {}.{} ({}, {}, {} bytes total)\n",
+        relation.kind.as_str(),
+        relation.schema,
+        relation.name,
+        relation.persistence,
+        relation.estimated_rows.map_or_else(
+            || "row count not yet analyzed".to_owned(),
+            |rows| format!("about {rows} rows")
+        ),
+        relation.total_size_bytes
+    ));
+    if let Some(comment) = &relation.comment {
+        out.push_str(&format!("comment: {comment}\n"));
+    }
+    for column in &relation.columns {
+        let mut line = format!("  column {} {}", column.name, column.data_type);
+        if column.not_null {
+            line.push_str(" not null");
+        }
+        if let Some(default) = &column.default {
+            line.push_str(&format!(" default {default}"));
+        }
+        if let Some(identity) = &column.identity {
+            line.push_str(&format!(" identity {identity}"));
+        }
+        if let Some(generated) = &column.generated {
+            line.push_str(&format!(" generated {generated}"));
+        }
+        if let Some(comment) = &column.comment {
+            line.push_str(&format!(" ({comment})"));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for constraint in &relation.constraints {
+        out.push_str(&format!(
+            "  constraint {} {}: {}{}\n",
+            constraint.name,
+            constraint.kind,
+            constraint.definition,
+            if constraint.validated {
+                ""
+            } else {
+                " (not validated)"
             }
-            for grant in privileges {
-                out.push_str(&format!(
-                    "  {} has {}{} (granted by {})\n",
-                    grant.grantee,
-                    grant.privilege,
-                    if grant.grantable {
-                        " with grant option"
-                    } else {
-                        ""
-                    },
-                    grant.grantor
-                ));
+        ));
+    }
+    for index in &relation.indexes {
+        out.push_str(&format!(
+            "  index {} ({} bytes){}: {}\n",
+            index.name,
+            index.size_bytes,
+            if index.valid { "" } else { " INVALID" },
+            index.definition
+        ));
+    }
+    for trigger in &relation.triggers {
+        out.push_str(&format!(
+            "  trigger {} [{}]: {}\n",
+            trigger.name, trigger.enable_mode, trigger.definition
+        ));
+    }
+    for policy in &relation.policies {
+        out.push_str(&format!(
+            "  policy {} for {} ({}) roles {}\n",
+            policy.name,
+            policy.command,
+            if policy.permissive {
+                "permissive"
+            } else {
+                "restrictive"
+            },
+            if policy.roles.is_empty() {
+                "public".to_owned()
+            } else {
+                policy.roles.join(", ")
+            }
+        ));
+    }
+    if let Some(key) = &relation.partition_key {
+        out.push_str(&format!("  partition key: {key}\n"));
+        for partition in &relation.partitions {
+            out.push_str(&format!(
+                "  partition {}: {}\n",
+                partition.name,
+                partition.bound.as_deref().unwrap_or("default")
+            ));
+        }
+    }
+    if let Some(definition) = &relation.view_definition {
+        out.push_str("  definition:\n");
+        out.push_str(definition);
+        out.push('\n');
+    }
+    if let Some(populated) = relation.populated {
+        out.push_str(&format!("  populated: {populated}\n"));
+    }
+    out
+}
+
+fn render_sequence(sequence: &SequenceDescription) -> String {
+    let mut out = String::new();
+
+    out.push_str(&format!(
+        "sequence {}.{} {} start {} min {} max {} increment {} cache {}{}\n",
+        sequence.schema,
+        sequence.name,
+        sequence.data_type,
+        sequence.start,
+        sequence.min_value,
+        sequence.max_value,
+        sequence.increment,
+        sequence.cache,
+        if sequence.cycle { " cycle" } else { "" }
+    ));
+    if let Some(last) = sequence.last_value {
+        out.push_str(&format!("  last value: {last}\n"));
+    }
+    if let Some(owner) = &sequence.owned_by {
+        out.push_str(&format!("  owned by: {owner}\n"));
+    }
+    out
+}
+
+fn render_routines(routines: &[RoutineDescription]) -> String {
+    let mut out = String::new();
+
+    for routine in routines {
+        out.push_str(&format!(
+            "{} {} language {}{}{}\n",
+            routine.kind,
+            routine.signature,
+            routine.language,
+            routine
+                .returns
+                .as_ref()
+                .map_or(String::new(), |returns| format!(" returns {returns}")),
+            if routine.security_definer {
+                " security definer"
+            } else {
+                ""
+            }
+        ));
+        if let Some(comment) = &routine.comment {
+            out.push_str(&format!("  comment: {comment}\n"));
+        }
+        for setting in &routine.config {
+            out.push_str(&format!("  set {setting}\n"));
+        }
+        if let Some(definition) = &routine.definition {
+            out.push_str(definition);
+            if !definition.ends_with('\n') {
+                out.push('\n');
             }
         }
+    }
+    out
+}
+
+fn render_type(type_description: &TypeDescription) -> String {
+    let mut out = String::new();
+
+    out.push_str(&format!(
+        "type {}.{} ({})\n",
+        type_description.schema, type_description.name, type_description.kind
+    ));
+    if let Some(comment) = &type_description.comment {
+        out.push_str(&format!("  comment: {comment}\n"));
+    }
+    if !type_description.enum_labels.is_empty() {
+        out.push_str(&format!(
+            "  labels: {}\n",
+            type_description.enum_labels.join(", ")
+        ));
+    }
+    for attribute in &type_description.attributes {
+        out.push_str(&format!(
+            "  attribute {} {}\n",
+            attribute.name, attribute.data_type
+        ));
+    }
+    if let Some(base) = &type_description.base_type {
+        out.push_str(&format!("  base type: {base}\n"));
+    }
+    for constraint in &type_description.constraints {
+        out.push_str(&format!("  constraint: {constraint}\n"));
+    }
+    if let Some(subtype) = &type_description.range_subtype {
+        out.push_str(&format!("  range of: {subtype}\n"));
+    }
+    out
+}
+
+fn render_extension(extension: &ExtensionDescription) -> String {
+    let mut out = String::new();
+
+    out.push_str(&format!(
+        "extension {} version {} in schema {}{}\n",
+        extension.name,
+        extension.version,
+        extension.schema,
+        if extension.relocatable {
+            " (relocatable)"
+        } else {
+            ""
+        }
+    ));
+    if let Some(comment) = &extension.comment {
+        out.push_str(&format!("  comment: {comment}\n"));
+    }
+    out
+}
+
+fn render_role(role: &RoleDescription) -> String {
+    let mut out = String::new();
+
+    let mut attributes = Vec::new();
+    if role.superuser {
+        attributes.push("superuser");
+    }
+    if role.create_db {
+        attributes.push("createdb");
+    }
+    if role.create_role {
+        attributes.push("createrole");
+    }
+    if role.can_login {
+        attributes.push("login");
+    }
+    if role.replication {
+        attributes.push("replication");
+    }
+    if role.bypass_rls {
+        attributes.push("bypassrls");
+    }
+    if !role.inherit {
+        attributes.push("noinherit");
+    }
+    out.push_str(&format!(
+        "role {} [{}] connection limit {}\n",
+        role.name,
+        attributes.join(", "),
+        role.connection_limit
+    ));
+    if let Some(until) = &role.valid_until {
+        out.push_str(&format!("  valid until: {until}\n"));
+    }
+    if !role.member_roles.is_empty() {
+        out.push_str(&format!("  member of: {}\n", role.member_roles.join(", ")));
+    }
+    for setting in &role.config {
+        out.push_str(&format!("  set {setting}\n"));
+    }
+    out
+}
+
+fn render_privileges(privileges: &[PrivilegeRow]) -> String {
+    let mut out = String::new();
+
+    if privileges.is_empty() {
+        out.push_str("  no privileges are granted on this object\n");
+    }
+    for grant in privileges {
+        out.push_str(&format!(
+            "  {} has {}{} (granted by {})\n",
+            grant.grantee,
+            grant.privilege,
+            if grant.grantable {
+                " with grant option"
+            } else {
+                ""
+            },
+            grant.grantor
+        ));
     }
     out
 }

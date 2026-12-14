@@ -167,6 +167,17 @@ fn unwritable(path: &Path, detail: String) -> Error {
     }
 }
 
+fn create_staging(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 fn install_one(skills_folder: &Path, dry_run: bool) -> Result<SkillInstall> {
     let folder = skills_folder.join(SKILL_FOLDER_NAME);
     let file = folder.join(SKILL_FILE_NAME);
@@ -208,10 +219,20 @@ fn install_one(skills_folder: &Path, dry_run: bool) -> Result<SkillInstall> {
         ".{SKILL_FILE_NAME}.{}.{stamp}.tmp",
         std::process::id()
     ));
-    std::fs::write(&staging, SKILL_DOCUMENT).map_err(|source| Error::ConfigUnwritable {
+    let mut staging_file = create_staging(&staging).map_err(|source| Error::ConfigUnwritable {
         path: staging.clone(),
         source,
     })?;
+    {
+        use std::io::Write as _;
+        staging_file
+            .write_all(SKILL_DOCUMENT.as_bytes())
+            .map_err(|source| Error::ConfigUnwritable {
+                path: staging.clone(),
+                source,
+            })?;
+    }
+    drop(staging_file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

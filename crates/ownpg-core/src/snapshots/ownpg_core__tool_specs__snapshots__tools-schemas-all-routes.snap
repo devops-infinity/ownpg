@@ -13108,6 +13108,9 @@ expression: schemas
                 "null"
               ]
             },
+            "decided_by": {
+              "type": "string"
+            },
             "id": {
               "type": "string"
             },
@@ -13119,6 +13122,9 @@ expression: schemas
                 "string",
                 "null"
               ]
+            },
+            "requested_by": {
+              "type": "string"
             },
             "state": {
               "type": "string"
@@ -13132,6 +13138,8 @@ expression: schemas
             "subject",
             "state",
             "note",
+            "requested_by",
+            "decided_by",
             "requested_at",
             "decided_at"
           ],

@@ -65,6 +65,15 @@ async fn rig_flags(
     flags: FlagLayer,
     environment_pairs: &[(&str, &str)],
 ) -> Rig {
+    rig_flags_as(scratch, flags, environment_pairs, "tester").await
+}
+
+async fn rig_flags_as(
+    scratch: &support::Scratch,
+    flags: FlagLayer,
+    environment_pairs: &[(&str, &str)],
+    principal: &str,
+) -> Rig {
     let settings = scratch.settings_with(
         FlagLayer {
             schema: Some("app".to_owned()),
@@ -84,7 +93,7 @@ async fn rig_flags(
             Arc::new(engine),
             audit,
             Transport::Stdio,
-            Principal::local(Some("tester")),
+            Principal::local(Some(principal)),
         )
         .await
         .expect("the server builds"),
@@ -972,11 +981,27 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
     };
     seed_schema(&scratch).await;
     let migrations = tempfile::tempdir().expect("a temporary migration folder");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(migrations.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("the migration folder mode");
+    }
     std::fs::write(
         migrations.path().join("0001_add_table.sql"),
         "CREATE TABLE app.added (id integer)",
     )
     .expect("the migration file");
+    std::fs::write(
+        migrations.path().join("0002_add_second.sql"),
+        "CREATE TABLE app.second (id integer)",
+    )
+    .expect("the second migration file");
+    std::fs::write(
+        migrations.path().join("0003_add_third.sql"),
+        "CREATE TABLE app.third (id integer)",
+    )
+    .expect("the third migration file");
     let backups = tempfile::tempdir().expect("a temporary backup folder");
     #[cfg(unix)]
     {
@@ -1027,7 +1052,7 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
             "pg_approval",
             json!({
                 "operation": "request",
-                "subject": "0001_add_table",
+                "subject": "0002_add_second",
                 "note": "test",
                 "id": "",
                 "decision": ""
@@ -1043,7 +1068,25 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
         .unwrap_or_default()
         .to_owned();
     assert!(!id.is_empty(), "{request:?}");
-    let decided = rig
+    let approver = rig_flags_as(
+        &scratch,
+        FlagLayer {
+            mode: Some(Mode::ReadWrite),
+            tools: Some(vec![
+                ToolGroup::Ddl,
+                ToolGroup::Monitoring,
+                ToolGroup::Host,
+                ToolGroup::Maintenance,
+            ]),
+            output_dir: Some(backups.path().to_path_buf()),
+            audit_path: Some(backups.path().join("approver-audit.jsonl")),
+            ..FlagLayer::default()
+        },
+        &[],
+        "approver",
+    )
+    .await;
+    let decided = approver
         .call(
             "pg_approval",
             json!({
@@ -1060,6 +1103,81 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
         .call("pg_approval", json!({ "operation": "list" }))
         .await;
     assert_ne!(listed.is_error, Some(true), "{listed:?}");
+    let approved_apply = rig
+        .call(
+            "pg_migration_apply",
+            json!({
+                "directory": directory,
+                "version": "0002_add_second",
+                "approval_id": id.clone(),
+                "dry_run": false,
+                "confirm": true
+            }),
+        )
+        .await;
+    assert_ne!(approved_apply.is_error, Some(true), "{approved_apply:?}");
+    let reused = rig
+        .call(
+            "pg_migration_apply",
+            json!({
+                "directory": directory,
+                "version": "0003_add_third",
+                "approval_id": id,
+                "dry_run": false,
+                "confirm": true
+            }),
+        )
+        .await;
+    assert_eq!(reused.is_error, Some(true), "{reused:?}");
+    let reused_code = reused
+        .structured_content
+        .as_ref()
+        .and_then(|body| body.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(reused_code, "argument.invalid", "{reused:?}");
+    let self_approval = rig
+        .call(
+            "pg_approval",
+            json!({
+                "operation": "request",
+                "subject": "0001_add_table",
+                "note": "self",
+                "id": "",
+                "decision": ""
+            }),
+        )
+        .await;
+    let self_id = self_approval
+        .structured_content
+        .as_ref()
+        .and_then(|body| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let refused = rig
+        .call(
+            "pg_approval",
+            json!({
+                "operation": "decide",
+                "subject": "",
+                "note": "self",
+                "id": self_id,
+                "decision": "approved"
+            }),
+        )
+        .await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    let refused_code = refused
+        .structured_content
+        .as_ref()
+        .and_then(|body| body.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(refused_code, "statement.refused", "{refused:?}");
+    approver.finish().await;
     for (tool, arguments) in [
         ("pg_capacity", json!({})),
         ("pg_compliance_report", json!({})),

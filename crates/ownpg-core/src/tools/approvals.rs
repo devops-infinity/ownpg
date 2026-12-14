@@ -41,6 +41,8 @@ pub struct ApprovalRow {
     pub subject: String,
     pub state: String,
     pub note: String,
+    pub requested_by: String,
+    pub decided_by: String,
     pub requested_at: Option<String>,
     pub decided_at: Option<String>,
 }
@@ -72,11 +74,13 @@ impl ApprovalResult {
         }
         for row in &self.approvals {
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 row.id,
                 row.subject,
                 row.state,
                 row.note,
+                row.requested_by,
+                row.decided_by,
                 row.requested_at.as_deref().unwrap_or(""),
                 row.decided_at.as_deref().unwrap_or("")
             ));
@@ -87,7 +91,15 @@ impl ApprovalResult {
 
 fn create_table_sql(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {}.{} (id text PRIMARY KEY, subject text NOT NULL, state text NOT NULL DEFAULT 'pending', note text NOT NULL DEFAULT '', requested_at timestamptz NOT NULL DEFAULT now(), decided_at timestamptz)",
+        "CREATE TABLE IF NOT EXISTS {}.{} (id text PRIMARY KEY, subject text NOT NULL, state text NOT NULL DEFAULT 'pending', note text NOT NULL DEFAULT '', requested_by text NOT NULL DEFAULT '', decided_by text NOT NULL DEFAULT '', requested_at timestamptz NOT NULL DEFAULT now(), decided_at timestamptz)",
+        quote_identifier(schema),
+        quote_identifier(APPROVALS_TABLE)
+    )
+}
+
+fn upgrade_table_sql(schema: &str) -> String {
+    format!(
+        "ALTER TABLE IF EXISTS {}.{} ADD COLUMN IF NOT EXISTS requested_by text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS decided_by text NOT NULL DEFAULT ''",
         quote_identifier(schema),
         quote_identifier(APPROVALS_TABLE)
     )
@@ -99,8 +111,10 @@ fn read_row(row: &tokio_postgres::Row) -> Result<ApprovalRow> {
         subject: super::catalog::read_column::<String>(row, 1)?,
         state: super::catalog::read_column::<String>(row, 2)?,
         note: super::catalog::read_column::<String>(row, 3)?,
-        requested_at: super::catalog::read_column::<Option<String>>(row, 4)?,
-        decided_at: super::catalog::read_column::<Option<String>>(row, 5)?,
+        requested_by: super::catalog::read_column::<String>(row, 4)?,
+        decided_by: super::catalog::read_column::<String>(row, 5)?,
+        requested_at: super::catalog::read_column::<Option<String>>(row, 6)?,
+        decided_at: super::catalog::read_column::<Option<String>>(row, 7)?,
     })
 }
 
@@ -118,7 +132,7 @@ fn first_text(rows: &ResultSet) -> Option<String> {
 
 async fn fetch(call: &Call, qualified: &str, id: &str) -> Result<Option<ApprovalRow>> {
     let sql = format!(
-        "SELECT id::text, subject::text, state::text, note::text, requested_at::text, decided_at::text FROM {qualified} WHERE id = {}",
+        "SELECT id::text, subject::text, state::text, note::text, requested_by::text, decided_by::text, requested_at::text, decided_at::text FROM {qualified} WHERE id = {}",
         quote_literal(id)
     );
     let rows = call.engine().catalog_rows(&sql, &[]).await?;
@@ -138,9 +152,10 @@ async fn request(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         .into());
     }
     let sql = format!(
-        "INSERT INTO {qualified} (id, subject, note) VALUES (md5(random()::text || clock_timestamp()::text), {}, {}) RETURNING id::text",
+        "INSERT INTO {qualified} (id, subject, note, requested_by) VALUES (md5(random()::text || clock_timestamp()::text), {}, {}, {}) RETURNING id::text",
         quote_literal(subject),
-        quote_literal(&args.note)
+        quote_literal(&args.note),
+        quote_literal(&call.principal)
     );
     let _ = verify(&sql, &["InsertStmt"])?;
     let outcome = call
@@ -188,9 +203,34 @@ async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         }
         .into());
     }
+    let Some(pending) = fetch(call, qualified, id).await? else {
+        return Err(Error::ArgumentInvalid {
+            argument: "id".to_owned(),
+            detail: format!("approval `{id}` does not exist"),
+        }
+        .into());
+    };
+    if pending.state != "pending" {
+        return Err(Error::ArgumentInvalid {
+            argument: "id".to_owned(),
+            detail: format!(
+                "approval `{id}` is already {}, so there is nothing to decide",
+                pending.state
+            ),
+        }
+        .into());
+    }
+    if !pending.requested_by.is_empty() && pending.requested_by == call.principal {
+        return Err(Error::StatementRefused {
+            rule: "an approval must be decided by a different principal than the one that requested it, because one principal deciding its own request is no second check; request it with a token that differs from the one that decides".to_owned(),
+            mode: call.settings().mode.value.to_string(),
+        }
+        .into());
+    }
     let mut sql = format!(
-        "UPDATE {qualified} SET state = {}, decided_at = now()",
-        quote_literal(decision)
+        "UPDATE {qualified} SET state = {}, decided_at = now(), decided_by = {}",
+        quote_literal(decision),
+        quote_literal(&call.principal)
     );
     if !args.note.trim().is_empty() {
         sql.push_str(&format!(", note = {}", quote_literal(args.note.trim())));
@@ -232,7 +272,7 @@ async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
 
 async fn list_approvals(call: &Call, qualified: &str) -> Outcome {
     let sql = format!(
-        "SELECT id::text, subject::text, state::text, note::text, requested_at::text, decided_at::text FROM {qualified} ORDER BY requested_at DESC LIMIT {LIST_LIMIT}"
+        "SELECT id::text, subject::text, state::text, note::text, requested_by::text, decided_by::text, requested_at::text, decided_at::text FROM {qualified} ORDER BY requested_at DESC LIMIT {LIST_LIMIT}"
     );
     let mut approvals = Vec::new();
     for row in call.engine().catalog_rows(&sql, &[]).await? {
@@ -258,6 +298,16 @@ pub fn approval(call: Call, args: ApprovalArgs) -> BoxFuture<'static, Outcome> {
             "pg_approval",
             create_table_sql(&schema),
             &["CreateStmt"],
+            false,
+            true,
+            "",
+        )
+        .await?;
+        run_ddl(
+            &call,
+            "pg_approval",
+            upgrade_table_sql(&schema),
+            &["AlterTableStmt"],
             false,
             true,
             "",
@@ -302,6 +352,14 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("decided_at timestamptz"), "{sql}");
+        assert!(
+            sql.contains("requested_by text NOT NULL DEFAULT ''"),
+            "{sql}"
+        );
+        assert!(sql.contains("decided_by text NOT NULL DEFAULT ''"), "{sql}");
+        let upgrade = upgrade_table_sql("app");
+        let classification = verify(&upgrade, &["AlterTableStmt"]).unwrap();
+        assert_eq!(classification.kind, "AlterTableStmt");
         let classification = verify(&sql, &["CreateStmt"]).unwrap();
         assert_eq!(classification.kind, "CreateStmt");
     }
@@ -343,6 +401,8 @@ mod tests {
             subject: "0001_init".to_owned(),
             state: "approved".to_owned(),
             note: "ship it".to_owned(),
+            requested_by: "planner".to_owned(),
+            decided_by: "reviewer".to_owned(),
             requested_at: Some("2026-12-13 10:00:00+00".to_owned()),
             decided_at: Some("2026-12-13 10:05:00+00".to_owned()),
         };

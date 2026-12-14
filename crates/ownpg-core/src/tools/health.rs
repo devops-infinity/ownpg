@@ -90,306 +90,17 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
     let details = engine.details().await;
     let scoped = engine.settings().schema.value.clone();
     let mut checks = Vec::new();
-
-    let rows = engine
-        .catalog_rows(
-            "SELECT (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend')::int8, \
-             pg_catalog.current_setting('max_connections')::int8, \
-             pg_catalog.current_setting('superuser_reserved_connections')::int8",
-            &[],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let used: i64 = catalog::read_column(row, 0)?;
-        let max: i64 = catalog::read_column(row, 1)?;
-        let reserved: i64 = catalog::read_column(row, 2)?;
-        let usable = (max - reserved).max(1);
-        let ratio = used as f64 / usable as f64;
-        let status = if ratio >= 0.95 {
-            Status::Critical
-        } else if ratio >= 0.80 {
-            Status::Warning
-        } else {
-            Status::Ok
-        };
-        checks.push(Check {
-            name: "connections".to_owned(),
-            status,
-            measured: format!("{used} of {usable}"),
-            detail: format!(
-                "{used} client backends against max_connections {max} minus {reserved} reserved"
-            ),
-        });
+    push(&mut checks, check_connections(engine).await?);
+    push(&mut checks, check_cache_hit(engine).await?);
+    push(&mut checks, check_xid_age(engine).await?);
+    for check in checks_transactions(engine).await? {
+        checks.push(check);
     }
-
-    let rows = engine
-        .catalog_rows(
-            "SELECT COALESCE(sum(blks_hit), 0)::int8, COALESCE(sum(blks_read), 0)::int8 \
-             FROM pg_catalog.pg_stat_database WHERE datname = pg_catalog.current_database()",
-            &[],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let hit: i64 = catalog::read_column(row, 0)?;
-        let read: i64 = catalog::read_column(row, 1)?;
-        let total_blocks = hit + read;
-        let ratio = if total_blocks == 0 {
-            1.0
-        } else {
-            hit as f64 / total_blocks as f64
-        };
-        let status = if total_blocks < 10_000 {
-            Status::Ok
-        } else if ratio < 0.80 {
-            Status::Critical
-        } else if ratio < 0.90 {
-            Status::Warning
-        } else {
-            Status::Ok
-        };
-        checks.push(Check {
-            name: "cache_hit_ratio".to_owned(),
-            status,
-            measured: format!("{:.3}", ratio),
-            detail: format!("{hit} buffer hits and {read} disk reads since the statistics reset"),
-        });
-    }
-
-    let rows = engine
-        .catalog_rows(
-            "SELECT pg_catalog.age(d.datfrozenxid)::int8, pg_catalog.current_setting('autovacuum_freeze_max_age')::int8, \
-             (SELECT max(pg_catalog.age(datfrozenxid)) FROM pg_catalog.pg_database)::int8 \
-             FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()",
-            &[],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let age: i64 = catalog::read_column(row, 0)?;
-        let freeze_max: i64 = catalog::read_column(row, 1)?;
-        let cluster_max: i64 = catalog::read_column(row, 2)?;
-        let status = if cluster_max >= 1_500_000_000 {
-            Status::Critical
-        } else if age >= freeze_max || cluster_max >= 1_000_000_000 {
-            Status::Warning
-        } else {
-            Status::Ok
-        };
-        checks.push(Check {
-            name: "transaction_id_age".to_owned(),
-            status,
-            measured: age.to_string(),
-            detail: format!(
-                "this database's oldest transaction ID is {age} old; autovacuum freezes at {freeze_max}; the cluster maximum is {cluster_max} and wraparound protection stops writes near 2 billion"
-            ),
-        });
-    }
-
-    let rows = engine
-        .catalog_rows(
-            "SELECT COALESCE(max(EXTRACT(EPOCH FROM pg_catalog.now() - xact_start)), 0)::float8, \
-             (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE state = 'idle in transaction')::int8 \
-             FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend' AND xact_start IS NOT NULL",
-            &[],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let longest: f64 = catalog::read_column(row, 0)?;
-        let idle: i64 = catalog::read_column(row, 1)?;
-        let status = if longest >= 3_600.0 {
-            Status::Critical
-        } else if longest >= 300.0 {
-            Status::Warning
-        } else {
-            Status::Ok
-        };
-        checks.push(Check {
-            name: "longest_transaction".to_owned(),
-            status,
-            measured: format!("{longest:.0} s"),
-            detail: "the longest open transaction across client backends, including this one"
-                .to_owned(),
-        });
-        checks.push(Check {
-            name: "idle_in_transaction".to_owned(),
-            status: if idle > 0 {
-                Status::Warning
-            } else {
-                Status::Ok
-            },
-            measured: idle.to_string(),
-            detail: "sessions holding a transaction open while idle block vacuum and hold locks"
-                .to_owned(),
-        });
-    }
-
-    let rows = engine
-        .catalog_rows(
-            "SELECT count(*)::int8 FROM pg_catalog.pg_index i \
-             JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE NOT i.indisvalid AND n.nspname = $1",
-            &[&scoped],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let invalid: i64 = catalog::read_column(row, 0)?;
-        checks.push(Check {
-            name: "invalid_indexes".to_owned(),
-            status: if invalid > 0 {
-                Status::Warning
-            } else {
-                Status::Ok
-            },
-            measured: invalid.to_string(),
-            detail: format!(
-                "indexes in schema {scoped} left invalid by a failed concurrent build; reindex or drop them"
-            ),
-        });
-    }
-
-    let rows = engine
-        .catalog_rows(
-            &format!(
-                "SELECT count(*)::int8, COALESCE(sum(size_bytes), 0)::int8 FROM ({}) AS findings WHERE problem = 'unused'",
-                monitoring::indexes_health_sql(&scoped, engine.features())
-            ),
-            &[],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let unused: i64 = catalog::read_column(row, 0)?;
-        let bytes: i64 = catalog::read_column(row, 1)?;
-        checks.push(Check {
-            name: "unused_indexes".to_owned(),
-            status: if unused > 0 && bytes >= 64 * 1024 * 1024 {
-                Status::Warning
-            } else {
-                Status::Ok
-            },
-            measured: format!("{unused} using {bytes} bytes"),
-            detail: format!(
-                "indexes in schema {scoped} with zero scans since the statistics reset that are neither unique nor a primary key; pg_indexes_health lists them"
-            ),
-        });
-    }
-
-    let rows = engine
-        .catalog_rows(
-            &format!(
-                "SELECT COALESCE(sum(wasted_bytes) FILTER (WHERE NOT is_na), 0)::int8, COALESCE(sum(real_bytes) FILTER (WHERE NOT is_na), 0)::int8, COALESCE(bool_or(is_na), false) FROM ({}) AS bloat",
-                monitoring::bloat_sql(&scoped)
-            ),
-            &[],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let wasted_bytes: i64 = catalog::read_column(row, 0)?;
-        let total_bytes: i64 = catalog::read_column(row, 1)?;
-        let is_uncertain: bool = catalog::read_column(row, 2)?;
-        let ratio = if total_bytes == 0 {
-            0.0
-        } else {
-            wasted_bytes as f64 / total_bytes as f64
-        };
-        let status = if ratio >= 0.50 && wasted_bytes >= 1024 * 1024 * 1024 {
-            Status::Critical
-        } else if ratio >= 0.20 && wasted_bytes >= 64 * 1024 * 1024 {
-            Status::Warning
-        } else {
-            Status::Ok
-        };
-        checks.push(Check {
-            name: "bloat".to_owned(),
-            status,
-            measured: format!("{wasted_bytes} of {total_bytes} bytes"),
-            detail: format!(
-                "estimated wasted space across tables and B-tree indexes in schema {scoped} from pg_class and pg_stats{}; pg_bloat lists each relation",
-                if is_uncertain {
-                    " (some relations could not be estimated and are left out of the totals)"
-                } else {
-                    ""
-                }
-            ),
-        });
-    }
-
-    let rows = engine
-        .catalog_rows(
-            "SELECT pg_catalog.pg_is_in_recovery(), \
-             (CASE WHEN pg_catalog.pg_is_in_recovery() THEN COALESCE(pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_last_wal_receive_lsn(), pg_catalog.pg_last_wal_replay_lsn()), 0) ELSE 0 END)::int8, \
-             (CASE WHEN pg_catalog.pg_is_in_recovery() THEN COALESCE(EXTRACT(EPOCH FROM pg_catalog.now() - pg_catalog.pg_last_xact_replay_timestamp()), 0) ELSE 0 END)::float8, \
-             (SELECT count(*) FROM pg_catalog.pg_stat_replication)::int8, \
-             (SELECT COALESCE(max(pg_catalog.pg_wal_lsn_diff(sent_lsn, replay_lsn)), 0) FROM pg_catalog.pg_stat_replication)::int8, \
-             (SELECT count(*) FROM pg_catalog.pg_replication_slots WHERE NOT active)::int8, \
-             (SELECT COALESCE(max(CASE WHEN pg_catalog.pg_is_in_recovery() THEN 0 ELSE pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn) END), 0) \
-              FROM pg_catalog.pg_replication_slots WHERE NOT active)::int8",
-            &[],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let is_in_recovery: bool = catalog::read_column(row, 0)?;
-        let replay_lag: i64 = catalog::read_column(row, 1)?;
-        let replay_age: f64 = catalog::read_column(row, 2)?;
-        let standbys: i64 = catalog::read_column(row, 3)?;
-        let standby_lag: i64 = catalog::read_column(row, 4)?;
-        let inactive_slots: i64 = catalog::read_column(row, 5)?;
-        let kept_wal_bytes: i64 = catalog::read_column(row, 6)?;
-        const WARN_BYTES: i64 = 64 * 1024 * 1024;
-        const CRITICAL_BYTES: i64 = 1024 * 1024 * 1024;
-        let (status, value, detail) = if is_in_recovery {
-            let status = if replay_lag >= CRITICAL_BYTES || replay_age >= 300.0 {
-                Status::Critical
-            } else if replay_lag >= WARN_BYTES || replay_age >= 60.0 {
-                Status::Warning
-            } else {
-                Status::Ok
-            };
-            (
-                status,
-                format!("standby, {replay_lag} bytes behind"),
-                format!(
-                    "this server is a standby; {replay_lag} bytes received but not replayed, last replayed transaction {replay_age:.0} s ago"
-                ),
-            )
-        } else {
-            let status = if standby_lag >= CRITICAL_BYTES || kept_wal_bytes >= CRITICAL_BYTES {
-                Status::Critical
-            } else if inactive_slots > 0 || standby_lag >= WARN_BYTES {
-                Status::Warning
-            } else {
-                Status::Ok
-            };
-            (
-                status,
-                format!("primary, {standbys} standbys"),
-                format!(
-                    "{standbys} connected standbys with at most {standby_lag} bytes sent but not replayed; {inactive_slots} inactive replication slots holding {kept_wal_bytes} bytes of WAL; pg_replication lists each one"
-                ),
-            )
-        };
-        checks.push(Check {
-            name: "replication".to_owned(),
-            status,
-            measured: value,
-            detail,
-        });
-    }
-
-    let rows = engine
-        .catalog_rows(
-            "SELECT pg_catalog.pg_database_size(pg_catalog.current_database())::int8",
-            &[],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let size_bytes: i64 = catalog::read_column(row, 0)?;
-        checks.push(Check {
-            name: "database_size".to_owned(),
-            status: Status::Ok,
-            measured: format!("{size_bytes} bytes"),
-            detail: "total on-disk size of the connected database".to_owned(),
-        });
-    }
+    push(&mut checks, check_invalid_indexes(engine, &scoped).await?);
+    push(&mut checks, check_unused_indexes(engine, &scoped).await?);
+    push(&mut checks, check_bloat(engine, &scoped).await?);
+    push(&mut checks, check_replication(engine).await?);
+    push(&mut checks, check_database_size(engine).await?);
 
     Ok(HealthReport {
         server_warning: engine.features().version_warning(&details.server_version),
@@ -399,6 +110,324 @@ pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
         checks,
         notice: UNTRUSTED_NOTICE,
     })
+}
+
+fn push(checks: &mut Vec<Check>, check: Option<Check>) {
+    if let Some(check) = check {
+        checks.push(check);
+    }
+}
+
+async fn check_connections(engine: &Engine) -> Result<Option<Check>> {
+    let rows = engine
+        .catalog_rows(
+            "SELECT (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend')::int8, pg_catalog.current_setting('max_connections')::int8, pg_catalog.current_setting('superuser_reserved_connections')::int8",
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let used: i64 = catalog::read_column(row, 0)?;
+    let max: i64 = catalog::read_column(row, 1)?;
+    let reserved: i64 = catalog::read_column(row, 2)?;
+    let usable = (max - reserved).max(1);
+    let ratio = used as f64 / usable as f64;
+    let status = if ratio >= 0.95 {
+        Status::Critical
+    } else if ratio >= 0.80 {
+        Status::Warning
+    } else {
+        Status::Ok
+    };
+    Ok(Some(Check {
+        name: "connections".to_owned(),
+        status,
+        measured: format!("{used} of {usable}"),
+        detail: format!(
+            "{used} client backends against max_connections {max} minus {reserved} reserved"
+        ),
+    }))
+}
+
+async fn check_cache_hit(engine: &Engine) -> Result<Option<Check>> {
+    let rows = engine
+        .catalog_rows(
+            "SELECT COALESCE(sum(blks_hit), 0)::int8, COALESCE(sum(blks_read), 0)::int8 FROM pg_catalog.pg_stat_database WHERE datname = pg_catalog.current_database()",
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let hit: i64 = catalog::read_column(row, 0)?;
+    let read: i64 = catalog::read_column(row, 1)?;
+    let total_blocks = hit + read;
+    let ratio = if total_blocks == 0 {
+        1.0
+    } else {
+        hit as f64 / total_blocks as f64
+    };
+    let status = if total_blocks < 10_000 {
+        Status::Ok
+    } else if ratio < 0.80 {
+        Status::Critical
+    } else if ratio < 0.90 {
+        Status::Warning
+    } else {
+        Status::Ok
+    };
+    Ok(Some(Check {
+        name: "cache_hit_ratio".to_owned(),
+        status,
+        measured: format!("{:.3}", ratio),
+        detail: format!("{hit} buffer hits and {read} disk reads since the statistics reset"),
+    }))
+}
+
+async fn check_xid_age(engine: &Engine) -> Result<Option<Check>> {
+    let rows = engine
+        .catalog_rows(
+            "SELECT pg_catalog.age(d.datfrozenxid)::int8, pg_catalog.current_setting('autovacuum_freeze_max_age')::int8, (SELECT max(pg_catalog.age(datfrozenxid)) FROM pg_catalog.pg_database)::int8 FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()",
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let age: i64 = catalog::read_column(row, 0)?;
+    let freeze_max: i64 = catalog::read_column(row, 1)?;
+    let cluster_max: i64 = catalog::read_column(row, 2)?;
+    let status = if cluster_max >= 1_500_000_000 {
+        Status::Critical
+    } else if age >= freeze_max || cluster_max >= 1_000_000_000 {
+        Status::Warning
+    } else {
+        Status::Ok
+    };
+    Ok(Some(Check {
+        name: "transaction_id_age".to_owned(),
+        status,
+        measured: age.to_string(),
+        detail: format!(
+            "this database's oldest transaction ID is {age} old; autovacuum freezes at {freeze_max}; the cluster maximum is {cluster_max} and wraparound protection stops writes near 2 billion"
+        ),
+    }))
+}
+
+async fn checks_transactions(engine: &Engine) -> Result<Vec<Check>> {
+    let rows = engine
+        .catalog_rows(
+            "SELECT COALESCE(max(EXTRACT(EPOCH FROM pg_catalog.now() - xact_start)), 0)::float8, (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE state = 'idle in transaction')::int8 FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend' AND xact_start IS NOT NULL",
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(Vec::new());
+    };
+    let longest: f64 = catalog::read_column(row, 0)?;
+    let idle: i64 = catalog::read_column(row, 1)?;
+    let status = if longest >= 3_600.0 {
+        Status::Critical
+    } else if longest >= 300.0 {
+        Status::Warning
+    } else {
+        Status::Ok
+    };
+    Ok(vec![
+        Check {
+            name: "longest_transaction".to_owned(),
+            status,
+            measured: format!("{longest:.0} s"),
+            detail: "the longest open transaction across client backends, including this one"
+                .to_owned(),
+        },
+        Check {
+            name: "idle_in_transaction".to_owned(),
+            status: if idle > 0 {
+                Status::Warning
+            } else {
+                Status::Ok
+            },
+            measured: idle.to_string(),
+            detail: "sessions holding a transaction open while idle block vacuum and hold locks"
+                .to_owned(),
+        },
+    ])
+}
+
+async fn check_invalid_indexes(engine: &Engine, scoped: &str) -> Result<Option<Check>> {
+    let rows = engine
+        .catalog_rows(
+            "SELECT count(*)::int8 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT i.indisvalid AND n.nspname = $1",
+            &[&scoped],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let invalid: i64 = catalog::read_column(row, 0)?;
+    Ok(Some(Check {
+        name: "invalid_indexes".to_owned(),
+        status: if invalid > 0 {
+            Status::Warning
+        } else {
+            Status::Ok
+        },
+        measured: invalid.to_string(),
+        detail: format!(
+            "indexes in schema {scoped} left invalid by a failed concurrent build; reindex or drop them"
+        ),
+    }))
+}
+
+async fn check_unused_indexes(engine: &Engine, scoped: &str) -> Result<Option<Check>> {
+    let rows = engine
+        .catalog_rows(
+            &format!(
+                "SELECT count(*)::int8, COALESCE(sum(size_bytes), 0)::int8 FROM ({}) AS findings WHERE problem = 'unused'",
+                monitoring::indexes_health_sql(scoped, engine.features())
+            ),
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let unused: i64 = catalog::read_column(row, 0)?;
+    let bytes: i64 = catalog::read_column(row, 1)?;
+    Ok(Some(Check {
+        name: "unused_indexes".to_owned(),
+        status: if unused > 0 && bytes >= 64 * 1024 * 1024 {
+            Status::Warning
+        } else {
+            Status::Ok
+        },
+        measured: format!("{unused} using {bytes} bytes"),
+        detail: format!(
+            "indexes in schema {scoped} with zero scans since the statistics reset that are neither unique nor a primary key; pg_indexes_health lists them"
+        ),
+    }))
+}
+
+async fn check_bloat(engine: &Engine, scoped: &str) -> Result<Option<Check>> {
+    let rows = engine
+        .catalog_rows(
+            &format!(
+                "SELECT COALESCE(sum(wasted_bytes) FILTER (WHERE NOT is_na), 0)::int8, COALESCE(sum(real_bytes) FILTER (WHERE NOT is_na), 0)::int8, COALESCE(bool_or(is_na), false) FROM ({}) AS bloat",
+                monitoring::bloat_sql(scoped)
+            ),
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let wasted_bytes: i64 = catalog::read_column(row, 0)?;
+    let total_bytes: i64 = catalog::read_column(row, 1)?;
+    let is_uncertain: bool = catalog::read_column(row, 2)?;
+    let ratio = if total_bytes == 0 {
+        0.0
+    } else {
+        wasted_bytes as f64 / total_bytes as f64
+    };
+    let status = if ratio >= 0.50 && wasted_bytes >= 1024 * 1024 * 1024 {
+        Status::Critical
+    } else if ratio >= 0.20 && wasted_bytes >= 64 * 1024 * 1024 {
+        Status::Warning
+    } else {
+        Status::Ok
+    };
+    Ok(Some(Check {
+        name: "bloat".to_owned(),
+        status,
+        measured: format!("{wasted_bytes} of {total_bytes} bytes"),
+        detail: format!(
+            "estimated wasted space across tables and B-tree indexes in schema {scoped} from pg_class and pg_stats{}; pg_bloat lists each relation",
+            if is_uncertain {
+                " (some relations could not be estimated and are left out of the totals)"
+            } else {
+                ""
+            }
+        ),
+    }))
+}
+
+async fn check_replication(engine: &Engine) -> Result<Option<Check>> {
+    let rows = engine
+        .catalog_rows(
+            "SELECT pg_catalog.pg_is_in_recovery(), (CASE WHEN pg_catalog.pg_is_in_recovery() THEN COALESCE(pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_last_wal_receive_lsn(), pg_catalog.pg_last_wal_replay_lsn()), 0) ELSE 0 END)::int8, (CASE WHEN pg_catalog.pg_is_in_recovery() THEN COALESCE(EXTRACT(EPOCH FROM pg_catalog.now() - pg_catalog.pg_last_xact_replay_timestamp()), 0) ELSE 0 END)::float8, (SELECT count(*) FROM pg_catalog.pg_stat_replication)::int8, (SELECT COALESCE(max(pg_catalog.pg_wal_lsn_diff(sent_lsn, replay_lsn)), 0) FROM pg_catalog.pg_stat_replication)::int8, (SELECT count(*) FROM pg_catalog.pg_replication_slots WHERE NOT active)::int8, (SELECT COALESCE(max(CASE WHEN pg_catalog.pg_is_in_recovery() THEN 0 ELSE pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn) END), 0) FROM pg_catalog.pg_replication_slots WHERE NOT active)::int8",
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let is_in_recovery: bool = catalog::read_column(row, 0)?;
+    let replay_lag: i64 = catalog::read_column(row, 1)?;
+    let replay_age: f64 = catalog::read_column(row, 2)?;
+    let standbys: i64 = catalog::read_column(row, 3)?;
+    let standby_lag: i64 = catalog::read_column(row, 4)?;
+    let inactive_slots: i64 = catalog::read_column(row, 5)?;
+    let kept_wal_bytes: i64 = catalog::read_column(row, 6)?;
+    const WARN_BYTES: i64 = 64 * 1024 * 1024;
+    const CRITICAL_BYTES: i64 = 1024 * 1024 * 1024;
+    let (status, value, detail) = if is_in_recovery {
+        let status = if replay_lag >= CRITICAL_BYTES || replay_age >= 300.0 {
+            Status::Critical
+        } else if replay_lag >= WARN_BYTES || replay_age >= 60.0 {
+            Status::Warning
+        } else {
+            Status::Ok
+        };
+        (
+            status,
+            format!("standby, {replay_lag} bytes behind"),
+            format!(
+                "this server is a standby; {replay_lag} bytes received but not replayed, last replayed transaction {replay_age:.0} s ago"
+            ),
+        )
+    } else {
+        let status = if standby_lag >= CRITICAL_BYTES || kept_wal_bytes >= CRITICAL_BYTES {
+            Status::Critical
+        } else if inactive_slots > 0 || standby_lag >= WARN_BYTES {
+            Status::Warning
+        } else {
+            Status::Ok
+        };
+        (
+            status,
+            format!("primary, {standbys} standbys"),
+            format!(
+                "{standbys} connected standbys with at most {standby_lag} bytes sent but not replayed; {inactive_slots} inactive replication slots holding {kept_wal_bytes} bytes of WAL; pg_replication lists each one"
+            ),
+        )
+    };
+    Ok(Some(Check {
+        name: "replication".to_owned(),
+        status,
+        measured: value,
+        detail,
+    }))
+}
+
+async fn check_database_size(engine: &Engine) -> Result<Option<Check>> {
+    let rows = engine
+        .catalog_rows(
+            "SELECT pg_catalog.pg_database_size(pg_catalog.current_database())::int8",
+            &[],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let size_bytes: i64 = catalog::read_column(row, 0)?;
+    Ok(Some(Check {
+        name: "database_size".to_owned(),
+        status: Status::Ok,
+        measured: format!("{size_bytes} bytes"),
+        detail: "total on-disk size of the connected database".to_owned(),
+    }))
 }
 
 pub fn health(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
@@ -566,8 +595,12 @@ fn hide_local_paths(report: &mut DoctorReport) {
             hidden.clone_into(&mut line.text);
         }
     }
+    let audit_path = report.audit_path.clone();
     if report.audit_path.is_some() {
         report.audit_path = Some(hidden.to_owned());
+    }
+    if let (Some(path), Some(warning)) = (audit_path, report.audit_warning.as_mut()) {
+        *warning = warning.replace(&path, hidden);
     }
     for program in &mut report.host_programs {
         if program.path.is_some() {

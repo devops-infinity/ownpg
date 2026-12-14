@@ -229,60 +229,108 @@ fn masked_names(sql: &str, rules: &[MaskRule]) -> Result<Vec<(String, String)>> 
     let Ok(tree) = serde_json::to_value(&parsed.protobuf) else {
         return Ok(pairs);
     };
-    let Some(targets) = tree
+    let masked_columns: Vec<&str> = rules.iter().map(|rule| rule.column.as_str()).collect();
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    let mut projected: Vec<(String, usize)> = Vec::new();
+    collect_masked_names(&tree, &masked_columns, &mut seen);
+    if let Some(targets) = tree
         .pointer("/stmts/0/stmt/node/SelectStmt/target_list")
         .and_then(serde_json::Value::as_array)
-    else {
-        return Ok(pairs);
-    };
-    for target in targets {
-        let Some(res) = target.get("ResTarget") else {
-            continue;
-        };
-        let Some(target_value) = res.get("val") else {
-            continue;
-        };
-        if let Some(column) = direct_column(target_value) {
-            if let Some(rule) = rules.iter().find(|rule| rule.column == column) {
-                let output_name = res
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(column);
-                if !pairs.iter().any(|(name, _)| name == output_name) {
-                    pairs.push((output_name.to_owned(), rule.strategy.clone()));
-                }
+    {
+        for target in targets {
+            let Some(res) = target.get("node").and_then(|node| node.get("ResTarget")) else {
+                continue;
+            };
+            let Some(target_value) = res.get("val") else {
+                continue;
+            };
+            let Some(column) = direct_column(target_value) else {
+                continue;
+            };
+            if !masked_columns.contains(&column) {
+                continue;
             }
-        } else if contains_masked(target_value, rules) {
+            bump(&mut projected, column);
+            let Some(rule) = rules.iter().find(|rule| rule.column == column) else {
+                continue;
+            };
+            let output_name = res
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(column);
+            if !pairs.iter().any(|(name, _)| name == output_name) {
+                pairs.push((output_name.to_owned(), rule.strategy.clone()));
+            }
+        }
+    }
+    for (column, count) in seen {
+        if count != count_of(&projected, &column) {
             return Err(Error::ArgumentInvalid {
                 argument: "sql".to_owned(),
-                detail: "a projection over a masked column cannot be masked safely; select the column directly or with an alias".to_owned(),
+                detail: format!(
+                    "the masked column `{column}` is used outside a plain projected column; select it directly or with an alias, and filter or sort on a column that is not masked"
+                ),
             });
         }
     }
     Ok(pairs)
 }
 
+fn bump(counts: &mut Vec<(String, usize)>, name: &str) {
+    if let Some((_, count)) = counts.iter_mut().find(|(seen, _)| seen == name) {
+        *count += 1;
+        return;
+    }
+    counts.push((name.to_owned(), 1));
+}
+
+fn count_of(counts: &[(String, usize)], name: &str) -> usize {
+    counts
+        .iter()
+        .find(|(seen, _)| seen == name)
+        .map_or(0, |(_, count)| *count)
+}
+
+fn collect_masked_names(
+    node: &serde_json::Value,
+    masked: &[&str],
+    counts: &mut Vec<(String, usize)>,
+) {
+    match node {
+        serde_json::Value::String(text) => {
+            if masked.contains(&text.as_str()) {
+                bump(counts, text);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_masked_names(item, masked, counts);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            let is_res_target = object.contains_key("val") && object.contains_key("name");
+            for (key, value) in object {
+                if is_res_target && key == "name" {
+                    continue;
+                }
+                collect_masked_names(value, masked, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn direct_column(node: &serde_json::Value) -> Option<&str> {
-    node.get("ColumnRef")?
+    node.get("node")?
+        .get("ColumnRef")?
         .get("fields")?
         .as_array()?
         .last()?
+        .get("node")?
         .get("String")?
         .get("sval")?
         .as_str()
-}
-
-fn contains_masked(node: &serde_json::Value, rules: &[MaskRule]) -> bool {
-    match node {
-        serde_json::Value::Object(fields) => fields.iter().any(|(key, child)| {
-            (key == "ColumnRef"
-                && direct_column(node)
-                    .is_some_and(|column| rules.iter().any(|rule| rule.column == column)))
-                || contains_masked(child, rules)
-        }),
-        serde_json::Value::Array(items) => items.iter().any(|child| contains_masked(child, rules)),
-        _ => false,
-    }
 }
 
 pub fn rules(call: Call, args: MaskingArgs) -> BoxFuture<'static, Outcome> {
@@ -473,6 +521,37 @@ mod tests {
             rows.rows[0][0],
             Some(Cell::Text("alice@example.com".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_bare_column_or_its_alias_carries_the_mask_rule() {
+        let rules = [rule("email")];
+        let plain = masked_names("SELECT email FROM users", &rules).unwrap();
+        assert!(plain.contains(&("email".to_owned(), "email".to_owned())));
+        let aliased = masked_names("SELECT email AS contact FROM users", &rules).unwrap();
+        assert!(aliased.contains(&("contact".to_owned(), "email".to_owned())));
+        let star = masked_names("SELECT * FROM users", &rules).unwrap();
+        assert!(star.contains(&("email".to_owned(), "email".to_owned())));
+    }
+
+    #[test]
+    fn a_masked_column_behind_a_subquery_alias_is_refused() {
+        let rules = [rule("email")];
+        let hidden = "SELECT * FROM (SELECT email AS contact FROM users) s";
+        assert!(masked_names(hidden, &rules).is_err());
+        let whole_row = "SELECT (users).email AS contact FROM users";
+        assert!(masked_names(whole_row, &rules).is_err());
+    }
+
+    #[test]
+    fn a_masked_column_outside_the_projection_is_refused() {
+        let rules = [rule("email")];
+        let predicate = "SELECT count(*) FROM users WHERE email::int = 1";
+        assert!(masked_names(predicate, &rules).is_err());
+        let ordered = "SELECT email FROM users ORDER BY email";
+        assert!(masked_names(ordered, &rules).is_err());
+        let unmasked = "SELECT count(*) FROM users WHERE id = 1";
+        assert!(masked_names(unmasked, &rules).is_ok());
     }
 
     #[test]

@@ -193,7 +193,7 @@ impl LibpqLayer {
                         })?);
                 }
                 "gssencmode" if keyword_value == "require" => {
-                    return Err(cannot_honor(key, keyword_value));
+                    return Err(cannot_honor(key));
                 }
                 "gssencmode" | "sslcertmode"
                     if keyword_value == "disable" || keyword_value == "allow" => {}
@@ -207,20 +207,20 @@ impl LibpqLayer {
                 | "ssl_min_protocol_version"
                 | "min_protocol_version"
                 | "max_protocol_version"
-                | "scram_server_key" => return Err(cannot_honor(key, keyword_value)),
+                | "scram_server_key" => return Err(cannot_honor(key)),
                 other if IGNORED_KEYWORDS.contains(&other) => {
                     if !layer.ignored_keys.iter().any(|seen| seen == other) {
                         layer.ignored_keys.push(other.to_owned());
                     }
                 }
                 other if REFUSED_KEYWORDS.contains(&other) => {
-                    return Err(cannot_honor(other, keyword_value));
+                    return Err(cannot_honor(other));
                 }
                 other => {
                     return Err(Error::ConfigInvalid {
                         setting: other.to_owned(),
-                        value: keyword_value.to_owned(),
-                        detail: "not a libpq connection keyword".to_owned(),
+                        value: "<withheld>".to_owned(),
+                        detail: "not a libpq connection keyword, and the value is never echoed because a mistyped keyword can carry a secret".to_owned(),
                     });
                 }
             }
@@ -261,11 +261,11 @@ impl LibpqLayer {
     }
 }
 
-fn cannot_honor(keyword: &str, keyword_value: &str) -> Error {
+fn cannot_honor(keyword: &str) -> Error {
     Error::ConfigInvalid {
         setting: keyword.to_owned(),
-        value: keyword_value.to_owned(),
-        detail: "OwnPG cannot honor this libpq setting, so it refuses to connect without it; remove it or connect with a client that supports it".to_owned(),
+        value: "<withheld>".to_owned(),
+        detail: "OwnPG cannot honor this libpq setting, so it refuses to connect without it; the value is never echoed because a refused setting can carry a secret; remove it or connect with a client that supports it".to_owned(),
     }
 }
 
@@ -550,6 +550,7 @@ pub enum PasswordFileOutcome {
 pub fn password_from_file(
     path: &Path,
     host: Option<&str>,
+    hostaddr: Option<&str>,
     port: u16,
     database: &str,
     user: &str,
@@ -567,7 +568,10 @@ pub fn password_from_file(
     let text = read_capped_handle(file, path)?;
     let host_key = match host {
         Some(host) if !super::presets::is_socket_directory(host) => host,
-        _ => LOCALHOST,
+        _ => hostaddr
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+            .unwrap_or(LOCALHOST),
     };
     let port_text = port.to_string();
     for raw in text.lines() {
@@ -803,29 +807,51 @@ mod tests {
             "pgpass",
             "# comment\ndb.internal:5432:app:reader:first\n*:*:app:writer:se\\:cret\nlocalhost:*:*:*:local\n",
         );
-        let found = password_from_file(&path, Some("db.internal"), 5432, "app", "reader").unwrap();
+        let found =
+            password_from_file(&path, Some("db.internal"), None, 5432, "app", "reader").unwrap();
         assert_eq!(
             found,
             PasswordFileOutcome::Found(Secret::new("first".to_owned()))
         );
-        let escaped = password_from_file(&path, Some("other"), 5433, "app", "writer").unwrap();
+        let escaped =
+            password_from_file(&path, Some("other"), None, 5433, "app", "writer").unwrap();
         assert_eq!(
             escaped,
             PasswordFileOutcome::Found(Secret::new("se:cret".to_owned()))
         );
-        let socket = password_from_file(&path, None, 5432, "any", "anyone").unwrap();
+        let socket = password_from_file(&path, None, None, 5432, "any", "anyone").unwrap();
         assert_eq!(
             socket,
             PasswordFileOutcome::Found(Secret::new("local".to_owned()))
         );
         let socket_outcome =
-            password_from_file(&path, Some("/tmp"), 5432, "any", "anyone").unwrap();
+            password_from_file(&path, Some("/tmp"), None, 5432, "any", "anyone").unwrap();
         assert_eq!(
             socket_outcome,
             PasswordFileOutcome::Found(Secret::new("local".to_owned()))
         );
-        let none = password_from_file(&path, Some("nope"), 1, "x", "y").unwrap();
+        let none = password_from_file(&path, Some("nope"), None, 1, "x", "y").unwrap();
         assert_eq!(none, PasswordFileOutcome::NoMatch);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_localhost_entry_is_not_released_to_a_chosen_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = private_file(
+            directory.path(),
+            "pgpass",
+            "localhost:*:*:*:local\n10.0.0.7:5432:*:*:address\n",
+        );
+        let chosen =
+            password_from_file(&path, None, Some("10.0.0.7"), 5432, "app", "reader").unwrap();
+        assert_eq!(
+            chosen,
+            PasswordFileOutcome::Found(Secret::new("address".to_owned()))
+        );
+        let unlisted =
+            password_from_file(&path, None, Some("10.0.0.8"), 5432, "app", "reader").unwrap();
+        assert_eq!(unlisted, PasswordFileOutcome::NoMatch);
     }
 
     #[cfg(unix)]
@@ -835,7 +861,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = private_file(directory.path(), "pgpass", "*:*:*:*:pw\n");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let outcome = password_from_file(&path, None, 5432, "a", "b").unwrap();
+        let outcome = password_from_file(&path, None, None, 5432, "a", "b").unwrap();
         assert!(matches!(
             outcome,
             PasswordFileOutcome::IgnoredPermissions { mode: 0o644, .. }
@@ -846,7 +872,7 @@ mod tests {
     fn a_missing_password_file_is_reported_as_missing() {
         let directory = tempfile::tempdir().unwrap();
         let outcome =
-            password_from_file(&directory.path().join("none"), None, 5432, "a", "b").unwrap();
+            password_from_file(&directory.path().join("none"), None, None, 5432, "a", "b").unwrap();
         assert_eq!(outcome, PasswordFileOutcome::Missing);
     }
 

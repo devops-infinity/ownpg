@@ -392,7 +392,7 @@ impl Connector {
                 user,
             }];
         }
-        let mut candidates: Vec<Candidate> = presets::socket_directories()
+        let mut candidates: Vec<Candidate> = presets::discovery_socket_directories()
             .into_iter()
             .map(|directory| Candidate {
                 endpoint: Endpoint::Socket { directory, port },
@@ -857,11 +857,11 @@ pub fn describe_sqlstate(error: &tokio_postgres::Error) -> Error {
     match error.as_db_error() {
         Some(db) => Error::SqlFailed {
             sqlstate: Some(db.code().code().to_owned()),
-            message: db.message().to_owned(),
+            message: crate::shape::sanitize(db.message()),
         },
         None => Error::SqlFailed {
             sqlstate: None,
-            message: error.to_string(),
+            message: crate::shape::sanitize(&error.to_string()),
         },
     }
 }
@@ -919,7 +919,7 @@ mod tests {
         );
         let connector = Connector::new(Arc::new(settings));
         let candidates = connector.candidates();
-        let sockets = presets::socket_directories().len();
+        let sockets = presets::discovery_socket_directories().len();
         assert_eq!(candidates.len(), sockets + 1);
         for candidate in &candidates[..sockets] {
             assert!(candidate.endpoint.is_socket());

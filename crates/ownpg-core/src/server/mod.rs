@@ -48,6 +48,7 @@ pub fn ensure_tls_provider() {
 }
 
 pub const LIST_TTL_MS: u64 = 60_000;
+const MAX_TOOL_NAME_CHARS: usize = 64;
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(1);
 pub const SHUTDOWN_HEADROOM: Duration = Duration::from_secs(2);
 pub const SUPPORTED_VERSIONS: &[ProtocolVersion] =
@@ -567,6 +568,24 @@ impl Server {
         }
     }
 
+    async fn admit(
+        &self,
+        route: &Route,
+        principal: &Principal,
+        name: &str,
+        started: Instant,
+    ) -> Option<crate::error::Error> {
+        if let Err(error) = self.policy.check(&principal.name, name, started) {
+            return Some(error);
+        }
+        if !principal.allows(route.spec.scope) {
+            return Some(crate::error::Error::ScopeInsufficient {
+                scope: route.spec.scope.to_owned(),
+            });
+        }
+        self.audit_admits(route.spec.is_read_only).await.err()
+    }
+
     pub async fn call(
         &self,
         name: &str,
@@ -586,34 +605,7 @@ impl Server {
             older_peer,
             principal,
         } = round_trip;
-        if let Err(error) = self.policy.check(&principal.name, name, started) {
-            let outcome: Outcome = Err(error.into());
-            self.record_tool_call(
-                name,
-                &outcome,
-                request_id,
-                call_id,
-                started.elapsed(),
-                &principal,
-            );
-            return Some(outcome);
-        }
-        if !principal.allows(route.spec.scope) {
-            let outcome: Outcome = Err(crate::error::Error::ScopeInsufficient {
-                scope: route.spec.scope.to_owned(),
-            }
-            .into());
-            self.record_tool_call(
-                name,
-                &outcome,
-                request_id,
-                call_id,
-                started.elapsed(),
-                &principal,
-            );
-            return Some(outcome);
-        }
-        if let Err(error) = self.audit_admits(route.spec.is_read_only).await {
+        if let Some(error) = self.admit(route, &principal, name, started).await {
             let outcome: Outcome = Err(error.into());
             self.record_tool_call(
                 name,
@@ -1061,12 +1053,19 @@ impl ServerHandler for Server {
     ) -> std::result::Result<CallToolResponse, ErrorData> {
         let name = request.name.to_string();
         let request_id = request_id_from(&context);
-        let span = tracing::info_span!("tool", tool = ?name, request_id = %request_id);
+        let span_name: String = name.chars().take(MAX_TOOL_NAME_CHARS).collect();
+        let span = tracing::info_span!("tool", tool = %span_name, request_id = %request_id);
         async move {
             let arguments = request.arguments.unwrap_or_default();
             let principal = self.principal_for(&context);
             let next_arguments = arguments.clone();
-            let is_read_only = self.route(&name).is_some_and(|route| route.spec.is_read_only);
+            let Some(route) = self.route(&name) else {
+                return Err(ErrorData::invalid_params(
+                    format!("tool not found: {span_name}"),
+                    None,
+                ));
+            };
+            let is_read_only = route.spec.is_read_only;
             if tasks::is_task_tool(&name)
                 && context
                     .client_capabilities()

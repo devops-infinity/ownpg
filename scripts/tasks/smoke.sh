@@ -117,6 +117,7 @@ curl -fsS -X POST "${TOKEN_HEADER[@]}" \
 curl -fsS "${TOKEN_HEADER[@]}" "$BASE/metrics" >"$WORK/metrics.json"
 curl -fsS "${TOKEN_HEADER[@]}" "$BASE/metrics/prometheus" >"$WORK/prometheus.txt"
 mkdir -p "$WORK/migrations"
+chmod 700 "$WORK/migrations"
 printf 'SELECT 1;\n' >"$WORK/migrations/0001_smoke.sql"
 if [[ "$(has_tool pg_topology)" == yes ]]; then
 	curl -fsS -X POST "${TOKEN_HEADER[@]}" \

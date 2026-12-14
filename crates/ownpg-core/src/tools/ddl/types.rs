@@ -19,15 +19,23 @@ const TYPE_DESCRIPTION: &str = "Create, alter, rename, or drop a type in the sco
 
 const EXTENSION_DESCRIPTION: &str = "Create, update, or drop an extension, or list the extensions available on the server. create installs the extension into the scoped schema unless the extension is not relocatable. A short, fixed list of extensions that grant OS-level or arbitrary-network access is refused. drop is destructive and needs confirm: true or the confirmation prompt.";
 
-const DENIED_EXTENSIONS: [&str; 8] = [
+const DENIED_EXTENSIONS: [&str; 16] = [
     "plpythonu",
     "plpython3u",
     "plperlu",
     "pltclu",
+    "plv8",
     "dblink",
     "postgres_fdw",
     "file_fdw",
     "adminpack",
+    "http",
+    "pg_net",
+    "aws_s3",
+    "mysql_fdw",
+    "oracle_fdw",
+    "tds_fdw",
+    "ogr_fdw",
 ];
 
 fn refuse_dangerous_extension(name: &str) -> Result<()> {

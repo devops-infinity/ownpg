@@ -231,6 +231,12 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
     assert_eq!(failure["code"], "argument.invalid", "{failure}");
 
     let old_bindir = PathBuf::from(&dump_path).parent().unwrap().to_path_buf();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&old_bindir, std::fs::Permissions::from_mode(0o700))
+            .expect("the bindir mode");
+    }
     let upgrade = rig
         .ok(
             "pg_upgrade_check",

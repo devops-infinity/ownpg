@@ -215,15 +215,39 @@ pub fn returns_type(argument: &str, text: &str) -> Result<String> {
     let probe = format!(
         "CREATE FUNCTION ownpg_probe_fn() RETURNS {trimmed} LANGUAGE sql AS $$ SELECT 1 $$"
     );
+    let baseline =
+        "CREATE FUNCTION ownpg_probe_fn() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$".to_owned();
     let parsed = classified_fragment(argument, trimmed, &probe, "a return type")?;
-    if parsed.kind != "CreateFunctionStmt" {
+    if parsed.kind != "CreateFunctionStmt" || carries_function_options(&probe, &baseline) {
         return Err(invalid_argument(
             argument,
-            format!("`{trimmed}` is not a plain return type"),
+            format!(
+                "`{trimmed}` is not a plain return type; a function option such as security_definer belongs in its own argument"
+            ),
         ));
     }
     refuse_classified(&parsed)?;
     Ok(trimmed.to_owned())
+}
+
+fn carries_function_options(probe: &str, baseline: &str) -> bool {
+    match (
+        function_option_count(probe),
+        function_option_count(baseline),
+    ) {
+        (Some(candidate), Some(reference)) => candidate > reference,
+        _ => true,
+    }
+}
+
+fn function_option_count(sql: &str) -> Option<usize> {
+    let parsed = pg_query::parse(sql, 0).ok()?;
+    let tree = serde_json::to_value(&parsed.protobuf).ok()?;
+    Some(
+        tree.pointer("/stmts/0/stmt/node/CreateFunctionStmt/options")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len),
+    )
 }
 
 pub fn expression(argument: &str, text: &str) -> Result<String> {
@@ -353,6 +377,16 @@ fn split_qualified(name: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_return_type_is_a_type_and_never_a_function_option() {
+        for allowed in ["int", "numeric", "SETOF int", "TABLE (a int)", "int[]"] {
+            assert!(returns_type("returns", allowed).is_ok(), "{allowed}");
+        }
+        for refused in ["int SECURITY DEFINER", "int LANGUAGE plpgsql", "int WINDOW"] {
+            assert!(returns_type("returns", refused).is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn names_split_on_the_unquoted_dot_and_fold_case_outside_quotes() {

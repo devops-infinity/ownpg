@@ -113,23 +113,36 @@ pub(crate) async fn capture_program(
     }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    match tokio::time::timeout(timeout, command.output()).await {
-        Ok(Ok(output)) => Ok(Captured {
-            exit_code: output.status.code(),
-            stdout: String::from_utf8_lossy(
-                output
-                    .stdout
-                    .get(..CAPTURE_BYTE_CAP)
-                    .unwrap_or(&output.stdout),
-            )
-            .into_owned(),
-            stderr: String::from_utf8_lossy(
-                output
-                    .stderr
-                    .get(..CAPTURE_BYTE_CAP)
-                    .unwrap_or(&output.stderr),
-            )
-            .into_owned(),
+    command.kill_on_drop(true);
+    let mut child = command.spawn().map_err(|error| Error::SubprocessFailed {
+        program: program.to_owned(),
+        status: error.to_string(),
+    })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let collect = async {
+        let (stdout, stderr) = tokio::join!(
+            async {
+                match stdout_pipe {
+                    Some(pipe) => read_capped(pipe).await,
+                    None => Ok(Vec::new()),
+                }
+            },
+            async {
+                match stderr_pipe {
+                    Some(pipe) => read_capped(pipe).await,
+                    None => Ok(Vec::new()),
+                }
+            },
+        );
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, stdout?, stderr?))
+    };
+    match tokio::time::timeout(timeout, collect).await {
+        Ok(Ok((status, stdout, stderr))) => Ok(Captured {
+            exit_code: status.code(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
             timed_out: false,
         }),
         Ok(Err(error)) => Err(Error::SubprocessFailed {
@@ -143,6 +156,26 @@ pub(crate) async fn capture_program(
             timed_out: true,
         }),
     }
+}
+
+async fn read_capped<R>(mut reader: R) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+    let mut kept = Vec::new();
+    let mut chunk = vec![0_u8; 16 * 1024];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        let room = CAPTURE_BYTE_CAP.saturating_sub(kept.len());
+        if let Some(part) = chunk.get(..read.min(room)) {
+            kept.extend_from_slice(part);
+        }
+    }
+    Ok(kept)
 }
 
 pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
@@ -371,7 +404,7 @@ pub(crate) fn output_dir(call: &Call) -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn others_write_mode(path: &Path) -> Result<Option<u32>> {
+pub(crate) fn others_write_mode(path: &Path) -> Result<Option<u32>> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).map_err(|source| Error::ConfigUnreadable {
         path: path.to_path_buf(),
@@ -382,7 +415,7 @@ fn others_write_mode(path: &Path) -> Result<Option<u32>> {
 }
 
 #[cfg(not(unix))]
-fn others_write_mode(_path: &Path) -> Result<Option<u32>> {
+pub(crate) fn others_write_mode(_path: &Path) -> Result<Option<u32>> {
     Ok(None)
 }
 
@@ -547,6 +580,18 @@ fn absolute_directory(argument: &str, directory_text: &str) -> Result<PathBuf> {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
             detail: "an absolute path to an existing directory on this host is required".to_owned(),
+        });
+    }
+    Ok(path)
+}
+
+fn private_bindir(argument: &str, path: PathBuf) -> Result<PathBuf> {
+    if let Some(mode) = others_write_mode(&path)? {
+        return Err(Error::ArgumentInvalid {
+            argument: argument.to_owned(),
+            detail: format!(
+                "other users can write into the program directory (mode {mode:o}); an executable search path must be one only you or the package manager can change"
+            ),
         });
     }
     Ok(path)
@@ -1485,7 +1530,10 @@ pub struct UpgradeCheckArgs {
 pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = output_dir(&call)?;
-        let old_bindir = absolute_directory("old_bindir", &args.old_bindir)?;
+        let old_bindir = private_bindir(
+            "old_bindir",
+            absolute_directory("old_bindir", &args.old_bindir)?,
+        )?;
         let old_datadir = absolute_directory("old_datadir", &args.old_datadir)?;
         let new_datadir = absolute_directory("new_datadir", &args.new_datadir)?;
         let new_bindir = if args.new_bindir.trim().is_empty() {
@@ -1495,7 +1543,10 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
                     name: "pg_upgrade".to_owned(),
                 })?
         } else {
-            absolute_directory("new_bindir", &args.new_bindir)?
+            private_bindir(
+                "new_bindir",
+                absolute_directory("new_bindir", &args.new_bindir)?,
+            )?
         };
         let details = call.engine().details().await;
         let mut arguments = vec![
