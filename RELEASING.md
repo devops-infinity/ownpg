@@ -1,6 +1,6 @@
 # Releasing OwnPG
 
-This is the checklist for shipping an OwnPG release from a machine with the tools and accounts below. One release puts the same version on crates.io, on the GitHub release pages of `devops-infinity/ownpg` and `devops-infinity/ownpg-releases`, in the Homebrew tap, on npm, in the container registry, and in the MCP Registry. `scripts/release.sh` does all of it except the MCP Registry, which you publish by hand at the end.
+This is the checklist for shipping an OwnPG release from a machine with the tools and accounts below. One release puts the same version on crates.io, on the GitHub release pages of `devops-infinity/ownpg` and `devops-infinity/ownpg-releases`, in the Homebrew tap, on npm, in the container registry, and in the MCP Registry, with `THIRD_PARTY_NOTICES` and a CycloneDX 1.7 SBOM beside the archives. `scripts/release.sh` does all of it except the MCP Registry, which you publish by hand at the end.
 
 A release takes about an hour. Most of that is building the eight prebuilt binaries.
 
@@ -10,7 +10,7 @@ Do this once per machine. `scripts/release.sh` checks the tools it invokes, the 
 
 ### Tools
 
-- Rust: rustup installs the toolchain that `rust-toolchain.toml` names. Add the seven cross targets, plus the LLVM tools the Windows ARM64 build needs:
+- Rust: rustup installs the toolchain that `rust-toolchain.toml` names. Add every target in `Cargo.toml` except the host's own; the commands below assume an Apple Silicon macOS host, where `aarch64-apple-darwin` is native. Add the LLVM tools the Windows ARM64 build needs:
 
   ```bash
   rustup target add x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-pc-windows-msvc
@@ -20,13 +20,14 @@ Do this once per machine. `scripts/release.sh` checks the tools it invokes, the 
 - Homebrew packages:
 
   ```bash
-  brew install zig jq minisign gh mcp-publisher gitleaks shellcheck shfmt bats-core
+  brew install zig jq minisign gh mcp-publisher gitleaks shellcheck shfmt bats-core python3
   ```
 
 - Cargo tools. `dist` has to match `cargo-dist-version` in `Cargo.toml` exactly, which is 0.34.0:
 
   ```bash
-  cargo install --locked cargo-nextest cargo-audit cargo-deny cargo-machete cargo-about cargo-auditable cargo-cyclonedx cargo-semver-checks cargo-zigbuild cargo-xwin
+  cargo install --locked cargo-nextest cargo-audit cargo-deny cargo-machete cargo-auditable cargo-cyclonedx cargo-semver-checks cargo-zigbuild cargo-xwin cargo-llvm-cov
+  cargo install --locked cargo-about --features cli
   cargo install --locked cargo-dist --version 0.34.0
   ```
 
@@ -52,6 +53,8 @@ Without these settings, the macOS and Windows binaries ship unsigned. Installs t
 
 ## Cutting a release
 
+The devkit wrapper refuses a release command until `scripts/verify.sh` has passed on the exact clean tree. Export `OWNPG_TEST_DSN` and run `scripts/verify.sh` after the last commit and before each release command below.
+
 ### 1. Prepare the version on a branch
 
 The release script never commits to `main`, so the version bump reaches it through a pull request first:
@@ -62,7 +65,7 @@ git switch -c prepare-X-Y-Z
 scripts/release.sh -- --prepare --patch
 ```
 
-Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch` as needed. `--prepare` sets the version in `Cargo.toml`, `crates/ownpg/Cargo.toml`, `Cargo.lock`, `mcpb/manifest.json`, and `server.json`. It adds an empty `## [X.Y.Z]` heading to `CHANGELOG.md` and moves the changelog links. Write the entries under that heading, because the release refuses an empty section. Then commit, push, open a pull request, and squash-merge it.
+Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch` as needed. `--prepare` sets the version in `Cargo.toml`, `crates/ownpg/Cargo.toml`, `Cargo.lock`, `mcpb/manifest.json`, and `server.json`. It adds a dated `## [X.Y.Z] - YYYY-MM-DD` heading to `CHANGELOG.md`, adds the version link to the release tag, and moves the `[Unreleased]` compare link. Write the entries under that heading, because the release refuses an empty section. Then commit, push, open a pull request, and squash-merge it.
 
 ### 2. Run the release from main
 
@@ -74,13 +77,13 @@ scripts/release.sh -- --version X.Y.Z
 
 The script asks you to type the version before it publishes. Add `--yes` to skip that. Then it runs, in order:
 
-1. Pre-flight: the tools, a clean tree level with `origin/main`, the crates.io, GitHub, and npm logins, the minisign key, the `dist` version, and the LLVM tools.
+1. Pre-flight: the tools, a clean tree on `main` and not behind `origin/main`, the crates.io, GitHub, and npm logins, the minisign key, the `dist` version, and the LLVM tools.
 2. `scripts/verify.sh`, then `cargo semver-checks` against the published `ownpg-core`.
 3. A packaging check, then a release build installed to `~/.local/bin`.
 4. Publish `ownpg-core`, wait until crates.io serves it, then publish `ownpg`.
 5. Tag `vX.Y.Z` and push the tag. The script pushes `main` only when your local `main` is ahead of `origin/main`.
-6. Build the eight binaries with dist, run the macOS one as a check, pack the MCPB bundles, and sign `sha256.sum`.
-7. Write `target/distrib/server.json` for the MCP Registry.
+6. Build the eight binaries with dist, run the archive for the host target as a check, pack the MCPB bundles, generate `ownpg.cdx.xml` with `cargo cyclonedx --format xml --spec-version 1.7`, and sign `sha256.sum`.
+7. Place `THIRD_PARTY_NOTICES` beside the archives, and write `target/distrib/server.json` for the MCP Registry.
 8. Create the GitHub release on both repositories, push the Homebrew formula, publish the npm package, and push the container image to `ghcr.io` under the version and `latest`. The image is `linux/amd64` only. Set `OWNPG_SKIP_CONTAINER=1` when the release runs on a host without docker or without a `ghcr.io` login, and push the image from the host that has both.
 
 It ends with `released X.Y.Z`.
@@ -115,7 +118,7 @@ docker buildx imagetools inspect ghcr.io/devops-infinity/ownpg:X.Y.Z
 
 Each one prints the released version. npm's public side can lag a few minutes behind the publish.
 
-After a deployment, `scripts/smoke.sh -- [base-url]` probes the running server: `/healthz/live`, `/healthz/ready`, the MCP handshake, and `tools/list`. It reads `OWNPG_BEARER_TOKENS` when the server runs with `--auth bearer`, and it defaults to `http://127.0.0.1:8765`.
+After a deployment, `scripts/smoke.sh -- [base-url]` probes the running server: `/healthz/live`, `/healthz/ready`, the MCP handshake and `tools/list`, the REST tool list and one call, the OpenAPI document, the capabilities, the agent skill, `/metrics`, the Prometheus counters, and, when the loaded groups allow them, `pg_topology`, `pg_backup_list`, and `pg_migration_status`. It reads `OWNPG_BEARER_TOKENS` when the server runs with `--auth bearer`, and it defaults to `http://127.0.0.1:8765`.
 
 ## When something goes wrong
 

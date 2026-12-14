@@ -54,7 +54,7 @@ With `OTEL_EXPORTER_OTLP_ENDPOINT` set, OwnPG sends OpenTelemetry metrics over O
 
 The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, including the preflight request, and carry no CORS header for any other origin.
 
-`ownpg sbom` prints a CycloneDX bill of materials with one component per locked crate, read from the lockfile built into the binary.
+`ownpg sbom` prints a CycloneDX 1.7 bill of materials read from the lockfile built into the binary. It carries tool metadata, one component per locked crate with its package URL, version, SHA-256 hash where the lockfile has one, and SPDX license, plus the dependency graph. The license data comes from the build's crate metadata embedded beside the lockfile.
 
 ## The audit log
 

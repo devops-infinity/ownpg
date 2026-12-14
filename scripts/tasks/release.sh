@@ -11,7 +11,7 @@ ROOT_MANIFEST="Cargo.toml"
 CLI_MANIFEST="crates/ownpg/Cargo.toml"
 LOCK_FILE="Cargo.lock"
 CHANGELOG="CHANGELOG.md"
-ATTRIBUTION="THIRD-PARTY.txt"
+ATTRIBUTION="THIRD_PARTY_NOTICES"
 MCPB_MANIFEST="mcpb/manifest.json"
 REGISTRY_MANIFEST="server.json"
 MINISIGN_PUB="${OWNPG_MINISIGN_PUB:-minisign.pub}"
@@ -399,8 +399,25 @@ only_release_files_changed() {
 }
 
 write_attribution() {
-	run "cargo about generate" cargo about generate about.hbs -o "$ATTRIBUTION"
+	run "generate third-party notices" python3 scripts/tasks/third-party-notices.py "$ATTRIBUTION"
 	[[ -s "$ATTRIBUTION" ]] || die "$ATTRIBUTION came out empty"
+}
+
+write_sbom() {
+	local file
+	run "cargo cyclonedx" cargo cyclonedx --format xml --spec-version 1.7
+	mkdir -p -- target/distrib
+	while IFS= read -r file; do
+		if [[ "$(basename -- "$file")" == "$BIN_CRATE.cdx.xml" ]]; then
+			mv -- "$file" "target/distrib/$BIN_CRATE.cdx.xml" ||
+				die "could not place $BIN_CRATE.cdx.xml next to the archives"
+		else
+			mv -- "$file" "$WORK_DIR/$(basename -- "$file")" ||
+				die "could not move $file out of the source tree"
+		fi
+	done < <(find crates -name '*.cdx.xml' -type f)
+	[[ -f "target/distrib/$BIN_CRATE.cdx.xml" ]] ||
+		die "target/distrib/$BIN_CRATE.cdx.xml was not generated"
 }
 
 tracked_release_files() {
@@ -704,6 +721,7 @@ build_distribution_artifacts() {
 	sign_macos_binaries "${built[@]}"
 	sign_windows_binaries "${built[@]}"
 	build_mcpb_bundles "${built[@]}"
+	write_sbom
 	run "dist build --artifacts=global" dist build --tag="v$VERSION" --artifacts=global --no-local-paths
 	cp -- "$ATTRIBUTION" target/distrib/ || die "could not place $ATTRIBUTION next to the archives"
 }
@@ -1236,7 +1254,7 @@ unyank)
 esac
 
 step "pre-flight"
-require_tools git cargo curl jq awk shasum unzip tar cargo-nextest cargo-audit cargo-deny cargo-machete cargo-about cargo-auditable cargo-cyclonedx cargo-semver-checks dist gh minisign mcpb
+require_tools git cargo curl jq awk shasum unzip tar python3 cargo-nextest cargo-audit cargo-deny cargo-machete cargo-about cargo-auditable cargo-cyclonedx cargo-semver-checks dist gh minisign mcpb
 require_tool_version jq "$(jq --version)" "$JQ_FLOOR" "install it with: brew install jq"
 require_tool_version curl "$(curl --version | awk 'NR == 1 { print $2 }')" "$CURL_FLOOR" \
 	"install it with: brew install curl, then put \$(brew --prefix curl)/bin ahead of /usr/bin on PATH"

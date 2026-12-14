@@ -6,6 +6,19 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+### Added
+
+- `ownpg sbom` emits CycloneDX 1.7 with tool metadata, license ids for every component, and the dependency graph.
+- Releases publish the CycloneDX 1.7 SBOM as `ownpg.cdx.xml`.
+
+### Changed
+
+- Release archives carry `THIRD_PARTY_NOTICES` in place of `THIRD-PARTY.txt`.
+
+### Fixed
+
+- Third-party notices exclude the project's own crates and dev-only dependencies, and each entry names its SPDX id, copyright, source URL, and direct or transitive position.
+
 ## [2.0.0] - 2026-12-14
 
 ### Added
@@ -18,49 +31,64 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - Backup lifecycle: `pg_backup_policy_set`, `pg_backup_status`, `pg_backup_run`, and `pg_restore_rehearsal`, which restores into a scratch database, compares the table count, and drops it.
 - Schema lifecycle: `pg_migration_plan`, `pg_migration_apply` with a checksum and fingerprint registry, and `pg_migration_drift`.
 - `pg_approval` records a request, a decision, and the list, and a migration can name an approved id.
-- `pg_alerts`, `pg_masking_rules`, `pg_sample`, `pg_capacity`, and `pg_compliance_report` add rules, masking, samples, capacity, and a security report.
+- `pg_alerts` evaluates the alert rules against the database.
+- `pg_masking_rules` reads or sets the column masking rules.
+- `pg_sample` samples rows from a table with masking applied.
+- `pg_capacity` reports sizes, connections, and the oldest transaction.
+- `pg_compliance_report` reports the security-relevant settings and their state.
 - `pg_cluster_action` calls the Patroni switchover or failover endpoint with a stated RPO and confirmation.
-- `GET /metrics/history` returns the recent counter samples, and `ownpg audit export` writes the audit lines in a time range.
+- `GET /metrics/history` returns the recent counter samples.
+- `ownpg audit export` writes the audit lines in a time range.
 - `ownpg version` prints the version line, the same as `--version`.
 
 ### Changed
 
-- `ownpg update` takes `--format text|json` in place of `--json`.
-- The installer leaves another installed copy alone when `--dir` or `OWNPG_INSTALL_DIR` is set, and reads cargo's bin directory from `CARGO_HOME`.
-- Role creation sends only a SCRAM-SHA-256 verifier.
-- The runtime is Rust 1.100.1, with the current rust image, distroless digest, cargo-auditable 0.7.8, cargo-about 0.9.3, and postgres 18.7 in the compose example.
-- The system ssh connect, port forward, and session setup are bounded by `connect_timeout`, and a malformed ssh config is reported.
+- `ownpg update` takes `--format text|json`.
+- The installer leaves another installed copy alone when `--dir` or `OWNPG_INSTALL_DIR` is set.
+- The installer reads cargo's bin directory from `CARGO_HOME`.
+- SSH connect, port forward, and session setup are bounded by `connect_timeout`.
+- A malformed SSH config is reported.
 - **Breaking:** the migration read tools `pg_migration_status`, `pg_migration_plan`, and `pg_migration_drift` require a token with `ownpg:host` instead of `ownpg:read`.
+- **Breaking:** concurrent HTTP connections default to 256 instead of unlimited, and `/healthz/ready` is limited to 600 requests per minute per client instead of unlimited.
+- **Breaking:** free-form SQL refuses `DO` bodies; create the routine with `pg_routine` and call it, or send each statement in its own call.
+- **Breaking:** `ALTER TABLE ... DISABLE ROW LEVEL SECURITY` and `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` require confirmation.
+- **Breaking:** `pg_grant` refuses `SET` or `ALTER SYSTEM` on a setting whose context is not `user`.
+- **Breaking:** a quoted identifier that contains a dot is refused, because it cannot be checked against the served schema.
+- **Breaking:** `pg_temp` relations are refused in pooled mode.
+- **Breaking:** an approval must be decided by a principal different from the one that requested it.
+- **Breaking:** an approval authorizes exactly one apply.
+- **Breaking:** a migration directory that group or other users can write is refused.
+- **Breaking:** `pg_upgrade_check` refuses a bindir that group or other users can write.
+- **Breaking:** a keychain password saved before this release must be stored again when `hostaddr` is set.
 
 ### Removed
 
-- `ownpg update --json`; use `ownpg update --format json`.
-- The MD5 password path in `pg_role`.
+- **Breaking:** `ownpg update --json`; use `ownpg update --format json`.
+- **Breaking:** the MD5 password path in `pg_role`; role creation sends only a SCRAM-SHA-256 verifier, so use a server with `password_encryption = scram-sha-256`.
 
 ### Fixed
 
-- Masking reads the parse nodes in their real shape, masks an aliased column, and refuses a masked column used outside a plain projection.
+- Masking masks an aliased column and refuses a masked column used outside a plain projection.
 - A stored keychain password and a `.pgpass` entry bind to the address actually dialed.
-- Write-only mode refuses COPY out, the run-once cache and task ledger are bounded, readiness and connections are capped, and an unknown tool name stops before the cache.
-- Migration DDL runs from the bytes that were hashed, a migration directory others can write is refused, a writable pg_upgrade bindir is refused, and the skill staging file is created with `create_new` at 0600.
-- Server error text is stripped of control characters and escaped, and a refused libpq setting or an unknown DSN keyword value is never echoed.
-- Free-form SQL refuses DO bodies, SET and ALTER SYSTEM grants on settings whose context is not user, a quoted identifier that contains a dot, and pg_temp in pooled mode; large-object and WAL functions count as writes.
-- Approvals record the requester and decider, require them to differ, and let one approval authorize exactly one apply.
-- The audit records the operation and target for backup, rehearsal, policy, and triage, and detects a truncated tail.
+- Write-only mode refuses `COPY` that returns rows.
+- The run-once cache holds at most 4,096 entries.
+- The task ledger holds at most 1,024 owned tasks.
+- An unknown tool name is refused before the run-once cache is read.
+- A migration applies the exact bytes that were hashed.
+- The skill staging file is created with mode 0600.
+- Server error text is stripped of control characters and escaped.
+- A refused libpq setting or an unknown DSN keyword value is never echoed.
+- Large-object and WAL functions count as writes.
+- Approvals record the requester and the decider.
+- The audit records the operation and target for backup, rehearsal, policy, and triage.
+- A truncated audit log tail is detected.
 - The pooler reports filter to the database this server serves.
-- One `tail_lines` and one atomic private JSON writer replace the duplicates; the subscription stores have caps, and a table URI must exist before it is accepted.
+- The MCP subscription stores are capped at 1,024 older-client subscriptions, 64 per peer, and 256 sinks.
+- A table URI must exist before it is accepted.
 
 ### Security
 
-- The masking, credential-binding, COPY, statement-refusal, and file-permission fixes above close bypasses and unsafe paths.
-
-## [1.0.1] - 2026-12-13
-
-### Fixed
-
-- The TLS connector error mapping that newer compilers report as unreachable is removed, so the lint gate passes on macOS.
-- The `homepage` metadata that repeats `repository` is removed, so Cargo no longer reports `redundant_homepage`.
-- The verification gate runs the MSRV check through rustup, so it works when the `cargo` on `PATH` is not rustup.
+- Bypasses in column masking, credential binding, `COPY` in write-only mode, SQL statement refusal, and file-permission checks are closed.
 
 ## [1.0.0] - 2026-12-13
 
@@ -81,12 +109,12 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ### Changed
 
-- `tools/release.sh` pushes the container image to `ghcr.io/devops-infinity/ownpg` under the version and `latest`, as `linux/amd64`, beside the crates, npm, Homebrew, and GitHub release steps. `OWNPG_SKIP_CONTAINER=1` skips it on a host without docker or without a `ghcr.io` login.
+- The release script pushes the container image to `ghcr.io/devops-infinity/ownpg` under the version and `latest`, as `linux/amd64`, beside the crates, npm, Homebrew, and GitHub release steps. `OWNPG_SKIP_CONTAINER=1` skips it on a host without docker or without a `ghcr.io` login.
 - **Breaking:** tool result keys carry new names. `cascades_to` becomes `cascade_targets`, `destructive` becomes `destructive_reason`, `statements` becomes `statement_count`, `open_cursors` becomes `open_cursor_count`, `member_of` becomes `member_roles`, `plan` becomes `plan_steps`, `value` becomes `measured` on a check and `text` on a settings line, `count` becomes `row_count`, `output` becomes `output_path`, and `object` becomes `target`.
 - **Breaking:** request arguments carry new names. `pg_index` takes `include_columns` instead of `include`, `pg_type` takes `label` and `new_label` instead of `value` and `new_value`, and the `pg_role` `set_config` argument takes `parameter_value` instead of `value`.
 - **Breaking:** the REST tool list reports `isReadOnly`, `isDestructive`, and `tool_count` instead of `readOnly`, `destructive`, and `count`.
 - **Breaking:** the profile keys are `http.allow_older_client_sessions` and `audit_keep_file_count` instead of `http.older_client_sessions` and `audit_keep_files`, and the `ownpg health` flag is `--timeout-seconds` instead of `--timeout`.
-- **Breaking:** the library exports are `CatalogColumn`, `CatalogConstraint`, `CatalogIndex`, `CatalogTrigger`, `CatalogPolicy`, and `CatalogPartition` instead of the six `*Info` types, `SessionDetails` instead of `SessionInfo`, `HandleStatus` instead of `HandleInfo`, `SessionFactory` instead of `SessionManager`, and `ProcessContext` instead of `Process`. The doctor error names `tried_addresses` instead of `tried`.
+- **Breaking:** the library exports are `CatalogColumn`, `CatalogConstraint`, `CatalogIndex`, `CatalogTrigger`, `CatalogPolicy`, and `CatalogPartition` instead of the six `*Info` types, `SessionDetails` instead of `SessionInfo`, `HandleStatus` instead of `HandleInfo`, and `SessionFactory` instead of `SessionManager`. The doctor error names `tried_addresses` instead of `tried`.
 - A caller that used an old name from the entries above moves to the new one, with no alias kept.
 
 ### Fixed
@@ -97,8 +125,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ### Added
 
-- The README names the server's MCP Registry entry, `io.github.devops-infinity/ownpg`, which the registry checks before it lists the crates.io package.
-- Install steps for the npm package, `npm install -g @devops-infinity/ownpg`.
+- The MCP Registry lists the crates.io package under `io.github.devops-infinity/ownpg`.
+- OwnPG installs from npm with `npm install -g @devops-infinity/ownpg`.
 
 ### Fixed
 
@@ -167,7 +195,6 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 [Unreleased]: https://github.com/devops-infinity/ownpg/compare/v2.0.0...HEAD
 [2.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v2.0.0
-[1.0.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v1.0.1
 [1.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v1.0.0
 [0.1.2]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.2
 [0.1.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.1
