@@ -24,6 +24,9 @@ permissions:
   contents: write
   actions: read
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   build:
     if: ${{ !inputs.publish_only }}
