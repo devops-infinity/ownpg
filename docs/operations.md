@@ -60,6 +60,7 @@ The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, incl
 
 - The log lives in the data directory that `ownpg config path` prints, unless `--audit-path` names a file. `--no-audit` turns it off.
 - Each line chains to the line before it. `ownpg audit verify FILE` checks the chain and names the first line that breaks it.
+- Beside the open log, a hidden `.audit.jsonl.head` file holds the hash of its last line, so a removed tail is caught as well. A log with no head file verifies its links only.
 - A closed file is removed 366 days after it closes. `audit_keep_days` sets another number of days and `audit_keep_file_count` caps how many files are kept; `0` turns each limit off.
 - While the log cannot be written, OwnPG refuses the tools that can change the database and keeps reads working. `audit_on_failure` set to `refuse-all` or `continue` changes that.
 - The log holds statement hashes and decisions, not row values.
