@@ -377,7 +377,11 @@ impl ToolFailure {
                 serde_json::Value::Array(self.0.next_calls.clone()),
             );
         }
-        let text = format!("error: {message}\ntry: {remedy}\ncode: {code}");
+        let text = format!(
+            "error: {}\ntry: {}\ncode: {code}",
+            crate::shape::escape_cell(&message),
+            crate::shape::escape_cell(&remedy)
+        );
         let mut call_result =
             CallToolResult::structured_error(serde_json::Value::Object(structured));
         call_result.content = vec![ContentBlock::text(text)];

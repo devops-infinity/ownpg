@@ -2371,7 +2371,7 @@ expression: tools
   {
     "name": "pg_run_write",
     "title": "Run one write statement",
-    "description": "Run one write statement written in SQL: INSERT, UPDATE, DELETE, MERGE, COPY ... FROM STDIN is refused here (use pg_copy), DO, or CALL. Exactly one statement per call. The statement is parsed and classified first: reads are refused (use pg_run_query), schema changes are refused (use the DDL tools), and destructive shapes (a DELETE or UPDATE without a narrowing WHERE) need confirm: true or the confirmation prompt. dry_run returns the classification without running anything. A statement the parser cannot read is refused in every mode and never runs, because a statement without a class cannot be held to the access mode or the scoped schema; dry_run still reports it, with the kind unparsed and the class unknown.",
+    "description": "Run one write statement written in SQL: INSERT, UPDATE, DELETE, MERGE, or CALL. Exactly one statement per call. COPY ... FROM STDIN is refused here (use pg_copy), and a DO block is refused because its body cannot be checked against the served schema or the refused statements: create the routine with pg_routine and call it, or send each statement in its own call. The statement is parsed and classified first: reads are refused (use pg_run_query), schema changes are refused (use the DDL tools), and destructive shapes (a DELETE or UPDATE without a narrowing WHERE) need confirm: true or the confirmation prompt. dry_run returns the classification without running anything. A statement the parser cannot read is refused in every mode and never runs, because a statement without a class cannot be held to the access mode or the scoped schema; dry_run still reports it, with the kind unparsed and the class unknown.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -2975,6 +2975,9 @@ expression: tools
                 "null"
               ]
             },
+            "decided_by": {
+              "type": "string"
+            },
             "id": {
               "type": "string"
             },
@@ -2986,6 +2989,9 @@ expression: tools
                 "string",
                 "null"
               ]
+            },
+            "requested_by": {
+              "type": "string"
             },
             "state": {
               "type": "string"
@@ -2999,6 +3005,8 @@ expression: tools
             "subject",
             "state",
             "note",
+            "requested_by",
+            "decided_by",
             "requested_at",
             "decided_at"
           ],

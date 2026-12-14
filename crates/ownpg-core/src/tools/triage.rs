@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Call, Outcome, Route, ToolOutput, route};
+use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
 use crate::error::Result;
 use crate::server::Principal;
 
@@ -81,6 +81,21 @@ pub enum TriageFocus {
     Vacuum,
     Indexes,
     Replication,
+}
+
+impl TriageFocus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Overall => "overall",
+            Self::Connections => "connections",
+            Self::Locks => "locks",
+            Self::Bloat => "bloat",
+            Self::Vacuum => "vacuum",
+            Self::Indexes => "indexes",
+            Self::Replication => "replication",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -281,7 +296,13 @@ pub(crate) async fn triage(call: Call, args: TriageArgs) -> Outcome {
         notice: NOTICE,
     };
     let text = render(&triage_output);
-    Ok(ToolOutput::structured(&triage_output, text)?.into())
+    Ok(ToolOutput::structured(&triage_output, text)?
+        .with_facts(AuditFacts {
+            operation: Some("triage".to_owned()),
+            statement: Some(triage_output.focus.as_str().to_owned()),
+            ..AuditFacts::default()
+        })
+        .into())
 }
 
 async fn single_check(call: &Call, kind: CheckKind, schema: &str) -> Check {

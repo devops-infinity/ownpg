@@ -105,6 +105,14 @@ fn migration_directory(text: &str) -> Result<PathBuf> {
                 .to_owned(),
         });
     }
+    if let Some(mode) = super::host::others_write_mode(&path)? {
+        return Err(Error::ArgumentInvalid {
+            argument: "directory".to_owned(),
+            detail: format!(
+                "other users can write into the migration directory (mode {mode:o}); use one only you can change"
+            ),
+        });
+    }
     Ok(path)
 }
 
@@ -112,6 +120,7 @@ fn migration_directory(text: &str) -> Result<PathBuf> {
 struct MigrationFile {
     version: String,
     checksum: String,
+    text: String,
 }
 
 fn sql_files(directory: &Path) -> Result<(Vec<MigrationFile>, u64, u64)> {
@@ -150,12 +159,16 @@ fn sql_files(directory: &Path) -> Result<(Vec<MigrationFile>, u64, u64)> {
             skipped += 1;
             continue;
         };
-        match std::fs::read(&path) {
-            Ok(bytes) => matching_files.push(MigrationFile {
+        match std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        {
+            Some(text) => matching_files.push(MigrationFile {
                 version,
-                checksum: sha256_hex(&bytes),
+                checksum: sha256_hex(text.as_bytes()),
+                text,
             }),
-            Err(_) => unreadable += 1,
+            None => unreadable += 1,
         }
     }
     matching_files.sort_by(|left, right| left.version.cmp(&right.version));
@@ -558,6 +571,23 @@ async fn check_approval(call: &Call, schema: &str, approval_id: &str, version: &
             ),
         });
     }
+    let claim = format!(
+        "UPDATE {qualified} SET state = 'consumed' WHERE id = {} AND state = 'approved'",
+        quote_literal(approval_id)
+    );
+    let _ = verify(&claim, &["UpdateStmt"])?;
+    let outcome = call
+        .engine()
+        .run_write(&claim, call.caps(0), call.principal.as_str(), None, false)
+        .await?;
+    if matches!(outcome.rows_affected, Some(0)) {
+        return Err(Error::ArgumentInvalid {
+            argument: "approval_id".to_owned(),
+            detail: format!(
+                "approval `{approval_id}` was used by an earlier apply, and one approval authorizes one apply; request a new approval for `{version}`"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -632,7 +662,7 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
                 detail: format!("no .sql file named `{version}.sql` exists in the directory"),
             })?;
         let checksum = recorded.checksum.clone();
-        let text = migration_text(&directory, version)?;
+        let text = recorded.text.clone();
         let classification = verify(&text, ALLOWED_KINDS)?;
         let statement_kind = classification.kind.clone();
         let schema = call.settings().schema.value.clone();
@@ -842,14 +872,17 @@ mod tests {
             MigrationFile {
                 version: "0001_init".to_owned(),
                 checksum: "aaaa".to_owned(),
+                text: String::new(),
             },
             MigrationFile {
                 version: "0002_add".to_owned(),
                 checksum: "bbbb".to_owned(),
+                text: String::new(),
             },
             MigrationFile {
                 version: "0003_edit".to_owned(),
                 checksum: "cccc".to_owned(),
+                text: String::new(),
             },
         ];
         let registry = BTreeMap::from([

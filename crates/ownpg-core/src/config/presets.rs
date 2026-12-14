@@ -23,6 +23,29 @@ pub fn socket_directories() -> Vec<PathBuf> {
 }
 
 #[must_use]
+pub fn discovery_socket_directories() -> Vec<PathBuf> {
+    socket_directories()
+        .into_iter()
+        .filter(|directory| is_private_directory(directory))
+        .collect()
+}
+
+#[cfg(unix)]
+fn is_private_directory(directory: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(metadata) = std::fs::metadata(directory) else {
+        return false;
+    };
+    metadata.is_dir() && metadata.permissions().mode() & 0o022 == 0
+}
+
+#[cfg(not(unix))]
+fn is_private_directory(directory: &Path) -> bool {
+    let _ = directory;
+    true
+}
+
+#[must_use]
 pub fn is_socket_directory(host: &str) -> bool {
     host.starts_with('/')
 }
@@ -57,5 +80,16 @@ mod tests {
         let directories = socket_directories();
         assert!(directories.contains(&PathBuf::from("/tmp")));
         assert!(directories.contains(&PathBuf::from("/var/run/postgresql")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_skips_a_directory_other_users_can_write_into() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_private_directory(directory.path()));
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_private_directory(directory.path()));
     }
 }

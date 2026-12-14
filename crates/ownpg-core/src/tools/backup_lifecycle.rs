@@ -6,7 +6,7 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Call, Outcome, Route, ToolOutput, route};
+use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
 use crate::error::{Error, Result};
 use crate::render::{append_indented_lines, quote_identifier, quote_literal};
 use crate::shape::UNTRUSTED_NOTICE;
@@ -379,7 +379,13 @@ pub fn policy(call: Call, args: PolicySetArgs) -> BoxFuture<'static, Outcome> {
             policy: backup_policy,
         };
         let text = payload.render();
-        Ok(ToolOutput::structured(&payload, text)?.into())
+        Ok(ToolOutput::structured(&payload, text)?
+            .with_facts(AuditFacts {
+                operation: Some("policy_set".to_owned()),
+                statement: Some(path.display().to_string()),
+                ..AuditFacts::default()
+            })
+            .into())
     })
 }
 
@@ -484,7 +490,14 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
             stderr_tail: stderr_tail(&captured.stderr, STDERR_TAIL),
         };
         let text = payload.render();
-        Ok(ToolOutput::structured(&payload, text)?.into())
+        Ok(ToolOutput::structured(&payload, text)?
+            .with_facts(AuditFacts {
+                operation: Some("backup".to_owned()),
+                statement: Some(payload.file.clone()),
+                statement_hash: Some(payload.sha256.clone()),
+                ..AuditFacts::default()
+            })
+            .into())
     })
 }
 
@@ -730,7 +743,14 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
             stderr_tail: stderr_tail(&restore.stderr, STDERR_TAIL),
         };
         let text = payload.render();
-        Ok(ToolOutput::structured(&payload, text)?.into())
+        Ok(ToolOutput::structured(&payload, text)?
+            .with_facts(AuditFacts {
+                operation: Some("restore_rehearsal".to_owned()),
+                statement: Some(payload.file.clone()),
+                row_count: Some(u64::try_from(payload.tables_restored).unwrap_or_default()),
+                ..AuditFacts::default()
+            })
+            .into())
     })
 }
 

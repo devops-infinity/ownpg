@@ -22,7 +22,7 @@ const DELETE_DESCRIPTION: &str = "Delete rows from a table in the scoped schema.
 
 const MERGE_DESCRIPTION: &str = "Upsert rows with MERGE (PostgreSQL 15 and later). rows are JSON objects; match_on names the columns that identify a row. A matched row updates only the update_columns it names (default: every column the rows name except match_on), so a column a row leaves out keeps its stored value; unmatched rows are inserted when insert_unmatched is true. Two sessions that MERGE the same new key at the same time can hit a unique violation instead of one updating the other's row; for upserts that race, use pg_insert with on_conflict update, which PostgreSQL resolves safely. Send a decimal with more than 15 significant digits as a JSON string. returning (PostgreSQL 17 and later) lists columns to return. dry_run shows the statement without running it; confirm is accepted for the same reason it exists on pg_update and pg_delete, though match_on always builds a real join on named columns, so this tool never generates the unconditional MERGE the classifier would flag.";
 
-const RUN_WRITE_DESCRIPTION: &str = "Run one write statement written in SQL: INSERT, UPDATE, DELETE, MERGE, COPY ... FROM STDIN is refused here (use pg_copy), DO, or CALL. Exactly one statement per call. The statement is parsed and classified first: reads are refused (use pg_run_query), schema changes are refused (use the DDL tools), and destructive shapes (a DELETE or UPDATE without a narrowing WHERE) need confirm: true or the confirmation prompt. dry_run returns the classification without running anything. A statement the parser cannot read is refused in every mode and never runs, because a statement without a class cannot be held to the access mode or the scoped schema; dry_run still reports it, with the kind unparsed and the class unknown.";
+const RUN_WRITE_DESCRIPTION: &str = "Run one write statement written in SQL: INSERT, UPDATE, DELETE, MERGE, or CALL. Exactly one statement per call. COPY ... FROM STDIN is refused here (use pg_copy), and a DO block is refused because its body cannot be checked against the served schema or the refused statements: create the routine with pg_routine and call it, or send each statement in its own call. The statement is parsed and classified first: reads are refused (use pg_run_query), schema changes are refused (use the DDL tools), and destructive shapes (a DELETE or UPDATE without a narrowing WHERE) need confirm: true or the confirmation prompt. dry_run returns the classification without running anything. A statement the parser cannot read is refused in every mode and never runs, because a statement without a class cannot be held to the access mode or the scoped schema; dry_run still reports it, with the kind unparsed and the class unknown.";
 
 const COPY_DESCRIPTION: &str = "Move rows in bulk. direction in loads data into a table from the data argument through COPY FROM STDIN; direction out returns the rows of a table or a read query through COPY TO STDOUT, cut at the byte cap. Formats are text and csv; binary is refused. COPY never touches a file or a program on the database host.";
 
@@ -837,6 +837,11 @@ pub fn run_write(call: Call, args: RunWriteArgs) -> BoxFuture<'static, Outcome> 
                 "COPY runs through pg_copy, which streams the data".to_owned(),
             ));
         }
+        if classification.kind == "DoStmt" {
+            return Err(refuse(
+                "a DO block is a procedural body the classifier cannot inspect, so it could hide a statement this server refuses; create the routine with pg_routine and call it, or send each statement in its own call".to_owned(),
+            ));
+        }
         execute(
             &call,
             "pg_run_write",
@@ -916,6 +921,20 @@ fn copy_options(args: &CopyArgs) -> Result<String, Error> {
     Ok(options.join(", "))
 }
 
+async fn checked_copy(call: &Call, sql: &str) -> Result<Classification, ToolFailure> {
+    let classification = classify_checked(call, sql).await?;
+    if classification.kind != "CopyStmt" {
+        return Err(Error::ProtocolFailed {
+            detail: format!(
+                "the rendered statement is a {} where CopyStmt was expected",
+                classification.kind
+            ),
+        }
+        .into());
+    }
+    Ok(classification)
+}
+
 pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let options = copy_options(&args)?;
@@ -938,7 +957,7 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     "COPY {}{column_sql} FROM STDIN WITH ({options})",
                     table.sql()
                 );
-                let classification = verify(&sql, &["CopyStmt"])?;
+                let classification = checked_copy(&call, &sql).await?;
                 if args.dry_run {
                     return dry_run_reply(&sql, &classification);
                 }
@@ -991,7 +1010,7 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     format!("({})", args.query.trim())
                 };
                 let sql = format!("COPY {source} TO STDOUT WITH ({options})");
-                let classification = verify(&sql, &["CopyStmt"])?;
+                let classification = checked_copy(&call, &sql).await?;
                 if args.dry_run {
                     return dry_run_reply(&sql, &classification);
                 }

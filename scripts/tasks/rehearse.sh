@@ -212,6 +212,7 @@ case_ok "health" "$BINARY" health --bind "127.0.0.1:$PORT"
 
 say INFO "rehearsing the backup and migration tools"
 mkdir -p "$WORK/migrations"
+chmod 700 "$WORK/migrations"
 printf 'SELECT 1;\n' >"$WORK/migrations/0001_smoke.sql"
 curl -fsS -X POST "$BASE/v1/tools/pg_dump" \
 	-H 'content-type: application/json' \

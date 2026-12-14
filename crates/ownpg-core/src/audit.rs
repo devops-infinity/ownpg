@@ -823,6 +823,32 @@ fn recover_tail(file: &mut File) -> std::io::Result<(u64, String)> {
     Ok((written, sha256_hex(last_line)))
 }
 
+fn head_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!(".{name}.head"))
+}
+
+fn write_head(open: &OpenLog) -> std::io::Result<()> {
+    let path = head_path(&open.path);
+    let temporary = path.with_extension("head.tmp");
+    let body = format!("{{\"v\":1,\"last\":\"{}\"}}", open.previous);
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, &path)
+}
+
 fn write_line(open: &mut OpenLog, text: &str) -> Result<()> {
     let mut bytes = Vec::with_capacity(text.len() + 1);
     bytes.extend_from_slice(text.as_bytes());
@@ -838,6 +864,9 @@ fn write_line(open: &mut OpenLog, text: &str) -> Result<()> {
     }
     open.written += bytes.len() as u64;
     open.previous = sha256_hex(text.as_bytes());
+    if let Err(error) = write_head(open) {
+        tracing::warn!(%error, "the audit head checkpoint could not be written");
+    }
     Ok(())
 }
 
@@ -946,7 +975,24 @@ pub fn verify_chain(path: &Path) -> std::result::Result<usize, String> {
             entry_count += 1;
         }
     }
+    if let Some(last) = recorded_head(path)
+        && last != previous_hash
+    {
+        return Err(
+            "the last line does not match the recorded head, so entries were removed from the end of the log"
+                .to_owned(),
+        );
+    }
     Ok(entry_count)
+}
+
+fn recorded_head(path: &Path) -> Option<String> {
+    let body = std::fs::read_to_string(head_path(path)).ok()?;
+    let recorded: serde_json::Value = serde_json::from_str(&body).ok()?;
+    recorded
+        .get("last")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 #[must_use]
@@ -1054,6 +1100,23 @@ mod tests {
         );
         fs::write(&path, spliced).unwrap();
         assert!(verify_chain(&path).unwrap_err().contains("line 3"));
+    }
+
+    #[test]
+    fn a_cut_tail_is_caught_by_the_recorded_head() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.jsonl");
+        let sink = Sink::open(&settings(directory.path(), 0), directory.path(), None).unwrap();
+        sink.record(&audit_entry("pg_run_query")).unwrap();
+        sink.record(&audit_entry("pg_describe")).unwrap();
+        drop(sink);
+        assert_eq!(verify_chain(&path).unwrap(), 2);
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let cut = format!("{}\n{}\n", lines[0], lines[1]);
+        fs::write(&path, cut).unwrap();
+        let error = verify_chain(&path).unwrap_err();
+        assert!(error.contains("removed from the end"), "{error}");
     }
 
     #[test]

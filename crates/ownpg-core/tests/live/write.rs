@@ -734,7 +734,7 @@ async fn an_unparsed_statement_cannot_smuggle_ddl_through_the_write_tool() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_procedural_body_always_needs_confirmation() {
+async fn a_do_body_is_refused_from_free_form_sql() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -748,7 +748,7 @@ async fn a_procedural_body_always_needs_confirmation() {
         )
         .await;
     assert_eq!(unconfirmed.is_error, Some(true), "{unconfirmed:?}");
-    assert_eq!(structured(&unconfirmed)["code"], "confirmation.required");
+    assert_eq!(structured(&unconfirmed)["code"], "statement.refused");
     rig.finish().await;
 }
 

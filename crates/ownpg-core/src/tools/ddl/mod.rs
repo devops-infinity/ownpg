@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::write::execute;
 use super::{Call, Outcome, Route};
+use crate::classify;
 use crate::error::{Error, Result};
 use crate::render::{QualifiedName, verify};
 
@@ -50,7 +51,19 @@ impl Missing {
 }
 
 pub fn scoped_name(call: &Call, kind: &str, name: &str) -> Result<QualifiedName> {
-    QualifiedName::parse(kind, name, &call.settings().schema.value)
+    let scoped = &call.settings().schema.value;
+    let qualified = QualifiedName::parse(kind, name, scoped)?;
+    if qualified.schema != *scoped && classify::CATALOG_SCHEMAS.contains(&qualified.schema.as_str())
+    {
+        return Err(Error::StatementRefused {
+            rule: format!(
+                "`{}.{}` is a system catalog, and a write or schema change runs only in the served schema `{scoped}`",
+                qualified.schema, qualified.name
+            ),
+            mode: call.settings().mode.value.to_string(),
+        });
+    }
+    Ok(qualified)
 }
 
 #[must_use]
