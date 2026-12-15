@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-15
+
 ### Added
 
 - `pg_backup_run`, `pg_restore_rehearsal`, `pg_cluster_action`, and `pg_masking_rules` set take `dry_run: true`.
@@ -223,7 +225,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v3.0.0
 [2.0.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v2.0.1
 [2.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v2.0.0
 [1.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v1.0.0
