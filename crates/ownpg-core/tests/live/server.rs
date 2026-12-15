@@ -996,7 +996,7 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
     .expect("the migration file");
     std::fs::write(
         migrations.path().join("0002_add_second.sql"),
-        "CREATE TABLE app.second (id integer)",
+        "CREATE TABLE app.second (id integer);\nCREATE TABLE app.second_extra (id integer)",
     )
     .expect("the second migration file");
     std::fs::write(
@@ -1032,6 +1032,21 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
         .call("pg_migration_plan", json!({ "directory": directory }))
         .await;
     assert_ne!(plan.is_error, Some(true), "{plan:?}");
+    let plan_body = plan.structured_content.clone().unwrap_or_default();
+    let second_entry = plan_body["pending_entries"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry["version"] == "0002_add_second")
+        })
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        second_entry["statement_kinds"],
+        json!(["CreateStmt", "CreateStmt"]),
+        "{plan_body}"
+    );
     let apply = rig
         .call(
             "pg_migration_apply",
@@ -1196,7 +1211,7 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
             "pg_alerts dropped {key}: {alert_report}"
         );
     }
-    let masking = rig
+    let unconfirmed_masking = rig
         .call(
             "pg_masking_rules",
             json!({
@@ -1205,11 +1220,56 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
             }),
         )
         .await;
+    assert_eq!(unconfirmed_masking.is_error, Some(true));
+    assert_eq!(
+        unconfirmed_masking.structured_content.unwrap()["code"],
+        "confirmation.required"
+    );
+    let masking_dry_run = rig
+        .call(
+            "pg_masking_rules",
+            json!({
+                "operation": "set",
+                "columns": [{ "column": "customer", "strategy": "email" }],
+                "dry_run": true
+            }),
+        )
+        .await;
+    assert_ne!(masking_dry_run.is_error, Some(true), "{masking_dry_run:?}");
+    assert_eq!(
+        masking_dry_run.structured_content.unwrap()["is_applied"],
+        false
+    );
+    let masking = rig
+        .call(
+            "pg_masking_rules",
+            json!({
+                "operation": "set",
+                "columns": [{ "column": "customer", "strategy": "email" }],
+                "confirm": true
+            }),
+        )
+        .await;
     assert_ne!(masking.is_error, Some(true), "{masking:?}");
     let sample = rig
         .call("pg_sample", json!({ "table": "orders", "limit": 3 }))
         .await;
     assert_ne!(sample.is_error, Some(true), "{sample:?}");
+    let dump_while_masked = rig
+        .call("pg_dump", json!({ "file": "masked.dump", "dry_run": true }))
+        .await;
+    assert_eq!(dump_while_masked.is_error, Some(true));
+    assert_eq!(
+        dump_while_masked.structured_content.unwrap()["code"],
+        "statement.refused"
+    );
+    let cleared = rig
+        .call(
+            "pg_masking_rules",
+            json!({ "operation": "set", "columns": [], "confirm": true }),
+        )
+        .await;
+    assert_ne!(cleared.is_error, Some(true), "{cleared:?}");
     let policy = rig
         .call(
             "pg_backup_policy_set",
@@ -1219,6 +1279,12 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
     assert_ne!(policy.is_error, Some(true), "{policy:?}");
     let status = rig.call("pg_backup_status", json!({})).await;
     assert_ne!(status.is_error, Some(true), "{status:?}");
+    let planned_backup = rig.call("pg_backup_run", json!({ "dry_run": true })).await;
+    assert_ne!(planned_backup.is_error, Some(true), "{planned_backup:?}");
+    assert_eq!(
+        planned_backup.structured_content.clone().unwrap()["dry_run"],
+        true
+    );
     let run = rig.call("pg_backup_run", json!({ "confirm": true })).await;
     assert_ne!(run.is_error, Some(true), "{run:?}");
     let file = run
@@ -1240,6 +1306,21 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
         .call("pg_backup_check", json!({ "file": name.clone() }))
         .await;
     assert_ne!(check.is_error, Some(true), "{check:?}");
+    let planned_rehearsal = rig
+        .call(
+            "pg_restore_rehearsal",
+            json!({ "file": name, "dry_run": true }),
+        )
+        .await;
+    assert_ne!(
+        planned_rehearsal.is_error,
+        Some(true),
+        "{planned_rehearsal:?}"
+    );
+    assert_eq!(
+        planned_rehearsal.structured_content.clone().unwrap()["dry_run"],
+        true
+    );
     let rehearsal = rig
         .call(
             "pg_restore_rehearsal",

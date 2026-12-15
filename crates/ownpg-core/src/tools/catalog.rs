@@ -85,6 +85,7 @@ pub fn check_scope(schema: &str, scoped: &str) -> Result<()> {
         return Ok(());
     }
     Err(Error::StatementRefused {
+        file: None,
         rule: format!(
             "object outside scoped schema: schema `{schema}` (this server serves `{scoped}`)"
         ),
@@ -92,7 +93,11 @@ pub fn check_scope(schema: &str, scoped: &str) -> Result<()> {
     })
 }
 
-pub async fn resolve_relation(engine: &Engine, name: &str) -> Result<ResolvedRelation> {
+pub async fn resolve_relation(
+    engine: &Engine,
+    argument: &str,
+    name: &str,
+) -> Result<ResolvedRelation> {
     let (schema, relname) = crate::render::split_name(name, &engine.settings().schema.value);
     let rows = engine
         .catalog_rows(
@@ -102,21 +107,16 @@ pub async fn resolve_relation(engine: &Engine, name: &str) -> Result<ResolvedRel
             &[&schema, &relname],
         )
         .await?;
-    let row = rows.first().ok_or_else(|| Error::ArgumentInvalid {
-        argument: "name".to_owned(),
-        detail: format!("`{name}` names no relation in the scoped schema"),
-    })?;
+    let row = rows
+        .first()
+        .ok_or_else(|| relation_missing(argument, name))?;
     let schema: String = read_column(row, 0)?;
     let relname: String = read_column(row, 1)?;
     let relkind: String = read_column(row, 2)?;
     let oid: i64 = read_column(row, 3)?;
     check_scope(&schema, &engine.settings().schema.value)?;
-    let kind = ObjectType::from_relkind(&relkind).ok_or_else(|| Error::ArgumentInvalid {
-        argument: "name".to_owned(),
-        detail: format!(
-            "`{name}` has relation kind `{relkind}`, which this tool does not describe"
-        ),
-    })?;
+    let kind = ObjectType::from_relkind(&relkind)
+        .ok_or_else(|| relation_kind(argument, name, &relkind))?;
     Ok(ResolvedRelation {
         schema,
         name: relname,
@@ -133,6 +133,22 @@ pub fn read_column<'a, T: tokio_postgres::types::FromSql<'a>>(
     row.try_get(index).map_err(|error| Error::ProtocolFailed {
         detail: format!("catalog column {index} could not be read: {error}"),
     })
+}
+
+fn relation_missing(argument: &str, name: &str) -> Error {
+    Error::ArgumentInvalid {
+        argument: argument.to_owned(),
+        detail: format!("`{name}` names no relation in the scoped schema"),
+    }
+}
+
+fn relation_kind(argument: &str, name: &str, relkind: &str) -> Error {
+    Error::ArgumentInvalid {
+        argument: argument.to_owned(),
+        detail: format!(
+            "`{name}` has relation kind `{relkind}`, which this tool does not describe"
+        ),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -882,6 +898,17 @@ mod tests {
         check_scope("information_schema", "app").unwrap();
         let error = check_scope("other", "app").unwrap_err();
         assert!(error.to_string().contains("outside scoped schema"));
+    }
+
+    #[test]
+    fn a_missing_relation_names_the_argument_the_tool_takes() {
+        let error = relation_missing("table", "missing");
+        assert_eq!(
+            error.to_string(),
+            "the argument `table` is not usable: `missing` names no relation in the scoped schema"
+        );
+        let kind = relation_kind("name", "events", "c");
+        assert!(kind.to_string().contains("the argument `name`"));
     }
 
     #[test]

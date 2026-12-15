@@ -344,9 +344,7 @@ impl ToolFailure {
                 Some("the parser could not read the statement".to_owned())
             }
             Error::RoleRefused { attribute, .. } => Some(format!("role has {attribute}")),
-            Error::ConfirmationRequired { operation } => {
-                Some(format!("{operation} needs confirmation"))
-            }
+            Error::ConfirmationRequired { reason, .. } => Some(reason.clone()),
             Error::ArgumentInvalid { argument, .. } => Some(format!("argument `{argument}`")),
             Error::ScopeInsufficient { scope } => Some(format!("token lacks scope {scope}")),
             Error::AuditDegraded { policy, .. } => Some(format!(
@@ -456,6 +454,29 @@ impl std::fmt::Debug for Route {
     }
 }
 
+fn quoted_field_after(detail: &str, prefix: &str) -> Option<String> {
+    let rest = detail.strip_prefix(prefix)?;
+    let end = rest.find('`')?;
+    rest.get(..end).map(str::to_owned)
+}
+
+fn describe_schema_error(detail: &str) -> (String, String) {
+    if let Some(field) = quoted_field_after(detail, "missing field `") {
+        return (field, "this field is required".to_owned());
+    }
+    if let Some(field) = quoted_field_after(detail, "unknown field `") {
+        let extra = detail
+            .split_once(", ")
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or_else(|| "this field is not in the tool schema".to_owned());
+        return (field, extra);
+    }
+    if let Some(field) = quoted_field_after(detail, "duplicate field `") {
+        return (field, "this field appears more than once".to_owned());
+    }
+    ("arguments".to_owned(), detail.to_owned())
+}
+
 pub fn route<P, O, F>(
     spec: &'static ToolSpec,
     description: &'static str,
@@ -471,13 +492,21 @@ where
     })?;
     if !spec.is_read_only {
         let mut schema = (*input_schema).clone();
-        schema.insert(
-            "run_once_key".to_owned(),
-            serde_json::json!({
-                "type": "string",
-                "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer."
-            }),
-        );
+        let properties = schema
+            .entry("properties".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !properties.is_object() {
+            *properties = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(properties) = properties.as_object_mut() {
+            properties.insert(
+                "run_once_key".to_owned(),
+                serde_json::json!({
+                    "type": "string",
+                    "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer."
+                }),
+            );
+        }
         input_schema = Arc::new(schema);
     }
     let tool = Tool::new(spec.name, spec.description(description), input_schema)
@@ -492,10 +521,8 @@ where
             arguments.remove("run_once_key");
             let parsed: P =
                 serde_json::from_value(serde_json::Value::Object(arguments)).map_err(|error| {
-                    ToolFailure::from(Error::ArgumentInvalid {
-                        argument: "arguments".to_owned(),
-                        detail: error.to_string(),
-                    })
+                    let (argument, detail) = describe_schema_error(&error.to_string());
+                    ToolFailure::from(Error::ArgumentInvalid { argument, detail })
                 })?;
             handler(call, parsed).await
         })
@@ -625,6 +652,7 @@ mod tests {
     #[test]
     fn a_failure_maps_onto_a_structured_error_with_the_stable_code() {
         let failure = ToolFailure::from(Error::StatementRefused {
+            file: None,
             rule: "a write statement (InsertStmt) is not allowed".to_owned(),
             mode: "read-only".to_owned(),
         });
@@ -677,6 +705,52 @@ mod tests {
             );
         }
         assert_eq!(routes.len(), crate::tool_specs::TOOLS.len());
+    }
+
+    #[test]
+    fn run_once_key_is_a_property_on_every_tool_that_changes_data() {
+        for route in all_routes().unwrap() {
+            let schema = serde_json::Value::Object((*route.tool.input_schema).clone());
+            let property = schema.pointer("/properties/run_once_key");
+            if route.spec.is_read_only {
+                assert!(
+                    property.is_none(),
+                    "{} is read-only and lists run_once_key",
+                    route.spec.name
+                );
+            } else {
+                assert!(
+                    property.is_some(),
+                    "{} changes data and does not list run_once_key under properties",
+                    route.spec.name
+                );
+                assert!(
+                    schema.get("run_once_key").is_none(),
+                    "{} puts run_once_key at the top level of its schema",
+                    route.spec.name
+                );
+                assert_eq!(schema["additionalProperties"], false, "{}", route.spec.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_schema_error_names_the_field_rather_than_the_argument_wrapper() {
+        let missing =
+            serde_json::from_value::<crate::tools::masking::SampleArgs>(serde_json::json!({}))
+                .unwrap_err()
+                .to_string();
+        let (argument, detail) = describe_schema_error(&missing);
+        assert_eq!(argument, "table");
+        assert_eq!(detail, "this field is required");
+        let unknown = serde_json::from_value::<crate::tools::masking::SampleArgs>(
+            serde_json::json!({"table": "orders", "dry_run": true}),
+        )
+        .unwrap_err()
+        .to_string();
+        let (argument, detail) = describe_schema_error(&unknown);
+        assert_eq!(argument, "dry_run");
+        assert!(detail.contains("expected"), "{detail}");
     }
 
     #[test]

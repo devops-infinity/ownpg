@@ -8,10 +8,10 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 
 - `statement.unparsable`
   - Cause: the statement did not parse.
-  - Fix: correct the syntax, or use a tool that takes structured arguments.
+  - Fix: correct the syntax, or use a tool that takes structured arguments. A migration file reports the file name and statement number.
 - `statement.multiple`
   - Cause: one call takes one statement, and the input held more.
-  - Fix: split the script and run the statements in order, or inside a transaction handle.
+  - Fix: split the script and run the statements in order, or inside a transaction handle. `pg_migration_apply` takes a whole file and classifies every statement.
 - `statement.refused`
   - Cause: the access mode or a safety rule refused the statement. The rule field names the reason.
   - Fix: use the tool family the remedy names, or ask the operator for a mode that allows it. Do not rephrase the statement to get around the rule.
@@ -23,7 +23,7 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 - `config.permissions`: the profile or token file is readable by others. Run `chmod 600` on it.
 - `config.malformed`: the profile file is not valid TOML. The error names the line.
 - `config.format`: the profile `format` number is unknown or newer than this build. Upgrade OwnPG, or lower the format.
-- `config.invalid`: a setting is out of range. The error names the setting, the value, and the range.
+- `config.invalid`: a setting is out of range or missing. The error names the setting, the value, and the range, and the remedy names the flag and environment variable that set it.
 - `config.unwritable`: the profile file could not be written. Check the directory and its permissions.
 - `profile.unknown`: the named profile is not in the file. Run `ownpg config show` or `ownpg config init`.
 - `database.missing`: no database was named and no source supplied one. Pass `--database`.
@@ -42,7 +42,7 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 ## Transactions and handles
 
 - `handle.state`: the transaction handle is unknown, closed, or expired. Begin another one. An idle handle expires after 60 seconds.
-- `confirmation.required`: a destructive call needs a confirmation. Dry run first, show the user the effect, then pass `confirm: true`.
+- `confirmation.required`: a destructive call needs a confirmation. Show the user the effect, dry run first when the tool takes `dry_run: true`, then pass `confirm: true`. The remedy names `dry_run` only for a tool that accepts it.
 - `commit.outcome_unknown`: the connection dropped during COMMIT. Check the row state or the audit log before any retry.
 - `call.cancelled`: the client cancelled the call. Nothing outside a transaction handle is left half applied.
 

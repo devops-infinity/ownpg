@@ -328,16 +328,16 @@ pub const PG_DUMP: ToolSpec = host_tool(
     "pg_dump",
     "Dump the scoped schema with pg_dump",
     "pg_dump",
-    ALL_MODES,
-    true,
+    READ_MODES,
+    false,
     false,
 );
 pub const PG_DUMPALL_GLOBALS: ToolSpec = host_tool(
     "pg_dumpall_globals",
     "Dump roles and tablespaces with pg_dumpall",
     "pg_dumpall",
-    ALL_MODES,
-    true,
+    READ_MODES,
+    false,
     false,
 );
 pub const PG_RESTORE: ToolSpec = host_tool(
@@ -352,8 +352,8 @@ pub const PG_BASEBACKUP: ToolSpec = host_tool(
     "pg_basebackup",
     "Take a base backup with pg_basebackup",
     "pg_basebackup",
-    ALL_MODES,
-    true,
+    READ_MODES,
+    false,
     false,
 );
 pub const PG_UPGRADE_CHECK: ToolSpec = host_tool(
@@ -361,7 +361,7 @@ pub const PG_UPGRADE_CHECK: ToolSpec = host_tool(
     "Check an upgrade with pg_upgrade --check",
     "pg_upgrade",
     ALL_MODES,
-    true,
+    false,
     false,
 );
 
@@ -439,7 +439,7 @@ pub const PG_BACKUP_RUN: ToolSpec = ToolSpec {
     name: "pg_backup_run",
     title: "Take a dump under the backup policy",
     group: Some(ToolGroup::Host),
-    modes: WRITE_MODES,
+    modes: READ_MODES,
     scope: SCOPE_HOST,
     is_read_only: false,
     is_destructive: true,
@@ -515,7 +515,7 @@ pub const PG_MASKING_RULES: ToolSpec = write_tool(
     "pg_masking_rules",
     "Read or set the column masking rules",
     ToolGroup::Write,
-    false,
+    true,
     true,
 );
 
@@ -782,6 +782,50 @@ mod tests {
         let describe = spec("pg_describe").unwrap();
         assert!(describe.allowed_in(Mode::WriteOnly));
         assert!(spec("pg_missing").is_none());
+    }
+
+    #[test]
+    fn a_tool_that_reads_rows_out_is_absent_in_write_only_mode() {
+        for name in [
+            "pg_dump",
+            "pg_dumpall_globals",
+            "pg_basebackup",
+            "pg_backup_run",
+        ] {
+            let tool = spec(name).unwrap();
+            assert!(!tool.allowed_in(Mode::WriteOnly), "{name}");
+            assert!(tool.allowed_in(Mode::ReadOnly), "{name}");
+            assert!(tool.allowed_in(Mode::ReadWrite), "{name}");
+            assert_eq!(
+                tool.annotations().read_only_hint,
+                Some(false),
+                "{name} writes a file"
+            );
+        }
+        let restore = spec("pg_restore").unwrap();
+        assert!(restore.allowed_in(Mode::WriteOnly));
+        assert!(!restore.allowed_in(Mode::ReadOnly));
+    }
+
+    #[test]
+    fn a_tool_that_writes_a_file_is_not_marked_read_only_and_masking_set_is_destructive() {
+        for name in [
+            "pg_dump",
+            "pg_dumpall_globals",
+            "pg_basebackup",
+            "pg_upgrade_check",
+            "pg_restore",
+            "pg_backup_policy_set",
+            "pg_backup_run",
+            "pg_restore_rehearsal",
+            "pg_masking_rules",
+            "pg_migration_apply",
+        ] {
+            let tool = spec(name).unwrap();
+            assert_eq!(tool.annotations().read_only_hint, Some(false), "{name}");
+        }
+        let masking = spec("pg_masking_rules").unwrap();
+        assert_eq!(masking.annotations().destructive_hint, Some(true));
     }
 }
 

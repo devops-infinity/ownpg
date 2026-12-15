@@ -293,10 +293,13 @@ fn push_connection_checks(details: &SessionDetails, checks: &mut Vec<Check>) {
             "tls",
             CheckStatus::Ok,
             false,
-            match details.is_tls_used {
-                Some(true) => "encrypted and verified as configured".to_owned(),
-                Some(false) => "not encrypted, as configured".to_owned(),
-                None => "not applicable on a Unix socket".to_owned(),
+            match (&details.tls, details.is_tls_used) {
+                (None, _) => "not applicable on a Unix socket".to_owned(),
+                (Some(_), Some(false)) => "not encrypted, as configured".to_owned(),
+                (Some(plan), _) if plan.verification == ownpg_core::connect::Verification::None => {
+                    "encrypted, not verified".to_owned()
+                }
+                (Some(_), _) => "encrypted and verified as configured".to_owned(),
             },
         ),
     });

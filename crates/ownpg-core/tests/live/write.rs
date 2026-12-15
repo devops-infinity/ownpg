@@ -611,6 +611,76 @@ async fn write_only_mode_refuses_reads_and_runs_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn masking_applies_to_returning_and_refuses_copy_out() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    seed_schema(&scratch).await;
+    let (engine, audit) = engine_and_audit(&scratch, Mode::ReadWrite).await;
+    let rig = rig(engine, audit, "writer", (), ClientLifecycleMode::Initialize).await;
+    let set = rig
+        .call(
+            "pg_masking_rules",
+            json!({
+                "operation": "set",
+                "columns": [{ "column": "name", "strategy": "redact" }],
+                "confirm": true
+            }),
+        )
+        .await;
+    assert_ne!(set.is_error, Some(true), "{set:?}");
+    let returned = rig
+        .call(
+            "pg_update",
+            json!({
+                "table": "items",
+                "set": { "qty": 9 },
+                "filter": "id = 1",
+                "returning": ["name"]
+            }),
+        )
+        .await;
+    assert_ne!(returned.is_error, Some(true), "{returned:?}");
+    assert_eq!(structured(&returned)["rows"][0][0], "***");
+    let expression = rig
+        .call(
+            "pg_run_write",
+            json!({"sql": "UPDATE items SET qty = 8 WHERE id = 1 RETURNING upper(name)"}),
+        )
+        .await;
+    assert_eq!(structured(&expression)["code"], "argument.invalid");
+    let copy_all = rig
+        .call(
+            "pg_copy",
+            json!({"direction": "out", "table": "items", "format": "csv"}),
+        )
+        .await;
+    assert_eq!(structured(&copy_all)["code"], "statement.refused");
+    let copy_safe = rig
+        .call(
+            "pg_copy",
+            json!({"direction": "out", "table": "items", "columns": ["id", "qty"], "format": "csv"}),
+        )
+        .await;
+    assert_ne!(copy_safe.is_error, Some(true), "{copy_safe:?}");
+    let copy_query = rig
+        .call(
+            "pg_copy",
+            json!({"direction": "out", "query": "SELECT name FROM items", "format": "csv"}),
+        )
+        .await;
+    assert_eq!(structured(&copy_query)["code"], "statement.refused");
+    let clear = rig
+        .call(
+            "pg_masking_rules",
+            json!({"operation": "set", "columns": [], "confirm": true}),
+        )
+        .await;
+    assert_ne!(clear.is_error, Some(true), "{clear:?}");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unparsed_statement_is_reported_by_a_dry_run_and_never_runs_in_any_mode() {
     let Some(scratch) = support::scratch().await else {
         return;

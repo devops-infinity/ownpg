@@ -186,6 +186,10 @@ EXAMPLES:
   ownpg serve --http --auth none --bind 127.0.0.1:8765 -d app
   ownpg serve --http --auth bearer --bind 0.0.0.0:8765 -d app --strict-role
 
+ENVIRONMENT:
+  OWNPG_SKILL_AUTO_INSTALL=off        skip writing the agent skill at startup (also the
+  skill-auto-install file in the data directory)
+
 ===== ownpg doctor =====
 Check the connection and the settings, and report every attempt
 

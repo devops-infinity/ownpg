@@ -99,6 +99,7 @@ fn refuse_non_read(classification: &Classification, mode: Mode) -> Result<(), To
     Err(ToolFailure::from(Error::StatementRefused {
         rule,
         mode: mode.to_string(),
+        file: None,
     })
     .with_facts(facts_for(classification)))
 }
@@ -219,7 +220,8 @@ pub struct CountResult {
 pub fn count_rows(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let context = call.context.clone();
-        let relation = catalog::resolve_relation(&context.engine, args.table.trim()).await?;
+        let relation =
+            catalog::resolve_relation(&context.engine, "table", args.table.trim()).await?;
         let qualified = format!(
             "{}.{}",
             quote_identifier(&relation.schema),

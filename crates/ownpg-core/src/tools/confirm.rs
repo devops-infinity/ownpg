@@ -96,9 +96,12 @@ impl Gate {
         sql_sha256: &str,
         principal: &str,
         target: &str,
+        accepts_dry_run: bool,
     ) -> Result<(), Error> {
         let refusal = |detail: &str| Error::ConfirmationRequired {
-            operation: format!("{detail}; confirm again"),
+            operation: tool.to_owned(),
+            reason: detail.to_owned(),
+            accepts_dry_run,
         };
         if pending.format_version != PENDING_FORMAT {
             return Err(refusal(
@@ -109,9 +112,9 @@ impl Gate {
             || pending.sql_sha256 != sql_sha256
             || pending.principal != principal
         {
-            return Err(Error::ConfirmationRequired {
-                operation: "the confirmation belongs to a different statement or caller".to_owned(),
-            });
+            return Err(refusal(
+                "the confirmation belongs to a different statement or caller",
+            ));
         }
         if pending.target != target {
             return Err(refusal(
@@ -126,7 +129,7 @@ impl Gate {
         Ok(())
     }
 
-    fn consume(&self, nonce: u64) -> Result<(), Error> {
+    fn consume(&self, nonce: u64, tool: &str, accepts_dry_run: bool) -> Result<(), Error> {
         let mut consumed = self.consumed.lock().map_err(|_| Error::ProtocolFailed {
             detail: "the confirmation ledger is poisoned".to_owned(),
         })?;
@@ -139,7 +142,9 @@ impl Gate {
         }
         if consumed.iter().any(|(used, _)| *used == nonce) {
             return Err(Error::ConfirmationRequired {
-                operation: "this confirmation was already used once; confirm again".to_owned(),
+                operation: tool.to_owned(),
+                reason: "this confirmation was already used once".to_owned(),
+                accepts_dry_run,
             });
         }
         consumed.push_back((nonce, now));
@@ -168,11 +173,13 @@ impl Gate {
             })
     }
 
-    pub fn open(&self, sealed: &str) -> Result<Pending, Error> {
+    pub fn open(&self, sealed: &str, tool: &str, accepts_dry_run: bool) -> Result<Pending, Error> {
         self.codec
             .open_json(sealed)
             .map_err(|error| Error::ConfirmationRequired {
-                operation: format!("the confirmation state is not valid ({error}); confirm again"),
+                operation: tool.to_owned(),
+                reason: format!("the confirmation state is not valid ({error})"),
+                accepts_dry_run,
             })
     }
 
@@ -229,6 +236,7 @@ impl Gate {
         tool: &str,
         classification: &Classification,
         confirm: bool,
+        accepts_dry_run: bool,
     ) -> Result<Verdict, ToolFailure> {
         let Some(rule) = classification.destructive_reason.as_deref() else {
             return Ok(Verdict::Proceed(Decision::Allowed));
@@ -237,20 +245,22 @@ impl Gate {
             return Ok(Verdict::Proceed(Decision::ConfirmedArgument));
         }
         if let Some(sealed) = call.request_state.as_deref() {
-            let pending = self.open(sealed)?;
+            let pending = self.open(sealed, tool, accepts_dry_run)?;
             self.matches(
                 &pending,
                 tool,
                 &classification.sql_sha256,
                 &call.principal,
                 &target_digest(call.settings()),
+                accepts_dry_run,
             )?;
             return match answer(call.input_responses.as_ref()) {
                 Answer::Accepted => {
-                    self.consume(pending.nonce)?;
+                    self.consume(pending.nonce, tool, accepts_dry_run)?;
                     Ok(Verdict::Proceed(Decision::ConfirmedElicitation))
                 }
                 Answer::Declined => Err(ToolFailure::from(Error::StatementRefused {
+                    file: None,
                     rule: format!("declined at the confirmation prompt: {rule}"),
                     mode: call.settings().mode.value.to_string(),
                 })
@@ -265,9 +275,9 @@ impl Gate {
             return self.ask(call, tool, classification, rule);
         }
         Err(Error::ConfirmationRequired {
-            operation: format!(
-                "{rule}; pass confirm: true to run it, or dry_run: true to see the statement first"
-            ),
+            operation: tool.to_owned(),
+            reason: rule.to_owned(),
+            accepts_dry_run,
         }
         .into())
     }
@@ -325,10 +335,10 @@ mod tests {
         let gate = Gate::new();
         let pending = pending();
         let sealed = gate.seal(&pending).unwrap();
-        assert_eq!(gate.open(&sealed).unwrap(), pending);
+        assert_eq!(gate.open(&sealed, "pg_delete", true).unwrap(), pending);
         let other = Gate::new();
-        assert!(other.open(&sealed).is_err());
-        assert!(gate.open("not-a-token").is_err());
+        assert!(other.open(&sealed, "pg_delete", true).is_err());
+        assert!(gate.open("not-a-token", "pg_delete", true).is_err());
     }
 
     fn pending() -> Pending {
@@ -347,7 +357,7 @@ mod tests {
     fn a_confirmation_only_fits_its_statement_caller_target_and_server_run() {
         let gate = Gate::new();
         let fresh = pending();
-        gate.matches(&fresh, "pg_delete", "abc", "tester", "t1")
+        gate.matches(&fresh, "pg_delete", "abc", "tester", "t1", true)
             .unwrap();
         for (tool, sql, principal, target) in [
             ("pg_update", "abc", "tester", "t1"),
@@ -356,28 +366,28 @@ mod tests {
             ("pg_delete", "abc", "tester", "t2"),
         ] {
             let refused = gate
-                .matches(&fresh, tool, sql, principal, target)
+                .matches(&fresh, tool, sql, principal, target, true)
                 .unwrap_err();
             assert_eq!(refused.id().as_str(), "confirmation.required");
+            assert!(refused.to_string().contains(tool), "{refused}");
         }
         let earlier = Pending {
             issued_at: gate.started_at - 1,
             ..pending()
         };
         let refused = gate
-            .matches(&earlier, "pg_delete", "abc", "tester", "t1")
+            .matches(&earlier, "pg_delete", "abc", "tester", "t1", true)
             .unwrap_err();
         assert!(
-            refused.remedy().contains("before this server started"),
-            "{}",
-            refused.remedy()
+            refused.to_string().contains("before this server started"),
+            "{refused}"
         );
         let older_format = Pending {
             format_version: 0,
             ..pending()
         };
         assert!(
-            gate.matches(&older_format, "pg_delete", "abc", "tester", "t1")
+            gate.matches(&older_format, "pg_delete", "abc", "tester", "t1", true)
                 .is_err()
         );
     }
@@ -385,10 +395,10 @@ mod tests {
     #[test]
     fn a_confirmation_nonce_is_accepted_once() {
         let gate = Gate::new();
-        gate.consume(42).unwrap();
-        let again = gate.consume(42).unwrap_err();
+        gate.consume(42, "pg_delete", true).unwrap();
+        let again = gate.consume(42, "pg_delete", true).unwrap_err();
         assert_eq!(again.id().as_str(), "confirmation.required");
-        gate.consume(43).unwrap();
+        gate.consume(43, "pg_delete", true).unwrap();
     }
 
     #[test]

@@ -1495,6 +1495,40 @@ mod tests {
     }
 
     #[test]
+    fn the_default_file_cap_keeps_only_the_newest_closed_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut chosen = settings_for_one_writer(directory.path(), 0);
+        let keep = crate::config::DEFAULT_AUDIT_KEEP_FILE_COUNT;
+        assert!(keep > 0);
+        chosen.keep_file_count = Resolved::preset(keep);
+        let total = keep.saturating_add(3);
+        for index in 0..total {
+            let path = directory
+                .path()
+                .join(format!("audit-default-{}.jsonl", 1000 + index));
+            fs::write(
+                &path,
+                "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}\n",
+            )
+            .unwrap();
+            age(&path, u64::from(total.saturating_sub(index)));
+        }
+        let _sink = Sink::open(&chosen, directory.path(), None).unwrap();
+        for index in 0..3 {
+            let removed = directory
+                .path()
+                .join(format!("audit-default-{}.jsonl", 1000 + index));
+            assert!(!removed.exists(), "{}", removed.display());
+        }
+        for index in 3..total {
+            let kept = directory
+                .path()
+                .join(format!("audit-default-{}.jsonl", 1000 + index));
+            assert!(kept.exists(), "{}", kept.display());
+        }
+    }
+
+    #[test]
     fn keep_days_zero_and_keep_files_zero_prune_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let previous = directory.path().join("audit-default-31.jsonl");

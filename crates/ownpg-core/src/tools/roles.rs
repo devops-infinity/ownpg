@@ -451,7 +451,7 @@ async fn refuse_privileged_settings(call: &Call, names: &[String]) -> Result<()>
         )
         .await?;
     if rows.len() != requested.len() {
-        return Err(Error::StatementRefused {
+        return Err(Error::StatementRefused { file: None,
             rule: "a named setting is not listed in pg_settings, so its security context cannot be checked; check its spelling".to_owned(),
             mode: call.settings().mode.value.to_string(),
         });
@@ -461,6 +461,7 @@ async fn refuse_privileged_settings(call: &Call, names: &[String]) -> Result<()>
         let context: String = catalog::read_column(row, 1)?;
         if context != "user" {
             return Err(Error::StatementRefused {
+                file: None,
                 rule: format!(
                     "`{name}` is a {context} setting, so SET or ALTER SYSTEM on it changes behavior beyond this database; grant on a setting whose context is user"
                 ),
@@ -1009,7 +1010,8 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
         let scoped = call.settings().schema.value.clone();
         match args.operation {
             PrivilegesOperation::ListObject => {
-                let relation = catalog::resolve_relation(call.engine(), args.name.trim()).await?;
+                let relation =
+                    catalog::resolve_relation(call.engine(), "name", args.name.trim()).await?;
                 let rows = catalog::describe_privileges(call.engine(), &relation).await?;
                 let text = text_rows(
                     &[

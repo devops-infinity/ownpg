@@ -89,6 +89,7 @@ fn require_plain_select(
 fn refuse_classified(parsed: &Classification) -> Result<()> {
     if let Some(rule) = parsed.refusals.first() {
         return Err(Error::StatementRefused {
+            file: None,
             rule: rule.clone(),
             mode: "any".to_owned(),
         });
@@ -126,6 +127,7 @@ impl QualifiedName {
         validate_identifier("schema", &schema)?;
         if schema != scoped_schema && !classify::CATALOG_SCHEMAS.contains(&schema.as_str()) {
             return Err(Error::StatementRefused {
+                file: None,
                 rule: format!(
                     "object outside scoped schema: `{schema}.{name}` (this server serves `{scoped_schema}`)"
                 ),

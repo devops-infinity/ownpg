@@ -27,13 +27,13 @@ A profile covers the mode, the database, the schema, the connection string, TLS,
 
 - `--database` is required. `--schema` defaults to `public`. `--mode` defaults to `read-only`.
 - `--host`, `--port`, and `--user` set the server and the role. A whole libpq connection string in `OWNPG_DSN` overrides them.
-- `--sslmode` takes the libpq meaning of each value and defaults to `prefer`. `--sslrootcert` takes a file or `system` for the platform trust store.
+- `--sslmode` takes the libpq meaning of each value and defaults to `prefer`. `--sslrootcert` takes a file or `system` for the platform trust store. A connection to a loopback address or a Unix socket logs no TLS warning; a remote host with an unverified or unencrypted connection logs one.
 - `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion, with the built-in client or the system `ssh` command. `--ssh-trust-new-host` records an unknown host key on first use.
 - `--strict-role` refuses to start as a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`. It is on by default with `--http`.
 
 ## Tool groups
 
-The read tools load by default. The write and transaction tools load on their own in a write-only or read-write mode. `--tools` (or `OWNPG_TOOLS`) adds the DDL, role, maintenance, monitoring, and host groups. A group the access mode does not allow is refused at startup.
+The read tools load by default. The write and transaction tools load on their own in a write-only or read-write mode. `--tools` (or `OWNPG_TOOLS`) adds the DDL, role, maintenance, monitoring, and host groups. A group the access mode does not allow is refused at startup. In write-only mode, the host tools that read rows or roles out (`pg_dump`, `pg_dumpall_globals`, `pg_basebackup`, and `pg_backup_run`) are not loaded, and `pg_copy` with direction out is refused.
 
 ## Limits
 
@@ -73,12 +73,12 @@ The caller name is the bearer token name. `tools` restricts the tool list the ca
 ## Agent skill
 
 - `ownpg skill install --to TARGET` writes the built skill. `TARGET` is `claude` (`~/.claude/skills`), `agents` (`~/.agents/skills`), `auto` (every tool folder that exists), or an absolute skills folder. `--dry-run` reports the path and writes nothing.
-- `serve` and `ownpg` with no command write it at startup. `OWNPG_SKILL_AUTO_INSTALL=off`, or a `skill-auto-install` file in the data directory containing `off`, stops that.
+- `serve` and `ownpg` with no command write it at startup. `OWNPG_SKILL_AUTO_INSTALL=off`, or a `skill-auto-install` file in the data directory containing `off`, stops that. `ownpg serve --help` and `ownpg man` list the variable.
 - An identical copy is left alone; a changed skill replaces it, and a symbolic link in the way is refused.
 
 ## Automation files
 
 - `backup-policy.json` holds `schedule_hours`, `keep`, and `format`; `pg_backup_policy_set` writes it and `pg_backup_status` reads it.
 - `alerts.json` holds `{"rules":[{"name":"...","metric":"replication_lag_bytes","above":1048576.0,"severity":"warning"}]}`. The metrics are `replication_lag_bytes`, `active_connections`, `idle_in_transaction`, and `longest_transaction_seconds`.
-- `masking.json` holds `{"columns":[{"column":"email","strategy":"email"}]}` with `redact`, `email`, or `last4`; `pg_masking_rules` writes it.
+- `masking.json` holds `{"columns":[{"column":"email","strategy":"email"}]}` with `redact`, `email`, or `last4`; `pg_masking_rules` writes it after a dry run and a confirmation. The rules mask results across the read and write tools, refuse a masked `pg_copy` out or `RETURNING` expression, and make the dump tools refuse until the rules are cleared.
 - `OWNPG_PATRONI_URL` and `OWNPG_PATRONI_TOKEN` point `pg_cluster_action` at the Patroni REST API.

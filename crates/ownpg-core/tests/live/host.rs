@@ -434,5 +434,11 @@ async fn host_tools_refuse_to_run_without_an_output_directory() {
     let failure = rig.failed("pg_dump", json!({"file": "app.dump"})).await;
     assert_eq!(failure["code"], "config.invalid", "{failure}");
     assert!(failure["message"].as_str().unwrap().contains("output_dir"));
+    let backup = rig.failed("pg_backup_run", json!({})).await;
+    assert_eq!(backup["code"], "config.invalid", "{backup}");
+    let rehearsal = rig
+        .failed("pg_restore_rehearsal", json!({"file": "missing.dump"}))
+        .await;
+    assert_eq!(rehearsal["code"], "config.invalid", "{rehearsal}");
     rig.finish().await;
 }

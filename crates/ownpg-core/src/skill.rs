@@ -271,6 +271,15 @@ mod tests {
     }
 
     #[test]
+    fn the_skill_names_one_migration_path_and_documents_run_once_key() {
+        let document = markdown();
+        assert!(document.contains("Apply a versioned migration file with `pg_migration_apply`"));
+        assert!(!document.contains("Apply a migration with the DDL tools"));
+        assert!(document.contains("run_once_key"));
+        assert!(!document.contains("Every write tool takes `dry_run: true`"));
+    }
+
+    #[test]
     fn the_skill_is_the_only_resource_it_serves() {
         let listed = resources();
         assert_eq!(listed.len(), 1);

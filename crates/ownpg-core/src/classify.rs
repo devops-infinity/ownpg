@@ -247,6 +247,7 @@ pub struct SchemaScope<'a> {
 pub fn statement_count(sql: &str) -> Result<usize> {
     let statements =
         pg_query::split_with_parser(sql).map_err(|error| Error::StatementUnparsable {
+            file: None,
             reason: error.to_string(),
         })?;
     Ok(statements.len())
@@ -267,6 +268,7 @@ fn top_statement(tree: &Value) -> Result<(String, Value)> {
         .and_then(Value::as_object)
         .and_then(|mapping| mapping.iter().next())
         .ok_or_else(|| Error::StatementUnparsable {
+            file: None,
             reason: "the input holds no statement".to_owned(),
         })?;
     Ok((top.0.clone(), top.1.clone()))
@@ -276,6 +278,7 @@ fn parse_sql(sql: &str) -> Result<ParsedSql> {
     let statement_total = statement_count(sql)?;
     if statement_total == 0 {
         return Err(Error::StatementUnparsable {
+            file: None,
             reason: "the input holds no statement".to_owned(),
         });
     }
@@ -285,10 +288,12 @@ fn parse_sql(sql: &str) -> Result<ParsedSql> {
         });
     }
     let parsed = pg_query::parse(sql, 0).map_err(|error| Error::StatementUnparsable {
+        file: None,
         reason: error.to_string(),
     })?;
     let tree =
         serde_json::to_value(&parsed.protobuf).map_err(|error| Error::StatementUnparsable {
+            file: None,
             reason: format!("the parse tree could not be read: {error}"),
         })?;
     let fingerprint = pg_query::fingerprint(sql, 0, 0)
@@ -489,6 +494,7 @@ pub fn authorize(
     let refuse = |rule: String| Error::StatementRefused {
         rule,
         mode: mode.to_string(),
+        file: None,
     };
     if let Some(rule) = classification.refusals.first() {
         return Err(refuse(rule.clone()));

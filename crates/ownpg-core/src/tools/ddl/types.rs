@@ -802,6 +802,7 @@ pub fn comment(call: Call, args: CommentArgs) -> BoxFuture<'static, Outcome> {
                 };
                 if schema != scoped {
                     return Err(Error::StatementRefused {
+                        file: None,
                         rule: format!("schema `{schema}` is outside the scoped schema `{scoped}`"),
                         mode: call.settings().mode.value.to_string(),
                     }
@@ -821,6 +822,7 @@ pub fn comment(call: Call, args: CommentArgs) -> BoxFuture<'static, Outcome> {
                 let database = call.settings().database.value.clone();
                 if !args.name.trim().is_empty() && args.name.trim() != database {
                     return Err(Error::StatementRefused {
+                        file: None,
                         rule: format!("database `{}` is not the served database", args.name.trim()),
                         mode: call.settings().mode.value.to_string(),
                     }

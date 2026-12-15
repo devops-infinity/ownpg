@@ -373,8 +373,7 @@ pub(crate) fn output_dir(call: &Call) -> Result<PathBuf> {
         return Err(Error::ConfigInvalid {
             setting: "output_dir".to_owned(),
             value: String::new(),
-            detail: "set output_dir to the directory that receives dump and backup files"
-                .to_owned(),
+            detail: "no directory is configured for dump and backup files".to_owned(),
         });
     };
     let path = &directory.value;
@@ -463,6 +462,12 @@ fn refuse_existing(path: &Path) -> Result<()> {
         });
     }
     Ok(())
+}
+
+pub(crate) fn planned_output(directory: &Path, name: &str) -> Result<PathBuf> {
+    let path = directory.join(name);
+    refuse_existing(&path)?;
+    Ok(path)
 }
 
 fn staging_path(directory: &Path, name: &str) -> PathBuf {
@@ -971,14 +976,15 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         facts.decision = Some(Decision::DryRun);
         return dry_run_outcome(job, &path, output_text, facts);
     }
-    let decision = match call
-        .context
-        .gate
-        .check(call, job.tool, &classification, job.confirm)?
-    {
-        Verdict::Proceed(decision) => decision,
-        Verdict::Ask(result) => return Ok(super::Reply::InputRequired(*result)),
-    };
+    let decision =
+        match call
+            .context
+            .gate
+            .check(call, job.tool, &classification, job.confirm, true)?
+        {
+            Verdict::Proceed(decision) => decision,
+            Verdict::Ask(result) => return Ok(super::Reply::InputRequired(*result)),
+        };
     facts.decision = Some(decision);
     let env = connection_env(call)
         .await
@@ -1140,6 +1146,7 @@ pub struct DumpArgs {
 
 pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
+        super::masking::refuse_when_rules_exist(&call, "pg_dump")?;
         if args.data_only && args.schema_only {
             return Err(Error::ArgumentInvalid {
                 argument: "data_only".to_owned(),
@@ -1242,6 +1249,7 @@ pub struct DumpallArgs {
 
 pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
+        super::masking::refuse_when_rules_exist(&call, "pg_dumpall_globals")?;
         let directory = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
         let settings = call.settings();
@@ -1483,6 +1491,7 @@ pub struct BasebackupArgs {
 
 pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
+        super::masking::refuse_when_rules_exist(&call, "pg_basebackup")?;
         let directory = output_dir(&call)?;
         let name = output_name("directory", &args.directory)?;
         let mut arguments = vec![

@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const CLUSTER_ACTION_DESCRIPTION: &str = "Run a switchover or a failover through the Patroni REST API. The operation is switchover for a planned handover or failover for a forced one, and candidate names the member that should take over. The caller must state the data loss it accepts in rpo_statement and must confirm; an empty statement is refused because a cluster action always risks losing WAL that has not reached the candidate. Requests go to the base in OWNPG_PATRONI_URL, with OWNPG_PATRONI_TOKEN sent as a bearer token when set. The answer reports whether Patroni accepted the request, the HTTP status, and the response body cut to 2000 characters.";
+const CLUSTER_ACTION_DESCRIPTION: &str = "Run a switchover or a failover through the Patroni REST API. The operation is switchover for a planned handover or failover for a forced one, and candidate names the member that should take over. The caller must state the data loss it accepts in rpo_statement and must confirm; an empty statement is refused because a cluster action always risks losing WAL that has not reached the candidate. dry_run checks the arguments and OWNPG_PATRONI_URL and returns the planned request without sending it. Requests go to the base in OWNPG_PATRONI_URL, with OWNPG_PATRONI_TOKEN sent as a bearer token when set. The answer reports whether Patroni accepted the request, the HTTP status, and the response body cut to 2000 characters.";
 
 const BASE_URL_VARIABLE: &str = "OWNPG_PATRONI_URL";
 const TOKEN_VARIABLE: &str = "OWNPG_PATRONI_TOKEN";
@@ -30,6 +30,11 @@ pub struct ClusterArgs {
     pub candidate: String,
     #[schemars(description = "The data loss you accept; the call is refused when it is empty.")]
     pub rpo_statement: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Check the arguments and the Patroni address without sending the request."
+    )]
+    pub dry_run: bool,
     #[schemars(
         description = "Confirm the cluster action; without it the call is refused and nothing runs."
     )]
@@ -43,6 +48,7 @@ pub struct ClusterAction {
     pub is_accepted: bool,
     pub status: u16,
     pub body: String,
+    pub dry_run: bool,
 }
 
 impl ClusterAction {
@@ -79,12 +85,20 @@ fn validate(args: &ClusterArgs) -> Result<&'static str> {
             detail: RPO_DETAIL.to_owned(),
         });
     }
-    if !args.confirm {
-        return Err(Error::ConfirmationRequired {
-            operation: "pg_cluster_action".to_owned(),
-        });
-    }
     Ok(operation)
+}
+
+fn require_confirm(args: &ClusterArgs, operation: &str) -> Result<()> {
+    if args.confirm {
+        return Ok(());
+    }
+    Err(Error::ConfirmationRequired {
+        operation: "pg_cluster_action".to_owned(),
+        reason: format!(
+            "a {operation} through Patroni changes which member is primary and can lose WAL that has not reached the candidate"
+        ),
+        accepts_dry_run: true,
+    })
 }
 
 fn payload(candidate: &str, operation: &str) -> serde_json::Value {
@@ -123,6 +137,19 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
         let operation = validate(&args)?;
         let base = base_url()?;
         let url = request_url(&base, operation);
+        if args.dry_run {
+            let action = ClusterAction {
+                operation: operation.to_owned(),
+                candidate: args.candidate.trim().to_owned(),
+                is_accepted: false,
+                status: 0,
+                body: format!("dry run: the request to {url} was not sent"),
+                dry_run: true,
+            };
+            let text = action.render();
+            return Ok(ToolOutput::structured(&action, text)?.into());
+        }
+        require_confirm(&args, operation)?;
         crate::connect::tls::ensure_tls_provider();
         let client = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
         let client = client.build();
@@ -154,6 +181,7 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
             is_accepted: status.is_success(),
             status: status.as_u16(),
             body: crate::shape::cut_graphemes(&body, BODY_CAP),
+            dry_run: false,
         };
         let text = action.render();
         Ok(ToolOutput::structured(&action, text)?.into())
@@ -177,6 +205,7 @@ mod tests {
             operation: operation.to_owned(),
             candidate: "db2".to_owned(),
             rpo_statement: "no committed transaction is lost".to_owned(),
+            dry_run: false,
             confirm: true,
         }
     }
@@ -232,16 +261,20 @@ mod tests {
             "{refused}"
         );
         attempt.rpo_statement = "zero".to_owned();
-        let refused = validate(&attempt).unwrap_err();
+        assert!(matches!(validate(&attempt), Ok("switchover")));
+        assert!(matches!(validate(&args("failover")), Ok("failover")));
+        attempt.confirm = false;
+        let refused = require_confirm(&attempt, "switchover").unwrap_err();
         assert!(
             matches!(
                 &refused,
-                Error::ConfirmationRequired { operation } if operation.as_str() == "pg_cluster_action"
+                Error::ConfirmationRequired { operation, accepts_dry_run, .. }
+                    if operation.as_str() == "pg_cluster_action" && *accepts_dry_run
             ),
             "{refused}"
         );
+        assert!(refused.remedy().contains("dry_run"));
         attempt.confirm = true;
-        assert!(matches!(validate(&attempt), Ok("switchover")));
-        assert!(matches!(validate(&args("failover")), Ok("failover")));
+        assert!(require_confirm(&attempt, "switchover").is_ok());
     }
 }
