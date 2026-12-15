@@ -451,6 +451,8 @@ pub async fn execute(
     };
     classify::authorize(classification, settings.mode.value, &scope)
         .map_err(|error| ToolFailure::from(error).with_facts(facts_for(classification)))?;
+    let rules = super::masking::read_rules(&settings.paths.data_dir)?;
+    let mask_pairs = super::masking::mask_pairs_for_write_sql(sql, &rules)?;
     let cascade_targets = cascade_listing(call, classification)
         .await
         .map_err(|error| error.with_facts(facts_for(classification)))?;
@@ -465,7 +467,11 @@ pub async fn execute(
             None => also,
         });
     }
-    let decision = match call.context.gate.check(call, tool, &checked, confirm)? {
+    let decision = match call
+        .context
+        .gate
+        .check(call, tool, &checked, confirm, true)?
+    {
         Verdict::Proceed(decision) => decision,
         Verdict::Ask(result) => return Ok(ask(*result)),
     };
@@ -473,7 +479,7 @@ pub async fn execute(
     facts.decision = Some(decision);
     let handle_id = (!transaction.trim().is_empty()).then(|| transaction.trim());
     facts.handle_id = handle_id.map(str::to_owned);
-    let outcome = call
+    let mut outcome = call
         .engine()
         .run_write(
             sql,
@@ -484,6 +490,7 @@ pub async fn execute(
         )
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+    super::masking::apply_pairs(&mut outcome, &mask_pairs);
     rows_reply(outcome, facts)
 }
 
@@ -506,7 +513,7 @@ async fn cascade_listing(
             .take(super::cascade::LISTED_DEPENDENTS)
             .map(|dependent| dependent.label())
             .collect();
-        return Err(Error::StatementRefused {
+        return Err(Error::StatementRefused { file: None,
             rule: format!(
                 "CASCADE would also drop objects outside the served schema `{served}`: {}; remove those dependencies first",
                 named_columns.join(", ")
@@ -815,6 +822,7 @@ pub fn run_write(call: Call, args: RunWriteArgs) -> BoxFuture<'static, Outcome> 
             ToolFailure::from(Error::StatementRefused {
                 rule,
                 mode: mode.to_string(),
+                file: None,
             })
             .with_facts(facts_for(&classification))
         };
@@ -921,6 +929,26 @@ fn copy_options(args: &CopyArgs) -> Result<String, Error> {
     Ok(options.join(", "))
 }
 
+async fn table_columns(
+    call: &Call,
+    table: &crate::render::QualifiedName,
+) -> Result<Vec<String>, Error> {
+    let rows = call
+        .engine()
+        .catalog_rows(
+            "SELECT a.attname::text FROM pg_catalog.pg_attribute a \
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attnum",
+            &[&table.schema, &table.name],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| super::catalog::read_column::<String>(row, 0))
+        .collect()
+}
+
 async fn checked_copy(call: &Call, sql: &str) -> Result<Classification, ToolFailure> {
     let classification = classify_checked(call, sql).await?;
     if classification.kind != "CopyStmt" {
@@ -988,6 +1016,7 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     .into())
             }
             CopyDirection::Out => {
+                let rules = super::masking::read_rules(&call.settings().paths.data_dir)?;
                 let source = if args.query.trim().is_empty() {
                     if args.table.trim().is_empty() {
                         return Err(Error::ArgumentInvalid {
@@ -997,17 +1026,43 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                         .into());
                     }
                     let table = scoped_name(&call, "table", &args.table)?;
+                    if !rules.is_empty() {
+                        let columns = if args.columns.is_empty() {
+                            table_columns(&call, &table).await?
+                        } else {
+                            args.columns.clone()
+                        };
+                        if let Some(column) = super::masking::masked_column_among(&rules, &columns)
+                        {
+                            return Err(Error::StatementRefused { file: None,
+                                rule: format!(
+                                    "masking rules cover column `{column}`, and pg_copy out returns raw text that cannot be masked; read the table with pg_run_query or clear the rule first"
+                                ),
+                                mode: call.settings().mode.value.to_string(),
+                            }
+                            .into());
+                        }
+                    }
                     format!("{}{column_sql}", table.sql())
                 } else {
-                    let inner = classify_checked(&call, args.query.trim()).await?;
+                    let query = args.query.trim();
+                    let inner = classify_checked(&call, query).await?;
                     if inner.class != StatementClass::Read || inner.kind != "SelectStmt" {
                         return Err(Error::StatementRefused {
+                            file: None,
                             rule: "COPY out takes a SELECT".to_owned(),
                             mode: call.settings().mode.value.to_string(),
                         }
                         .into());
                     }
-                    format!("({})", args.query.trim())
+                    if super::masking::sql_may_return_masked_column(query, &rules) {
+                        return Err(Error::StatementRefused { file: None,
+                            rule: "the COPY out query reads a masked column or a whole row, and pg_copy out returns raw text that cannot be masked; read it with pg_run_query or clear the rule first".to_owned(),
+                            mode: call.settings().mode.value.to_string(),
+                        }
+                        .into());
+                    }
+                    format!("({query})")
                 };
                 let sql = format!("COPY {source} TO STDOUT WITH ({options})");
                 let classification = checked_copy(&call, &sql).await?;
@@ -1110,6 +1165,7 @@ mod tests {
         let sql = "ALTER ROLE app PASSWORD 'hunter2' VALID (";
         let unparsable = || {
             ToolFailure::from(Error::StatementUnparsable {
+                file: None,
                 reason: "syntax error".to_owned(),
             })
         };

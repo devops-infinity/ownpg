@@ -9,11 +9,11 @@ use super::presets;
 use super::profile::{ProfileEntry, ProfileFile};
 use super::{
     AppPaths, AuditFailure, AuditSettings, ChannelBinding, ConnectionSettings,
-    DEFAULT_AUDIT_KEEP_DAYS, DEFAULT_AUDIT_MAX_BYTES, DEFAULT_BYTE_CAP, DEFAULT_CONNECT_TIMEOUT,
-    DEFAULT_CURSOR_EXPIRY, DEFAULT_HANDLE_EXPIRY, DEFAULT_LOCK_TIMEOUT, DEFAULT_PORT,
-    DEFAULT_ROW_CAP, DEFAULT_SCHEMA, DEFAULT_STATEMENT_TIMEOUT, DEFAULT_TRANSACTION_TIMEOUT,
-    LimitSettings, MAX_ROW_CAP, Mode, Origin, Resolved, ResultText, Secret, Settings, SshSettings,
-    SshTransport, SslMode, SslNegotiation, ToolGroup,
+    DEFAULT_AUDIT_KEEP_DAYS, DEFAULT_AUDIT_KEEP_FILE_COUNT, DEFAULT_AUDIT_MAX_BYTES,
+    DEFAULT_BYTE_CAP, DEFAULT_CONNECT_TIMEOUT, DEFAULT_CURSOR_EXPIRY, DEFAULT_HANDLE_EXPIRY,
+    DEFAULT_LOCK_TIMEOUT, DEFAULT_PORT, DEFAULT_ROW_CAP, DEFAULT_SCHEMA, DEFAULT_STATEMENT_TIMEOUT,
+    DEFAULT_TRANSACTION_TIMEOUT, LimitSettings, MAX_ROW_CAP, Mode, Origin, Resolved, ResultText,
+    Secret, Settings, SshSettings, SshTransport, SslMode, SslNegotiation, ToolGroup,
 };
 use crate::error::{Error, Result};
 
@@ -187,7 +187,7 @@ pub fn parse_tool_groups(text: &str) -> Result<Vec<ToolGroup>> {
         .filter(|part| !part.is_empty())
     {
         let group = ToolGroup::parse(part).ok_or_else(|| Error::ConfigInvalid {
-            setting: "tools".to_owned(),
+            setting: "tool group".to_owned(),
             value: part.to_owned(),
             detail: "expected write, transactions, ddl, roles, maintenance, monitoring, or host"
                 .to_owned(),
@@ -549,7 +549,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
     for group in &tools.value {
         if !group.allowed_in(mode.value) {
             return Err(Error::ConfigInvalid {
-                setting: "tools".to_owned(),
+                setting: "tool group".to_owned(),
                 value: group.to_string(),
                 detail: format!(
                     "the `{group}` group is not available in {} mode",
@@ -886,7 +886,7 @@ fn resolve_audit(
             env_u32(env, "OWNPG_AUDIT_KEEP_FILES")?,
             profile.audit_keep_file_count,
         )
-        .or_preset(0),
+        .or_preset(DEFAULT_AUDIT_KEEP_FILE_COUNT),
         keep_days: Pick::new(
             None,
             env_u32(env, "OWNPG_AUDIT_KEEP_DAYS")?,
@@ -1104,6 +1104,11 @@ mod tests {
         assert_eq!(settings.connection.sslmode.value, SslMode::Prefer);
         assert!(settings.connection.password.is_none());
         assert!(settings.audit.enabled.value);
+        assert_eq!(
+            settings.audit.keep_file_count.value,
+            DEFAULT_AUDIT_KEEP_FILE_COUNT
+        );
+        assert!(settings.audit.keep_file_count.value > 0);
         assert!(!settings.strict_role.value);
         assert_eq!(settings.limits.cursor_expiry.value.as_secs(), 30);
         assert_eq!(settings.loaded_groups(), Vec::new());
@@ -1587,6 +1592,9 @@ mod tests {
         let error = resolve_with(flag_layer, &env, paths).unwrap_err();
         assert_eq!(error.id(), ErrorId::ConfigInvalid);
         assert!(error.to_string().contains("read-only"));
+        assert!(error.to_string().contains("ddl"), "{error}");
+        assert!(error.remedy().contains("--tools"), "{}", error.remedy());
+        assert!(error.remedy().contains("OWNPG_TOOLS"), "{}", error.remedy());
     }
 
     #[test]

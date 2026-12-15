@@ -56,6 +56,7 @@ pub fn scoped_name(call: &Call, kind: &str, name: &str) -> Result<QualifiedName>
     if qualified.schema != *scoped && classify::CATALOG_SCHEMAS.contains(&qualified.schema.as_str())
     {
         return Err(Error::StatementRefused {
+            file: None,
             rule: format!(
                 "`{}.{}` is a system catalog, and a write or schema change runs only in the served schema `{scoped}`",
                 qualified.schema, qualified.name

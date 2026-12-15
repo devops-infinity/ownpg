@@ -1711,6 +1711,10 @@ expression: schemas
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "description": "Table name, optionally schema-qualified.",
           "type": "string"
@@ -1733,10 +1737,6 @@ expression: schemas
         "table",
         "rows"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_insert",
@@ -1954,6 +1954,10 @@ expression: schemas
           "description": "PostgreSQL 18 and later: also return the old and new row images as JSON.",
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "set": {
           "additionalProperties": true,
           "description": "Column values to set, as a JSON object.",
@@ -1973,10 +1977,6 @@ expression: schemas
         "table",
         "set"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_update",
@@ -2189,6 +2189,10 @@ expression: schemas
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "description": "Table name, optionally schema-qualified.",
           "type": "string"
@@ -2202,10 +2206,6 @@ expression: schemas
       "required": [
         "table"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_delete",
@@ -2433,6 +2433,10 @@ expression: schemas
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "description": "Target table, optionally schema-qualified.",
           "type": "string"
@@ -2456,10 +2460,6 @@ expression: schemas
         "rows",
         "match_on"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_merge",
@@ -2659,6 +2659,10 @@ expression: schemas
           "description": "Classify the statement without running it.",
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "sql": {
           "description": "The single write statement to run.",
           "type": "string"
@@ -2672,10 +2676,6 @@ expression: schemas
       "required": [
         "sql"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_run_write",
@@ -2928,6 +2928,10 @@ expression: schemas
           "description": "For out: a read statement whose rows are returned instead of a table.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "default": "",
           "description": "Table name for in, and for out when query is empty.",
@@ -2942,10 +2946,6 @@ expression: schemas
       "required": [
         "direction"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_copy",
@@ -3078,6 +3078,10 @@ expression: schemas
           "$ref": "#/$defs/Operation",
           "description": "What to do."
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "savepoint": {
           "default": "",
           "description": "Savepoint name for savepoint and rollback_to.",
@@ -3087,10 +3091,6 @@ expression: schemas
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_transaction",
@@ -3394,6 +3394,10 @@ expression: schemas
           "description": "truncate: reset identity and sequence values.",
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "temporary": {
           "default": false,
           "type": "boolean"
@@ -3411,10 +3415,6 @@ expression: schemas
         "operation",
         "name"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_table",
@@ -3785,6 +3785,10 @@ expression: schemas
         "operation": {
           "$ref": "#/$defs/ColumnOperation"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "statistics": {
           "default": 0,
           "description": "set_statistics: the target, -1 for the default.",
@@ -3814,10 +3818,6 @@ expression: schemas
         "table",
         "column"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_column",
@@ -4164,6 +4164,10 @@ expression: schemas
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "description": "Table name, optionally schema-qualified.",
           "type": "string"
@@ -4187,10 +4191,6 @@ expression: schemas
         "operation",
         "table"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_constraint",
@@ -4471,6 +4471,10 @@ expression: schemas
         "operation": {
           "$ref": "#/$defs/IndexOperation"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "default": "",
           "description": "create and reindex table: the table.",
@@ -4498,10 +4502,6 @@ expression: schemas
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_index",
@@ -4774,6 +4774,10 @@ expression: schemas
           "description": "create: the SELECT that defines the view.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "security_invoker": {
           "default": false,
           "description": "create view: run with the caller's privileges (PostgreSQL 15 and later).",
@@ -4793,10 +4797,6 @@ expression: schemas
         "operation",
         "name"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_view",
@@ -5076,6 +5076,10 @@ expression: schemas
           "description": "alter: restart from this value.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "start": {
           "default": "",
           "description": "Whole number as text; empty leaves it unset.",
@@ -5090,10 +5094,6 @@ expression: schemas
         "operation",
         "name"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_sequence",
@@ -5437,6 +5437,10 @@ expression: schemas
           "description": "Planner row estimate as text for set-returning functions; empty leaves it unset.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "security_definer": {
           "$ref": "#/$defs/Toggle",
           "default": "unset",
@@ -5468,10 +5472,6 @@ expression: schemas
         "operation",
         "name"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_routine",
@@ -5791,6 +5791,10 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "default": "",
           "description": "The table, optionally schema-qualified (not for event triggers).",
@@ -5831,10 +5835,6 @@ expression: schemas
         "operation",
         "name"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_trigger",
@@ -6185,6 +6185,10 @@ expression: schemas
           "description": "set_owner: the new owner.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "subtype_diff": {
           "default": "",
           "description": "create_range: the subtype difference function.",
@@ -6204,10 +6208,6 @@ expression: schemas
         "operation",
         "name"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_type",
@@ -6436,6 +6436,10 @@ expression: schemas
         "operation": {
           "$ref": "#/$defs/ExtensionOperation"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "transaction": {
           "default": "",
           "type": "string"
@@ -6449,10 +6453,6 @@ expression: schemas
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_extension",
@@ -6751,6 +6751,10 @@ expression: schemas
           "description": "Object name; for column, constraint, trigger, and policy the owning table; for schema and database the scoped one is used when empty.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "target": {
           "$ref": "#/$defs/CommentTarget"
         },
@@ -6762,10 +6766,6 @@ expression: schemas
       "required": [
         "target"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_comment",
@@ -7021,6 +7021,10 @@ expression: schemas
           "default": "unset",
           "description": "create only: ship a partitioned table's changes under its root name."
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "tables": {
           "default": [],
           "description": "Tables in the scoped schema. Required for create unless for_all_tables is true, and for add_tables, set_tables, and drop_tables.",
@@ -7038,10 +7042,6 @@ expression: schemas
         "operation",
         "name"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_publication",
@@ -7350,6 +7350,10 @@ expression: schemas
           "$ref": "#/$defs/Toggle",
           "default": "unset"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "set_option": {
           "$ref": "#/$defs/Toggle",
           "default": "unset",
@@ -7373,10 +7377,6 @@ expression: schemas
         "operation",
         "name"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_role",
@@ -7644,6 +7644,10 @@ expression: schemas
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "target": {
           "$ref": "#/$defs/GrantTarget",
           "description": "What kind of object."
@@ -7663,10 +7667,6 @@ expression: schemas
         "privileges",
         "roles"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_grant",
@@ -7923,6 +7923,10 @@ expression: schemas
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "description": "The table, optionally schema-qualified.",
           "type": "string"
@@ -7946,10 +7950,6 @@ expression: schemas
         "operation",
         "table"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_policy",
@@ -8171,6 +8171,10 @@ expression: schemas
         "operation": {
           "$ref": "#/$defs/PrivilegesOperation"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "template": {
           "$ref": "#/$defs/Template",
           "default": "unset",
@@ -8184,10 +8188,6 @@ expression: schemas
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_privileges",
@@ -8616,6 +8616,10 @@ expression: schemas
           "description": "Parallel workers as text; empty leaves the default.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "skip_locked": {
           "default": false,
           "type": "boolean"
@@ -8639,10 +8643,6 @@ expression: schemas
           "$ref": "#/$defs/Toggle",
           "default": "unset"
         }
-      },
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
       },
       "type": "object"
     },
@@ -8845,6 +8845,10 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "skip_locked": {
           "default": false,
           "type": "boolean"
@@ -8864,10 +8868,6 @@ expression: schemas
           "minimum": 0,
           "type": "integer"
         }
-      },
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
       },
       "type": "object"
     },
@@ -9081,6 +9081,10 @@ expression: schemas
           "description": "Index or table name; empty for the scoped schema.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "target": {
           "$ref": "#/$defs/ReindexScope",
           "default": "index"
@@ -9092,10 +9096,6 @@ expression: schemas
           "minimum": 0,
           "type": "integer"
         }
-      },
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
       },
       "type": "object"
     },
@@ -9294,6 +9294,10 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "timeout_seconds": {
           "default": 600,
           "description": "Statement timeout in seconds for this run (default 600).",
@@ -9313,10 +9317,6 @@ expression: schemas
       "required": [
         "view"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_refresh",
@@ -9658,16 +9658,16 @@ expression: schemas
           "description": "The backend process id from pg_activity.",
           "format": "int32",
           "type": "integer"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
         }
       },
       "required": [
         "operation",
         "pid"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_backend",
@@ -9910,6 +9910,10 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "schema_only": {
           "default": false,
           "type": "boolean"
@@ -10032,6 +10036,10 @@ expression: schemas
           "default": true,
           "description": "Leave password hashes out of the role definitions (default true). A stored hash works as a login credential for MD5 roles and is needed for nothing but a full cluster copy; false writes the hashes into an owner-only file, and needs a role allowed to read them.",
           "type": "boolean"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
         },
         "timeout_seconds": {
           "default": 3600,
@@ -10185,6 +10193,10 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "schema_only": {
           "default": false,
           "type": "boolean"
@@ -10218,10 +10230,6 @@ expression: schemas
       "required": [
         "file"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_restore",
@@ -10357,6 +10365,10 @@ expression: schemas
         "label": {
           "default": "",
           "description": "Backup label written into the backup; empty keeps the default.",
+          "type": "string"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -10509,6 +10521,10 @@ expression: schemas
         "old_port": {
           "default": "",
           "description": "Port for the old cluster as text; empty keeps the default.",
+          "type": "string"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -12422,6 +12438,10 @@ expression: schemas
           "minimum": 0,
           "type": "integer"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "schedule_hours": {
           "description": "Hours between backups; the interval pg_backup_status reports against.",
           "format": "uint32",
@@ -12434,10 +12454,6 @@ expression: schemas
         "keep",
         "format"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_backup_policy_set",
@@ -12603,11 +12619,16 @@ expression: schemas
           "default": false,
           "description": "Must be true: the run may remove backups older than the policy's kept count.",
           "type": "boolean"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "Check the setup and return the file that would be written without running pg_dump.",
+          "type": "boolean"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
         }
-      },
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
       },
       "type": "object"
     },
@@ -12620,6 +12641,9 @@ expression: schemas
           "minimum": 0,
           "type": "integer"
         },
+        "dry_run": {
+          "type": "boolean"
+        },
         "exit_code": {
           "format": "int32",
           "type": [
@@ -12628,6 +12652,9 @@ expression: schemas
           ]
         },
         "file": {
+          "type": "string"
+        },
+        "format": {
           "type": "string"
         },
         "pruned": {
@@ -12657,7 +12684,9 @@ expression: schemas
         "sha256",
         "exit_code",
         "pruned",
-        "stderr_tail"
+        "stderr_tail",
+        "format",
+        "dry_run"
       ],
       "type": "object"
     }
@@ -12668,28 +12697,36 @@ expression: schemas
       "additionalProperties": false,
       "properties": {
         "confirm": {
+          "default": false,
           "description": "Confirm the rehearsal; without it the call is refused and nothing runs.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "Show the scratch database name and the archive checks without creating anything.",
           "type": "boolean"
         },
         "file": {
           "description": "Archive file name inside output_dir to restore into the scratch database.",
           "type": "string"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
         }
       },
       "required": [
-        "file",
-        "confirm"
+        "file"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_restore_rehearsal",
     "output": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "dry_run": {
+          "type": "boolean"
+        },
         "file": {
           "type": "string"
         },
@@ -12724,7 +12761,8 @@ expression: schemas
         "tables_restored",
         "is_restored",
         "is_dropped",
-        "stderr_tail"
+        "stderr_tail",
+        "dry_run"
       ],
       "type": "object"
     }
@@ -12871,8 +12909,11 @@ expression: schemas
             "checksum": {
               "type": "string"
             },
-            "statement_kind": {
-              "type": "string"
+            "statement_kinds": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "summary": {
               "type": "string"
@@ -12884,7 +12925,7 @@ expression: schemas
           "required": [
             "version",
             "checksum",
-            "statement_kind",
+            "statement_kinds",
             "summary"
           ],
           "type": "object"
@@ -12949,6 +12990,10 @@ expression: schemas
           "description": "Show the plan for this version without changing the database.",
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "version": {
           "description": "The migration version to apply, the file name without .sql.",
           "type": "string"
@@ -12958,10 +13003,6 @@ expression: schemas
         "directory",
         "version"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_migration_apply",
@@ -12986,8 +13027,11 @@ expression: schemas
         "is_applied": {
           "type": "boolean"
         },
-        "statement_kind": {
-          "type": "string"
+        "statement_kinds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "version": {
           "type": "string"
@@ -12997,7 +13041,7 @@ expression: schemas
         "version",
         "checksum",
         "fingerprint",
-        "statement_kind",
+        "statement_kinds",
         "is_applied",
         "dry_run",
         "approval"
@@ -13082,6 +13126,10 @@ expression: schemas
           "description": "request, decide, or list.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "subject": {
           "default": "",
           "description": "The subject an approval is about, usually a migration version or a tool call.",
@@ -13091,10 +13139,6 @@ expression: schemas
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_approval",
@@ -13298,18 +13342,28 @@ expression: schemas
           },
           "type": "array"
         },
+        "confirm": {
+          "default": false,
+          "description": "For set, write the rules; an empty list clears masking.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "For set, show the rules that would be written without changing the file.",
+          "type": "boolean"
+        },
         "operation": {
           "description": "get to read the stored rules, or set to replace them.",
+          "type": "string"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
           "type": "string"
         }
       },
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_masking_rules",
@@ -13339,6 +13393,9 @@ expression: schemas
           },
           "type": "array"
         },
+        "dry_run": {
+          "type": "boolean"
+        },
         "file": {
           "type": "string"
         },
@@ -13349,7 +13406,8 @@ expression: schemas
       "required": [
         "file",
         "columns",
-        "is_applied"
+        "is_applied",
+        "dry_run"
       ],
       "type": "object"
     }
@@ -13656,12 +13714,21 @@ expression: schemas
           "description": "Confirm the cluster action; without it the call is refused and nothing runs.",
           "type": "boolean"
         },
+        "dry_run": {
+          "default": false,
+          "description": "Check the arguments and the Patroni address without sending the request.",
+          "type": "boolean"
+        },
         "operation": {
           "description": "switchover for a planned handover or failover for a forced one.",
           "type": "string"
         },
         "rpo_statement": {
           "description": "The data loss you accept; the call is refused when it is empty.",
+          "type": "string"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
           "type": "string"
         }
       },
@@ -13671,10 +13738,6 @@ expression: schemas
         "rpo_statement",
         "confirm"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "name": "pg_cluster_action",
@@ -13686,6 +13749,9 @@ expression: schemas
         },
         "candidate": {
           "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
         },
         "is_accepted": {
           "type": "boolean"
@@ -13705,7 +13771,8 @@ expression: schemas
         "candidate",
         "is_accepted",
         "status",
-        "body"
+        "body",
+        "dry_run"
       ],
       "type": "object"
     }

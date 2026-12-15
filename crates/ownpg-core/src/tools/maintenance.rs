@@ -153,7 +153,7 @@ async fn run_maintenance(call: &Call, job: Job) -> Outcome {
     let decision = match call
         .context
         .gate
-        .check(call, tool, &classification, confirm)?
+        .check(call, tool, &classification, confirm, true)?
     {
         Verdict::Proceed(decision) => decision,
         Verdict::Ask(result) => return Ok(ask(*result)),
@@ -718,15 +718,16 @@ pub fn backend(call: Call, args: BackendArgs) -> BoxFuture<'static, Outcome> {
         if args.dry_run {
             return dry_run_reply(&sql, &classification);
         }
-        let decision =
-            match call
-                .context
-                .gate
-                .check(&call, "pg_backend", &classification, args.confirm)?
-            {
-                Verdict::Proceed(decision) => decision,
-                Verdict::Ask(result) => return Ok(ask(*result)),
-            };
+        let decision = match call.context.gate.check(
+            &call,
+            "pg_backend",
+            &classification,
+            args.confirm,
+            true,
+        )? {
+            Verdict::Proceed(decision) => decision,
+            Verdict::Ask(result) => return Ok(ask(*result)),
+        };
         let mut facts = facts_for(&classification);
         facts.decision = Some(decision);
         let rows: ResultSet = call

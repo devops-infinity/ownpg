@@ -362,6 +362,7 @@ pub fn view(call: Call, args: ViewArgs) -> BoxFuture<'static, Outcome> {
                 let inner = classify_checked(&call, args.query.trim()).await?;
                 if inner.kind != "SelectStmt" {
                     return Err(Error::StatementRefused {
+                        file: None,
                         rule: "a view is defined by a SELECT".to_owned(),
                         mode: call.settings().mode.value.to_string(),
                     }

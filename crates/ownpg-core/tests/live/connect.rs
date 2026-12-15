@@ -48,7 +48,7 @@ async fn a_tcp_connection_pins_the_schema_reads_the_version_and_the_role() {
     let role = RoleProfile::load(&session.client).await.unwrap();
     assert_eq!(role.name, scratch.user);
     assert!(session.is_alive().await);
-    assert!(session.details.tls_warning().is_some());
+    assert!(session.details.tls_warning().is_none());
     drop(session);
 }
 

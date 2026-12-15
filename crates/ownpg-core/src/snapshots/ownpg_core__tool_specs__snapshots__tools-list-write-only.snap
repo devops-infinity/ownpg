@@ -1402,6 +1402,10 @@ expression: tools
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "description": "Table name, optionally schema-qualified.",
           "type": "string"
@@ -1424,10 +1428,6 @@ expression: tools
         "table",
         "rows"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -1654,6 +1654,10 @@ expression: tools
           "description": "PostgreSQL 18 and later: also return the old and new row images as JSON.",
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "set": {
           "additionalProperties": true,
           "description": "Column values to set, as a JSON object.",
@@ -1673,10 +1677,6 @@ expression: tools
         "table",
         "set"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -1898,6 +1898,10 @@ expression: tools
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "description": "Table name, optionally schema-qualified.",
           "type": "string"
@@ -1911,10 +1915,6 @@ expression: tools
       "required": [
         "table"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -2151,6 +2151,10 @@ expression: tools
           },
           "type": "array"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "description": "Target table, optionally schema-qualified.",
           "type": "string"
@@ -2174,10 +2178,6 @@ expression: tools
         "rows",
         "match_on"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -2386,6 +2386,10 @@ expression: tools
           "description": "Classify the statement without running it.",
           "type": "boolean"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "sql": {
           "description": "The single write statement to run.",
           "type": "string"
@@ -2399,10 +2403,6 @@ expression: tools
       "required": [
         "sql"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -2664,6 +2664,10 @@ expression: tools
           "description": "For out: a read statement whose rows are returned instead of a table.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "table": {
           "default": "",
           "description": "Table name for in, and for out when query is empty.",
@@ -2678,10 +2682,6 @@ expression: tools
       "required": [
         "direction"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -2823,6 +2823,10 @@ expression: tools
           "$ref": "#/$defs/Operation",
           "description": "What to do."
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "savepoint": {
           "default": "",
           "description": "Savepoint name for savepoint and rollback_to.",
@@ -2832,10 +2836,6 @@ expression: tools
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -2950,6 +2950,10 @@ expression: tools
           "description": "request, decide, or list.",
           "type": "string"
         },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
         "subject": {
           "default": "",
           "description": "The subject an approval is about, usually a migration version or a tool call.",
@@ -2959,10 +2963,6 @@ expression: tools
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -3064,7 +3064,7 @@ expression: tools
   {
     "name": "pg_masking_rules",
     "title": "Read or set the column masking rules",
-    "description": "Read or set the column masking rules stored in masking.json in the data directory. operation is get to return the stored rules, or set to replace them with columns. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. The rules apply to every column of that name in pg_run_query results, and a null value is left alone. The file is written with mode 0600 and a missing file means no masking.",
+    "description": "Read or set the column masking rules stored in masking.json in the data directory. operation is get to return the stored rules, or set to replace them with columns. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. The rules mask every column of that name in pg_run_query results, pg_sample, and RETURNING results from the write tools; a masked column in a pg_copy out or an expression is refused, and dumps refuse while rules exist. A null value is left alone. set is destructive: it needs dry_run: true first and then confirm: true, and an empty columns list clears the rules. The file is written with mode 0600 and a missing file means no masking.",
     "inputSchema": {
       "$defs": {
         "MaskRule": {
@@ -3094,18 +3094,28 @@ expression: tools
           },
           "type": "array"
         },
+        "confirm": {
+          "default": false,
+          "description": "For set, write the rules; an empty list clears masking.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "default": false,
+          "description": "For set, show the rules that would be written without changing the file.",
+          "type": "boolean"
+        },
         "operation": {
           "description": "get to read the stored rules, or set to replace them.",
+          "type": "string"
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
           "type": "string"
         }
       },
       "required": [
         "operation"
       ],
-      "run_once_key": {
-        "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
-        "type": "string"
-      },
       "type": "object"
     },
     "outputSchema": {
@@ -3134,6 +3144,9 @@ expression: tools
           },
           "type": "array"
         },
+        "dry_run": {
+          "type": "boolean"
+        },
         "file": {
           "type": "string"
         },
@@ -3144,14 +3157,15 @@ expression: tools
       "required": [
         "file",
         "columns",
-        "is_applied"
+        "is_applied",
+        "dry_run"
       ],
       "type": "object"
     },
     "annotations": {
       "title": "Read or set the column masking rules",
       "readOnlyHint": false,
-      "destructiveHint": false,
+      "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false
     }

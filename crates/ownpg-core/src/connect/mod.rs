@@ -850,9 +850,38 @@ pub fn pooled_transaction_prefix(settings: &Settings, server_version_num: i32) -
     Some(statements.join("; "))
 }
 
+fn loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+fn target_host(target: &str) -> &str {
+    let base = target.split(" via ").next().unwrap_or(target);
+    if let Some(rest) = base.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(base);
+    }
+    base.rsplit_once(':').map_or(base, |(host, _)| host)
+}
+
 impl SessionDetails {
     #[must_use]
     pub fn tls_warning(&self) -> Option<String> {
+        if self.via == Via::Socket {
+            return None;
+        }
+        let loopback = match &self.endpoint {
+            Some(Endpoint::Socket { .. }) => true,
+            Some(Endpoint::Tcp { host, .. }) => loopback_host(host),
+            None => loopback_host(target_host(&self.target)),
+        };
+        if loopback {
+            return None;
+        }
         let plan = self.tls?;
         match (plan.driver_mode, plan.verification) {
             (tokio_postgres::config::SslMode::Disable, _) => Some(format!(
@@ -1153,5 +1182,38 @@ mod tests {
             .tls_warning()
             .is_none()
         );
+        for target in ["127.0.0.1:5432", "[::1]:5432", "localhost:5432"] {
+            let mut local = plan(
+                Via::Tcp,
+                tokio_postgres::config::SslMode::Require,
+                Verification::None,
+            );
+            local.target = target.to_owned();
+            assert!(local.tls_warning().is_none(), "{target}");
+            local.tls = Some(TlsPlan {
+                driver_mode: tokio_postgres::config::SslMode::Disable,
+                verification: Verification::None,
+                roots: tls::RootSource::NotNeeded,
+                has_client_certificate: false,
+            });
+            assert!(local.tls_warning().is_none(), "{target}");
+        }
+        let mut socket = plan(
+            Via::Socket,
+            tokio_postgres::config::SslMode::Disable,
+            Verification::None,
+        );
+        socket.endpoint = Some(Endpoint::Socket {
+            directory: "/tmp".into(),
+            port: 5432,
+        });
+        assert!(socket.tls_warning().is_none());
+        let mut ssh_loopback = plan(
+            Via::Ssh,
+            tokio_postgres::config::SslMode::Require,
+            Verification::None,
+        );
+        ssh_loopback.target = "127.0.0.1:5432 via bastion".to_owned();
+        assert!(ssh_loopback.tls_warning().is_none());
     }
 }

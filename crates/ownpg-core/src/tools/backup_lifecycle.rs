@@ -19,9 +19,9 @@ const POLICY_SET_DESCRIPTION: &str = "Write the backup policy into the OwnPG dat
 
 const STATUS_DESCRIPTION: &str = "Report whether a backup is due: the output_dir path, the stored policy, the number of backup items and their total bytes, the age of the newest one, and the PostgreSQL archiver state from pg_stat_archiver with the last archived time, failure count, and last failure time. due is true when a policy exists and no backup is present or the newest one is at least schedule_hours old. It reads the directory and the archiver only and changes nothing.";
 
-const RUN_DESCRIPTION: &str = "Run pg_dump on the host for the connected database, pinned to the scoped schema, into output_dir as ownpg-backup-<unix seconds>.dump using the stored policy format (custom when no policy exists). It reports the file, byte size, sha256, exit code, and the last stderr lines, and a non-zero exit is an error. The password never reaches the command line.";
+const RUN_DESCRIPTION: &str = "Run pg_dump on the host for the connected database, pinned to the scoped schema, into output_dir as ownpg-backup-<unix seconds>.dump using the stored policy format (custom when no policy exists). dry_run checks the setup and returns the file that would be written without running pg_dump; a real run needs confirm. It reports the file, byte size, sha256, exit code, and the last stderr lines, and a non-zero exit is an error. It refuses while masking rules exist. The password never reaches the command line.";
 
-const REHEARSAL_DESCRIPTION: &str = "Prove a backup can be restored without touching the live database: create a scratch database named ownpg_rehearsal_<unix seconds>, pg_restore the named archive from output_dir into it with --exit-on-error, compare the table count in the scoped schema against the source database, then drop the scratch database in every path. Needs confirm. restored is true only when the restore succeeded and both table counts match.";
+const REHEARSAL_DESCRIPTION: &str = "Prove a backup can be restored without touching the live database: create a scratch database named ownpg_rehearsal_<unix seconds>, pg_restore the named archive from output_dir into it with --exit-on-error, compare the table count in the scoped schema against the source database, then drop the scratch database in every path. dry_run checks the setup and returns the scratch database name without creating it; a real run needs confirm. restored is true only when the restore succeeded and both table counts match.";
 
 const POLICY_FILE: &str = "backup-policy.json";
 const DEFAULT_FORMAT: &str = "custom";
@@ -113,23 +113,35 @@ pub struct BackupRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     pub stderr_tail: Vec<String>,
+    pub format: String,
+    pub dry_run: bool,
 }
 
 impl BackupRun {
     fn render(&self) -> String {
-        let mut text = format!(
-            "{UNTRUSTED_NOTICE}\n{}\nbytes: {}\nsha256: {}\nexit: {}\n",
-            self.file,
-            self.bytes,
-            self.sha256,
-            self.exit_code
-                .map_or_else(|| "signal".to_owned(), |code| code.to_string())
-        );
-        text.push_str(&format!("pruned: {}\n", self.pruned));
-        if let Some(warning) = &self.warning {
-            text.push_str(&format!("warning: {warning}\n"));
+        let mut text = if self.dry_run {
+            format!(
+                "{UNTRUSTED_NOTICE}\ndry run: pg_dump was not run\n{}\nformat: {}\n",
+                self.file, self.format
+            )
+        } else {
+            format!(
+                "{UNTRUSTED_NOTICE}\n{}\nformat: {}\nbytes: {}\nsha256: {}\nexit: {}\n",
+                self.file,
+                self.format,
+                self.bytes,
+                self.sha256,
+                self.exit_code
+                    .map_or_else(|| "signal".to_owned(), |code| code.to_string())
+            )
+        };
+        if !self.dry_run {
+            text.push_str(&format!("pruned: {}\n", self.pruned));
+            if let Some(warning) = &self.warning {
+                text.push_str(&format!("warning: {warning}\n"));
+            }
+            append_indented_lines(&mut text, &self.stderr_tail);
         }
-        append_indented_lines(&mut text, &self.stderr_tail);
         text
     }
 }
@@ -143,12 +155,18 @@ pub struct Rehearsal {
     pub is_restored: bool,
     pub is_dropped: bool,
     pub stderr_tail: Vec<String>,
+    pub dry_run: bool,
 }
 
 impl Rehearsal {
     fn render(&self) -> String {
+        let prefix = if self.dry_run {
+            "dry run: the rehearsal was not run\n"
+        } else {
+            ""
+        };
         let mut text = format!(
-            "{UNTRUSTED_NOTICE}\n{}\nscratch database: {}\ntables in source: {}\ntables restored: {}\nrestored: {}\ndropped: {}\n",
+            "{UNTRUSTED_NOTICE}\n{prefix}{}\nscratch database: {}\ntables in source: {}\ntables restored: {}\nrestored: {}\ndropped: {}\n",
             self.file,
             self.scratch_database,
             self.tables_source,
@@ -181,6 +199,12 @@ pub struct RehearsalArgs {
         description = "Archive file name inside output_dir to restore into the scratch database."
     )]
     pub file: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Show the scratch database name and the archive checks without creating anything."
+    )]
+    pub dry_run: bool,
+    #[serde(default)]
     #[schemars(
         description = "Confirm the rehearsal; without it the call is refused and nothing runs."
     )]
@@ -376,6 +400,11 @@ pub fn status(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Ou
 pub struct RunArgs {
     #[serde(default)]
     #[schemars(
+        description = "Check the setup and return the file that would be written without running pg_dump."
+    )]
+    pub dry_run: bool,
+    #[serde(default)]
+    #[schemars(
         description = "Must be true: the run may remove backups older than the policy's kept count."
     )]
     pub confirm: bool,
@@ -383,12 +412,7 @@ pub struct RunArgs {
 
 pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        if !args.confirm {
-            return Err(Error::ConfirmationRequired {
-                operation: "pg_backup_run".to_owned(),
-            }
-            .into());
-        }
+        super::masking::refuse_when_rules_exist(&call, "pg_backup_run")?;
         let directory = super::host::output_dir(&call)?;
         let policy = read_policy(&call.settings().paths.data_dir)?;
         let format = match &policy {
@@ -397,12 +421,36 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
         };
         let format = backup_format(&format)?;
         let name = super::host::output_name("file", &backup_file_name(epoch_nanos()))?;
-        let (path, staging) = if format == "directory" {
+        let planned = super::host::planned_output(&directory, &name)?;
+        if args.dry_run {
+            let payload = BackupRun {
+                file: planned.display().to_string(),
+                bytes: 0,
+                sha256: String::new(),
+                exit_code: None,
+                pruned: 0,
+                warning: None,
+                stderr_tail: Vec::new(),
+                format,
+                dry_run: true,
+            };
+            let text = payload.render();
+            return Ok(ToolOutput::structured(&payload, text)?.into());
+        }
+        if !args.confirm {
+            return Err(Error::ConfirmationRequired {
+                operation: "pg_backup_run".to_owned(),
+                reason: "a backup run writes a dump file and removes backups beyond the policy's kept count".to_owned(),
+                accepts_dry_run: true,
+            }
+            .into());
+        }
+        let is_directory = format == "directory";
+        let (path, staging) = if is_directory {
             super::host::prepared_directory(&directory, &name)?
         } else {
             super::host::prepared_file(&directory, &name)?
         };
-        let is_directory = format == "directory";
         let database = call.settings().database.value.clone();
         let schema = call.settings().schema.value.clone();
         let arguments = dump_arguments(&database, &schema, &format, &staging);
@@ -444,6 +492,8 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
             pruned,
             warning,
             stderr_tail: tail_lines(&captured.stderr, STDERR_TAIL),
+            format,
+            dry_run: false,
         };
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?
@@ -606,18 +656,34 @@ fn prune(directory: &Path, keep: u32) -> (u64, Option<String>) {
 
 pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        if !args.confirm {
-            return Err(Error::ConfirmationRequired {
-                operation: "pg_restore_rehearsal".to_owned(),
-            }
-            .into());
-        }
         let directory = super::host::output_dir(&call)?;
         let name = super::host::output_name("file", &args.file)?;
         let path = super::host::existing_input(&directory, &name)?;
         let database = call.settings().database.value.clone();
         let schema = call.settings().schema.value.clone();
         let scratch = scratch_database_name(epoch_nanos(), std::process::id());
+        if args.dry_run {
+            let payload = Rehearsal {
+                file: path.display().to_string(),
+                scratch_database: scratch,
+                tables_source: 0,
+                tables_restored: 0,
+                is_restored: false,
+                is_dropped: false,
+                stderr_tail: Vec::new(),
+                dry_run: true,
+            };
+            let text = payload.render();
+            return Ok(ToolOutput::structured(&payload, text)?.into());
+        }
+        if !args.confirm {
+            return Err(Error::ConfirmationRequired {
+                operation: "pg_restore_rehearsal".to_owned(),
+                reason: "a rehearsal creates a scratch database from this archive and drops it afterwards".to_owned(),
+                accepts_dry_run: true,
+            }
+            .into());
+        }
         let created = super::host::capture_program(
             &call,
             "createdb",
@@ -697,6 +763,7 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
                 && tables_restored >= 0,
             is_dropped: dropped,
             stderr_tail: tail_lines(&restore.stderr, STDERR_TAIL),
+            dry_run: false,
         };
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?
@@ -840,6 +907,7 @@ mod tests {
             is_restored: true,
             is_dropped: true,
             stderr_tail: vec!["a notice".to_owned()],
+            dry_run: false,
         };
         let text = rehearsal.render();
         assert!(text.contains("ownpg_rehearsal_1"));
@@ -847,5 +915,34 @@ mod tests {
         assert!(text.contains("tables restored: 5"));
         assert!(text.contains("restored: true"));
         assert!(text.contains("a notice"));
+        let dry = Rehearsal {
+            tables_source: 0,
+            tables_restored: 0,
+            is_restored: false,
+            is_dropped: false,
+            stderr_tail: Vec::new(),
+            dry_run: true,
+            ..rehearsal
+        };
+        assert!(dry.render().contains("dry run"));
+    }
+
+    #[test]
+    fn a_backup_run_render_reports_the_dry_run_and_the_format() {
+        let dry = BackupRun {
+            file: "/backups/ownpg-backup-1.dump".to_owned(),
+            bytes: 0,
+            sha256: String::new(),
+            exit_code: None,
+            pruned: 0,
+            warning: None,
+            stderr_tail: Vec::new(),
+            format: "custom".to_owned(),
+            dry_run: true,
+        };
+        let text = dry.render();
+        assert!(text.contains("dry run"));
+        assert!(text.contains("format: custom"));
+        assert!(text.contains("ownpg-backup-1.dump"));
     }
 }

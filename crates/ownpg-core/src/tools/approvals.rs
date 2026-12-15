@@ -221,7 +221,7 @@ async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         .into());
     }
     if !pending.requested_by.is_empty() && pending.requested_by == call.principal {
-        return Err(Error::StatementRefused {
+        return Err(Error::StatementRefused { file: None,
             rule: "an approval must be decided by a different principal than the one that requested it, because one principal deciding its own request is no second check; request it with a token that differs from the one that decides".to_owned(),
             mode: call.settings().mode.value.to_string(),
         }

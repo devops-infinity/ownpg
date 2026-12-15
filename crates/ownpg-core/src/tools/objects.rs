@@ -451,7 +451,7 @@ pub fn describe(call: Call, args: DescribeArgs) -> BoxFuture<'static, Outcome> {
                 notice: UNTRUSTED_NOTICE,
             },
             DescribeTarget::Privileges => {
-                let relation = catalog::resolve_relation(engine, name).await?;
+                let relation = catalog::resolve_relation(engine, "name", name).await?;
                 ObjectDescription::Privileges {
                     privileges: catalog::describe_privileges(engine, &relation).await?,
                     notice: UNTRUSTED_NOTICE,
@@ -474,7 +474,7 @@ async fn describe_relation_or_sequence(
     name: &str,
 ) -> Result<ObjectDescription, Error> {
     let engine = &context.engine;
-    let relation = catalog::resolve_relation(engine, name).await?;
+    let relation = catalog::resolve_relation(engine, "name", name).await?;
     if relation.kind == ObjectType::Sequence {
         let sequence = catalog::describe_sequence(engine, &relation).await?;
         return Ok(ObjectDescription::Sequence {
@@ -491,7 +491,7 @@ async fn describe_relation_or_sequence(
 
 async fn describe_auto(context: &Context, name: &str) -> Result<ObjectDescription, Error> {
     let engine = &context.engine;
-    match catalog::resolve_relation(engine, name).await {
+    match catalog::resolve_relation(engine, "name", name).await {
         Ok(_) => return describe_relation_or_sequence(context, name).await,
         Err(Error::ArgumentInvalid { .. }) => {}
         Err(error) => return Err(error),

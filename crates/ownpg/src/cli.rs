@@ -105,7 +105,9 @@ pub(crate) const SERVE_EXAMPLES: &str = "EXAMPLES:\n  \
     ownpg serve -d app                  stdio, read-only, the public schema\n  \
     ownpg serve -d app -m ro --ssh deploy@bastion.example\n  \
     ownpg serve --http --auth none --bind 127.0.0.1:8765 -d app\n  \
-    ownpg serve --http --auth bearer --bind 0.0.0.0:8765 -d app --strict-role";
+    ownpg serve --http --auth bearer --bind 0.0.0.0:8765 -d app --strict-role\n\n\
+    ENVIRONMENT:\n  \
+    OWNPG_SKILL_AUTO_INSTALL=off        skip writing the agent skill at startup (also the skill-auto-install file in the data directory)";
 
 pub(crate) const HEALTH_EXAMPLES: &str = "EXAMPLES:\n  \
     ownpg health                        ask the server on OWNPG_BIND or 127.0.0.1:8765\n  \
@@ -706,6 +708,15 @@ mod tests {
             }
         }
         check(&Cli::command());
+    }
+
+    #[test]
+    fn serve_help_names_the_skill_auto_install_switch() {
+        let mut root = Cli::command();
+        root.build();
+        let serve = root.find_subcommand_mut("serve").expect("serve exists");
+        let help = serve.render_long_help().to_string();
+        assert!(help.contains("OWNPG_SKILL_AUTO_INSTALL"), "{help}");
     }
 
     #[test]

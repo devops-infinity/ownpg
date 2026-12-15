@@ -1443,7 +1443,7 @@ impl Engine {
     ) -> Result<ResultSet> {
         if let Some(id) = handle {
             if is_outside_transaction {
-                return Err(Error::StatementRefused {
+                return Err(Error::StatementRefused { file: None,
                     rule: "this statement cannot run inside a transaction block; call it without a transaction handle".to_owned(),
                     mode: self.settings.mode.value.to_string(),
                 });

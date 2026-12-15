@@ -125,6 +125,12 @@ impl fmt::Display for ErrorId {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementFile {
+    pub file: String,
+    pub statement: usize,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -151,14 +157,21 @@ pub enum Error {
     #[error("the audit log at {path} does not verify: {detail}")]
     AuditTampered { path: PathBuf, detail: String },
 
-    #[error("the statement could not be parsed: {reason}")]
-    StatementUnparsable { reason: String },
+    #[error("{}", statement_unparsable_message(file.as_ref(), reason))]
+    StatementUnparsable {
+        reason: String,
+        file: Option<StatementFile>,
+    },
 
     #[error("the input holds {count} statements, and one call runs one statement")]
     StatementMultiple { count: usize },
 
-    #[error("the statement is refused in {mode} mode: {rule}")]
-    StatementRefused { rule: String, mode: String },
+    #[error("{}", statement_refused_message(file.as_ref(), mode, rule))]
+    StatementRefused {
+        rule: String,
+        mode: String,
+        file: Option<StatementFile>,
+    },
 
     #[error("{path} could not be read")]
     ConfigUnreadable {
@@ -187,7 +200,7 @@ pub enum Error {
         supported: u32,
     },
 
-    #[error("`{value}` is not a usable {setting}: {detail}")]
+    #[error("{}", config_invalid_message(setting, value, detail))]
     ConfigInvalid {
         setting: String,
         value: String,
@@ -281,8 +294,12 @@ pub enum Error {
     #[error("the argument `{argument}` is not usable: {detail}")]
     ArgumentInvalid { argument: String, detail: String },
 
-    #[error("this operation changes or removes data and needs a confirmation")]
-    ConfirmationRequired { operation: String },
+    #[error("{operation} needs confirmation: {reason}")]
+    ConfirmationRequired {
+        operation: String,
+        reason: String,
+        accepts_dry_run: bool,
+    },
 
     #[error("the token does not carry the `{scope}` scope this tool needs")]
     ScopeInsufficient { scope: String },
@@ -478,16 +495,28 @@ impl Error {
 
     fn remedy_statement(&self) -> String {
         match self {
-            Self::StatementUnparsable { .. } => {
-                "Check the statement against the PostgreSQL manual, and send one statement per call."
-                    .to_owned()
+            Self::StatementUnparsable { file, .. } => {
+                if file.is_some() {
+                    "Fix the SQL of that statement in the named migration file, then run the call again."
+                        .to_owned()
+                } else {
+                    "Check the statement against the PostgreSQL manual, and send one statement per call."
+                        .to_owned()
+                }
             }
             Self::StatementMultiple { .. } => {
                 "Send each statement in its own call, or open a transaction handle to group them."
                     .to_owned()
             }
-            Self::StatementRefused { mode, .. } => {
-                format!("Follow the rule above: it names the tool family that runs this, or the mode that allows it. This server runs in {mode} mode.")
+            Self::StatementRefused { mode, file, .. } => {
+                if file.is_some() {
+                    "Edit the named migration file to fix or move the statement the rule names, then run the call again."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Follow the rule above: it names the tool family that runs this, or the mode that allows it. This server runs in {mode} mode."
+                    )
+                }
             }
             _ => String::new(),
         }
@@ -513,9 +542,7 @@ impl Error {
             Self::ConfigFormat { .. } => {
                 "Upgrade OwnPG to a version that reads this format.".to_owned()
             }
-            Self::ConfigInvalid { setting, .. } => {
-                format!("Check the accepted values for `{setting}` in the profile reference.")
-            }
+            Self::ConfigInvalid { setting, .. } => config_invalid_remedy(setting),
             Self::ConfigUnwritable { .. } => {
                 "Check that the directory exists and that you can write to it.".to_owned()
             }
@@ -630,8 +657,16 @@ impl Error {
 
     fn remedy_policy(&self) -> String {
         match self {
-            Self::ConfirmationRequired { operation } => {
-                format!("Call again with `confirm: true` to run `{operation}`, or with `dry_run: true` to see the SQL first.")
+            Self::ConfirmationRequired {
+                operation,
+                accepts_dry_run,
+                ..
+            } => {
+                if *accepts_dry_run {
+                    format!("Call again with `confirm: true` to run `{operation}`, or with `dry_run: true` to see what it will do first.")
+                } else {
+                    format!("Call again with `confirm: true` to run `{operation}`.")
+                }
             }
             Self::ScopeInsufficient { scope } => {
                 format!("Ask the identity provider for a token that carries the `{scope}` scope, or use a bearer token bound to a mode that allows this tool.")
@@ -645,6 +680,73 @@ impl Error {
             _ => String::new(),
         }
     }
+}
+
+fn statement_unparsable_message(file: Option<&StatementFile>, reason: &str) -> String {
+    match file {
+        Some(context) => format!(
+            "statement {} in migration file `{}` could not be parsed: {reason}",
+            context.statement, context.file
+        ),
+        None => format!("the statement could not be parsed: {reason}"),
+    }
+}
+
+fn statement_refused_message(file: Option<&StatementFile>, mode: &str, rule: &str) -> String {
+    match file {
+        Some(context) => format!(
+            "statement {} in migration file `{}` is refused: {rule}",
+            context.statement, context.file
+        ),
+        None => format!("the statement is refused in {mode} mode: {rule}"),
+    }
+}
+
+fn config_invalid_message(setting: &str, value: &str, detail: &str) -> String {
+    if value.trim().is_empty() {
+        format!("{setting} is not set: {detail}")
+    } else {
+        format!("{setting} `{value}` is not usable: {detail}")
+    }
+}
+
+fn config_invalid_remedy(setting: &str) -> String {
+    let (flag, variable, key) = match setting {
+        "mode" => ("--mode", "OWNPG_MODE", "mode"),
+        "database" => ("--database", "OWNPG_DATABASE", "database"),
+        "schema" => ("--schema", "OWNPG_SCHEMA", "schema"),
+        "host" => ("--host", "OWNPG_HOST", "host"),
+        "port" => ("--port", "OWNPG_PORT", "port"),
+        "user" => ("--user", "OWNPG_USER", "user"),
+        "sslmode" => ("--sslmode", "OWNPG_SSLMODE", "sslmode"),
+        "sslrootcert" => ("--sslrootcert", "OWNPG_SSLROOTCERT", "sslrootcert"),
+        "tools" | "tool group" => ("--tools", "OWNPG_TOOLS", "tools"),
+        "output_dir" => ("--output-dir", "OWNPG_OUTPUT_DIR", "output_dir"),
+        "pg_bindir" => ("--pg-bindir", "OWNPG_PG_BINDIR", "pg_bindir"),
+        "audit_path" => ("--audit-path", "OWNPG_AUDIT_PATH", "audit_path"),
+        "strict_role" => ("--strict-role", "OWNPG_STRICT_ROLE", "strict_role"),
+        "ssh" => ("--ssh", "OWNPG_SSH", "ssh"),
+        "ssh.trust_new_host" => (
+            "--ssh-trust-new-host",
+            "OWNPG_SSH_TRUST_NEW_HOST",
+            "ssh.trust_new_host",
+        ),
+        "bind" => ("--bind", "OWNPG_BIND", "bind"),
+        "auth" => ("--auth", "OWNPG_AUTH", "auth"),
+        "profile" => ("--profile", "OWNPG_PROFILE", "profile"),
+        "config" => ("--config", "OWNPG_CONFIG", "config"),
+        "masking" | "backup-policy" | "alerts" => {
+            return format!(
+                "Fix the JSON file named in the message; `{setting}` is read from the data directory."
+            );
+        }
+        _ => {
+            return format!(
+                "Check the accepted values for `{setting}` in `ownpg man` and the profile reference."
+            );
+        }
+    };
+    format!("Set it with `{flag}` or `{variable}`, or the `{key}` key in the profile file.")
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -677,11 +779,13 @@ mod tests {
             },
             Error::StatementUnparsable {
                 reason: "syntax error".to_owned(),
+                file: None,
             },
             Error::StatementMultiple { count: 2 },
             Error::StatementRefused {
                 rule: "write in read-only".to_owned(),
                 mode: "read-only".to_owned(),
+                file: None,
             },
             Error::ConfigUnreadable {
                 path: "/tmp/p".into(),
@@ -780,7 +884,9 @@ mod tests {
                 detail: "above 1000".to_owned(),
             },
             Error::ConfirmationRequired {
-                operation: "DROP TABLE".to_owned(),
+                operation: "pg_delete".to_owned(),
+                reason: "DELETE without a narrowing WHERE clause removes every row".to_owned(),
+                accepts_dry_run: true,
             },
             Error::ScopeInsufficient {
                 scope: "ownpg:write".to_owned(),
@@ -935,6 +1041,81 @@ mod tests {
             message: "cannot execute UPDATE in a read-only transaction".to_owned(),
         };
         assert!(sql.to_string().contains("(25006)"));
+    }
+
+    #[test]
+    fn a_confirmation_reads_as_one_sentence_and_offers_only_what_the_tool_takes() {
+        let with_dry_run = Error::ConfirmationRequired {
+            operation: "pg_delete".to_owned(),
+            reason: "DELETE without a WHERE clause removes every row".to_owned(),
+            accepts_dry_run: true,
+        };
+        assert_eq!(
+            with_dry_run.to_string(),
+            "pg_delete needs confirmation: DELETE without a WHERE clause removes every row"
+        );
+        assert!(with_dry_run.remedy().contains("`confirm: true`"));
+        assert!(with_dry_run.remedy().contains("`dry_run: true`"));
+        let without_dry_run = Error::ConfirmationRequired {
+            operation: "pg_backup_policy_set".to_owned(),
+            reason: "writing the policy replaces the stored schedule".to_owned(),
+            accepts_dry_run: false,
+        };
+        assert!(!without_dry_run.remedy().contains("dry_run"));
+        assert!(without_dry_run.remedy().contains("`confirm: true`"));
+    }
+
+    #[test]
+    fn a_config_problem_names_the_flag_and_the_environment_variable() {
+        let unset = Error::ConfigInvalid {
+            setting: "output_dir".to_owned(),
+            value: String::new(),
+            detail: "no directory is configured for dump and backup files".to_owned(),
+        };
+        assert_eq!(
+            unset.to_string(),
+            "output_dir is not set: no directory is configured for dump and backup files"
+        );
+        assert!(unset.remedy().contains("--output-dir"));
+        assert!(unset.remedy().contains("OWNPG_OUTPUT_DIR"));
+        let tools = Error::ConfigInvalid {
+            setting: "tool group".to_owned(),
+            value: "write".to_owned(),
+            detail: "expected write, transactions, ddl, roles, maintenance, monitoring, or host"
+                .to_owned(),
+        };
+        assert_eq!(
+            tools.to_string(),
+            "tool group `write` is not usable: expected write, transactions, ddl, roles, maintenance, monitoring, or host"
+        );
+        assert!(tools.remedy().contains("--tools"));
+        assert!(tools.remedy().contains("OWNPG_TOOLS"));
+    }
+
+    #[test]
+    fn a_bad_migration_file_is_a_statement_error_with_its_file_name() {
+        let unparsable = Error::StatementUnparsable {
+            reason: "syntax error".to_owned(),
+            file: Some(StatementFile {
+                file: "0001_two.sql".to_owned(),
+                statement: 2,
+            }),
+        };
+        assert_eq!(unparsable.id().as_str(), "statement.unparsable");
+        assert!(unparsable.to_string().contains("0001_two.sql"));
+        assert!(unparsable.to_string().contains("statement 2"));
+        assert!(unparsable.remedy().contains("migration file"));
+        let refused = Error::StatementRefused {
+            rule: "a statement cannot run inside a transaction".to_owned(),
+            mode: "read-write".to_owned(),
+            file: Some(StatementFile {
+                file: "0001_two.sql".to_owned(),
+                statement: 1,
+            }),
+        };
+        assert_eq!(refused.id().as_str(), "statement.refused");
+        assert!(refused.to_string().contains("0001_two.sql"));
+        assert!(refused.remedy().contains("migration file"));
     }
 
     #[test]

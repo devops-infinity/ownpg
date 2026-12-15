@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::ddl::run_ddl;
 use super::{Call, Outcome, Route, ToolOutput, route};
-use crate::error::{Error, Result};
+use crate::classify::{self, Classification, SchemaScope};
+use crate::error::{Error, Result, StatementFile};
 use crate::hash::sha256_hex;
 use crate::render::{quote_identifier, quote_literal, verify};
 use crate::shape::UNTRUSTED_NOTICE;
@@ -36,9 +37,9 @@ const ALLOWED_KINDS: &[&str] = &[
     "CommentStmt",
 ];
 
-const PLAN_DESCRIPTION: &str = "List the migration files that are not recorded in the schema's ownpg_migrations table, in version order. For each pending file it reads the SQL, names the statement kind, and shows the first non-empty line cut to 200 characters. The registry is created by the apply step; until then every file is pending and the text says so. It reads files and history only and changes nothing.";
+const PLAN_DESCRIPTION: &str = "List the migration files that are not recorded in the schema's ownpg_migrations table, in version order. For each pending file it reads the SQL, names every statement kind, and shows the first non-empty line cut to 200 characters. The registry is created by the apply step; until then every file is pending and the text says so. It reads files and history only and changes nothing.";
 
-const APPLY_DESCRIPTION: &str = "Apply one migration file and record it in the schema's ownpg_migrations table. dry_run returns the plan for that version without changing anything; a real apply needs confirm. The file must hold one allowed DDL statement; the registry table is created when it is absent, and the statement runs inside a transaction with its registry row, rolled back on any error. When approval_id is set, the recorded approval must be approved for this version.";
+const APPLY_DESCRIPTION: &str = "Apply one migration file and record it in the schema's ownpg_migrations table. dry_run returns the plan for that version without changing anything; a real apply needs confirm. The file may hold more than one allowed DDL statement: every statement is classified first, and a statement that is not allowed or cannot run inside a transaction refuses the whole file before anything runs. The registry table is created when it is absent, and the whole file runs inside one transaction with its registry row, rolled back on any error. When approval_id is set, the recorded approval must be approved for this version.";
 
 const DRIFT_DESCRIPTION: &str = "Compare the live schema fingerprint with the fingerprint recorded by the most recent pg_migration_apply. The fingerprint hashes the schema's tables, columns, indexes, and constraints in order. A schema with no applied migration reports drifted false and says so. It reads the catalog and files only.";
 
@@ -306,7 +307,7 @@ pub fn migration_status(call: Call, args: MigrationStatusArgs) -> BoxFuture<'sta
 pub struct PlanEntry {
     pub version: String,
     pub checksum: String,
-    pub statement_kind: String,
+    pub statement_kinds: Vec<String>,
     pub summary: String,
 }
 
@@ -337,7 +338,9 @@ impl MigrationPlan {
         for pending_entry in &self.pending_entries {
             text.push_str(&format!(
                 "pending  {}  {}  {}\n",
-                pending_entry.version, pending_entry.statement_kind, pending_entry.summary
+                pending_entry.version,
+                pending_entry.statement_kinds.join(", "),
+                pending_entry.summary
             ));
         }
         text
@@ -358,7 +361,7 @@ pub struct ApplyResult {
     pub version: String,
     pub checksum: String,
     pub fingerprint: String,
-    pub statement_kind: String,
+    pub statement_kinds: Vec<String>,
     pub is_applied: bool,
     pub dry_run: bool,
     pub approval: Option<String>,
@@ -370,7 +373,7 @@ impl ApplyResult {
         format!(
             "{UNTRUSTED_NOTICE}\n{prefix}{} ({})\nchecksum: {}\nfingerprint: {}\napplied: {}\napproval: {}\n",
             self.version,
-            self.statement_kind,
+            self.statement_kinds.join(", "),
             self.checksum,
             self.fingerprint,
             self.is_applied,
@@ -591,6 +594,112 @@ async fn check_approval(call: &Call, schema: &str, approval_id: &str, version: &
     Ok(())
 }
 
+fn check_migration_statements(file: &str, text: &str) -> Result<Vec<Classification>> {
+    let context = |statement: usize| StatementFile {
+        file: file.to_owned(),
+        statement,
+    };
+    let statements =
+        pg_query::split_with_parser(text).map_err(|error| Error::StatementUnparsable {
+            reason: error.to_string(),
+            file: Some(context(1)),
+        })?;
+    if statements.is_empty() {
+        return Err(Error::StatementUnparsable {
+            reason: "the file holds no statement".to_owned(),
+            file: Some(context(1)),
+        });
+    }
+    let mut checked = Vec::new();
+    for (index, statement) in statements.iter().copied().enumerate() {
+        let number = index.saturating_add(1);
+        let classification = classify::classify(statement).map_err(|error| {
+            let reason = match error {
+                Error::StatementUnparsable { reason, .. } => reason,
+                other => other.to_string(),
+            };
+            Error::StatementUnparsable {
+                reason,
+                file: Some(context(number)),
+            }
+        })?;
+        if let Some(rule) = classification.refusals.first() {
+            return Err(Error::StatementRefused {
+                rule: rule.clone(),
+                mode: "any".to_owned(),
+                file: Some(context(number)),
+            });
+        }
+        if !ALLOWED_KINDS.contains(&classification.kind.as_str()) {
+            return Err(Error::StatementRefused {
+                rule: format!(
+                    "a {} statement is not one of the kinds a migration file may hold",
+                    classification.kind
+                ),
+                mode: "any".to_owned(),
+                file: Some(context(number)),
+            });
+        }
+        checked.push(classification);
+    }
+    Ok(checked)
+}
+
+fn statement_kinds(statements: &[Classification]) -> Vec<String> {
+    statements
+        .iter()
+        .map(|classification| classification.kind.clone())
+        .collect()
+}
+
+fn refuse_statements_outside_transaction(file: &str, statements: &[Classification]) -> Result<()> {
+    for (index, classification) in statements.iter().enumerate() {
+        if classification.runs_outside_transaction {
+            return Err(Error::StatementRefused {
+                rule: format!(
+                    "a {} statement cannot run inside a transaction, and pg_migration_apply runs the whole file and its registry row in one transaction; move it out of the migration file",
+                    classification.kind
+                ),
+                mode: "any".to_owned(),
+                file: Some(StatementFile {
+                    file: file.to_owned(),
+                    statement: index.saturating_add(1),
+                }),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn authorize_statements(
+    call: &Call,
+    file: &str,
+    statements: &[Classification],
+) -> Result<()> {
+    let settings = call.settings();
+    let pooled = call.engine().details().await.pooled;
+    let scope = SchemaScope {
+        schema: &settings.schema.value,
+        require_qualified_names: pooled,
+    };
+    for (index, classification) in statements.iter().enumerate() {
+        classify::authorize(classification, settings.mode.value, &scope).map_err(|error| {
+            match error {
+                Error::StatementRefused { rule, mode, .. } => Error::StatementRefused {
+                    rule,
+                    mode,
+                    file: Some(StatementFile {
+                        file: file.to_owned(),
+                        statement: index.saturating_add(1),
+                    }),
+                },
+                other => other,
+            }
+        })?;
+    }
+    Ok(())
+}
+
 pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = migration_directory(&args.directory)?;
@@ -622,11 +731,12 @@ pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome>
                 continue;
             }
             let text = migration_text(&directory, &row.version)?;
-            let classification = verify(&text, ALLOWED_KINDS)?;
+            let file_name = format!("{}.sql", row.version);
+            let statements = check_migration_statements(&file_name, &text)?;
             pending_entries.push(PlanEntry {
                 version: row.version.clone(),
                 checksum: row.checksum.clone().unwrap_or_default(),
-                statement_kind: classification.kind,
+                statement_kinds: statement_kinds(&statements),
                 summary: plan_summary(&text),
             });
         }
@@ -663,15 +773,18 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
             })?;
         let checksum = recorded.checksum.clone();
         let text = recorded.text.clone();
-        let classification = verify(&text, ALLOWED_KINDS)?;
-        let statement_kind = classification.kind.clone();
+        let file_name = format!("{version}.sql");
+        let statements = check_migration_statements(&file_name, &text)?;
+        authorize_statements(&call, &file_name, &statements).await?;
+        refuse_statements_outside_transaction(&file_name, &statements)?;
+        let kinds = statement_kinds(&statements);
         let schema = call.settings().schema.value.clone();
         if args.dry_run {
             let plan = ApplyResult {
                 version: version.to_owned(),
                 checksum,
                 fingerprint: schema_fingerprint(&call, &schema).await?,
-                statement_kind,
+                statement_kinds: kinds,
                 is_applied: false,
                 dry_run: true,
                 approval: None,
@@ -682,6 +795,10 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
         if !args.confirm {
             return Err(Error::ConfirmationRequired {
                 operation: "pg_migration_apply".to_owned(),
+                reason: format!(
+                    "applying migration `{version}` changes the schema and records it in {REGISTRY_TABLE}"
+                ),
+                accepts_dry_run: true,
             }
             .into());
         }
@@ -711,22 +828,22 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
             .engine()
             .begin_transaction(call.principal.as_str())
             .await?;
-        if let Err(failure) = run_ddl(
-            &call,
-            "pg_migration_apply",
-            text,
-            ALLOWED_KINDS,
-            false,
-            true,
-            &handle.id,
-        )
-        .await
+        if let Err(error) = call
+            .engine()
+            .run_write(
+                &text,
+                call.caps(0),
+                call.principal.as_str(),
+                Some(&handle.id),
+                false,
+            )
+            .await
         {
             let _ = call
                 .engine()
                 .rollback(&handle.id, call.principal.as_str())
                 .await;
-            return Err(failure);
+            return Err(error.into());
         }
         let insert = format!(
             "INSERT INTO {qualified} (version, checksum, fingerprint, approval_id) VALUES ({}, {}, {}, {})",
@@ -784,7 +901,7 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
             version: version.to_owned(),
             checksum,
             fingerprint,
-            statement_kind,
+            statement_kinds: kinds,
             is_applied: true,
             dry_run: false,
             approval: if approval_id.is_empty() {
@@ -982,6 +1099,46 @@ mod tests {
         let cut = plan_summary(&format!("\n\n{long}"));
         assert_eq!(cut.chars().count(), 200);
         assert_eq!(cut.len(), 200);
+    }
+
+    #[test]
+    fn a_multi_statement_file_lists_every_statement_kind() {
+        let text = "CREATE TABLE app.first (id integer);\nCREATE TABLE app.second (id integer);";
+        let statements = check_migration_statements("0001_two.sql", text).unwrap();
+        assert_eq!(
+            statement_kinds(&statements),
+            ["CreateStmt".to_owned(), "CreateStmt".to_owned()]
+        );
+        assert!(refuse_statements_outside_transaction("0001_two.sql", &statements).is_ok());
+    }
+
+    #[test]
+    fn a_bad_statement_refuses_the_file_with_its_name_and_a_statement_code() {
+        let bad_sql =
+            check_migration_statements("0001_bad.sql", "CREATE TABLE app.t (id int,").unwrap_err();
+        assert_eq!(bad_sql.id().as_str(), "statement.unparsable");
+        assert!(bad_sql.to_string().contains("0001_bad.sql"), "{bad_sql}");
+        let disallowed =
+            check_migration_statements("0002_drop.sql", "DROP TABLE app.t").unwrap_err();
+        assert_eq!(disallowed.id().as_str(), "statement.refused");
+        assert!(disallowed.to_string().contains("0002_drop.sql"));
+        assert!(disallowed.to_string().contains("DropStmt"));
+    }
+
+    #[test]
+    fn a_statement_that_cannot_run_in_a_transaction_refuses_the_whole_file() {
+        let text = "CREATE TABLE app.t (id integer); CREATE INDEX CONCURRENTLY i ON app.t (id)";
+        let statements = check_migration_statements("0003_concurrent.sql", text).unwrap();
+        let refused =
+            refuse_statements_outside_transaction("0003_concurrent.sql", &statements).unwrap_err();
+        assert_eq!(refused.id().as_str(), "statement.refused");
+        let message = refused.to_string();
+        assert!(message.contains("statement 2"), "{message}");
+        assert!(message.contains("IndexStmt"), "{message}");
+        assert!(
+            message.contains("cannot run inside a transaction"),
+            "{message}"
+        );
     }
 
     #[test]

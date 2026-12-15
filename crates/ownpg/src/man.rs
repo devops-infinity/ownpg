@@ -98,7 +98,11 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_AUDIT_KEEP_DAYS, OWNPG_AUDIT_KEEP_FILES",
-        "how long closed audit files of this profile are kept: files older than keep_days (366 by default) are removed, and keep_file_count, when above 0, caps how many are kept; 0 turns each limit off, and every removal is recorded in the chain",
+        "how long closed audit files of this profile are kept: files older than keep_days (366 by default) are removed, and keep_file_count (30 by default) caps how many closed files of this profile are kept; 0 turns each limit off, and every removal is recorded in the chain",
+    ),
+    (
+        "OWNPG_SKILL_AUTO_INSTALL",
+        "off stops serve from writing the agent skill into ~/.claude/skills and ~/.agents/skills at startup; any other value or unset keeps the install on, and a skill-auto-install file holding off in the data directory turns it off too",
     ),
     (
         "OWNPG_AUDIT_ON_FAILURE",
@@ -235,6 +239,7 @@ mod tests {
         }
         assert!(text.contains("130"));
         assert!(text.contains("OWNPG_DATABASE"));
+        assert!(text.contains("OWNPG_SKILL_AUTO_INSTALL"));
         assert!(text.contains("audit_keep_file_count"));
         assert!(text.contains("[profiles.<name>.ssh]"));
     }
@@ -268,6 +273,7 @@ mod tests {
             include_str!("main.rs"),
             include_str!("cli.rs"),
             include_str!("context.rs"),
+            include_str!("serve.rs"),
         ];
         let listed: String = ENVIRONMENT
             .iter()

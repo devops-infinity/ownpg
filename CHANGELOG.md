@@ -6,6 +6,34 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+### Added
+
+- `pg_backup_run`, `pg_restore_rehearsal`, `pg_cluster_action`, and `pg_masking_rules` set take `dry_run: true`.
+- Write tools advertise `run_once_key` under `properties` in their input schema.
+- `ownpg serve --help` and the manual page list `OWNPG_SKILL_AUTO_INSTALL`.
+
+### Changed
+
+- **Breaking:** `pg_masking_rules` with `operation: set` is destructive, takes `dry_run: true`, and needs `confirm: true`; an empty column list clears the rules only after the same confirmation.
+- **Breaking:** write-only mode does not load `pg_dump`, `pg_dumpall_globals`, `pg_basebackup`, or `pg_backup_run`, and `pg_copy` direction out is refused there.
+- **Breaking:** `pg_migration_plan` and `pg_migration_apply` return `statement_kinds` in place of `statement_kind`; plan lists every statement kind, and apply runs a multi-statement file and its registry row in one transaction while refusing a statement that cannot run inside a transaction before anything runs.
+- **Breaking:** the `ownpg-core` public API changed: error variants carry a reason and optional file context, and tool argument and result structs gained new fields.
+- **Breaking:** `audit_keep_file_count` defaults to 30 closed files per profile, so older closed audit files beyond the cap are removed at startup.
+- Dump tools and `pg_upgrade_check` report `readOnlyHint: false`.
+- A loopback address or Unix socket logs no TLS warning.
+- `confirmation.required` names only the tool as the operation, carries the reason in its own field, and offers `dry_run` only when the tool accepts it.
+- Configuration errors name the flag and environment variable that set the value, and schema errors name the field rather than `arguments`.
+- The agent skill gives one rule for migrations: versioned files use `pg_migration_apply`, and the DDL tools are for changes without a migration file.
+
+### Fixed
+
+- Masking rules apply to `pg_copy` out and `RETURNING` results from the write tools, and dumps refuse while rules exist.
+- `pg_dump`, `pg_dumpall_globals`, and `pg_basebackup` are no longer marked read-only.
+- `pg_migration_plan` and `pg_migration_apply` accept files with multiple statements.
+- A bad migration file returns a statement error with its file name and no SQL text.
+- `pg_count` names the `table` argument when the table is missing.
+- `pg_backup_run` and `pg_restore_rehearsal` check their preconditions before asking for confirmation.
+
 ## [2.0.1] - 2026-12-15
 
 ### Added

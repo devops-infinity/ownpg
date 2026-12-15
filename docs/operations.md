@@ -61,7 +61,7 @@ The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, incl
 - The log lives in the data directory that `ownpg config path` prints, unless `--audit-path` names a file. `--no-audit` turns it off.
 - Each line chains to the line before it. `ownpg audit verify FILE` checks the chain and names the first line that breaks it.
 - Beside the open log, a hidden `.audit.jsonl.head` file holds the hash of its last line, so a removed tail is caught as well. A log with no head file verifies its links only.
-- A closed file is removed 366 days after it closes. `audit_keep_days` sets another number of days and `audit_keep_file_count` caps how many files are kept; `0` turns each limit off.
+- A closed file is removed 366 days after it closes, and `audit_keep_file_count` keeps at most 30 closed files per profile by default. `audit_keep_days` sets another number of days and `audit_keep_file_count` sets another cap; `0` turns each limit off.
 - While the log cannot be written, OwnPG refuses the tools that can change the database and keeps reads working. `audit_on_failure` set to `refuse-all` or `continue` changes that.
 - The log holds statement hashes and decisions, not row values.
 - `ownpg audit export --file LOG [--since T] [--until T] [--out FILE]` writes the records inside an RFC 3339 range, with both bounds parsed as instants.
@@ -69,17 +69,18 @@ The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, incl
 ## Backups and upgrades
 
 - `pg_dump` and `pg_dumpall_globals` write a schema dump and a globals dump through the host programs. `pg_restore` restores an archive. `pg_basebackup` takes a physical backup.
+- `pg_dump`, `pg_dumpall_globals`, `pg_basebackup`, and `pg_backup_run` read rows or roles out and are not loaded in write-only mode. They refuse while masking rules exist, because a dump cannot mask a column.
 - `pg_upgrade_check` runs `pg_upgrade --check` before an upgrade. Run `ownpg doctor` before and after an upgrade to compare the resolved settings and the role.
 - Files the host tools write go into the output directory the operator set, never into the database.
-`pg_backup_policy_set` records how often to take a backup, how many to keep, and the format in `backup-policy.json` in the data directory. `pg_backup_status` reads it, reports the newest backup and its age, the WAL archive state from `pg_stat_archiver`, and whether a backup is due. `pg_backup_run` takes a dump under the policy. `pg_restore_rehearsal` restores a named archive into a scratch database, compares the table count with the source, and drops the scratch database; it needs `confirm: true` and a role that can create databases.
+`pg_backup_policy_set` records how often to take a backup, how many to keep, and the format in `backup-policy.json` in the data directory. `pg_backup_status` reads it, reports the newest backup and its age, the WAL archive state from `pg_stat_archiver`, and whether a backup is due. `pg_backup_run` takes a dump under the policy; `dry_run: true` checks the setup and returns the planned file, and a real run needs `confirm: true`. `pg_restore_rehearsal` restores a named archive into a scratch database, compares the table count with the source, and drops the scratch database; it takes `dry_run: true`, needs `confirm: true` and a role that can create databases, and checks the output directory and archive before it asks for confirmation.
 
 ## Cluster actions
 
-`pg_cluster_action` calls a Patroni switchover or failover. Set `OWNPG_PATRONI_URL` to the Patroni REST base, such as `http://127.0.0.1:8009`, and `OWNPG_PATRONI_TOKEN` when the API needs a bearer token. The tool requires a stated RPO and `confirm: true`, and reports the candidate and the HTTP status.
+`pg_cluster_action` calls a Patroni switchover or failover. Set `OWNPG_PATRONI_URL` to the Patroni REST base, such as `http://127.0.0.1:8009`, and `OWNPG_PATRONI_TOKEN` when the API needs a bearer token. The tool requires a stated RPO and `confirm: true`, takes `dry_run: true` to show the planned request without sending it, and reports the candidate and the HTTP status.
 
 ## Automation files
 
-`backup-policy.json`, `alerts.json`, and `masking.json` live in the data directory that `ownpg config path` prints. `pg_backup_policy_set` and `pg_masking_rules` write the first and the last; `alerts.json` is written by the operator. Each is plain JSON and is read on the call that needs it.
+`backup-policy.json`, `alerts.json`, and `masking.json` live in the data directory that `ownpg config path` prints. `pg_backup_policy_set` and `pg_masking_rules` write the first and the last; `alerts.json` is written by the operator. Each is plain JSON and is read on the call that needs it. `pg_masking_rules` with `operation: set` is destructive: it takes `dry_run: true` first and then `confirm: true`, and an empty column list clears the rules only after the same confirmation.
 
 ## Checking for a release
 
