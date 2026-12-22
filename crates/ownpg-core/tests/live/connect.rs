@@ -80,16 +80,14 @@ async fn a_running_statement_can_be_cancelled_from_another_task() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "needs a test server with a Unix socket in OWNPG_TEST_SOCKET_DIR (default /tmp)"]
 async fn a_socket_directory_host_connects_over_the_unix_socket() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
     let directory = std::env::var("OWNPG_TEST_SOCKET_DIR").unwrap_or_else(|_| "/tmp".to_owned());
     let socket = std::path::Path::new(&directory).join(format!(".s.PGSQL.{}", scratch.port));
-    if !socket.exists() {
-        eprintln!("{} is absent; the socket test is skipped", socket.display());
-        return;
-    }
+    assert!(socket.exists(), "{} is absent", socket.display());
     let settings = scratch.settings(FlagLayer {
         host: Some(directory),
         ..FlagLayer::default()

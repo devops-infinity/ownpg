@@ -51,14 +51,15 @@ impl Missing {
 }
 
 pub fn scoped_name(call: &Call, kind: &str, name: &str) -> Result<QualifiedName> {
-    let scoped = &call.settings().schema.value;
-    let qualified = QualifiedName::parse(kind, name, scoped)?;
-    if qualified.schema != *scoped && classify::CATALOG_SCHEMAS.contains(&qualified.schema.as_str())
+    let reach = call.settings().reach();
+    let scoped = reach.schema;
+    let qualified = QualifiedName::parse(kind, name, reach)?;
+    if qualified.schema != scoped && classify::CATALOG_SCHEMAS.contains(&qualified.schema.as_str())
     {
         return Err(Error::StatementRefused {
             file: None,
             rule: format!(
-                "`{}.{}` is a system catalog, and a write or schema change runs only in the served schema `{scoped}`",
+                "`{}.{}` is a system catalog, and this tool changes objects of your own schemas; name one in `schema`",
                 qualified.schema, qualified.name
             ),
             mode: call.settings().mode.value.to_string(),

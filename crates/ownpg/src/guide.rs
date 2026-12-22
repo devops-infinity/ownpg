@@ -60,8 +60,8 @@ pub(crate) const HELP_PAGES: &[HelpPage] = &[
         path: "serve",
         examples: &[
             "ownpg serve -d app",
-            "ownpg serve -d app -m read-write --tools write,transactions",
-            "ownpg serve -d app -m read-only --ssh deploy@bastion.example",
+            "ownpg serve -d app -m read-only",
+            "ownpg serve -d app --ssh deploy@bastion.example",
             "ownpg serve -d app --http --auth bearer --bind 127.0.0.1:8765",
         ],
         groups: &[],
@@ -177,7 +177,6 @@ pub(crate) const HELP_PAGES: &[HelpPage] = &[
         &[
             "ownpg skill install --to auto",
             "ownpg skill install --to claude --dry-run",
-            "ownpg skill install --to claude --force",
         ],
     ),
     HelpPage {

@@ -13,8 +13,9 @@ Call a running OwnPG server (default http://127.0.0.1:8765) and check its
 health routes, the MCP handshake and tool list, the REST tool list and one
 tool, the OpenAPI document, the capabilities, the agent skill, and the
 Prometheus counters. When the server loads the monitoring or host group, it
-also checks pg_topology, pg_backup_list, and pg_migration_status. It starts
-no server and changes nothing in the database.
+also checks pg_topology, pg_backup_list, and pg_migration_status. The server
+may run on another machine. It starts no server and changes nothing in the
+database.
 Environment:
   OWNPG_BEARER_TOKENS    the server's own value: entries separated by a semicolon,
                          each holding the token, then the grant, then a name;
@@ -130,7 +131,7 @@ if [[ "$(has_tool pg_backup_list)" == yes ]]; then
 		-d '{}' "$BASE/v1/tools/pg_backup_list" >"$WORK/backup-list.json"
 fi
 if [[ "$(has_tool pg_migration_status)" == yes ]]; then
-	curl -fsS -X POST "${TOKEN_HEADER[@]}" \
+	curl -sS -X POST "${TOKEN_HEADER[@]}" \
 		-H 'content-type: application/json' \
 		-d "{\"directory\":\"$WORK/migrations\"}" "$BASE/v1/tools/pg_migration_status" >"$WORK/migration.json"
 fi
@@ -208,8 +209,13 @@ if (root / "backup-list.json").exists():
     if "directory" not in listing:
         raise SystemExit("pg_backup_list answered without a directory")
 if (root / "migration.json").exists():
-    migration = content("migration.json")
-    if migration.get("pending", 0) < 1:
+    answer = load("migration.json")
+    is_elsewhere = answer.get("code") == "argument.invalid" and "existing directory" in answer.get("detail", "")
+    if is_elsewhere:
+        print("pg_migration_status answered; the server runs on another machine or in a container and does not see the sample folder")
+    elif "code" in answer:
+        raise SystemExit(f"pg_migration_status failed: {answer}")
+    elif content("migration.json").get("pending", 0) < 1:
         raise SystemExit("pg_migration_status did not report the sample file as pending")
 
 call = load("rest-call.json")

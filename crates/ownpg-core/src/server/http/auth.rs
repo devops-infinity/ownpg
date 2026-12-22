@@ -9,7 +9,6 @@ use subtle::ConstantTimeEq;
 use super::jwks::{Algorithm, JwksClient, JwksError, decode_base64url};
 use crate::config::{AuthSettings, Mode, OauthSettings, Settings};
 use crate::error::{Error, Result};
-use crate::hash::sha256_hex;
 use crate::identity::Principal;
 use crate::identity::PrincipalKind;
 use crate::tool_specs::{
@@ -118,6 +117,58 @@ impl std::fmt::Debug for BearerToken {
 #[derive(Debug, Default)]
 pub struct BearerTokens {
     tokens: Vec<BearerToken>,
+    notes: Vec<String>,
+}
+
+fn short_name(digest: &[u8; 32]) -> String {
+    digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        .chars()
+        .take(DEFAULT_NAME_HEX_CHARS)
+        .collect()
+}
+
+fn read_line(
+    line: &str,
+    label: &str,
+) -> std::result::Result<(BearerToken, Option<&'static str>), &'static str> {
+    let mut parts = line.split_whitespace();
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next().unwrap_or("read-only");
+    let name = parts.next();
+    if parts.next().is_some() {
+        return Err("it has more than the three columns `<token> <mode> [name]`");
+    }
+    let is_swapped = parse_scopes(second).is_none() && parse_scopes(first).is_some();
+    let (secret, grant) = if is_swapped {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    if secret.len() < 16 {
+        return Err("a bearer token needs at least 16 characters");
+    }
+    if secret.len() > MAX_TOKEN_BYTES {
+        return Err("the bearer token is too long");
+    }
+    let Some(scopes) = parse_scopes(grant) else {
+        return Err(
+            "the second column is read-only, write-only, read-write, or a comma list of ownpg:* scopes",
+        );
+    };
+    let digest = digest_of(secret.as_bytes());
+    let name = name.map_or_else(|| format!("{label}-{}", short_name(&digest)), str::to_owned);
+    let token = BearerToken {
+        digest,
+        name,
+        scopes,
+    };
+    Ok((
+        token,
+        is_swapped.then_some("the mode stands before the token; it was read as `<token> <mode>`"),
+    ))
 }
 
 fn parse_scopes(text: &str) -> Option<Vec<String>> {
@@ -146,108 +197,83 @@ impl BearerTokens {
     }
 
     fn parse_labeled(text: &str, source: &str, label: &str) -> Result<Self> {
-        let mut tokens: Vec<BearerToken> = Vec::new();
+        let mut tokens = Self::default();
         for (index, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let mut parts = line.split_whitespace();
-            let secret = parts.next().unwrap_or_default();
-            let grant = parts.next().unwrap_or("read-only");
-            let name = parts.next().map_or_else(
-                || {
-                    let fingerprint: String = sha256_hex(secret.as_bytes())
-                        .chars()
-                        .take(DEFAULT_NAME_HEX_CHARS)
-                        .collect();
-                    format!("{label}-{fingerprint}")
-                },
-                str::to_owned,
-            );
-            if parts.next().is_some() {
-                return Err(Error::ConfigInvalid {
-                    setting: source.to_owned(),
-                    value: format!("line {}", index + 1),
-                    detail:
-                        "a bearer token line has at most three columns: `<token> <mode> [name]`"
-                            .to_owned(),
-                });
+            let line_label = format!("line {}", index + 1);
+            match read_line(line, label) {
+                Ok((token, note)) => {
+                    tokens
+                        .notes
+                        .extend(note.map(|note| format!("{line_label}: {note}")));
+                    tokens.add(token, &line_label);
+                }
+                Err(problem) => tokens
+                    .notes
+                    .push(format!("{line_label}: {problem}; the line was left out")),
             }
-            if tokens.iter().any(|known| known.name == name) {
-                return Err(Error::ConfigInvalid {
-                    setting: source.to_owned(),
-                    value: name,
-                    detail: "two bearer tokens carry the same name; names must be distinct because handles and audit lines are attributed by name".to_owned(),
-                });
-            }
-            let digest = digest_of(secret.as_bytes());
-            if tokens.iter().any(|known| known.digest == digest) {
-                return Err(Error::ConfigInvalid {
-                    setting: source.to_owned(),
-                    value: format!("line {}", index + 1),
-                    detail: "the same bearer token appears twice".to_owned(),
-                });
-            }
-            if secret.len() < 16 || secret.len() > MAX_TOKEN_BYTES {
-                return Err(Error::ConfigInvalid {
-                    setting: source.to_owned(),
-                    value: format!("line {}", index + 1),
-                    detail: "a bearer token needs at least 16 characters".to_owned(),
-                });
-            }
-            let Some(scopes) = parse_scopes(grant) else {
-                return Err(Error::ConfigInvalid {
-                    setting: source.to_owned(),
-                    value: grant.to_owned(),
-                    detail: "the second column is read-only, write-only, read-write, or a comma list of ownpg:* scopes".to_owned(),
-                });
-            };
-            tokens.push(BearerToken {
-                digest,
-                name,
-                scopes,
-            });
         }
         if tokens.is_empty() {
             return Err(Error::ConfigInvalid {
                 setting: source.to_owned(),
                 value: String::new(),
-                detail: "no bearer token was found; one token per line as `<token> <mode> [name]`"
-                    .to_owned(),
+                detail: format!(
+                    "no bearer token was found; one token per line as `<token> <mode> [name]`{}",
+                    if tokens.notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", tokens.notes.join("; "))
+                    }
+                ),
             });
         }
-        Ok(Self { tokens })
+        for note in &tokens.notes {
+            tracing::warn!(source, "bearer tokens, {note}");
+        }
+        Ok(tokens)
+    }
+
+    fn add(&mut self, mut token: BearerToken, line_label: &str) {
+        if self.tokens.iter().any(|known| known.digest == token.digest) {
+            self.notes.push(format!(
+                "{line_label}: this token is there already, and its first line counts"
+            ));
+            return;
+        }
+        if self.tokens.iter().any(|known| known.name == token.name) {
+            let name = format!("{}-{}", token.name, short_name(&token.digest));
+            self.notes.push(format!(
+                "{line_label}: the name {} is taken by another token, so this one is called {name}",
+                token.name
+            ));
+            token.name = name;
+        }
+        self.tokens.push(token);
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
-        let file = crate::config::profile::open_private(path)?;
+        let file = crate::config::profile::open_file(path)?;
+        if let Some(mode) = crate::config::profile::handle_permissions(&file, path)? {
+            tracing::warn!(
+                path = %path.display(),
+                "other users of this machine can reach the bearer token file (mode {mode:o}); chmod 600 closes it"
+            );
+        }
         let text = crate::config::profile::read_capped_handle(file, path)?;
         Self::parse_labeled(&text, &path.display().to_string(), "file")
     }
 
-    fn merge(&mut self, other: Self, source: &str) -> Result<()> {
+    fn merge(&mut self, other: Self, source: &str) {
+        let known = self.notes.len();
         for token in other.tokens {
-            if self.tokens.iter().any(|known| known.name == token.name) {
-                return Err(Error::ConfigInvalid {
-                    setting: source.to_owned(),
-                    value: token.name,
-                    detail:
-                        "a bearer token with this name is already configured from another source"
-                            .to_owned(),
-                });
-            }
-            if self.tokens.iter().any(|known| known.digest == token.digest) {
-                return Err(Error::ConfigInvalid {
-                    setting: source.to_owned(),
-                    value: token.name,
-                    detail: "this bearer token is already configured from another source"
-                        .to_owned(),
-                });
-            }
-            self.tokens.push(token);
+            self.add(token, source);
         }
-        Ok(())
+        for note in self.notes.iter().skip(known) {
+            tracing::warn!("bearer tokens, {note}");
+        }
     }
 
     #[must_use]
@@ -518,14 +544,14 @@ impl Authenticator {
                     tokens.merge(
                         BearerTokens::from_file(&file.value)?,
                         &file.value.display().to_string(),
-                    )?;
+                    );
                 }
                 if *has_environment_tokens && let Some(text) = environment_token_text {
                     let normalized = text.replace(';', "\n");
                     tokens.merge(
                         BearerTokens::parse_labeled(&normalized, "OWNPG_BEARER_TOKENS", "env")?,
                         "OWNPG_BEARER_TOKENS",
-                    )?;
+                    );
                 }
                 if tokens.is_empty() {
                     return Err(Error::ConfigInvalid {
@@ -609,6 +635,7 @@ impl Authenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::sha256_hex;
 
     #[cfg(unix)]
     #[test]
@@ -644,23 +671,6 @@ mod tests {
         let moved =
             BearerTokens::parse("\n\n\n\nzyxwvutsrqponmlk9876 read-write\n", "test").unwrap();
         assert_eq!(moved.tokens[0].name, writer.name);
-        let extra = BearerTokens::parse("abcdefghijklmnop0123 read-only reader extra\n", "test")
-            .unwrap_err();
-        assert!(extra.to_string().contains("line 1"), "{extra}");
-        assert!(
-            BearerTokens::parse(
-                "abcdefghijklmnop0123 read-only a\nabcdefghijklmnop0123 read-write b\n",
-                "test"
-            )
-            .is_err()
-        );
-        assert!(
-            BearerTokens::parse(
-                "abcdefghijklmnop0123 read-only same\nzyxwvutsrqponmlk9876 read-write same\n",
-                "test"
-            )
-            .is_err()
-        );
         let mut merged =
             BearerTokens::parse_labeled("abcdefghijklmnop0123 read-only\n", "f", "file").unwrap();
         let file_fingerprint: String = sha256_hex(b"abcdefghijklmnop0123")
@@ -671,12 +681,13 @@ mod tests {
         let env =
             BearerTokens::parse_labeled("zyxwvutsrqponmlk9876 read-only\n", "e", "env").unwrap();
         assert_eq!(env.tokens[0].name, format!("env-{writer_fingerprint}"));
-        merged.merge(env, "e").unwrap();
+        merged.merge(env, "e");
         assert_eq!(merged.len(), 2);
         let clash =
             BearerTokens::parse_labeled("abcdefghijklmnop0123 read-only other\n", "e", "env")
                 .unwrap();
-        assert!(merged.merge(clash, "e").is_err());
+        merged.merge(clash, "e");
+        assert_eq!(merged.len(), 2, "the same token counts once");
         assert_eq!(
             writer.scopes,
             vec![SCOPE_READ.to_owned(), SCOPE_WRITE.to_owned()]
@@ -686,6 +697,52 @@ mod tests {
         assert!(BearerTokens::parse("short read-only\n", "test").is_err());
         assert!(BearerTokens::parse("abcdefghijklmnop0123 admin\n", "test").is_err());
         assert!(BearerTokens::parse("\n\n", "test").is_err());
+    }
+
+    #[test]
+    fn a_bad_token_line_is_left_out_and_no_message_holds_a_token() {
+        let good = "abcdefghijklmnop0123";
+        let text = format!(
+            "{good} read-only reader\nshort read-only\nqqqqqqqqqqqqqqqq9876 admin\nread-write zyxwvutsrqponmlk9876 writer\nmmmmmmmmmmmmmmmm1234 read-write reader\n{good} read-write other\nkkkkkkkkkkkkkkkk1234 read-only my laptop\n"
+        );
+        let tokens = BearerTokens::parse(&text, "test").unwrap();
+        let names: Vec<&str> = tokens
+            .tokens
+            .iter()
+            .map(|token| token.name.as_str())
+            .collect();
+        assert_eq!(names.first(), Some(&"reader"));
+        assert_eq!(names.get(1), Some(&"writer"));
+        assert!(names[2].starts_with("reader-"), "{names:?}");
+        assert_eq!(names.len(), 3);
+        assert_eq!(
+            tokens.lookup(b"zyxwvutsrqponmlk9876").unwrap().scopes.len(),
+            6
+        );
+        let told = tokens.notes.join("\n");
+        for line in ["line 2", "line 3", "line 4", "line 5", "line 6", "line 7"] {
+            assert!(told.contains(line), "{told}");
+        }
+        let refused = BearerTokens::parse("admin zyxwvutsrqponmlk9876\n", "test")
+            .unwrap_err()
+            .to_string();
+        for secret in [good, "zyxwvutsrqponmlk", "qqqqqqqq", "mmmmmmmm", "kkkkkkkk"] {
+            assert!(
+                !told.contains(secret) && !refused.contains(secret),
+                "{told} {refused}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_token_file_that_others_can_read_still_serves() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tokens");
+        std::fs::write(&path, "abcdefghijklmnop0123 read-only\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(BearerTokens::from_file(&path).unwrap().len(), 1);
     }
 
     #[test]

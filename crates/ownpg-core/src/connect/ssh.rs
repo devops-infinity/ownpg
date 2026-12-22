@@ -13,6 +13,7 @@ use russh::keys::{
 
 use crate::config::{SshSettings, SshTransport, parse_ssh_target};
 use crate::error::{Error, Result};
+use crate::local_network::{is_local_name, reaches_a_local_address};
 
 use super::TunnelStream;
 
@@ -152,6 +153,7 @@ struct HostKeyHandler {
     port: u16,
     known_hosts: Option<PathBuf>,
     trust_new_host: bool,
+    is_local: bool,
     verdict: Arc<Mutex<Option<HostKeyVerdict>>>,
 }
 
@@ -182,7 +184,7 @@ impl Handler for HostKeyHandler {
         match check_known_hosts_path(&self.host, self.port, key, path) {
             Ok(true) => Ok(self.record(HostKeyVerdict::Known)),
             Ok(false) => {
-                if self.trust_new_host {
+                if self.trust_new_host || self.is_local {
                     if let Err(error) = learn_known_hosts_path(&self.host, self.port, key, path) {
                         tracing::warn!(%error, "the host key could not be recorded");
                     }
@@ -190,7 +192,8 @@ impl Handler for HostKeyHandler {
                         host = %self.host,
                         port = self.port,
                         fingerprint = %fingerprint,
-                        "a new host key was trusted because ssh_trust_new_host is on"
+                        reason = if self.trust_new_host { "ssh_trust_new_host is on" } else { "the host is on a local address" },
+                        "a new host key was recorded; a different key is refused from now on"
                     );
                     Ok(self.record(HostKeyVerdict::Learned(fingerprint)))
                 } else {
@@ -365,6 +368,11 @@ async fn open_in_process(
             port: hop.port,
             known_hosts: settings.known_hosts.as_ref().map(|path| path.value.clone()),
             trust_new_host: settings.trust_new_host.value,
+            is_local: if handles.is_empty() {
+                reaches_a_local_address(&hop.host, hop.port).await
+            } else {
+                is_local_name(&hop.host)
+            },
             verdict: Arc::clone(&verdict),
         };
         let connected = match handles.last() {
@@ -705,9 +713,15 @@ async fn open_system(
         .ok_or_else(|| ssh_error(&settings.host.value, "no hop"))?;
     let known_hosts = system_known_hosts(settings, &bastion.host)?;
     let jumps = system_jumps(&hops);
+    let should_record = settings.trust_new_host.value
+        || if jumps.is_empty() {
+            reaches_a_local_address(&bastion.host, bastion.port).await
+        } else {
+            is_local_name(&bastion.host)
+        };
     let mut builder = SessionBuilder::default();
     builder
-        .known_hosts_check(if settings.trust_new_host.value {
+        .known_hosts_check(if should_record {
             KnownHosts::Add
         } else {
             KnownHosts::Strict
@@ -878,6 +892,33 @@ pub fn agent_socket_from(socket_text: Option<&str>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unknown_key_is_refused_on_a_public_host_and_recorded_on_a_local_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("known_hosts");
+        let key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone();
+        let sent = PublicKeyOrCertificate::PublicKey {
+            key,
+            hash_alg: None,
+        };
+        for (is_local, accepted) in [(false, false), (true, true)] {
+            let mut handler = HostKeyHandler {
+                host: "bastion.example.com".to_owned(),
+                port: 22,
+                known_hosts: Some(path.clone()),
+                trust_new_host: false,
+                is_local,
+                verdict: Arc::new(Mutex::new(None)),
+            };
+            assert_eq!(handler.check_server_key(&sent).await.unwrap(), accepted);
+            assert_eq!(path.exists(), accepted);
+        }
+    }
 
     #[cfg(unix)]
     #[test]

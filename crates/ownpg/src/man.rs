@@ -37,12 +37,18 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
         "OWNPG_PROFILE",
         "the profile name to load from the profile file",
     ),
-    ("OWNPG_MODE", "read-only, write-only, or read-write"),
+    (
+        "OWNPG_MODE",
+        "read-write (the default), read-only, or write-only",
+    ),
     (
         "OWNPG_DATABASE",
-        "the one database this server manages (PGDATABASE also applies)",
+        "the database a call works in when it names no other (PGDATABASE also applies)",
     ),
-    ("OWNPG_SCHEMA", "the one schema this server manages"),
+    (
+        "OWNPG_SCHEMA",
+        "the default schema; setting it limits the server to that schema",
+    ),
     (
         "OWNPG_HOST, OWNPG_PORT, OWNPG_USER",
         "where and as whom to connect (PGHOST, PGPORT, PGUSER, PGHOSTADDR also apply)",
@@ -89,10 +95,13 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
         "true when the target is a transaction pooler",
     ),
     ("OWNPG_STRICT_ROLE", "refuse elevated roles"),
-    ("OWNPG_TOOLS", "the tool groups to load"),
+    (
+        "OWNPG_TOOLS",
+        "the tool groups to load, when fewer than the mode allows are wanted",
+    ),
     (
         "OWNPG_ALLOW_MASKING_CHANGES",
-        "on loads the tool that replaces the column masking rules; off by default, and a caller can only read them",
+        "off locks the column masking rules, so a caller can only read them; on by default",
     ),
     (
         "OWNPG_REQUIRE_MIGRATION_APPROVAL",
@@ -138,6 +147,10 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     (
         "OWNPG_BODY_CAP_BYTES, OWNPG_RATE_LIMIT_PER_MINUTE, OWNPG_MAX_CONNECTIONS, OWNPG_POOL_SIZE, OWNPG_SHUTDOWN_SECONDS, OWNPG_OLDER_CLIENT_SESSIONS",
         "HTTP limits",
+    ),
+    (
+        "OWNPG_PATRONI_URL, OWNPG_PATRONI_TOKEN",
+        "the Patroni REST API that pg_cluster_action calls, and the bearer token it needs, if any",
     ),
     (
         "OTEL_EXPORTER_OTLP_ENDPOINT",

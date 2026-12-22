@@ -1,23 +1,28 @@
+mod journal;
+
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Map, Value};
 
+use self::journal::{Journal, Stage};
 use crate::error::{Error, Result};
 
 pub const ARGUMENT: &str = "run_once_key";
-const TTL: Duration = Duration::from_secs(86_400);
+const TTL_SECONDS: u64 = 86_400;
 const MAX_ENTRIES: usize = 4_096;
+const TARGET_CHARS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
     Fresh,
     Running,
     Replay(Value),
+    AnsweredBefore { started_at_seconds: u64 },
     Reused,
-    OutcomeUnknown,
-    Full { wait: Duration },
+    OutcomeUnknown { started_at_seconds: u64 },
+    Full { wait_seconds: u64 },
 }
 
 #[derive(Debug)]
@@ -32,98 +37,162 @@ type Slot = (String, String, String);
 #[derive(Debug)]
 struct Entry {
     fingerprint: String,
-    started: Instant,
+    started_at_seconds: u64,
     state: State,
 }
 
 #[derive(Debug, Default)]
 pub struct RunOnce {
     claim_entries: Mutex<HashMap<Slot, Entry>>,
+    journal: Option<Journal>,
 }
 
-fn slot(caller: &str, tool: &str, key: &str) -> Slot {
-    (caller.to_owned(), tool.to_owned(), key.to_owned())
+#[must_use]
+pub fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn shown_time(started_at_seconds: u64) -> String {
+    i64::try_from(started_at_seconds)
+        .ok()
+        .and_then(|started_at_seconds| {
+            time::OffsetDateTime::from_unix_timestamp(started_at_seconds).ok()
+        })
+        .and_then(|started_at_seconds| {
+            started_at_seconds
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+fn target_of(settings: &crate::config::Settings) -> String {
+    let connection = &settings.connection;
+    let host = connection
+        .host
+        .as_ref()
+        .or(connection.hostaddr.as_ref())
+        .map_or("", |host| host.value.as_str());
+    let target = format!(
+        "{host}\n{}\n{}",
+        connection.port.value, settings.database.value
+    );
+    crate::hash::sha256_hex(target.as_bytes())
+        .chars()
+        .take(TARGET_CHARS)
+        .collect()
 }
 
 impl RunOnce {
+    #[must_use]
+    pub fn for_settings(settings: &crate::config::Settings) -> Self {
+        Self::with_journal_in(&settings.paths.data_dir, &target_of(settings))
+    }
+
+    fn with_journal_in(data_dir: &Path, target: &str) -> Self {
+        Self {
+            claim_entries: Mutex::default(),
+            journal: Some(Journal::new(data_dir, target)),
+        }
+    }
+
     fn claims(&self) -> MutexGuard<'_, HashMap<Slot, Entry>> {
         self.claim_entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn begin(
-        &self,
-        caller: &str,
-        tool: &str,
-        key: &str,
-        fingerprint: &str,
-        now: Instant,
-    ) -> Claim {
+    fn claim_slot(&self, slot: &Slot, canonical: &str, now: u64) -> Claim {
+        let fingerprint = crate::hash::sha256_hex(canonical.as_bytes());
         let mut claims = self.claims();
-        claims.retain(|_, claim| now.duration_since(claim.started) < TTL);
-        let slot = slot(caller, tool, key);
-        if let Some(claim) = claims.get(&slot) {
+        claims.retain(|_, claim| now.saturating_sub(claim.started_at_seconds) < TTL_SECONDS);
+        if let Some(claim) = claims.get(slot) {
             if claim.fingerprint != fingerprint {
                 return Claim::Reused;
             }
             return match &claim.state {
                 State::Answered(answer) => Claim::Replay(answer.clone()),
                 State::Running => Claim::Running,
-                State::OutcomeUnknown => Claim::OutcomeUnknown,
+                State::OutcomeUnknown => Claim::OutcomeUnknown {
+                    started_at_seconds: claim.started_at_seconds,
+                },
             };
         }
         if claims.len() >= MAX_ENTRIES {
-            let wait = claims
+            let wait_seconds = claims
                 .values()
-                .map(|claim| TTL.saturating_sub(now.duration_since(claim.started)))
+                .map(|claim| {
+                    TTL_SECONDS.saturating_sub(now.saturating_sub(claim.started_at_seconds))
+                })
                 .min()
-                .unwrap_or(TTL);
-            return Claim::Full { wait };
+                .unwrap_or(TTL_SECONDS);
+            return Claim::Full { wait_seconds };
+        }
+        let journaled = self
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.claim(slot, canonical, now));
+        if let Some((line, is_same)) = journaled {
+            return match line.state {
+                _ if !is_same => Claim::Reused,
+                Stage::Answered => Claim::AnsweredBefore {
+                    started_at_seconds: line.recorded_at_seconds,
+                },
+                _ => Claim::OutcomeUnknown {
+                    started_at_seconds: line.recorded_at_seconds,
+                },
+            };
         }
         claims.insert(
-            slot,
+            slot.clone(),
             Entry {
-                fingerprint: fingerprint.to_owned(),
-                started: now,
+                fingerprint,
+                started_at_seconds: now,
                 state: State::Running,
             },
         );
         Claim::Fresh
     }
 
-    pub fn abandon(&self, caller: &str, tool: &str, key: &str) {
-        self.claims().remove(&slot(caller, tool, key));
+    fn journal_stage(&self, claimed_key: &ClaimedKey, stage: Stage) {
+        if let Some(journal) = &self.journal {
+            journal.settle(
+                &claimed_key.slot,
+                &claimed_key.canonical,
+                stage,
+                claimed_key.started_at_seconds,
+            );
+        }
     }
 
-    pub fn settle(&self, caller: &str, tool: &str, key: &str, answer: Value) {
-        self.set_state(caller, tool, key, State::Answered(answer));
-    }
-
-    pub fn hold_unknown(&self, caller: &str, tool: &str, key: &str) {
-        self.set_state(caller, tool, key, State::OutcomeUnknown);
-    }
-
-    fn set_state(&self, caller: &str, tool: &str, key: &str, state: State) {
-        if let Some(claim) = self.claims().get_mut(&slot(caller, tool, key)) {
+    fn set_state(&self, slot: &Slot, state: State) {
+        if let Some(claim) = self.claims().get_mut(slot) {
             claim.state = state;
         }
     }
 
     pub fn claim(
-        &self,
+        self: &Arc<Self>,
         caller: &str,
         tool: &str,
         is_read_only: bool,
         arguments: &Map<String, Value>,
-        now: Instant,
-    ) -> Result<Admission<'_>> {
-        let Some(key) = arguments.get(ARGUMENT).and_then(Value::as_str) else {
+        now: u64,
+    ) -> Result<Admission> {
+        let Some(given) = arguments.get(ARGUMENT) else {
             return Ok(Admission::Unkeyed);
         };
         let unusable = |detail: String| Error::ArgumentInvalid {
             argument: ARGUMENT.to_owned(),
             detail,
+        };
+        let Some(key) = given.as_str() else {
+            return Err(unusable(
+                "a key as text is expected; nothing ran, so repeat the call with a key such as \"job-20260801-1\", or without one"
+                    .to_owned(),
+            ));
         };
         if is_read_only {
             return Err(unusable(
@@ -131,12 +200,14 @@ impl RunOnce {
             ));
         }
         validate_key(key).map_err(unusable)?;
-        match self.begin(caller, tool, key, &fingerprint(arguments), now) {
-            Claim::Fresh => Ok(Admission::Claimed(Held {
-                store: self,
-                caller: caller.to_owned(),
-                tool: tool.to_owned(),
-                key: key.to_owned(),
+        let slot = (caller.to_owned(), tool.to_owned(), key.to_owned());
+        let canonical = canonical_arguments(arguments);
+        match self.claim_slot(&slot, &canonical, now) {
+            Claim::Fresh => Ok(Admission::Claimed(ClaimedKey {
+                store: Arc::clone(self),
+                slot,
+                canonical,
+                started_at_seconds: now,
                 is_settled: false,
             })),
             Claim::Replay(answer) => Ok(Admission::Replay(answer)),
@@ -146,56 +217,58 @@ impl RunOnce {
             Claim::Reused => Err(unusable(
                 "this key was already used with different arguments".to_owned(),
             )),
-            Claim::OutcomeUnknown => Err(Error::CommitOutcomeUnknown {
-                operation: "the first call with this run_once_key".to_owned(),
+            Claim::AnsweredBefore { started_at_seconds } => Err(Error::RunOnceAnswered {
+                started_at: shown_time(started_at_seconds),
             }),
-            Claim::Full { wait } => Err(Error::RunOnceFull {
+            Claim::OutcomeUnknown { started_at_seconds } => Err(Error::CommitOutcomeUnknown {
+                operation: format!(
+                    "the first call with this run_once_key, started at {}",
+                    shown_time(started_at_seconds)
+                ),
+            }),
+            Claim::Full { wait_seconds } => Err(Error::RunOnceFull {
                 capacity: MAX_ENTRIES,
-                wait_seconds: wait.as_secs().max(1),
+                wait_seconds: wait_seconds.max(1),
             }),
         }
     }
 }
 
 #[derive(Debug)]
-pub enum Admission<'a> {
+pub enum Admission {
     Unkeyed,
-    Claimed(Held<'a>),
+    Claimed(ClaimedKey),
     Replay(Value),
 }
 
 #[derive(Debug)]
-pub struct Held<'a> {
-    store: &'a RunOnce,
-    caller: String,
-    tool: String,
-    key: String,
+pub struct ClaimedKey {
+    store: Arc<RunOnce>,
+    slot: Slot,
+    canonical: String,
+    started_at_seconds: u64,
     is_settled: bool,
 }
 
-impl Held<'_> {
+impl ClaimedKey {
     pub fn answer(mut self, answer: Value) {
         self.is_settled = true;
-        self.store
-            .settle(&self.caller, &self.tool, &self.key, answer);
+        self.store.set_state(&self.slot, State::Answered(answer));
+        self.store.journal_stage(&self, Stage::Answered);
     }
 
     pub fn release(mut self) {
         self.is_settled = true;
-        self.store.abandon(&self.caller, &self.tool, &self.key);
-    }
-
-    pub fn fail(self, error: &Error) {
-        if !error.leaves_outcome_unknown() {
-            self.release();
-        }
+        self.store.claims().remove(&self.slot);
+        self.store.journal_stage(&self, Stage::Released);
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for ClaimedKey {
     fn drop(&mut self) {
         if !self.is_settled {
-            self.store.hold_unknown(&self.caller, &self.tool, &self.key);
+            self.store.set_state(&self.slot, State::OutcomeUnknown);
+            self.store.journal_stage(self, Stage::Unknown);
         }
     }
 }
@@ -215,12 +288,10 @@ pub fn validate_key(key: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-#[must_use]
-pub fn fingerprint(arguments: &Map<String, Value>) -> String {
+fn canonical_arguments(arguments: &Map<String, Value>) -> String {
     let mut copy = arguments.clone();
     copy.remove(ARGUMENT);
-    let canonical = canonical(&Value::Object(copy));
-    crate::hash::sha256_hex(canonical.as_bytes())
+    canonical(&Value::Object(copy))
 }
 
 fn canonical(node: &Value) -> String {
@@ -253,155 +324,201 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const KEY: &str = "rehearsal-key-0001";
+    const NOW: u64 = 1_798_000_000;
+
     fn args(key: &str) -> Map<String, Value> {
-        json!({"run_once_key": key, "sql": "UPDATE t SET a = 1"})
+        json!({"run_once_key": key, "sql": "UPDATE t SET a = 'hunter2'"})
             .as_object()
             .cloned()
             .expect("an object")
     }
 
+    fn claim_at(
+        store: &Arc<RunOnce>,
+        arguments: &Map<String, Value>,
+        now: u64,
+    ) -> Result<Admission> {
+        store.claim("caller", "pg_run_write", false, arguments, now)
+    }
+
+    fn hold(store: &Arc<RunOnce>, now: u64) -> ClaimedKey {
+        match claim_at(store, &args(KEY), now) {
+            Ok(Admission::Claimed(claimed_key)) => claimed_key,
+            other => panic!("expected a fresh claim, got {other:?}"),
+        }
+    }
+
+    fn refusal(store: &Arc<RunOnce>, arguments: &Map<String, Value>, now: u64) -> Error {
+        match claim_at(store, arguments, now) {
+            Err(error) => error,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_fresh_key_runs_once_then_replays_and_a_different_argument_set_is_reused() {
-        let store = RunOnce::default();
-        let now = Instant::now();
-        let arguments = args("rehearsal-key-0001");
-        let digest = fingerprint(&arguments);
-        assert_eq!(
-            store.begin("caller", "pg_run_write", "rehearsal-key-0001", &digest, now),
-            Claim::Fresh
+        let store = Arc::new(RunOnce::default());
+        let claimed_key = hold(&store, NOW);
+        assert!(
+            refusal(&store, &args(KEY), NOW)
+                .to_string()
+                .contains("still running")
         );
-        assert_eq!(
-            store.begin("caller", "pg_run_write", "rehearsal-key-0001", &digest, now),
-            Claim::Running
+        claimed_key.answer(json!({"rows_affected": 1}));
+        assert!(matches!(
+            claim_at(&store, &args(KEY), NOW).unwrap(),
+            Admission::Replay(answer) if answer == json!({"rows_affected": 1})
+        ));
+        let other = json!({"run_once_key": KEY, "sql": "DELETE FROM t"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert!(
+            refusal(&store, &other, NOW)
+                .to_string()
+                .contains("different arguments")
         );
-        store.settle(
-            "caller",
-            "pg_run_write",
-            "rehearsal-key-0001",
-            json!({"isError": false}),
-        );
-        assert_eq!(
-            store.begin("caller", "pg_run_write", "rehearsal-key-0001", &digest, now),
-            Claim::Replay(json!({"isError": false}))
-        );
-        let mut other = arguments;
-        other.insert("sql".to_owned(), json!("UPDATE t SET a = 2"));
-        assert_eq!(
-            store.begin(
-                "caller",
-                "pg_run_write",
-                "rehearsal-key-0001",
-                &fingerprint(&other),
-                now
-            ),
-            Claim::Reused
-        );
+        hold(&store, NOW + TTL_SECONDS).release();
     }
 
     #[test]
-    fn an_expired_key_starts_over() {
-        let store = RunOnce::default();
-        let now = Instant::now();
-        let arguments = args("rehearsal-key-0001");
-        let digest = fingerprint(&arguments);
-        assert_eq!(
-            store.begin("caller", "pg_run_write", "rehearsal-key-0001", &digest, now),
-            Claim::Fresh
-        );
-        let later = now + TTL + Duration::from_secs(1);
-        assert_eq!(
-            store.begin(
-                "caller",
-                "pg_run_write",
-                "rehearsal-key-0001",
-                &digest,
-                later
-            ),
-            Claim::Fresh
-        );
-    }
-
-    fn claimed(store: &RunOnce, key: &str) -> Result<()> {
-        match store.claim("caller", "pg_run_write", false, &args(key), Instant::now())? {
-            Admission::Claimed(held) => {
-                held.release();
-                Ok(())
-            }
-            other => panic!("expected a fresh claim, got {other:?}"),
+    fn a_key_survives_a_restart_and_counts_for_a_second_server() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        let first = server();
+        let second = server();
+        hold(&first, NOW).answer(json!({"rows": "secret answer"}));
+        for later in [&second, &server()] {
+            let shown_answers = refusal(later, &args(KEY), NOW + 5);
+            assert_eq!(shown_answers.id().as_str(), "run_once.answered");
+            assert!(
+                shown_answers.to_string().contains("2026-12-23T04:26:40Z"),
+                "{shown_answers}"
+            );
         }
-    }
-
-    fn hold(store: &RunOnce) -> Held<'_> {
-        match store.claim(
-            "caller",
-            "pg_run_write",
-            false,
-            &args("rehearsal-key-0001"),
-            Instant::now(),
-        ) {
-            Ok(Admission::Claimed(held)) => held,
-            other => panic!("expected a fresh claim, got {other:?}"),
+        let changed = json!({"run_once_key": KEY, "sql": "DELETE FROM t"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert!(
+            refusal(&second, &changed, NOW)
+                .to_string()
+                .contains("different arguments")
+        );
+        let text = std::fs::read_to_string(folder.path().join("run-once/target.jsonl")).unwrap();
+        for hidden in ["hunter2", "UPDATE", "secret answer"] {
+            assert!(!text.contains(hidden), "{text}");
         }
+        assert!(!text.contains(&crate::hash::sha256_hex(
+            canonical_arguments(&args(KEY)).as_bytes()
+        )));
+        hold(&server(), NOW + TTL_SECONDS).release();
+        hold(&second, NOW + TTL_SECONDS).release();
     }
 
     #[test]
-    fn an_unknown_outcome_keeps_the_key_and_tells_the_caller_to_read_the_rows() {
-        let store = RunOnce::default();
-        hold(&store).fail(&Error::CommitOutcomeUnknown {
-            operation: "COMMIT".to_owned(),
-        });
-        let refused = claimed(&store, "rehearsal-key-0001").unwrap_err();
+    fn a_call_cut_off_by_a_restart_is_never_run_again_by_itself() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        std::mem::forget(hold(&server(), NOW));
+        let shown_answers = refusal(&server(), &args(KEY), NOW + 1);
+        assert_eq!(shown_answers.id().as_str(), "commit.outcome_unknown");
+        assert!(shown_answers.remedy().contains("Read the affected rows"));
+    }
+
+    #[test]
+    fn a_damaged_file_is_moved_aside_and_its_good_lines_stay() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        hold(&server(), NOW).answer(json!({}));
+        let path = folder.path().join("run-once/target.jsonl");
+        let mut text = std::fs::read(&path).unwrap();
+        text.extend_from_slice(b"{\"caller\": 5}\n\xff\xfe garbage\n{\"cal");
+        std::fs::write(&path, text).unwrap();
+        let shown_answers = refusal(&server(), &args(KEY), NOW + 1);
+        assert_eq!(shown_answers.id().as_str(), "run_once.answered");
+        let names: Vec<String> = std::fs::read_dir(folder.path().join("run-once"))
+            .unwrap()
+            .map(|directory_entry| {
+                directory_entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            names.iter().any(|name| name.contains("damaged")),
+            "{names:?}"
+        );
+        let journaled = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(journaled.lines().count(), 1, "{journaled}");
+        std::fs::write(folder.path().join("run-once/target.key"), b"short").unwrap();
+        hold(&server(), NOW + 2).release();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_stops_no_call() {
+        let folder = tempfile::tempdir().unwrap();
+        let blocked = folder.path().join("file");
+        std::fs::write(&blocked, "x").unwrap();
+        let store = Arc::new(RunOnce::with_journal_in(&blocked, "target"));
+        hold(&store, NOW).answer(json!({"a": 1}));
+        assert!(matches!(
+            claim_at(&store, &args(KEY), NOW).unwrap(),
+            Admission::Replay(_)
+        ));
+    }
+
+    #[test]
+    fn a_failure_that_changed_nothing_frees_the_key_on_the_disk_too() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        hold(&server(), NOW).release();
+        hold(&server(), NOW).release();
+        drop(hold(&server(), NOW));
+        let refused = refusal(&server(), &args(KEY), NOW);
         assert_eq!(refused.id().as_str(), "commit.outcome_unknown");
-        assert!(refused.remedy().contains("Read the affected rows"));
     }
 
     #[test]
-    fn a_failure_that_changed_nothing_frees_the_key() {
-        let store = RunOnce::default();
-        hold(&store).fail(&Error::SqlFailed {
-            sqlstate: Some("23505".to_owned()),
-            message: "duplicate key".to_owned(),
-        });
-        claimed(&store, "rehearsal-key-0001").unwrap();
-    }
-
-    #[test]
-    fn a_call_that_vanishes_before_it_answers_leaves_the_key_held() {
-        let store = RunOnce::default();
-        drop(hold(&store));
-        let refused = claimed(&store, "rehearsal-key-0001").unwrap_err();
-        assert_eq!(refused.id().as_str(), "commit.outcome_unknown");
+    fn a_long_file_is_written_anew_with_the_keys_that_still_count() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        for _ in 0..200 {
+            hold(&store, NOW).release();
+        }
+        let text = std::fs::read_to_string(folder.path().join("run-once/target.jsonl")).unwrap();
+        assert!(text.lines().count() < 300, "{}", text.lines().count());
     }
 
     #[test]
     fn a_full_store_says_so_with_the_wait_until_a_key_expires() {
-        let store = RunOnce::default();
-        let now = Instant::now();
+        let store = Arc::new(RunOnce::default());
         for index in 0..MAX_ENTRIES {
-            assert_eq!(
-                store.begin(
-                    "caller",
-                    "pg_run_write",
-                    &format!("key-{index:05}"),
-                    "f",
-                    now
-                ),
-                Claim::Fresh
+            let slot = (
+                "caller".to_owned(),
+                "tool".to_owned(),
+                format!("key-{index:05}"),
             );
+            assert_eq!(store.claim_slot(&slot, "f", NOW), Claim::Fresh);
         }
-        let later = now + Duration::from_secs(400);
-        let refused = store
-            .claim(
-                "caller",
-                "pg_run_write",
-                false,
-                &args("rehearsal-key-0001"),
-                later,
-            )
-            .unwrap_err();
+        let refused = refusal(&store, &args(KEY), NOW + 400);
         assert_eq!(refused.id().as_str(), "run_once.full");
         assert!(refused.remedy().contains("86000 seconds"), "{refused:?}");
         assert!(refused.to_string().contains("did not run"), "{refused}");
+    }
+
+    #[test]
+    fn a_key_that_is_no_text_is_refused_and_never_ignored() {
+        let store = Arc::new(RunOnce::default());
+        for key in [json!(12_345_678), json!(null), json!(["job-20260801-1"])] {
+            let arguments = json!({"run_once_key": key}).as_object().cloned().unwrap();
+            let refused = refusal(&store, &arguments, NOW);
+            assert_eq!(refused.id().as_str(), "argument.invalid");
+            assert!(refused.to_string().contains("text"), "{refused}");
+        }
     }
 
     #[test]

@@ -48,9 +48,13 @@ pub fn mcp_skill() -> Skill {
     Skill::new(
         SKILL_URI,
         SkillFrontmatter::new(SKILL_NAME, SKILL_DESCRIPTION),
-        SkillResources::Files(vec![SkillResource::from_bytes(
+        SkillResources::Files(vec![SkillResource::new(
             SKILL_URI,
-            SKILL_DOCUMENT.as_bytes(),
+            format!(
+                "sha256:{}",
+                crate::hash::sha256_hex(SKILL_DOCUMENT.as_bytes())
+            ),
+            u64::try_from(SKILL_DOCUMENT.len()).unwrap_or(u64::MAX),
         )]),
     )
 }
@@ -72,6 +76,18 @@ mod tests {
     use super::*;
 
     const SKILL_CHARACTER_LIMIT: usize = 5000;
+
+    #[test]
+    fn the_listed_skill_carries_the_digest_and_the_size_of_its_text() {
+        let listed = serde_json::to_value(mcp_skill()).unwrap();
+        let file = &listed["resources"][0];
+        let digest = file["digest"].as_str().unwrap().strip_prefix("sha256:");
+        assert_eq!(
+            digest.unwrap(),
+            crate::hash::sha256_hex(SKILL_DOCUMENT.as_bytes())
+        );
+        assert_eq!(file["size"], SKILL_DOCUMENT.len());
+    }
 
     #[test]
     fn the_skill_stays_under_its_character_limit() {
@@ -109,7 +125,7 @@ mod tests {
     #[test]
     fn the_skill_sends_versioned_files_to_the_migration_tools() {
         assert!(markdown().contains(
-            "Versioned files: `pg_migration_status`, `pg_migration_plan`, `pg_migration_apply`"
+            "Versioned files: `pg_migration_create`, `pg_migration_plan`, `pg_migration_apply`, `pg_migration_undo`"
         ));
     }
 
@@ -173,7 +189,6 @@ mod tests {
     fn the_skill_never_calls_a_blind_retry_harmless() {
         assert!(!SKILL_DOCUMENT.contains("does no harm"));
         assert!(SKILL_DOCUMENT.contains("run_once_key"));
-        assert!(SKILL_DOCUMENT.contains("postgres-databases"));
         assert!(SKILL_DOCUMENT.contains("## Server not there"));
     }
 }

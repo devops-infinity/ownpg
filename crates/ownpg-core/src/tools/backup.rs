@@ -12,19 +12,19 @@ use crate::render::append_indented_lines;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const LIST_DESCRIPTION: &str = "List the backups in the configured output_dir with their kind, size, and age, newest first, and say when the newest one is older than a week. It reads the directory only and changes nothing. Use it before a release, after a failed backup job, or when you need to know whether a restorable copy exists and how old it is.";
+const LIST_DESCRIPTION: &str = "List the backups in the configured output_dir with their kind, size, and age, newest first, and, with a stored backup policy, say when the newest one is older than the policy allows. It reads the directory only and changes nothing. Use it to see which files pg_restore and pg_recovery can start from.";
 
-const CHECK_DESCRIPTION: &str = "Check that a backup file or directory inside output_dir is a readable archive and report what it holds: the object count by type for a pg_restore archive, the file count and size for a directory-format archive or a physical base backup. It reads the archive with pg_restore --list and changes nothing. A plain SQL dump cannot be listed and is reported as unreadable by this check; restore it with psql instead. This proves the archive is readable, not that a restore succeeds.";
+const CHECK_DESCRIPTION: &str = "Check that a backup file or directory inside output_dir is a readable archive and report what it holds: the object count by type for a pg_restore archive, the file count and size for a directory-format archive or a physical base backup. It reads the archive with pg_restore --list and changes nothing. A plain SQL dump cannot be listed and is reported as unreadable by this check; pg_restore with new_database brings it back. This proves the archive is readable, not that a restore succeeds.";
 
 const LIST_CAP: usize = 200;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
-const OLD_AFTER_SECONDS: u64 = 7 * 24 * 60 * 60;
 const STDERR_TAIL: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct BackupEntry {
     pub name: String,
     pub kind: String,
+    pub is_backup: bool,
     pub size_bytes: u64,
     pub modified_seconds_ago: u64,
 }
@@ -139,7 +139,35 @@ fn age_seconds(modified_at: Option<std::time::SystemTime>) -> u64 {
         .map_or(0, |age| age.as_secs())
 }
 
-pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing> {
+const SQL_DUMP_START: &[u8] = b"-- PostgreSQL database dump\n";
+const PEEK_BYTES: u64 = 512;
+
+fn holds_a_backup(path: &Path, is_directory: bool) -> bool {
+    use std::io::Read as _;
+    if is_directory {
+        return path.join("toc.dat").is_file()
+            || is_physical_backup(path)
+            || ["base.tar", "base.tar.gz", "base.tar.lz4", "base.tar.zst"]
+                .iter()
+                .any(|name| path.join(name).is_file());
+    }
+    let mut first_bytes = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(PEEK_BYTES).read_to_end(&mut first_bytes));
+    read.is_ok()
+        && (first_bytes.starts_with(b"PGDMP")
+            || first_bytes.starts_with(b"toc.dat")
+            || first_bytes.starts_with(&[0x1f, 0x8b])
+            || first_bytes
+                .windows(SQL_DUMP_START.len())
+                .any(|window| window == SQL_DUMP_START))
+}
+
+pub(crate) fn list_backups(
+    directory: &Path,
+    cap: usize,
+    due_after_seconds: Option<u64>,
+) -> Result<BackupListing> {
     let directory_entries =
         std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
             path: directory.to_path_buf(),
@@ -167,6 +195,7 @@ pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing
         backup_entries.push(BackupEntry {
             name,
             kind: kind.to_owned(),
+            is_backup: holds_a_backup(&directory_entry.path(), metadata.is_dir()),
             size_bytes: size,
             modified_seconds_ago: age_seconds(metadata.modified().ok()),
         });
@@ -176,17 +205,22 @@ pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing
             .cmp(&right.modified_seconds_ago)
             .then_with(|| left.name.cmp(&right.name))
     });
+    let newest_seconds_ago = backup_entries
+        .iter()
+        .find(|backup_entry| backup_entry.is_backup)
+        .map(|backup_entry| backup_entry.modified_seconds_ago);
     let skipped = backup_entries.len().saturating_sub(cap);
     backup_entries.truncate(cap);
-    let newest_seconds_ago = backup_entries
-        .first()
-        .map(|backup_entry| backup_entry.modified_seconds_ago);
-    let note = if backup_entries.is_empty() {
-        "no backup file or directory is in output_dir; run pg_dump, pg_basebackup, or your backup job first"
-            .to_owned()
-    } else if newest_seconds_ago.is_some_and(|age| age > OLD_AFTER_SECONDS) {
-        "the newest backup is older than 7 days; take a new one before you rely on this directory"
-            .to_owned()
+    let note = if newest_seconds_ago.is_none() {
+        if backup_entries.is_empty() {
+            "no backup file or directory is in output_dir".to_owned()
+        } else {
+            "output_dir holds files, and none of them is a dump or a base backup".to_owned()
+        }
+    } else if let (Some(age), Some(limit)) = (newest_seconds_ago, due_after_seconds)
+        && age > limit
+    {
+        "the newest backup is older than the stored backup policy allows".to_owned()
     } else if skipped > 0 {
         format!("{skipped} more item(s) are in output_dir and not shown")
     } else {
@@ -292,7 +326,10 @@ fn physical_backup(path: &Path) -> BackupCheck {
 pub fn backup_list(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = super::host::output_dir(&call)?;
-        let listing = list_backups(&directory, LIST_CAP)?;
+        let due_after = super::backup_lifecycle::read_policy(&call.settings().paths.data_dir)?
+            .map(|policy| policy.due_after_seconds());
+        let listing =
+            super::off_the_runtime(move || list_backups(&directory, LIST_CAP, due_after)).await??;
         let text = listing.render();
         Ok(ToolOutput::structured(&listing, text)?.into())
     })
@@ -347,7 +384,7 @@ async fn check_archive(
     } else if is_readable {
         format!("pg_restore read the archive and listed {object_count} object(s)")
     } else {
-        "pg_restore could not read this as an archive; a plain SQL dump is restored with psql, and a truncated or corrupt archive must be replaced"
+        "pg_restore could not read this as an archive; a plain SQL dump comes back with pg_restore and new_database, and a truncated or corrupt archive must be replaced"
             .to_owned()
     };
     Ok(BackupCheck {
@@ -397,7 +434,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         for index in 0..6 {
             let path = directory.path().join(format!("{index}.dump"));
-            std::fs::write(&path, b"x").unwrap();
+            std::fs::write(&path, b"PGDMP").unwrap();
             let days_old = if index == 3 { 0 } else { 30 + index };
             std::fs::File::options()
                 .append(true)
@@ -408,11 +445,11 @@ mod tests {
                 )
                 .unwrap();
         }
-        let listing = list_backups(directory.path(), 1).unwrap();
+        let listing = list_backups(directory.path(), 1, None).unwrap();
         assert_eq!(listing.backup_entries.len(), 1);
         assert_eq!(listing.backup_entries[0].name, "3.dump");
         assert!(listing.newest_seconds_ago.unwrap() < 60);
-        assert_eq!(listing.total_bytes, 6);
+        assert_eq!(listing.total_bytes, 30);
         assert!(listing.truncated);
     }
 
@@ -439,7 +476,7 @@ mod tests {
         std::fs::write(directory.path().join("half.dump.ownpg-partial"), b"x").unwrap();
         std::fs::create_dir(directory.path().join("basebackup")).unwrap();
         std::fs::write(directory.path().join("basebackup/PG_VERSION"), b"18").unwrap();
-        let listing = list_backups(directory.path(), LIST_CAP).unwrap();
+        let listing = list_backups(directory.path(), LIST_CAP, Some(604_800)).unwrap();
         assert_eq!(listing.backup_entries.len(), 3);
         assert_eq!(listing.total_bytes, 9 + 2);
         assert!(
@@ -460,9 +497,55 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_directory_carries_the_instruction_to_take_a_backup() {
+    fn a_reminder_needs_a_stored_policy() {
         let directory = tempfile::tempdir().unwrap();
-        let listing = list_backups(directory.path(), LIST_CAP).unwrap();
+        let path = directory.path().join("old.dump");
+        std::fs::write(&path, b"PGDMP").unwrap();
+        std::fs::File::options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60))
+            .unwrap();
+        let without = list_backups(directory.path(), LIST_CAP, None).unwrap();
+        assert_eq!(without.note, "");
+        let with = list_backups(directory.path(), LIST_CAP, Some(3_600)).unwrap();
+        assert!(with.note.contains("stored backup policy"), "{}", with.note);
+    }
+
+    #[test]
+    fn only_a_backup_counts_as_the_newest_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let place = |name: &str| directory.path().join(name);
+        std::fs::write(place("notes.txt"), b"x").unwrap();
+        std::fs::write(
+            place("roles.sql"),
+            b"--\n-- PostgreSQL database cluster dump\n--\n",
+        )
+        .unwrap();
+        std::fs::create_dir(place("upgrade-to-19-1")).unwrap();
+        let listing = list_backups(directory.path(), LIST_CAP, Some(3_600)).unwrap();
+        assert_eq!(listing.newest_seconds_ago, None);
+        assert!(listing.note.contains("none of them"), "{}", listing.note);
+        std::fs::create_dir(place("folder")).unwrap();
+        std::fs::write(place("folder/toc.dat"), b"x").unwrap();
+        std::fs::write(place("plain.sql"), b"--\n-- PostgreSQL database dump\n--\n").unwrap();
+        let listing = list_backups(directory.path(), LIST_CAP, None).unwrap();
+        let mut backups: Vec<&str> = listing
+            .backup_entries
+            .iter()
+            .filter(|backup_entry| backup_entry.is_backup)
+            .map(|backup_entry| backup_entry.name.as_str())
+            .collect();
+        backups.sort_unstable();
+        assert_eq!(backups, ["folder", "plain.sql"]);
+        assert!(listing.newest_seconds_ago.is_some());
+    }
+
+    #[test]
+    fn an_empty_directory_is_named_as_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let listing = list_backups(directory.path(), LIST_CAP, Some(604_800)).unwrap();
         assert!(listing.backup_entries.is_empty());
         assert!(listing.note.contains("no backup file"));
         assert!(listing.newest_seconds_ago.is_none());

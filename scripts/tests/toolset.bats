@@ -234,6 +234,49 @@ setup() {
 	[ "$status" -eq 7 ]
 }
 
+@test "pre-push skips the gate only for a clean tree that already passed it" {
+	printf '#!/usr/bin/env bash\nexit 7\n' >scripts/verify.sh
+	chmod +x scripts/verify.sh
+	git add -A
+	git commit -qm "a tree"
+	mkdir -p .git/devkit
+	printf '{"tree": "%s"}' "$(git rev-parse 'HEAD^{tree}')" >.git/devkit/verify-passed.json
+	run --separate-stderr .githooks/pre-push
+	[ "$status" -eq 0 ]
+	[[ "$stderr" == *"already passed on this exact tree"* ]]
+	printf 'changed\n' >edited.txt
+	run .githooks/pre-push
+	[ "$status" -eq 7 ]
+}
+
+@test "the smoke test passes against a server that does not see the sample folder, and fails on another refusal" {
+	cp "$REPO_ROOT/scripts/tasks/smoke.sh" scripts/tasks/smoke.sh
+	mkdir -p "$BATS_TEST_TMPDIR/stubs"
+	cat >"$BATS_TEST_TMPDIR/stubs/curl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+*"/mcp "*)
+	[[ "$*" == *initialize* ]] && echo '{"result": {"serverInfo": {"version": "1"}}}' || echo '{"result": {"tools": [{}]}}'
+	;;
+*/v1/tools) echo '{"tool_count": 2, "tools": [{"name": "pg_health"}, {"name": "pg_migration_status"}]}' ;;
+*/openapi.json) echo '{"openapi": "3.1.0", "paths": {"/v1/tools/pg_health": {}}}' ;;
+*/capabilities) echo '{"name": "ownpg"}' ;;
+*/skill) echo '# OwnPG' ;;
+*/metrics) echo '{"calls": 1}' ;;
+*/prometheus) printf '# TYPE ownpg_calls_total counter\nownpg_calls_total 1\n' ;;
+*/pg_migration_status) printf '{"code": "argument.invalid", "detail": "%s"}\n' "$REFUSAL" ;;
+*/pg_health) echo '{"name": "pg_health", "structuredContent": {}}' ;;
+esac
+STUB
+	chmod +x "$BATS_TEST_TMPDIR/stubs/curl"
+	export PATH="$BATS_TEST_TMPDIR/stubs:$PATH"
+	REFUSAL="an absolute path to an existing directory of .sql files is required" run bash scripts/tasks/smoke.sh http://db.example.com:8765
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"does not see the sample folder"* ]]
+	REFUSAL="something else" run bash scripts/tasks/smoke.sh http://db.example.com:8765
+	[ "$status" -ne 0 ]
+}
+
 @test "pre-push exits 0 and reports success when scripts/verify.sh passes" {
 	printf '#!/usr/bin/env bash\nexit 0\n' >scripts/verify.sh
 	chmod +x scripts/verify.sh
@@ -479,6 +522,27 @@ STUB
 	[ "$(grep -c '^gh release create v1.2.3 ' "$CALLS")" -eq 2 ]
 }
 
+@test "a resume leaves a release alone that holds more files than this machine built, and fills one that lacks a file" {
+	release_with_stubbed_registries
+	run --separate-stderr scripts/tasks/release.sh --version 1.2.3
+	[ "$status" -eq 0 ]
+	cat >"$BATS_TEST_TMPDIR/stubs/gh" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1 $2" != "release view" ]] || cat "$CALLS.on-the-release"
+[[ "$1 $2" != "release upload" ]] || printf 'gh %s\n' "$*" >>"$CALLS"
+STUB
+	printf '%s\n' sha256.sum server.json ownpg.rb ownpg-npm-package.tar.gz sha256.sum.minisig ownpg-aarch64-apple-darwin.tar.gz ownpg.cdx.xml >"$CALLS.on-the-release"
+	run --separate-stderr scripts/tasks/release.sh --resume --version 1.2.3
+	[ "$status" -eq 0 ]
+	[[ "$stderr" == *"its 7 files stay as they are"* ]]
+	run ! grep -q '^gh release upload' "$CALLS"
+	printf '%s\n' sha256.sum server.json >"$CALLS.on-the-release"
+	run --separate-stderr scripts/tasks/release.sh --resume --version 1.2.3
+	[ "$status" -eq 0 ]
+	[[ "$stderr" == *"lacks: ownpg-npm-package.tar.gz ownpg.rb sha256.sum.minisig"* ]]
+	[ "$(grep -c '^gh release upload v1.2.3 .*--clobber$' "$CALLS")" -eq 2 ]
+}
+
 @test "release.sh stops before a registry when the version, the files, a target, or the tag does not fit" {
 	release_with_stubbed_registries
 	run --separate-stderr scripts/tasks/release.sh --version 1.2.4
@@ -671,6 +735,7 @@ STUB
 	printf '{\n  "name": "ownpg",\n  "version": "0.1.0",\n  "keywords": ["postgres", "mcp"]\n}\n' >mcpb/manifest.json
 	printf '{\n  "version": "0.1.0",\n  "packages": [\n    {\n      "registryType": "cargo",\n      "version": "0.1.0"\n    }\n  ]\n}\n' >server.json
 	printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- The build date.\n\n## [0.1.0] - 2026-09-24\n\n[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v0.1.0...HEAD\n[0.1.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.0\n' >CHANGELOG.md
+	printf '# Upgrading\n\n## From 0.1.0 to the next release\n\nRead what the next release takes back.\n' >UPGRADING.md
 	printf '/target\n' >.gitignore
 	cargo generate-lockfile --offline --quiet
 	git add -A
@@ -686,5 +751,7 @@ STUB
 	grep -qE '^## \[0\.1\.1\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$' CHANGELOG.md
 	grep -qxF '[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v0.1.1...HEAD' CHANGELOG.md
 	grep -qxF '[0.1.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.1' CHANGELOG.md
+	grep -qxF '## From 0.1.0 to 0.1.1' UPGRADING.md
+	grep -qxF 'Read what 0.1.1 takes back.' UPGRADING.md
 	[ "$(git diff --numstat -- mcpb/manifest.json)" = "$(printf '1\t1\tmcpb/manifest.json')" ]
 }

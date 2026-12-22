@@ -26,6 +26,11 @@ if [[ -x "$REPO/scripts/install.sh" ]]; then
 		say WARNING "the build cache prune did not finish; the gate still runs"
 fi
 
+if gate_passed_on_this_tree "$REPO"; then
+	say SUCCESS "the verification gate already passed on this exact tree, so it is not run again"
+	exit 0
+fi
+
 say INFO "running the pre-push verification gate"
 "$REPO/scripts/verify.sh"
 say SUCCESS "pre-push checks passed"

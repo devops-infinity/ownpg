@@ -1,30 +1,51 @@
+mod added_reports;
 pub mod alerts;
 pub mod approvals;
 pub mod backup;
 pub mod backup_lifecycle;
+mod brief;
 pub mod capacity;
 pub mod cascade;
 pub mod catalog;
+pub mod change;
 pub mod cluster;
 pub mod compliance;
+pub mod configure;
 pub mod confirm;
+pub mod copy_objects;
+pub mod database;
 pub mod ddl;
+mod folder_permissions;
+pub mod foreign;
 pub mod health;
 pub mod host;
+pub(crate) mod leftover_files;
+mod lifecycle_checks;
+pub mod listing;
 pub mod maintenance;
 mod mask_guard;
 pub mod masking;
 pub mod migrations;
+pub mod missing_privileges;
 pub mod monitoring;
+mod new_database;
 pub mod objects;
+pub mod point_in_time;
 pub mod pooler;
 pub mod read;
 pub mod recovery;
+pub mod replication_slot;
 pub mod roles;
 pub mod run_once;
+pub mod schema;
+mod sql_file;
+pub mod statistics;
+pub mod subscription;
+pub mod tablespace;
 pub mod topology;
 pub mod transaction;
 pub mod triage;
+pub mod upgrade;
 pub mod write;
 
 use std::sync::Arc;
@@ -40,19 +61,22 @@ use serde::de::DeserializeOwned;
 
 use crate::audit::{Decision, Sink, Transport};
 use crate::config::{MAX_ROW_CAP, ResultText, Settings};
+use crate::databases::Databases;
 use crate::engine::Engine;
 use crate::error::Error;
 use crate::shape::{Caps, ResultSet};
-use crate::tool_specs::ToolSpec;
+use crate::tool_specs::{TargetLevel, ToolSpec};
 
 pub const LIST_CAP: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct Context {
     pub engine: Arc<Engine>,
+    pub databases: Arc<Databases>,
     pub transport: Transport,
     pub audit: Arc<Sink>,
     pub gate: Arc<confirm::Gate>,
+    pub policy: Arc<crate::server::policy::Policy>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +97,7 @@ impl Progress {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Call {
     pub context: Context,
     pub arguments: JsonObject,
@@ -84,6 +108,17 @@ pub struct Call {
     pub can_elicit: bool,
     pub progress: Option<Progress>,
     pub cancel: tokio_util::sync::CancellationToken,
+}
+
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&String> = self.arguments.keys().collect();
+        f.debug_struct("Call")
+            .field("principal", &self.principal)
+            .field("scopes", &self.scopes)
+            .field("arguments", &names)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Call {
@@ -114,6 +149,13 @@ impl Call {
     #[must_use]
     pub fn allows(&self, scope: &str) -> bool {
         crate::identity::scope_allowed(self.scopes.as_deref(), scope)
+    }
+
+    #[must_use]
+    pub fn may_call(&self, spec: &ToolSpec) -> bool {
+        self.allows(spec.scope)
+            && spec.loads_for(self.settings())
+            && self.context.policy.permits(&self.principal, spec.name)
     }
 }
 
@@ -297,9 +339,72 @@ pub struct FailureParts {
     pub error: Error,
     pub facts: AuditFacts,
     pub next_calls: Vec<serde_json::Value>,
+    pub guide: Option<String>,
+    pub notes: Vec<String>,
+    pub has_changes_left: bool,
 }
 
 impl ToolFailure {
+    #[must_use]
+    pub fn with_guide(mut self, route: &Route) -> Self {
+        let Error::ArgumentInvalid { argument, .. } = self.error() else {
+            return self;
+        };
+        if argument == run_once::ARGUMENT {
+            return self;
+        }
+        let text = route
+            .tool
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.get(argument))
+            .and_then(|property| property.get("description"))
+            .and_then(serde_json::Value::as_str);
+        let name = route.spec.name;
+        self.0.guide = Some(format!(
+            "{}The full guide of {name} is the resource ownpg://tools/{name}, or GET /v1/tools/{name}.",
+            text.map(|text| format!("`{argument}` is: {text} "))
+                .unwrap_or_default()
+        ));
+        self
+    }
+
+    #[must_use]
+    pub fn remedy(&self) -> String {
+        let remedy = self
+            .0
+            .guide
+            .clone()
+            .unwrap_or_else(|| self.0.error.remedy());
+        let remedy_parts: Vec<&str> = std::iter::once(remedy.as_str())
+            .chain(self.0.notes.iter().map(String::as_str))
+            .filter(|text| !text.is_empty())
+            .collect();
+        crate::shape::sanitize(&remedy_parts.join(" "))
+    }
+
+    #[must_use]
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.0.notes.push(note.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_changes_left(mut self) -> Self {
+        self.0.has_changes_left = true;
+        self
+    }
+
+    #[must_use]
+    pub fn changed_nothing(&self) -> bool {
+        !self.0.has_changes_left && !self.0.error.leaves_outcome_unknown()
+    }
+
+    #[must_use]
+    pub fn replaced_by(self, error: Error) -> Self {
+        Self(Box::new(FailureParts { error, ..*self.0 }))
+    }
+
     #[must_use]
     pub fn error(&self) -> &Error {
         &self.0.error
@@ -367,6 +472,7 @@ impl ToolFailure {
     pub fn sqlstate(&self) -> Option<String> {
         match &self.0.error {
             Error::SqlFailed { sqlstate, .. } => sqlstate.clone(),
+            Error::PrivilegeMissing { .. } => Some("42501".to_owned()),
             _ => None,
         }
     }
@@ -381,7 +487,7 @@ impl ToolFailure {
     pub fn into_call_result(self) -> CallToolResult {
         let code = self.0.error.id().as_str();
         let message = crate::shape::sanitize(&self.0.error.to_string());
-        let remedy = crate::shape::sanitize(&self.0.error.remedy());
+        let remedy = self.remedy();
         let mut structured = serde_json::Map::new();
         structured.insert(
             "code".to_owned(),
@@ -428,8 +534,21 @@ impl From<Error> for ToolFailure {
             error,
             facts: AuditFacts::default(),
             next_calls: Vec::new(),
+            guide: None,
+            notes: Vec::new(),
+            has_changes_left: false,
         }))
     }
+}
+
+pub(crate) async fn off_the_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| Error::ProtocolFailed {
+            detail: format!("the work on the files did not finish: {error}"),
+        })
 }
 
 #[derive(Debug)]
@@ -452,6 +571,7 @@ pub type Handler = Arc<dyn Fn(Call) -> BoxFuture<'static, Outcome> + Send + Sync
 pub struct Route {
     pub spec: &'static ToolSpec,
     pub tool: Tool,
+    pub brief: Tool,
     pub handler: Handler,
 }
 
@@ -486,6 +606,36 @@ fn describe_schema_error(detail: &str) -> (String, String) {
     ("arguments".to_owned(), detail.to_owned())
 }
 
+pub const DATABASE_ARGUMENT: &str = "database";
+pub const SCHEMA_ARGUMENT: &str = "schema";
+
+const RUN_ONCE_ARGUMENT: (&str, &str) = (
+    "run_once_key",
+    "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+);
+const DATABASE_TEXT: (&str, &str) = (
+    DATABASE_ARGUMENT,
+    "Another database of this server; empty is the default one.",
+);
+const SCHEMA_TEXT: (&str, &str) = (
+    SCHEMA_ARGUMENT,
+    "The schema to work in; empty is the default one.",
+);
+
+fn shared_arguments(spec: &ToolSpec) -> Vec<(&'static str, &'static str)> {
+    let mut arguments = Vec::new();
+    if !spec.is_read_only {
+        arguments.push(RUN_ONCE_ARGUMENT);
+    }
+    if spec.target_level != TargetLevel::Server {
+        arguments.push(DATABASE_TEXT);
+    }
+    if spec.target_level == TargetLevel::Schema {
+        arguments.push(SCHEMA_TEXT);
+    }
+    arguments
+}
+
 pub fn route<P, O, F>(
     spec: &'static ToolSpec,
     description: &'static str,
@@ -499,7 +649,8 @@ where
     let mut input_schema = schema_for_input::<P>().map_err(|reason| Error::ProtocolFailed {
         detail: format!("the input schema of {} is invalid: {reason}", spec.name),
     })?;
-    if !spec.is_read_only {
+    let shared = shared_arguments(spec);
+    if !shared.is_empty() {
         let mut schema = (*input_schema).clone();
         let properties = schema
             .entry("properties".to_owned())
@@ -508,26 +659,35 @@ where
             *properties = serde_json::Value::Object(serde_json::Map::new());
         }
         if let Some(properties) = properties.as_object_mut() {
-            properties.insert(
-                "run_once_key".to_owned(),
-                serde_json::json!({
-                    "type": "string",
-                    "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer."
-                }),
-            );
+            for (name, description) in &shared {
+                properties.insert(
+                    (*name).to_owned(),
+                    serde_json::json!({ "type": "string", "description": description }),
+                );
+            }
         }
         input_schema = Arc::new(schema);
     }
-    let tool = Tool::new(spec.name, spec.description(description), input_schema)
+    let tool = Tool::new(spec.name, description, input_schema)
         .with_title(spec.title)
         .with_raw_output_schema(schema_for_output::<O>())
         .with_annotations(spec.annotations());
+    let brief = brief::brief(spec, &tool);
+    let does_ask = tool
+        .input_schema
+        .get("properties")
+        .is_some_and(|properties| properties.get(confirm::REQUEST_KEY).is_some());
     let handler = Arc::new(handler);
     let parsing_handler: Handler = Arc::new(move |call: Call| {
         let handler = Arc::clone(&handler);
         Box::pin(async move {
             let mut arguments = call.arguments.clone();
-            arguments.remove("run_once_key");
+            for (name, _) in shared_arguments(spec) {
+                arguments.remove(name);
+            }
+            if !does_ask {
+                arguments.remove(confirm::REQUEST_KEY);
+            }
             let parsed: P =
                 serde_json::from_value(serde_json::Value::Object(arguments)).map_err(|error| {
                     let (argument, detail) = describe_schema_error(&error.to_string());
@@ -539,6 +699,7 @@ where
     Ok(Route {
         spec,
         tool,
+        brief,
         handler: parsing_handler,
     })
 }
@@ -566,6 +727,17 @@ pub fn all_routes() -> Result<Vec<Route>, Error> {
     routes.extend(capacity::routes()?);
     routes.extend(compliance::routes()?);
     routes.extend(cluster::routes()?);
+    routes.extend(database::routes()?);
+    routes.extend(schema::routes()?);
+    routes.extend(configure::routes()?);
+    routes.extend(subscription::routes()?);
+    routes.extend(replication_slot::routes()?);
+    routes.extend(foreign::routes()?);
+    routes.extend(tablespace::routes()?);
+    routes.extend(statistics::routes()?);
+    routes.extend(copy_objects::routes()?);
+    routes.extend(point_in_time::routes()?);
+    routes.extend(upgrade::routes()?);
     Ok(routes)
 }
 
@@ -728,6 +900,31 @@ mod tests {
                 "{} can ask for confirm: true and has no such argument",
                 route.spec.name
             );
+        }
+    }
+
+    #[test]
+    fn arguments_with_a_password_never_print_it() {
+        let password = "hunter2-secret";
+        let subscription: subscription::SubscriptionArgs = serde_json::from_value(
+            serde_json::json!({"operation": "create", "name": "s", "password": password, "connection": format!("host=a password={password}")}),
+        )
+        .unwrap();
+        let mapping: foreign::MappingArgs = serde_json::from_value(
+            serde_json::json!({"operation": "create", "server": "s", "password": password, "options": {"passphrase": password}}),
+        )
+        .unwrap();
+        let role: roles::RoleArgs = serde_json::from_value(
+            serde_json::json!({"operation": "create", "name": "r", "password": password}),
+        )
+        .unwrap();
+        for text in [
+            format!("{subscription:?}"),
+            format!("{mapping:?}"),
+            format!("{role:?}"),
+        ] {
+            assert!(!text.contains(password), "{text}");
+            assert!(text.contains("Create"), "{text}");
         }
     }
 

@@ -6,7 +6,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use rmcp::model::JsonObject;
+use rmcp::model::{JsonObject, Tool};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -49,7 +49,7 @@ pub async fn list_tools(
                     .server
                     .policy_permits(&principal.name, route.spec.name)
         })
-        .filter_map(tool_entry)
+        .filter_map(|route| tool_entry(route, &route.brief))
         .collect();
     Json(json!({ "tool_count": tools.len(), "tools": tools }))
 }
@@ -75,7 +75,7 @@ pub async fn get_tool(
             "Ask the operator for the grant; do not retry the same request".to_owned(),
         );
     }
-    match tool_entry(route) {
+    match tool_entry(route, &route.tool) {
         Some(entry) => Json(entry).into_response(),
         None => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -116,17 +116,10 @@ pub async fn call_tool(
                 StatusCode::BAD_REQUEST,
                 "argument.invalid",
                 "the request body must be a JSON object of tool arguments".to_owned(),
-                format!("GET {TOOL_PATH} lists the arguments of {name}"),
+                format!("GET {TOOLS_PATH}/{name} lists the arguments of {name}"),
             );
         }
-        Err(rejection) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "argument.invalid",
-                rejection.body_text(),
-                format!("Send a JSON object body; GET {TOOL_PATH} lists the arguments of {name}"),
-            );
-        }
+        Err(rejection) => return unread_body(&rejection, &name),
     };
     let request_id = format!("rest-{}", NEXT_REST_CALL.fetch_add(1, Ordering::Relaxed));
     let round_trip = RoundTrip {
@@ -190,69 +183,196 @@ pub async fn skill() -> Response {
         .into_response()
 }
 
-pub async fn openapi(State(gatekeeper): State<Arc<Gatekeeper>>) -> Json<Value> {
-    let mut paths = Map::new();
-    paths.insert(
-        TOOLS_PATH.to_owned(),
-        json!({
-            "get": {
-                "summary": "List every tool this caller may call",
-                "responses": { "200": { "description": "The tool list" } }
+const DEFINITIONS: &str = "$defs";
+const LOCAL_REFERENCE: &str = "#/$defs/";
+const SHARED_REFERENCE: &str = "#/components/schemas/";
+
+fn point_at_the_components(node: &mut Value, tool: &str) {
+    match node {
+        Value::Object(fields) => {
+            if let Some(Value::String(target)) = fields.get_mut("$ref")
+                && let Some(name) = target.strip_prefix(LOCAL_REFERENCE)
+            {
+                *target = format!("{SHARED_REFERENCE}{tool}.{name}");
             }
-        }),
-    );
-    paths.insert(
-        SKILL_PATH.to_owned(),
-        json!({
-            "get": {
-                "summary": "The agent skill",
-                "responses": { "200": { "description": "Markdown guidance", "content": { MARKDOWN_CONTENT_TYPE: {} } } }
-            }
-        }),
-    );
-    paths.insert(
-        CAPABILITIES_PATH.to_owned(),
-        json!({
-            "get": {
-                "summary": "The server, protocol, and route list",
-                "responses": { "200": { "description": "Capabilities" } }
-            }
-        }),
-    );
-    for route in gatekeeper.server.routes() {
-        let tool = &route.tool;
-        let rest = format!("{TOOLS_PATH}/{}", route.spec.name);
-        paths.insert(
-            rest,
-            json!({
-                "get": {
-                    "summary": format!("Describe {}", route.spec.name),
-                    "responses": { "200": { "description": tool.title } }
-                },
-                "post": {
-                    "summary": tool.description,
-                    "requestBody": {
-                        "required": true,
-                        "content": { "application/json": { "schema": tool.input_schema } }
-                    },
-                    "responses": {
-                        "200": { "description": "The tool result", "content": { "application/json": { "schema": tool.output_schema } } },
-                        "400": { "$ref": "#/components/responses/Problem" },
-                        "403": { "$ref": "#/components/responses/Problem" },
-                        "404": { "$ref": "#/components/responses/Problem" },
-                        "422": { "$ref": "#/components/responses/Problem" },
-                        "503": { "$ref": "#/components/responses/Problem" }
-                    }
+            fields
+                .values_mut()
+                .for_each(|field| point_at_the_components(field, tool));
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|child| point_at_the_components(child, tool)),
+        _ => {}
+    }
+}
+
+fn published(schema: &JsonObject, owner: &str, schemas: &mut Map<String, Value>) -> Value {
+    let mut schema = schema.clone();
+    schema.remove("$schema");
+    if let Some(Value::Object(definitions)) = schema.remove(DEFINITIONS) {
+        for (name, mut definition) in definitions {
+            point_at_the_components(&mut definition, owner);
+            schemas.insert(format!("{owner}.{name}"), definition);
+        }
+    }
+    let mut schema = Value::Object(schema);
+    point_at_the_components(&mut schema, owner);
+    schema
+}
+
+fn problems(statuses: &[u16]) -> Map<String, Value> {
+    statuses
+        .iter()
+        .map(|status| {
+            (
+                status.to_string(),
+                json!({ "$ref": "#/components/responses/Problem" }),
+            )
+        })
+        .collect()
+}
+
+fn operation(id: &str, summary: &str, success: Value, statuses: &[u16]) -> Value {
+    let mut responses = problems(statuses);
+    responses.insert("200".to_owned(), success);
+    json!({ "operationId": id, "summary": summary, "responses": responses })
+}
+
+fn json_answer(description: &str, schema: Value) -> Value {
+    json!({ "description": description, "content": { "application/json": { "schema": schema } } })
+}
+
+fn call_result_schema(output_schema: Value) -> Value {
+    json!({
+        "type": "object",
+        "required": ["content", "structuredContent", "isError"],
+        "properties": {
+            "resultType": { "type": "string" },
+            "content": {
+                "type": "array",
+                "description": "The same result as text",
+                "items": {
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": { "type": { "type": "string" }, "text": { "type": "string" } }
                 }
+            },
+            "structuredContent": output_schema,
+            "isError": { "const": false }
+        }
+    })
+}
+
+const GUARDED: [u16; 4] = [401, 403, 429, 503];
+const TOOL_CALL: [u16; 13] = [
+    400, 401, 403, 404, 408, 409, 413, 415, 422, 429, 500, 502, 503,
+];
+
+pub async fn openapi(
+    State(gatekeeper): State<Arc<Gatekeeper>>,
+    Extension(principal): Extension<Principal>,
+) -> Json<Value> {
+    let callable = gatekeeper.server.routes().iter().filter(|route| {
+        principal.allows(route.spec.scope)
+            && gatekeeper
+                .server
+                .policy_permits(&principal.name, route.spec.name)
+    });
+    Json(document(
+        callable,
+        gatekeeper.authenticator.requires_token(),
+    ))
+}
+
+fn document<'a>(routes: impl Iterator<Item = &'a Route>, requires_token: bool) -> Value {
+    let object_schema = || json!({ "type": "object" });
+    let mut schemas = Map::new();
+    let mut paths = Map::new();
+    let mut get = |path: &str, id: &str, summary: &str, success: Value| {
+        paths.insert(
+            path.to_owned(),
+            json!({ "get": operation(id, summary, success, &GUARDED) }),
+        );
+    };
+    get(
+        TOOLS_PATH,
+        "listTools",
+        "List every tool this caller may call",
+        json_answer(
+            "The tool list",
+            json!({
+                "type": "object",
+                "required": ["tool_count", "tools"],
+                "properties": {
+                    "tool_count": { "type": "integer" },
+                    "tools": { "type": "array", "items": { "$ref": "#/components/schemas/Tool" } }
+                }
+            }),
+        ),
+    );
+    get(
+        SKILL_PATH,
+        "readSkill",
+        "The agent skill",
+        json!({ "description": "Markdown guidance", "content": { MARKDOWN_CONTENT_TYPE: { "schema": { "type": "string" } } } }),
+    );
+    get(
+        CAPABILITIES_PATH,
+        "readCapabilities",
+        "The server, protocol, and route list",
+        json_answer("Capabilities", object_schema()),
+    );
+    get(
+        OPENAPI_PATH,
+        "readOpenapi",
+        "This document",
+        json_answer("The OpenAPI document", object_schema()),
+    );
+    for route in routes {
+        let name = route.spec.name;
+        let input_schema = published(
+            &route.tool.input_schema,
+            &format!("{name}.input"),
+            &mut schemas,
+        );
+        let output_schema = route.tool.output_schema.as_ref().map_or_else(
+            || json!({}),
+            |schema| published(schema, &format!("{name}.output"), &mut schemas),
+        );
+        let mut call = operation(
+            &format!("call_{name}"),
+            route.tool.title.as_deref().unwrap_or(name),
+            json_answer("The tool result", call_result_schema(output_schema)),
+            &TOOL_CALL,
+        );
+        if let Some(fields) = call.as_object_mut() {
+            fields.insert("description".to_owned(), json!(route.tool.description));
+            fields.insert(
+                "requestBody".to_owned(),
+                json!({ "required": true, "content": { "application/json": { "schema": input_schema } } }),
+            );
+        }
+        paths.insert(
+            format!("{TOOLS_PATH}/{name}"),
+            json!({
+                "get": operation(
+                    &format!("describe_{name}"),
+                    &format!("Describe {name}"),
+                    json_answer("The full guide of the tool", json!({ "$ref": "#/components/schemas/Tool" })),
+                    &[401, 403, 404, 429, 500, 503],
+                ),
+                "post": call,
             }),
         );
     }
-    Json(json!({
+    schemas.insert("Problem".to_owned(), problem_schema());
+    schemas.insert("Tool".to_owned(), tool_schema());
+    let mut document = json!({
         "openapi": "3.1.0",
         "info": {
             "title": "OwnPG",
             "version": crate::VERSION,
-            "description": "One PostgreSQL database and one schema served as MCP tools and REST routes."
+            "description": "The databases of one PostgreSQL server as MCP tools and REST routes."
         },
         "servers": [{ "url": "/" }],
         "paths": paths,
@@ -263,28 +383,131 @@ pub async fn openapi(State(gatekeeper): State<Arc<Gatekeeper>>) -> Json<Value> {
                     "content": { PROBLEM_CONTENT_TYPE: { "schema": { "$ref": "#/components/schemas/Problem" } } }
                 }
             },
-            "schemas": {
-                "Problem": {
+            "schemas": schemas
+        }
+    });
+    if requires_token && let Some(fields) = document.as_object_mut() {
+        fields.insert("security".to_owned(), json!([{ "bearer": [] }]));
+        if let Some(Value::Object(components)) = fields.get_mut("components") {
+            components.insert(
+                "securitySchemes".to_owned(),
+                json!({ "bearer": { "type": "http", "scheme": "bearer" } }),
+            );
+        }
+    }
+    document
+}
+
+fn problem_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["type", "title", "status", "detail", "code", "remedy"],
+        "properties": {
+            "type": { "type": "string" },
+            "title": { "type": "string" },
+            "status": { "type": "integer" },
+            "detail": { "type": "string" },
+            "code": { "type": "string" },
+            "remedy": { "type": "string" },
+            "rule": { "type": "string" },
+            "sqlstate": { "type": "string" },
+            "nextCalls": {
+                "type": "array",
+                "items": {
                     "type": "object",
-                    "required": ["type", "title", "status", "detail", "code", "remedy"],
+                    "required": ["tool", "arguments", "reason"],
                     "properties": {
-                        "type": { "type": "string" },
-                        "title": { "type": "string" },
-                        "status": { "type": "integer" },
-                        "detail": { "type": "string" },
-                        "code": { "type": "string" },
-                        "remedy": { "type": "string" },
-                        "rule": { "type": "string" },
-                        "sqlstate": { "type": "string" }
+                        "tool": { "type": "string" },
+                        "arguments": { "type": "object" },
+                        "reason": { "type": "string" },
+                        "afterSecs": { "type": "integer" }
                     }
                 }
             }
         }
-    }))
+    })
 }
 
-fn tool_entry(route: &Route) -> Option<Value> {
-    let mut tool_value = serde_json::to_value(&route.tool).ok()?;
+fn tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name", "inputSchema", "group", "scope", "isReadOnly", "isDestructive", "modes", "rest"],
+        "properties": {
+            "name": { "type": "string" },
+            "title": { "type": "string" },
+            "description": { "type": "string" },
+            "inputSchema": { "type": "object" },
+            "outputSchema": { "type": "object" },
+            "annotations": { "type": "object" },
+            "group": { "type": ["string", "null"] },
+            "scope": { "type": "string" },
+            "isReadOnly": { "type": "boolean" },
+            "isDestructive": { "type": "boolean" },
+            "modes": { "type": "array", "items": { "type": "string" } },
+            "rest": { "type": "string" }
+        }
+    })
+}
+
+pub(super) fn rejected(status: StatusCode, rejection: &super::auth::Rejection) -> Response {
+    let (code, remedy) = match (rejection.scope.is_some(), rejection.error, status) {
+        (true, ..) => (
+            "scope.insufficient",
+            "Ask the operator for the grant; do not retry the same request",
+        ),
+        (_, _, StatusCode::SERVICE_UNAVAILABLE) => (
+            "token.unchecked",
+            "Wait the seconds that Retry-After names, then send the same request again",
+        ),
+        (_, None, _) => (
+            "token.missing",
+            "Send the token in the Authorization header, as `Bearer TOKEN`",
+        ),
+        _ => (
+            "token.invalid",
+            "Send a token this server knows, or get a new one when it has expired",
+        ),
+    };
+    problem(
+        status,
+        code,
+        rejection.description.clone(),
+        remedy.to_owned(),
+    )
+}
+
+pub(super) fn rate_limited(seconds: u64) -> Response {
+    problem(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate.limited",
+        "the limit of calls per minute was reached".to_owned(),
+        format!("Wait {seconds} seconds, then send the same request again"),
+    )
+}
+
+fn unread_body(rejection: &JsonRejection, name: &str) -> Response {
+    let status = rejection.status();
+    let (code, remedy) = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            "request.too_large",
+            "Send a smaller body, or ask the operator to raise OWNPG_BODY_CAP_BYTES".to_owned(),
+        ),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+            "request.media_type",
+            "Send the arguments as JSON with the header Content-Type: application/json".to_owned(),
+        ),
+        _ => (
+            "argument.invalid",
+            format!(
+                "Send a JSON object body; GET {TOOLS_PATH}/{name} lists the arguments of {name}"
+            ),
+        ),
+    };
+    problem(status, code, rejection.body_text(), remedy)
+}
+
+fn tool_entry(route: &Route, tool: &Tool) -> Option<Value> {
+    let mut tool_value = serde_json::to_value(tool).ok()?;
     let tool_object = tool_value.as_object_mut()?;
     tool_object.insert(
         "group".to_owned(),
@@ -329,10 +552,7 @@ fn failure_problem(failure: ToolFailure) -> Response {
         json!(crate::shape::sanitize(&failure.error().to_string())),
     );
     body.insert("code".to_owned(), json!(id.as_str()));
-    body.insert(
-        "remedy".to_owned(),
-        json!(crate::shape::sanitize(&failure.error().remedy())),
-    );
+    body.insert("remedy".to_owned(), json!(failure.remedy()));
     if let Some(rule) = failure.rule() {
         body.insert("rule".to_owned(), json!(crate::shape::sanitize(&rule)));
     }
@@ -392,19 +612,76 @@ fn status_for(id: ErrorId) -> StatusCode {
         ErrorId::StatementRefused
         | ErrorId::ScopeInsufficient
         | ErrorId::RoleRefused
+        | ErrorId::PrivilegeMissing
         | ErrorId::PolicyRefused => StatusCode::FORBIDDEN,
-        ErrorId::ConfirmationRequired | ErrorId::HandleState => StatusCode::CONFLICT,
+        ErrorId::ConfirmationRequired | ErrorId::HandleState | ErrorId::ObjectBusy => {
+            StatusCode::CONFLICT
+        }
         ErrorId::CallCancelled => StatusCode::REQUEST_TIMEOUT,
         ErrorId::ConnectFailed
         | ErrorId::TlsFailed
         | ErrorId::SshFailed
         | ErrorId::SshHostKeyUnknown
         | ErrorId::SubprocessFailed => StatusCode::BAD_GATEWAY,
+        ErrorId::DatabaseNotCreated | ErrorId::RunOnceAnswered => StatusCode::CONFLICT,
         ErrorId::ServerNotReady
         | ErrorId::PoolExhausted
         | ErrorId::RunOnceFull
         | ErrorId::AuditUnwritable
         | ErrorId::AuditDegraded => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn references(node: &Value, targets: &mut Vec<String>) {
+        match node {
+            Value::Object(fields) => {
+                if let Some(Value::String(target)) = fields.get("$ref") {
+                    targets.push(target.clone());
+                }
+                fields.values().for_each(|field| references(field, targets));
+            }
+            Value::Array(items) => items.iter().for_each(|child| references(child, targets)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_reference_of_the_document_points_at_something_in_it() {
+        let routes = crate::tools::all_routes().unwrap();
+        let document = document(routes.iter(), true);
+        let mut targets = Vec::new();
+        references(&document, &mut targets);
+        assert!(targets.len() > routes.len(), "{}", targets.len());
+        for target in targets {
+            let place = target
+                .strip_prefix('#')
+                .expect("a reference inside the document");
+            assert!(document.pointer(place).is_some(), "{target}");
+        }
+        let text = document.to_string();
+        assert!(!text.contains(DEFINITIONS) && !text.contains("\"$schema\""));
+        assert_eq!(document["security"][0]["bearer"], json!([]));
+    }
+
+    #[test]
+    fn the_document_names_every_status_an_error_can_have() {
+        for id in [
+            ErrorId::ArgumentInvalid,
+            ErrorId::StatementRefused,
+            ErrorId::CallCancelled,
+            ErrorId::ConfirmationRequired,
+            ErrorId::SqlFailed,
+            ErrorId::ConnectFailed,
+            ErrorId::PoolExhausted,
+            ErrorId::ProtocolFailed,
+        ] {
+            let status = status_for(id).as_u16();
+            assert!(TOOL_CALL.contains(&status), "{} {status}", id.as_str());
+        }
     }
 }

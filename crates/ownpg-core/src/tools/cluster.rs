@@ -4,8 +4,10 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::change::{self, AddedReport, WithChange, next_call};
 use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
 use crate::audit::Decision;
+use crate::config::Settings;
 use crate::error::{Error, Result};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
@@ -13,7 +15,6 @@ use crate::tool_specs;
 const CLUSTER_ACTION_DESCRIPTION: &str = "Run a switchover or a failover through the Patroni REST API. The operation is switchover for a planned handover or failover for a forced one, and candidate names the member that should take over. The caller must state the data loss it accepts in rpo_statement and must confirm; an empty statement is refused because a cluster action always risks losing WAL that has not reached the candidate. dry_run checks the arguments and OWNPG_PATRONI_URL and returns the planned request without sending it. Requests go to the base in OWNPG_PATRONI_URL, with OWNPG_PATRONI_TOKEN sent as a bearer token when set. The answer reports whether Patroni accepted the request, the HTTP status, and the response body cut to 2000 characters.";
 
 const BASE_URL_VARIABLE: &str = "OWNPG_PATRONI_URL";
-const TOKEN_VARIABLE: &str = "OWNPG_PATRONI_TOKEN";
 const OPERATION_DETAIL: &str = "use switchover or failover as the operation";
 const CANDIDATE_DETAIL: &str = "name the member that should take over";
 const RPO_DETAIL: &str = "state the data loss you accept; a cluster action can lose WAL";
@@ -36,6 +37,7 @@ pub struct ClusterArgs {
         description = "Check the arguments and the Patroni address without sending the request."
     )]
     pub dry_run: bool,
+    #[serde(default)]
     #[schemars(
         description = "Confirm the cluster action; without it the call is refused and nothing runs."
     )]
@@ -114,23 +116,17 @@ fn request_url(base: &str, operation: &str) -> String {
     format!("{}/{operation}", base.trim_end_matches('/'))
 }
 
-fn base_url() -> Result<String> {
-    let configured = std::env::var(BASE_URL_VARIABLE).unwrap_or_default();
-    if configured.trim().is_empty() {
-        return Err(Error::ConfigInvalid {
+fn base_url(settings: &Settings) -> Result<String> {
+    settings
+        .patroni
+        .url
+        .as_ref()
+        .map(|url| url.value.clone())
+        .ok_or_else(|| Error::ConfigInvalid {
             setting: BASE_URL_VARIABLE.to_owned(),
             value: String::new(),
             detail: BASE_URL_DETAIL.to_owned(),
-        });
-    }
-    Ok(configured.trim().to_owned())
-}
-
-fn token() -> Option<String> {
-    std::env::var(TOKEN_VARIABLE)
-        .ok()
-        .map(|raw| raw.trim().to_owned())
-        .filter(|raw| !raw.is_empty())
+        })
 }
 
 fn reply(action: &ClusterAction, decision: Decision) -> Outcome {
@@ -161,10 +157,10 @@ fn request_failure(error: &reqwest::Error, base: &str, url: &str, operation: &st
     }
 }
 
-pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outcome> {
+pub fn cluster_action(call: Call, args: ClusterArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let operation = validate(&args)?;
-        let base = base_url()?;
+        let base = base_url(call.settings())?;
         let url = request_url(&base, operation);
         if args.dry_run {
             let action = ClusterAction {
@@ -187,8 +183,8 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
             detail: format!("the HTTP client could not be built: {error}"),
         })?;
         let mut request = client.post(&url).json(&payload(&args.candidate, operation));
-        if let Some(token) = token() {
-            request = request.bearer_auth(token);
+        if let Some(token) = &call.settings().patroni.token {
+            request = request.bearer_auth(token.value.expose());
         }
         let answer = request.send().await;
         let answer = answer.map_err(|error| request_failure(&error, &base, &url, operation))?;
@@ -203,12 +199,27 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
             body: crate::shape::cut_graphemes(&body, BODY_CAP),
             dry_run: false,
         };
-        reply(&action, Decision::ConfirmedArgument)
+        let added_report = AddedReport::new(
+            format!("asked Patroni for a {operation} to `{}`", action.candidate),
+            change::known_check(
+                action.is_accepted,
+                format!("Patroni answered with status {}", action.status),
+            ),
+            change::no_undo("a second switchover, to the old primary, brings the old order back"),
+        )
+        .next(next_call(
+            &call,
+            tool_specs::PG_TOPOLOGY.name,
+            serde_json::json!({}),
+            "see which member is primary now",
+        ));
+        let outcome = reply(&action, Decision::ConfirmedArgument);
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
-    Ok(vec![route::<ClusterArgs, ClusterAction, _>(
+    Ok(vec![route::<ClusterArgs, WithChange<ClusterAction>, _>(
         &tool_specs::PG_CLUSTER_ACTION,
         CLUSTER_ACTION_DESCRIPTION,
         cluster_action,

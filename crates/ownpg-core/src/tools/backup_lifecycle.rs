@@ -6,6 +6,11 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use serde_json::json;
+
+use super::change::{self, AddedReport, WithChange, next_call};
+use super::host::connect_to;
+use super::new_database::drop_after_failure;
 use super::{
     AuditFacts, Call, DIRECTORY_WALK_DEPTH, Outcome, Route, ToolOutput, route, tail_lines,
     write_private_json,
@@ -19,17 +24,24 @@ const POLICY_SET_DESCRIPTION: &str = "Write the backup policy into the OwnPG dat
 
 const STATUS_DESCRIPTION: &str = "Report whether a backup is due: the output_dir path, the stored policy, the number of backup items and their total bytes, the age of the newest one, and the PostgreSQL archiver state from pg_stat_archiver with the last archived time, failure count, and last failure time. due is true when a policy exists and no backup is present or the newest one is at least schedule_hours old. It reads the directory and the archiver only and changes nothing.";
 
-const RUN_DESCRIPTION: &str = "Run pg_dump on the host for the connected database, pinned to the scoped schema, into output_dir as ownpg-backup-<unix seconds>.dump using the stored policy format (custom when no policy exists). dry_run checks the setup and returns the file that would be written without running pg_dump; a real run needs confirm. It reports the file, byte size, sha256, exit code, and the last stderr lines, and a non-zero exit is an error. It refuses while masking rules exist. The password never reaches the command line.";
+const RUN_DESCRIPTION: &str = "Run pg_dump on the host for the connected database, pinned to the schema of the call, into output_dir as ownpg-backup-<unix seconds>.dump using the stored policy format (custom when no policy exists). dry_run checks the setup and returns the file that would be written without running pg_dump. A run asks for confirm only when the kept count of the policy makes it delete older backups, and it names them. It reports the file, byte size, sha256, exit code, and the last stderr lines, and a non-zero exit is an error. While masking rules exist, the file still holds the real values, and the answer says so. The password never reaches the command line.";
 
-const REHEARSAL_DESCRIPTION: &str = "Prove a backup can be restored without touching the live database: create a scratch database named ownpg_rehearsal_<unix seconds>, pg_restore the named archive from output_dir into it with --exit-on-error, compare the table count in the scoped schema against the source database, then drop the scratch database in every path. dry_run checks the setup and returns the scratch database name without creating it; a real run needs confirm. restored is true only when the restore succeeded and both table counts match.";
+const REHEARSAL_DESCRIPTION: &str = "Prove a backup can be restored without touching the live database: create a scratch database named ownpg_rehearsal_<unix seconds>, pg_restore the named archive from output_dir into it with --exit-on-error, compare the table count in the schema of the call against the source database, then drop the scratch database in every path. dry_run checks the setup and returns the scratch database name without creating it. restored is true only when the restore succeeded and both table counts match.";
 
 const BACKUP_PREFIX: &str = "ownpg-backup-";
 const BACKUP_SUFFIX: &str = ".dump";
 const POLICY_FILE: &str = "backup-policy.json";
 const DEFAULT_FORMAT: &str = "custom";
 const STDERR_TAIL: usize = 10;
-const DUMP_TIMEOUT: Duration = Duration::from_secs(3_600);
-const PROGRAM_TIMEOUT: Duration = Duration::from_secs(3_600);
+const SMALL_STEP_TIMEOUT: Duration = Duration::from_secs(600);
+
+const fn default_program_timeout() -> u64 {
+    3_600
+}
+
+fn timeout_of(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.clamp(1, 86_400))
+}
 
 const ARCHIVE_SQL: &str = "SELECT last_archived_time::text, failed_count::bigint, last_failed_time::text FROM pg_catalog.pg_stat_archiver";
 
@@ -38,6 +50,12 @@ pub struct BackupPolicy {
     pub schedule_hours: u32,
     pub keep: u32,
     pub format: String,
+}
+
+impl BackupPolicy {
+    pub(super) fn due_after_seconds(&self) -> u64 {
+        u64::from(self.schedule_hours).saturating_mul(3_600)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -117,6 +135,8 @@ pub struct BackupRun {
     pub stderr_tail: Vec<String>,
     pub format: String,
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl BackupRun {
@@ -143,6 +163,9 @@ impl BackupRun {
                 text.push_str(&format!("warning: {warning}\n"));
             }
             append_indented_lines(&mut text, &self.stderr_tail);
+        }
+        for note in &self.notes {
+            text.push_str(&format!("note: {note}\n"));
         }
         text
     }
@@ -206,11 +229,9 @@ pub struct RehearsalArgs {
         description = "Show the scratch database name and the archive checks without creating anything."
     )]
     pub dry_run: bool,
-    #[serde(default)]
-    #[schemars(
-        description = "Confirm the rehearsal; without it the call is refused and nothing runs."
-    )]
-    pub confirm: bool,
+    #[serde(default = "default_program_timeout")]
+    #[schemars(description = "Seconds before pg_restore is killed (default 3600).")]
+    pub timeout_seconds: u64,
 }
 
 fn backup_format(text: &str) -> Result<String> {
@@ -228,7 +249,11 @@ fn policy_path(data_dir: &Path) -> PathBuf {
     data_dir.join(POLICY_FILE)
 }
 
-fn read_policy(data_dir: &Path) -> Result<Option<BackupPolicy>> {
+pub(crate) fn has_policy(data_dir: &Path) -> bool {
+    !matches!(read_policy(data_dir), Ok(None))
+}
+
+pub(super) fn read_policy(data_dir: &Path) -> Result<Option<BackupPolicy>> {
     let path = policy_path(data_dir);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -265,7 +290,7 @@ fn scratch_database_name(epoch: u128, pid: u32) -> String {
 
 fn dump_arguments(database: &str, schema: &str, format: &str, path: &Path) -> Vec<String> {
     vec![
-        format!("--dbname={database}"),
+        connect_to(database),
         format!("--schema={}", quote_identifier(schema)),
         format!("--format={format}"),
         "--no-password".to_owned(),
@@ -273,22 +298,41 @@ fn dump_arguments(database: &str, schema: &str, format: &str, path: &Path) -> Ve
     ]
 }
 
-fn restore_arguments(scratch: &str, schema: &str, path: &Path) -> Vec<String> {
-    vec![
-        format!("--dbname={scratch}"),
+fn restore_arguments(scratch: &str, schema: Option<&str>, path: &Path) -> Vec<String> {
+    let mut arguments = vec![
+        connect_to(scratch),
         "--exit-on-error".to_owned(),
         "--no-password".to_owned(),
-        format!("--schema={schema}"),
-        path.display().to_string(),
-    ]
+        "--no-subscriptions".to_owned(),
+    ];
+    if let Some(schema) = schema {
+        arguments.push("--no-publications".to_owned());
+        arguments.push(format!("--schema={schema}"));
+    }
+    arguments.push(path.display().to_string());
+    arguments
+}
+
+fn holds_more_than(listing: &str, schema: &str) -> bool {
+    listing
+        .lines()
+        .filter(|line| !line.starts_with(';'))
+        .filter_map(|line| line.split_once(';'))
+        .any(|(_, line)| {
+            let mut words = line.split_whitespace().skip(2);
+            match (words.next(), words.next(), words.next()) {
+                (Some("EXTENSION"), ..) => true,
+                (Some("SCHEMA"), _, Some(name)) => name != schema,
+                _ => false,
+            }
+        })
 }
 
 fn psql_arguments(database: &str, sql: String) -> Vec<String> {
     vec![
+        connect_to(database),
         "--no-psqlrc".to_owned(),
         "--no-password".to_owned(),
-        "-d".to_owned(),
-        database.to_owned(),
         "-tA".to_owned(),
         "-c".to_owned(),
         sql,
@@ -354,13 +398,12 @@ fn scratch_arguments(scratch: &str) -> Vec<String> {
 }
 
 async fn drop_scratch(call: &Call, scratch: &str) -> bool {
-    let captured =
-        super::host::capture_program(call, "dropdb", &scratch_arguments(scratch), PROGRAM_TIMEOUT)
-            .await;
-    match captured {
-        Ok(captured) => captured.exit_code == Some(0),
-        Err(_) => false,
+    let dropped =
+        crate::engine::outside_the_call(super::new_database::drop_made(call, scratch)).await;
+    if let Err(error) = &dropped {
+        tracing::warn!(%error, database = scratch, "the copy of a rehearsal is still there");
     }
+    dropped.is_ok()
 }
 
 pub fn policy(call: Call, args: PolicySetArgs) -> BoxFuture<'static, Outcome> {
@@ -379,32 +422,64 @@ pub fn policy(call: Call, args: PolicySetArgs) -> BoxFuture<'static, Outcome> {
             }
         })?;
         let path = policy_path(&data_dir);
+        let old_policy = read_policy(&data_dir).ok().flatten();
         write_private_json(&path, &backup_policy, "backup policy")?;
         let payload = PolicySet {
             file: path.display().to_string(),
             policy: backup_policy,
         };
         let text = payload.render();
-        Ok(ToolOutput::structured(&payload, text)?
+        let is_stored =
+            read_policy(&data_dir).is_ok_and(|stored| stored.as_ref() == Some(&payload.policy));
+        let outcome = Ok(ToolOutput::structured(&payload, text)?
             .with_facts(AuditFacts {
                 operation: Some("policy_set".to_owned()),
                 statement: Some(path.display().to_string()),
                 ..AuditFacts::default()
             })
-            .into())
+            .into());
+        let undo_call = old_policy.map(|policy| {
+            next_call(
+                &call,
+                tool_specs::PG_BACKUP_POLICY_SET.name,
+                json!({"schedule_hours": policy.schedule_hours, "keep": policy.keep, "format": policy.format}),
+                "stores the old policy again",
+            )
+        });
+        let added_report = AddedReport::new(
+            "stored the backup policy; OwnPG reminds from now on and takes no backup by itself",
+            change::known_check(is_stored, "the policy file holds what was sent"),
+            change::undo_with(
+                undo_call.flatten(),
+                format!(
+                    "store the old policy again, or delete {} to have none",
+                    path.display()
+                ),
+            ),
+        )
+        .next(next_call(
+            &call,
+            tool_specs::PG_BACKUP_RUN.name,
+            json!({}),
+            "take a backup under this policy",
+        ));
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
 pub fn status(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = super::host::output_dir(&call)?;
-        let listing = super::backup::list_backups(&directory, super::LIST_CAP)?;
+        let listing = super::off_the_runtime(move || {
+            super::backup::list_backups(&directory, super::LIST_CAP, None)
+        })
+        .await??;
         let policy = read_policy(&call.settings().paths.data_dir)?;
         let due = policy
             .as_ref()
             .is_some_and(|policy| match listing.newest_seconds_ago {
                 None => true,
-                Some(age) => age >= u64::from(policy.schedule_hours).saturating_mul(3_600),
+                Some(age) => age >= policy.due_after_seconds(),
             });
         let archive = archive_state(&call).await?;
         let payload = BackupStatus {
@@ -431,14 +506,17 @@ pub struct RunArgs {
     pub dry_run: bool,
     #[serde(default)]
     #[schemars(
-        description = "Must be true: the run may remove backups older than the policy's kept count."
+        description = "Needed only when the run deletes older backups beyond the kept count of the policy."
     )]
     pub confirm: bool,
+    #[serde(default = "default_program_timeout")]
+    #[schemars(description = "Seconds before pg_dump is killed (default 3600).")]
+    pub timeout_seconds: u64,
 }
 
 pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        super::masking::refuse_when_rules_exist(&call, "pg_backup_run")?;
+        let mut notes = super::masking::file_notes(&call);
         let directory = super::host::output_dir(&call)?;
         let policy = read_policy(&call.settings().paths.data_dir)?;
         let format = match &policy {
@@ -448,7 +526,24 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
         let format = backup_format(&format)?;
         let name = super::host::output_name("file", &backup_file_name(epoch_nanos()))?;
         let planned = super::host::planned_output(&directory, &name)?;
+        let doomed = match policy.as_ref().map(|policy| policy.keep) {
+            Some(keep) if keep > 0 => {
+                let folder = directory.clone();
+                super::off_the_runtime(move || beyond_the_kept(&folder, keep, 1))
+                    .await?
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let deletes = format!(
+            "the policy keeps {} backup(s), so this run deletes {}",
+            policy.as_ref().map_or(0, |policy| policy.keep),
+            doomed.join(", ")
+        );
         if args.dry_run {
+            if !doomed.is_empty() {
+                notes.push(format!("{deletes}, and needs `confirm: true`"));
+            }
             let payload = BackupRun {
                 file: planned.display().to_string(),
                 bytes: 0,
@@ -459,20 +554,25 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
                 stderr_tail: Vec::new(),
                 format,
                 dry_run: true,
+                notes,
             };
             let text = payload.render();
             return Ok(ToolOutput::structured(&payload, text)?.into());
         }
-        if !args.confirm {
+        if !args.confirm && !doomed.is_empty() {
             return Err(Error::ConfirmationRequired {
                 operation: "pg_backup_run".to_owned(),
-                reason: "a backup run writes a dump file and removes backups beyond the policy's kept count".to_owned(),
+                reason: deletes,
                 accepts_dry_run: true,
             }
             .into());
         }
         let is_directory = format == "directory";
-        let (path, staging) = if is_directory {
+        let super::host::Prepared {
+            path,
+            staging,
+            in_use,
+        } = if is_directory {
             super::host::prepared_directory(&directory, &name)?
         } else {
             super::host::prepared_file(&directory, &name)?
@@ -480,12 +580,17 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
         let database = call.settings().database.value.clone();
         let schema = call.settings().schema.value.clone();
         let arguments = dump_arguments(&database, &schema, &format, &staging);
-        let captured =
-            super::host::capture_program(&call, "pg_dump", &arguments, DUMP_TIMEOUT).await;
+        let captured = super::host::capture_program(
+            &call,
+            "pg_dump",
+            &arguments,
+            timeout_of(args.timeout_seconds),
+        )
+        .await;
         let captured = match captured {
             Ok(captured) if captured.exit_code == Some(0) => captured,
             Ok(captured) => {
-                discard(&staging, is_directory);
+                discard(staging, is_directory).await;
                 return Err(Error::SubprocessFailed {
                     program: "pg_dump".to_owned(),
                     status: failure_status(captured.exit_code, &captured.stderr),
@@ -493,21 +598,26 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
                 .into());
             }
             Err(error) => {
-                discard(&staging, is_directory);
+                discard(staging, is_directory).await;
                 return Err(error.into());
             }
         };
+        drop(in_use);
         if let Err(error) = std::fs::rename(&staging, &path) {
-            discard(&staging, is_directory);
+            discard(staging, is_directory).await;
             return Err(Error::ConfigUnwritable {
                 path: path.clone(),
                 source: error,
             }
             .into());
         }
-        let (bytes, sha256) = digest(&path)?;
+        let written = path.clone();
+        let (bytes, sha256) = super::off_the_runtime(move || digest(&written)).await??;
         let (pruned, warning) = match &policy {
-            Some(policy) if policy.keep > 0 => prune(&directory, policy.keep),
+            Some(policy) if policy.keep > 0 && args.confirm => {
+                let keep = policy.keep;
+                super::off_the_runtime(move || prune(&directory, keep)).await?
+            }
             _ => (0, None),
         };
         let payload = BackupRun {
@@ -520,26 +630,58 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
             stderr_tail: tail_lines(&captured.stderr, STDERR_TAIL),
             format,
             dry_run: false,
+            notes,
         };
         let text = payload.render();
-        Ok(ToolOutput::structured(&payload, text)?
+        let outcome = Ok(ToolOutput::structured(&payload, text)?
             .with_facts(AuditFacts {
                 operation: Some("backup".to_owned()),
                 statement: Some(payload.file.clone()),
                 statement_hash: Some(payload.sha256.clone()),
                 ..AuditFacts::default()
             })
-            .into())
+            .into());
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut added_report = AddedReport::new(
+            format!("wrote the backup {name}"),
+            change::known_check(
+                payload.bytes > 0,
+                format!("the file is there and holds {} bytes", payload.bytes),
+            ),
+            change::no_undo(
+                "it changed nothing in the database; the backups the policy removed are gone",
+            ),
+        )
+        .next(next_call(
+            &call,
+            tool_specs::PG_BACKUP_CHECK.name,
+            json!({"file": name}),
+            "prove that the archive can be read",
+        ));
+        if payload.format != "plain" {
+            added_report = added_report.next(next_call(
+                &call,
+                tool_specs::PG_RESTORE_REHEARSAL.name,
+                json!({"file": name}),
+                "prove that it can be restored",
+            ));
+        }
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
-fn discard(path: &Path, is_directory: bool) {
-    let outcome = if is_directory {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
-    let _ = outcome;
+async fn discard(path: PathBuf, is_directory: bool) {
+    let _ = super::off_the_runtime(move || {
+        if is_directory {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    })
+    .await;
 }
 
 fn epoch_nanos() -> u128 {
@@ -643,23 +785,34 @@ fn collect_files(directory: &Path, depth: u32, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn prune(directory: &Path, keep: u32) -> (u64, Option<String>) {
-    let Ok(directory_entries) = std::fs::read_dir(directory) else {
-        return (
-            0,
-            Some("the output directory could not be read for pruning".to_owned()),
-        );
-    };
-    let mut backups: Vec<(u128, String)> = directory_entries
+fn beyond_the_kept(directory: &Path, keep: u32, to_come: usize) -> std::io::Result<Vec<String>> {
+    let mut backups: Vec<(u128, String)> = std::fs::read_dir(directory)?
         .filter_map(std::result::Result::ok)
         .map(|directory_entry| directory_entry.file_name().to_string_lossy().into_owned())
         .filter_map(|name| backup_epoch(&name).map(|epoch| (epoch, name)))
         .collect();
     backups.sort();
-    let excess = backups.len().saturating_sub(keep as usize);
+    let excess = backups
+        .len()
+        .saturating_add(to_come)
+        .saturating_sub(keep as usize);
+    Ok(backups
+        .into_iter()
+        .take(excess)
+        .map(|(_, name)| name)
+        .collect())
+}
+
+fn prune(directory: &Path, keep: u32) -> (u64, Option<String>) {
+    let Ok(doomed) = beyond_the_kept(directory, keep, 0) else {
+        return (
+            0,
+            Some("the output directory could not be read for pruning".to_owned()),
+        );
+    };
     let mut pruned = 0_u64;
     let mut warning = None;
-    for (_, name) in backups.into_iter().take(excess) {
+    for name in doomed {
         let path = directory.join(&name);
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -702,115 +855,142 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
             let text = payload.render();
             return Ok(ToolOutput::structured(&payload, text)?.into());
         }
-        if !args.confirm {
-            return Err(Error::ConfirmationRequired {
-                operation: "pg_restore_rehearsal".to_owned(),
-                reason: "a rehearsal creates a scratch database from this archive and drops it afterwards".to_owned(),
-                accepts_dry_run: true,
-            }
-            .into());
-        }
+        let is_whole = !call.settings().reach().is_limit
+            && holds_more_than(&super::host::archive_listing(&call, &path).await?, &schema);
         let created = super::host::capture_program(
             &call,
             "createdb",
             &scratch_arguments(&scratch),
-            PROGRAM_TIMEOUT,
+            SMALL_STEP_TIMEOUT,
         )
         .await;
         match created {
             Ok(captured) if captured.exit_code == Some(0) => {}
             Ok(captured) => {
                 let status = failure_status(captured.exit_code, &captured.stderr);
-                return Err(Error::SubprocessFailed {
+                let failure = Error::SubprocessFailed {
                     program: "createdb".to_owned(),
                     status,
-                }
-                .into());
+                };
+                return Err(drop_after_failure(&call, &scratch, failure.into()).await);
             }
             Err(error) => {
-                return Err(error.into());
+                return Err(drop_after_failure(&call, &scratch, error.into()).await);
             }
         }
-        match super::host::capture_program(
-            &call,
-            "psql",
-            &create_schema_arguments(&scratch, &schema),
-            PROGRAM_TIMEOUT,
-        )
-        .await
-        {
+        let prepared = if is_whole {
+            create_schema_arguments(&scratch, "public")
+        } else {
+            create_schema_arguments(&scratch, &schema)
+        };
+        match super::host::capture_program(&call, "psql", &prepared, SMALL_STEP_TIMEOUT).await {
             Ok(captured) if captured.exit_code == Some(0) => {}
             Ok(captured) => {
                 let status = failure_status(captured.exit_code, &captured.stderr);
-                drop_scratch(&call, &scratch).await;
-                return Err(Error::SubprocessFailed {
+                let failure = Error::SubprocessFailed {
                     program: "psql".to_owned(),
                     status,
-                }
-                .into());
+                };
+                return Err(drop_after_failure(&call, &scratch, failure.into()).await);
             }
             Err(error) => {
-                drop_scratch(&call, &scratch).await;
-                return Err(error.into());
+                return Err(drop_after_failure(&call, &scratch, error.into()).await);
             }
         }
         let restore = super::host::capture_program(
             &call,
             "pg_restore",
-            &restore_arguments(&scratch, &schema, &path),
-            PROGRAM_TIMEOUT,
+            &restore_arguments(&scratch, (!is_whole).then_some(schema.as_str()), &path),
+            timeout_of(args.timeout_seconds),
         )
         .await;
         let restored_count = super::host::capture_program(
             &call,
             "psql",
             &table_count_arguments(&scratch, &schema),
-            PROGRAM_TIMEOUT,
+            SMALL_STEP_TIMEOUT,
         )
         .await;
         let source_count = super::host::capture_program(
             &call,
             "psql",
             &table_count_arguments(&database, &schema),
-            PROGRAM_TIMEOUT,
+            SMALL_STEP_TIMEOUT,
         )
         .await;
+        let counted = async {
+            let restore = restore?;
+            let tables_source = table_count(&source_count?)?;
+            Ok::<_, Error>((restore, tables_source, table_count(&restored_count?)?))
+        };
+        let (restore, tables_source, tables_restored) = match counted.await {
+            Ok(counted) => counted,
+            Err(error) => return Err(drop_after_failure(&call, &scratch, error.into()).await),
+        };
         let dropped = drop_scratch(&call, &scratch).await;
-        let restore = restore?;
-        let tables_source = table_count(&source_count?)?;
-        let tables_restored = table_count(&restored_count?)?;
+        let is_withheld = super::masking::may_hide_something(&call.settings().paths.data_dir);
         let payload = Rehearsal {
             file: path.display().to_string(),
             scratch_database: scratch,
             tables_source,
             tables_restored,
-            is_restored: restore.exit_code == Some(0)
-                && tables_restored == tables_source
-                && tables_restored >= 0,
+            is_restored: restore.exit_code == Some(0) && tables_restored == tables_source,
             is_dropped: dropped,
-            stderr_tail: if super::masking::read_rules(&call.settings().paths.data_dir)?.is_empty()
-            {
-                tail_lines(&restore.stderr, STDERR_TAIL)
-            } else {
+            stderr_tail: if is_withheld {
                 Vec::new()
+            } else {
+                tail_lines(&restore.stderr, STDERR_TAIL)
             },
             dry_run: false,
         };
         let text = payload.render();
-        Ok(ToolOutput::structured(&payload, text)?
+        let outcome = Ok(ToolOutput::structured(&payload, text)?
             .with_facts(AuditFacts {
                 operation: Some("restore_rehearsal".to_owned()),
                 statement: Some(payload.file.clone()),
                 row_count: Some(u64::try_from(payload.tables_restored).unwrap_or_default()),
                 ..AuditFacts::default()
             })
-            .into())
+            .into());
+        let added_report = AddedReport::new(
+            "restored the backup into a database of its own and compared it",
+            change::known_check(
+                payload.is_restored,
+                format!(
+                    "pg_restore ended {}, and {} of the {} table(s) of the source are in the restored copy",
+                    if restore.exit_code == Some(0) {
+                        "without an error"
+                    } else if is_withheld {
+                        "with an error, whose text is withheld because masking rules are set and a line can hold row values"
+                    } else {
+                        "with an error, which stderr_tail shows"
+                    },
+                    payload.tables_restored,
+                    payload.tables_source
+                ),
+            ),
+            change::undo_with(
+                next_call(
+                    &call,
+                    tool_specs::PG_DATABASE.name,
+                    json!({"operation": "drop", "name": payload.scratch_database}),
+                    "drops the copy that is still there",
+                )
+                .filter(|_| !payload.is_dropped),
+                if payload.is_dropped {
+                    "the copy was dropped again; nothing is left to undo"
+                } else {
+                    "the copy could not be dropped; drop it with this call"
+                },
+            ),
+        );
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<PolicySetArgs, PolicySet, _>(
+        route::<PolicySetArgs, WithChange<PolicySet>, _>(
             &tool_specs::PG_BACKUP_POLICY_SET,
             POLICY_SET_DESCRIPTION,
             policy,
@@ -820,8 +1000,12 @@ pub fn routes() -> Result<Vec<Route>> {
             STATUS_DESCRIPTION,
             status,
         )?,
-        route::<RunArgs, BackupRun, _>(&tool_specs::PG_BACKUP_RUN, RUN_DESCRIPTION, run)?,
-        route::<RehearsalArgs, Rehearsal, _>(
+        route::<RunArgs, WithChange<BackupRun>, _>(
+            &tool_specs::PG_BACKUP_RUN,
+            RUN_DESCRIPTION,
+            run,
+        )?,
+        route::<RehearsalArgs, WithChange<Rehearsal>, _>(
             &tool_specs::PG_RESTORE_REHEARSAL,
             REHEARSAL_DESCRIPTION,
             rehearsal,
@@ -877,7 +1061,7 @@ mod tests {
         assert_eq!(
             dump_arguments("app", "it's", "custom", path),
             vec![
-                "--dbname=app".to_owned(),
+                "--dbname=dbname='app'".to_owned(),
                 "--schema=\"it's\"".to_owned(),
                 "--format=custom".to_owned(),
                 "--no-password".to_owned(),
@@ -885,15 +1069,33 @@ mod tests {
             ]
         );
         assert_eq!(
-            restore_arguments("ownpg_rehearsal_7", "app", path),
+            restore_arguments("ownpg_rehearsal_7", Some("app"), path),
             vec![
-                "--dbname=ownpg_rehearsal_7".to_owned(),
+                "--dbname=dbname='ownpg_rehearsal_7'".to_owned(),
                 "--exit-on-error".to_owned(),
                 "--no-password".to_owned(),
+                "--no-subscriptions".to_owned(),
+                "--no-publications".to_owned(),
                 "--schema=app".to_owned(),
                 "/backups/ownpg-backup-5.dump".to_owned(),
             ]
         );
+        assert!(
+            !restore_arguments("ownpg_rehearsal_7", None, path)
+                .iter()
+                .any(|part| part.starts_with("--schema") || part == "--no-publications")
+        );
+        for (listing, is_more) in [
+            ("3; 3079 1 EXTENSION - citext \n", true),
+            ("7; 2615 1 SCHEMA - bill boss\n", true),
+            (
+                "7; 2615 1 SCHEMA - app boss\n1; 1259 1 TABLE app a boss\n",
+                false,
+            ),
+            (";7; 2615 1 SCHEMA - bill boss\n", false),
+        ] {
+            assert_eq!(holds_more_than(listing, "app"), is_more, "{listing}");
+        }
         let arguments = create_schema_arguments("ownpg_rehearsal_7", "it's");
         assert!(
             arguments
@@ -904,10 +1106,9 @@ mod tests {
         assert_eq!(
             arguments,
             [
+                "--dbname=dbname='ownpg_rehearsal_7'",
                 "--no-psqlrc",
                 "--no-password",
-                "-d",
-                "ownpg_rehearsal_7",
                 "-tA",
                 "-c",
                 "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'it''s'",
@@ -1004,6 +1205,7 @@ mod tests {
             stderr_tail: Vec::new(),
             format: "custom".to_owned(),
             dry_run: true,
+            notes: Vec::new(),
         };
         let text = dry.render();
         assert!(text.contains("dry run"));

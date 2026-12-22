@@ -45,5 +45,5 @@ This repository enforces its conventions locally, not in a hosted CI service. Ru
 - Don't use `unwrap()`, `expect()`, `panic!()`, indexing or slicing, `todo!()`, `unimplemented!()`, `println!()`, or `eprintln!()` outside test code, and never `dbg!()`. Don't use integer division even in test code. Clippy denies each one.
 - Don't write a code comment anywhere, in any file, for any reason. `scripts/verify.sh` refuses one in every Rust file and in the shell, TOML, YAML, and Dockerfile paths it scans.
 - Don't add `anyhow`, `openssl`, `openssl-sys`, `native-tls`, `atty`, `ansi_term`, `structopt`, `backoff`, `lazy_static`, or `exitcode` as a dependency. `deny.toml` bans each one by name.
-- Don't add a hosted CI workflow. This repository verifies itself locally, on the machine making the change.
+- Don't add a hosted CI workflow. This repository verifies itself locally, on the machine making the change. The one exception is `.github/workflows/release-platforms.yml`, which a person starts by hand to build the release binaries on their own systems.
 - Don't restate installation or usage instructions beyond the commands above. `README.md` covers them.

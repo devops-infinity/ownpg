@@ -1,3 +1,5 @@
+mod lanes;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
@@ -13,15 +15,19 @@ use crate::config::Settings;
 use crate::connect::role::RoleProfile;
 use crate::connect::ssh::Hints;
 use crate::connect::{
-    Connector, Session, SessionDetails, describe_sqlstate, pooled_transaction_prefix,
+    Connector, Session, SessionDetails, describe_sqlstate, names_no_database,
+    pooled_transaction_prefix,
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, HandleTrouble, Result};
 use crate::shape::{Caps, Collector, Column, ResultSet};
+use lanes::{
+    HandleRegistry, HeldLane, OpenHandle, SharedLane, lock, owned_by_another, unknown_cursor,
+};
 
 pub const CURSOR_CAP: usize = 8;
 const SAVEPOINT_NAME: &str = "ownpg_call";
 const HANDLE_UNKNOWN: &str = "unknown or expired";
-const SECOND_CONNECTION_MISSING: &str = "the second connection is missing";
+const CURSORS: &str = "cursors";
 
 pub trait CatalogParam: ToSql + Sync {
     fn pg_type(&self) -> Type;
@@ -89,6 +95,11 @@ impl Features {
     #[must_use]
     pub const fn reports_commit_status(self) -> bool {
         self.server_version_num >= 130_000
+    }
+
+    #[must_use]
+    pub const fn supports_parameter_privileges(self) -> bool {
+        self.server_version_num >= 150_000
     }
 
     #[must_use]
@@ -188,6 +199,8 @@ impl Features {
 #[derive(Debug)]
 struct Cursor {
     name: String,
+    sql: String,
+    schema: String,
     principal: String,
     columns: Vec<Column>,
     estimate: Option<i64>,
@@ -251,6 +264,7 @@ impl EndReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndedHandle {
     pub id: String,
+    pub database: String,
     pub principal: String,
     pub state: HandleState,
     pub reason: EndReason,
@@ -262,6 +276,7 @@ const ENDED_HANDLE_CAP: usize = 256;
 struct WriteHandle {
     id: String,
     principal: String,
+    is_opened_by_tool: bool,
     savepoints: Vec<String>,
     statement_count: u64,
     expires_at: Instant,
@@ -270,6 +285,20 @@ struct WriteHandle {
 }
 
 impl WriteHandle {
+    fn describe(&self) -> HandleStatus {
+        HandleStatus {
+            id: self.id.clone(),
+            state: HandleState::Open,
+            principal: self.principal.clone(),
+            savepoints: self.savepoints.clone(),
+            statement_count: self.statement_count,
+            expires_in_seconds: self
+                .deadline()
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+        }
+    }
+
     fn deadline(&self) -> Instant {
         self.lifetime_ends_at
             .map_or(self.expires_at, |end| end.min(self.expires_at))
@@ -300,6 +329,7 @@ impl WriteHandle {
 
 pub struct SessionFactory {
     connector: Arc<Connector>,
+    details: Arc<std::sync::Mutex<SessionDetails>>,
 }
 
 impl std::fmt::Debug for SessionFactory {
@@ -313,7 +343,13 @@ impl deadpool::managed::Manager for SessionFactory {
     type Error = Error;
 
     async fn create(&self) -> Result<Session> {
-        self.connector.connect().await
+        let session = Box::pin(self.connector.connect()).await?;
+        let mut details = lock(&self.details);
+        if details.server_version_num != session.details.server_version_num {
+            *details = session.details.clone();
+        }
+        drop(details);
+        Ok(session)
     }
 
     async fn recycle(
@@ -399,20 +435,26 @@ struct Lane {
     is_in_read_transaction: bool,
     cursors: BTreeMap<String, Cursor>,
     next_cursor: u64,
+    generation: u64,
 }
 
 impl Lane {
-    fn new(session: Session) -> Self {
-        Self::from_connection(Connection::Owned(session))
+    fn new(session: Session, generation: u64) -> Self {
+        Self::from_connection(Connection::Owned(session), generation)
     }
 
-    const fn from_connection(connection: Connection) -> Self {
+    const fn from_connection(connection: Connection, generation: u64) -> Self {
         Self {
             connection,
+            generation,
             is_in_read_transaction: false,
             cursors: BTreeMap::new(),
             next_cursor: 0,
         }
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.is_in_read_transaction && self.cursors.is_empty()
     }
 
     fn forget_state(&mut self) {
@@ -427,40 +469,37 @@ struct ClosedHandle {
     closed_at: Instant,
 }
 
-#[derive(Debug)]
-struct Primary {
-    lane: Lane,
-    write_handle: Option<WriteHandle>,
-    closed: BTreeMap<String, ClosedHandle>,
-}
-
-#[derive(Debug)]
-struct PooledHandle {
-    lane: Lane,
-    handle: WriteHandle,
-}
-
-#[derive(Debug)]
-struct PooledSlot {
-    principal: String,
-    held: Arc<Mutex<PooledHandle>>,
-}
-
-#[derive(Debug, Default)]
-struct PooledHandles {
-    open: HashMap<String, PooledSlot>,
-    closed: BTreeMap<String, ClosedHandle>,
-}
-
 tokio::task_local! {
     pub static CALL_ID: u64;
+}
+
+pub const CLEANUP_CALL: u64 = 0;
+
+pub async fn outside_the_call<F: Future>(work: F) -> F::Output {
+    CALL_ID.scope(CLEANUP_CALL, work).await
+}
+
+#[must_use]
+pub fn is_cleaning_up() -> bool {
+    current_call() == Some(CLEANUP_CALL)
+}
+
+fn current_call() -> Option<u64> {
+    CALL_ID.try_with(|id| *id).ok()
 }
 
 #[derive(Default)]
 struct Running {
     next_seq: u64,
     cancel_tokens: HashMap<u64, Vec<(u64, crate::connect::Canceller)>>,
-    cancelled_sequences: HashSet<u64>,
+    cancelled_calls: HashSet<u64>,
+    is_stopping: bool,
+}
+
+impl Running {
+    fn refuses(&self, call: u64) -> bool {
+        call != CLEANUP_CALL && (self.is_stopping || self.cancelled_calls.contains(&call))
+    }
 }
 
 struct Tracked<'a> {
@@ -473,9 +512,7 @@ impl Drop for Tracked<'_> {
         let Some((call, seq)) = self.key else {
             return;
         };
-        let Ok(mut running) = self.engine.running.lock() else {
-            return;
-        };
+        let mut running = lock(&self.engine.shared.running);
         if let Some(cancel_tokens) = running.cancel_tokens.get_mut(&call) {
             cancel_tokens.retain(|(held, _)| *held != seq);
             if cancel_tokens.is_empty() {
@@ -485,26 +522,31 @@ impl Drop for Tracked<'_> {
     }
 }
 
-pub struct Engine {
-    settings: Arc<Settings>,
+struct Shared {
     connector: Arc<Connector>,
-    primary: Mutex<Primary>,
-    secondary: Mutex<Option<Lane>>,
+    details: Arc<std::sync::Mutex<SessionDetails>>,
+    is_served: bool,
+    is_absent: std::sync::atomic::AtomicBool,
+    lanes: std::sync::Mutex<Vec<SharedLane>>,
+    generation: std::sync::atomic::AtomicU64,
     pool: Option<Pool>,
-    pinned: Mutex<Vec<Lane>>,
+    pinned: std::sync::Mutex<Vec<SharedLane>>,
     progress: Mutex<Option<Lane>>,
-    pooled_handles: Mutex<PooledHandles>,
-    running: std::sync::Mutex<Running>,
+    handle_registry: std::sync::Mutex<HandleRegistry>,
+    running: Arc<std::sync::Mutex<Running>>,
     ended: std::sync::Mutex<VecDeque<EndedHandle>>,
     role: tokio::sync::OnceCell<RoleProfile>,
-    features: Features,
-    transaction_prefix: Option<String>,
+}
+
+pub struct Engine {
+    settings: Arc<Settings>,
+    shared: Arc<Shared>,
 }
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
-            .field("features", &self.features)
+            .field("features", &self.features())
             .finish_non_exhaustive()
     }
 }
@@ -525,23 +567,94 @@ pub struct CursorSummary {
 
 impl Engine {
     pub async fn start(settings: Arc<Settings>, hints: Hints) -> Result<Self> {
-        Self::start_with(settings, hints, false).await
+        Box::pin(Self::start_with(
+            settings,
+            hints,
+            false,
+            Arc::default(),
+            false,
+        ))
+        .await
     }
 
     pub async fn start_pooled(settings: Arc<Settings>, hints: Hints) -> Result<Self> {
-        Self::start_with(settings, hints, true).await
+        Box::pin(Self::start_with(
+            settings,
+            hints,
+            true,
+            Arc::default(),
+            false,
+        ))
+        .await
     }
 
-    async fn start_with(settings: Arc<Settings>, hints: Hints, is_pooled: bool) -> Result<Self> {
-        let connector = Arc::new(Connector::new(Arc::clone(&settings)).with_ssh_hints(hints));
-        let session = connector.connect().await?;
-        let features = Features::from_version(session.details.server_version_num);
-        let transaction_prefix =
-            pooled_transaction_prefix(&settings, session.details.server_version_num);
+    pub async fn start_to_serve(
+        settings: Arc<Settings>,
+        hints: Hints,
+        is_pooled: bool,
+    ) -> Result<Self> {
+        Box::pin(Self::start_with(
+            settings,
+            hints,
+            is_pooled,
+            Arc::default(),
+            true,
+        ))
+        .await
+    }
+
+    pub async fn start_for_database(&self, database: &str) -> Result<Self> {
+        let settings = Arc::new(self.settings.for_database(database)?);
+        Box::pin(Self::start_with(
+            settings,
+            self.shared.connector.ssh_hints().clone(),
+            self.shared.pool.is_some(),
+            Arc::clone(&self.shared.running),
+            false,
+        ))
+        .await
+        .map_err(|error| describe_unopened(error, database, &self.settings.connection.user.value))
+    }
+
+    async fn start_with(
+        settings: Arc<Settings>,
+        hints: Hints,
+        is_pooled: bool,
+        running: Arc<std::sync::Mutex<Running>>,
+        is_served: bool,
+    ) -> Result<Self> {
+        let connector =
+            Arc::new(Connector::new(Arc::clone(&settings)).with_ssh_hints(hints.clone()));
+        let role = tokio::sync::OnceCell::new();
+        let (session, known) = match Box::pin(connector.connect()).await {
+            Ok(session) => {
+                let known = session.details.clone();
+                (Some(session), known)
+            }
+            Err(error) if is_served && names_no_database(&error) => {
+                let Some(fallback_session) =
+                    Box::pin(connect_to_fallback_database(&settings, &hints)).await
+                else {
+                    return Err(error);
+                };
+                tracing::warn!(
+                    database = %settings.database.value,
+                    "the database does not exist yet; the server starts, and pg_database creates it"
+                );
+                let _ = role.set(RoleProfile::load(&fallback_session.client).await?);
+                let mut known = fallback_session.details.clone();
+                known.database.clone_from(&settings.database.value);
+                (None, known)
+            }
+            Err(error) => return Err(error),
+        };
+        let is_absent = session.is_none();
+        let details = Arc::new(std::sync::Mutex::new(known));
         let pool = if is_pooled {
             let size = usize::try_from(settings.http.pool_size.value).unwrap_or(4);
             let pool = Pool::builder(SessionFactory {
                 connector: Arc::clone(&connector),
+                details: Arc::clone(&details),
             })
             .max_size(size)
             .wait_timeout(Some(settings.connection.connect_timeout.value))
@@ -552,33 +665,36 @@ impl Engine {
             .map_err(|error| Error::ProtocolFailed {
                 detail: format!("the connection pool could not be built: {error}"),
             })?;
-            let warm = pool
-                .get()
-                .await
-                .map_err(|error| pool_error(error, settings.connection.connect_timeout.value))?;
-            drop(warm);
+            if !is_absent {
+                let warm = pool.get().await.map_err(|error| {
+                    pool_error(error, settings.connection.connect_timeout.value)
+                })?;
+                drop(warm);
+            }
             Some(pool)
         } else {
             None
         };
+        let shared = Shared {
+            connector,
+            details,
+            is_served,
+            is_absent: std::sync::atomic::AtomicBool::new(is_absent),
+            lanes: std::sync::Mutex::new(vec![
+                session.map_or_else(lanes::empty_lane, lanes::first_lane),
+            ]),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            pool,
+            pinned: std::sync::Mutex::new(Vec::new()),
+            progress: Mutex::new(None),
+            handle_registry: std::sync::Mutex::new(HandleRegistry::default()),
+            running,
+            ended: std::sync::Mutex::new(VecDeque::new()),
+            role,
+        };
         let engine = Self {
             settings,
-            connector,
-            primary: Mutex::new(Primary {
-                lane: Lane::new(session),
-                write_handle: None,
-                closed: BTreeMap::new(),
-            }),
-            secondary: Mutex::new(None),
-            pool,
-            pinned: Mutex::new(Vec::new()),
-            progress: Mutex::new(None),
-            pooled_handles: Mutex::new(PooledHandles::default()),
-            running: std::sync::Mutex::new(Running::default()),
-            ended: std::sync::Mutex::new(VecDeque::new()),
-            role: tokio::sync::OnceCell::new(),
-            features,
-            transaction_prefix,
+            shared: Arc::new(shared),
         };
         if engine.settings.strict_role.value {
             engine.role().await?.enforce(true)?;
@@ -587,13 +703,26 @@ impl Engine {
     }
 
     #[must_use]
+    pub fn for_schema(&self, schema: &str) -> Self {
+        Self {
+            settings: Arc::new(self.settings.for_schema(schema)),
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    #[must_use]
+    pub fn is_shared_with_a_call(&self) -> bool {
+        Arc::strong_count(&self.shared) > 1
+    }
+
+    #[must_use]
     pub fn pool_size(&self) -> Option<usize> {
-        self.pool.as_ref().map(|pool| pool.status().max_size)
+        self.shared.pool.as_ref().map(|pool| pool.status().max_size)
     }
 
     #[must_use]
     pub fn pool_status(&self) -> Option<PoolStatus> {
-        self.pool.as_ref().map(|pool| {
+        self.shared.pool.as_ref().map(|pool| {
             let status = pool.status();
             PoolStatus {
                 max: status.max_size,
@@ -604,33 +733,8 @@ impl Engine {
         })
     }
 
-    async fn checkout(&self) -> Result<Lane> {
-        let Some(pool) = &self.pool else {
-            return Err(Error::ProtocolFailed {
-                detail: "no connection pool is open".to_owned(),
-            });
-        };
-        self.pinned
-            .lock()
-            .await
-            .retain(|lane| !lane.connection.client().is_closed());
-        let pooled_session = pool
-            .get()
-            .await
-            .map_err(|error| pool_error(error, self.settings.connection.connect_timeout.value))?;
-        Ok(Lane::from_connection(Connection::Pooled(pooled_session)))
-    }
-
-    async fn reuse_pinned(&self) -> Option<Lane> {
-        let mut pinned = self.pinned.lock().await;
-        let position = pinned.iter().position(|lane| {
-            lane.cursors.len() < CURSOR_CAP && !lane.connection.client().is_closed()
-        })?;
-        Some(pinned.remove(position))
-    }
-
     fn note_ended(&self, id: &str, principal: &str, state: HandleState, reason: EndReason) {
-        let Ok(mut ended) = self.ended.lock() else {
+        let Ok(mut ended) = self.shared.ended.lock() else {
             tracing::warn!(handle = id, "the ended-handle queue is unavailable");
             return;
         };
@@ -639,6 +743,7 @@ impl Engine {
         }
         ended.push_back(EndedHandle {
             id: id.to_owned(),
+            database: self.settings.database.value.clone(),
             principal: principal.to_owned(),
             state,
             reason,
@@ -647,7 +752,8 @@ impl Engine {
 
     #[must_use]
     pub fn take_ended_handles(&self) -> Vec<EndedHandle> {
-        self.ended
+        self.shared
+            .ended
             .lock()
             .map(|mut ended| ended.drain(..).collect())
             .unwrap_or_default()
@@ -679,112 +785,212 @@ impl Engine {
     }
 
     #[must_use]
-    pub const fn features(&self) -> Features {
-        self.features
+    pub fn features(&self) -> Features {
+        Features::from_version(lock(&self.shared.details).server_version_num)
     }
 
     fn commit_probe(&self) -> Option<&Connector> {
-        self.features
+        self.features()
             .reports_commit_status()
-            .then_some(self.connector.as_ref())
+            .then_some(self.shared.connector.as_ref())
     }
 
-    pub async fn details(&self) -> SessionDetails {
-        self.primary
-            .lock()
-            .await
-            .lane
-            .connection
-            .session()
-            .details
-            .clone()
+    #[must_use]
+    pub fn details(&self) -> SessionDetails {
+        lock(&self.shared.details).clone()
+    }
+
+    fn generation(&self) -> u64 {
+        self.shared
+            .generation
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub async fn role(&self) -> Result<&RoleProfile> {
-        self.role
+        self.shared
+            .role
             .get_or_try_init(|| async {
-                let primary = self.primary.lock().await;
-                RoleProfile::load(primary.lane.connection.client()).await
+                let held = self.read_lane().await?;
+                RoleProfile::load(&held.session()?.client).await
             })
             .await
     }
 
-    pub async fn is_alive(&self) -> bool {
-        let Some(pool) = &self.pool else {
-            return self.primary.lock().await.lane.connection.is_alive().await;
+    #[must_use]
+    pub fn is_absent(&self) -> bool {
+        self.shared
+            .is_absent
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn connect(&self) -> Result<Session> {
+        let opened = Box::pin(self.shared.connector.connect()).await;
+        self.note_absence(opened)
+    }
+
+    fn note_absence<T>(&self, opened: Result<T>) -> Result<T> {
+        let is_absent = match &opened {
+            Ok(_) => false,
+            Err(error) if names_no_database(error) => true,
+            Err(_) => return opened,
         };
-        if pool.get().await.is_err() {
-            return false;
+        self.shared
+            .is_absent
+            .store(is_absent, std::sync::atomic::Ordering::Relaxed);
+        match opened {
+            Err(_) if is_absent && self.shared.is_served => Err(Error::DatabaseNotCreated {
+                database: self.settings.database.value.clone(),
+            }),
+            opened => opened,
         }
-        if let Ok(mut primary) = self.primary.try_lock()
-            && let Err(error) = self.ensure_alive(&mut primary).await
+    }
+
+    pub async fn readiness(&self) -> Readiness {
+        let Some(pool) = &self.shared.pool else {
+            return self.state_of_the_first_lane().await;
+        };
+        let taken = pool.get().await;
+        if let Err(deadpool::managed::PoolError::Timeout(deadpool::managed::TimeoutType::Wait)) =
+            &taken
         {
-            tracing::warn!(%error, "the startup connection could not be reopened");
+            return match self.state_of_the_first_lane().await {
+                Readiness::Ready => Readiness::Busy,
+                other => other,
+            };
         }
-        true
+        let waited = self.settings.connection.connect_timeout.value;
+        match self.note_absence(taken.map_err(|error| pool_error(error, waited))) {
+            Ok(session) => {
+                drop(session);
+                self.state_of_the_first_lane().await;
+                Readiness::Ready
+            }
+            Err(Error::DatabaseNotCreated { .. }) => Readiness::Absent,
+            Err(_) => Readiness::Unreachable,
+        }
+    }
+
+    async fn state_of_the_first_lane(&self) -> Readiness {
+        if self.first_lane_answers().await {
+            Readiness::Ready
+        } else if self.is_absent() && self.shared.is_served {
+            Readiness::Absent
+        } else {
+            Readiness::Unreachable
+        }
     }
 
     pub async fn cancel_call(&self, call: u64) -> Result<()> {
-        let cancel_tokens = {
-            let mut running = self.running.lock().map_err(|_| Error::ProtocolFailed {
-                detail: "the running-call lock is poisoned".to_owned(),
-            })?;
-            running.cancelled_sequences.insert(call);
+        let cancellers = {
+            let mut running = lock(&self.shared.running);
+            running.cancelled_calls.insert(call);
             running
                 .cancel_tokens
                 .get(&call)
-                .map(|cancel_tokens| {
-                    cancel_tokens
-                        .iter()
-                        .map(|(_, token)| token.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .map(|(_, token)| token.clone())
+                .collect()
         };
-        self.send_cancel(cancel_tokens).await
+        send_cancel(cancellers).await
     }
 
     pub fn forget_call(&self, call: u64) {
-        if let Ok(mut running) = self.running.lock() {
-            running.cancelled_sequences.remove(&call);
+        lock(&self.shared.running).cancelled_calls.remove(&call);
+    }
+
+    pub async fn stop_every_call(&self) -> Result<()> {
+        let cancellers = {
+            let mut running = lock(&self.shared.running);
+            running.is_stopping = true;
+            running
+                .cancel_tokens
+                .iter()
+                .filter(|(call, _)| **call != CLEANUP_CALL)
+                .flat_map(|(_, tokens)| tokens.iter().map(|(_, token)| token.clone()))
+                .collect()
+        };
+        send_cancel(cancellers).await
+    }
+
+    pub fn accept_calls(&self) {
+        lock(&self.shared.running).is_stopping = false;
+    }
+
+    fn refuse_if_cancelled(&self) -> Result<()> {
+        let is_refused =
+            current_call().is_some_and(|call| lock(&self.shared.running).refuses(call));
+        if is_refused {
+            return Err(Error::CallCancelled);
+        }
+        Ok(())
+    }
+
+    async fn enter(&self, lane: &Lane) -> Result<Tracked<'_>> {
+        let session = lane.connection.session();
+        let tracked = self.track(session)?;
+        if lane.is_idle() {
+            session
+                .clean_up(self.timeout_plan(None).transaction_timeout)
+                .await?;
+        }
+        session.use_schema(&self.settings.schema.value).await?;
+        Ok(tracked)
+    }
+
+    async fn leave(&self, held: &HeldLane<'_>, sql: &str) {
+        let Ok(lane) = held.view() else {
+            return;
+        };
+        if may_change_the_session(sql) {
+            lane.connection.session().expect_a_block();
+        }
+        self.clean_up_lane(lane).await;
+    }
+
+    async fn clean_up_lane(&self, lane: &Lane) {
+        if !lane.is_idle() {
+            return;
+        }
+        let cleaned = lane
+            .connection
+            .session()
+            .clean_up(self.timeout_plan(None).transaction_timeout)
+            .await;
+        if let Err(error) = cleaned {
+            tracing::debug!(%error, "the connection is cleaned before its next use");
         }
     }
 
-    pub async fn cancel_running_statements(&self) -> Result<()> {
-        let cancel_tokens = self
-            .running
-            .lock()
-            .map_err(|_| Error::ProtocolFailed {
-                detail: "the running-call lock is poisoned".to_owned(),
-            })?
-            .cancel_tokens
-            .values()
-            .flat_map(|cancel_tokens| cancel_tokens.iter().map(|(_, token)| token.clone()))
-            .collect();
-        self.send_cancel(cancel_tokens).await
+    async fn enter_handle(&self, session: &Session) -> Result<Tracked<'_>> {
+        let tracked = self.track(session)?;
+        session.use_schema(&self.settings.schema.value).await?;
+        Ok(tracked)
     }
 
-    async fn send_cancel(&self, cancellers: Vec<crate::connect::Canceller>) -> Result<()> {
-        let mut failure = None;
-        for canceller in cancellers {
-            if let Err(error) = canceller.cancel().await {
-                failure = Some(error);
-            }
+    async fn enter_write(&self, lane: &Lane, sql: &str, is_in_handle: bool) -> Result<Tracked<'_>> {
+        let session = lane.connection.session();
+        let tracked = if is_in_handle {
+            self.enter_handle(session).await?
+        } else {
+            self.enter(lane).await?
+        };
+        session.expect_other_schema();
+        if may_change_the_session(sql) {
+            session.expect_a_block();
         }
-        failure.map_or(Ok(()), Err)
+        Ok(tracked)
     }
 
     fn track(&self, session: &Session) -> Result<Tracked<'_>> {
-        let Ok(call) = CALL_ID.try_with(|id| *id) else {
+        let Some(call) = current_call() else {
             return Ok(Tracked {
                 engine: self,
                 key: None,
             });
         };
-        let mut running = self.running.lock().map_err(|_| Error::ProtocolFailed {
-            detail: "the running-call lock is poisoned".to_owned(),
-        })?;
-        if running.cancelled_sequences.contains(&call) {
+        let mut running = lock(&self.shared.running);
+        if running.refuses(call) {
             return Err(Error::CallCancelled);
         }
         running.next_seq = running.next_seq.saturating_add(1);
@@ -800,61 +1006,48 @@ impl Engine {
         })
     }
 
-    pub async fn open_cursors(&self) -> Vec<CursorSummary> {
+    #[must_use]
+    pub fn open_cursors(&self) -> Vec<CursorSummary> {
         let now = Instant::now();
-        let mut buffer = Vec::new();
-        {
-            let primary = self.primary.lock().await;
-            buffer.extend(summaries(&primary.lane, now));
-        }
-        if let Some(lane) = self.secondary.lock().await.as_ref() {
-            buffer.extend(summaries(lane, now));
-        }
-        for lane in self.pinned.lock().await.iter() {
-            buffer.extend(summaries(lane, now));
-        }
-        buffer
+        self.handle_registry()
+            .cursors
+            .iter()
+            .map(|(id, cursor)| CursorSummary {
+                id: id.clone(),
+                expires_in_seconds: cursor.expires_at.saturating_duration_since(now).as_secs(),
+            })
+            .collect()
     }
 
     pub async fn sweep(&self) -> Result<usize> {
-        let mut swept = 0;
-        let mut failures = Vec::new();
-        let write_open = {
-            let mut primary = self.primary.lock().await;
-            match sweep_expired(&mut primary.lane).await {
-                Ok(count) => swept += count,
-                Err(error) => failures.push(error),
+        let mut swept = self.settle_handles().await;
+        let mut failure = None;
+        for shared_lane in self.all_lanes() {
+            let Some(mut held) = self.try_hold(&shared_lane) else {
+                continue;
+            };
+            if held.is_lost() {
+                continue;
             }
-            if let Err(error) = finish_if_idle(&mut primary.lane).await {
-                failures.push(error);
-            }
-            if let Err(error) = self.expire_write_handle(&mut primary).await {
-                failures.push(error);
-            }
-            primary.write_handle.is_some()
-        };
-        if let Some(lane) = self.secondary.lock().await.as_mut() {
-            match sweep_expired(lane).await {
-                Ok(count) => swept += count,
-                Err(error) => failures.push(error),
-            }
-            if let Err(error) = finish_if_idle(lane).await {
-                failures.push(error);
+            let lane = held.lane()?;
+            let released = match sweep_expired(lane).await {
+                Ok(count) => {
+                    swept += count;
+                    finish_if_idle(lane).await
+                }
+                Err(error) => Err(error),
+            };
+            match released {
+                Ok(()) => self.clean_up_lane(lane).await,
+                Err(error) => {
+                    lane.connection.session().close();
+                    lane.forget_state();
+                    failure.get_or_insert(error);
+                }
             }
         }
-        if !write_open {
-            self.drop_idle_secondary().await;
-        }
-        let mut pinned = self.pinned.lock().await;
-        swept += prune_pinned(&mut pinned).await;
-        drop(pinned);
-        let mut handles = self.pooled_handles.lock().await;
-        swept += self.pooled_sweep(&mut handles).await;
-        drop(handles);
-        match failures.into_iter().next() {
-            Some(error) => Err(error),
-            None => Ok(swept),
-        }
+        self.drop_idle_lanes();
+        failure.map_or(Ok(swept), Err)
     }
 
     pub fn sweep_interval(&self) -> Duration {
@@ -863,39 +1056,58 @@ impl Engine {
         (cursor.min(handle) / 2).clamp(Duration::from_secs(1), SWEEP_CEILING)
     }
 
+    #[must_use]
+    pub fn cursor_statement(&self, id: &str, principal: &str) -> Option<String> {
+        self.handle_registry()
+            .cursors
+            .get(id)
+            .filter(|cursor| cursor.principal == principal)
+            .map(|cursor| cursor.sql.clone())
+    }
+
+    #[must_use]
+    pub fn cursor_schema(&self, id: &str) -> Option<String> {
+        self.handle_registry()
+            .cursors
+            .get(id)
+            .map(|cursor| cursor.schema.clone())
+    }
+
+    #[must_use]
+    pub fn holds_transaction(&self, id: &str) -> bool {
+        let handle_registry = self.handle_registry();
+        handle_registry.open.contains_key(id) || handle_registry.closed.contains_key(id)
+    }
+
+    pub async fn release_connections(&self) -> bool {
+        self.shared
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.is_idle() {
+            return false;
+        }
+        *self.shared.progress.lock().await = None;
+        if let Some(pool) = &self.shared.pool {
+            let _ = pool.retain(|_, _| false);
+        }
+        self.close_sessions().await
+    }
+
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        let handle_registry = self.handle_registry();
+        handle_registry.open.is_empty() && handle_registry.cursors.is_empty()
+    }
+
     pub async fn close_cursor(&self, id: &str, principal: &str) -> Result<()> {
-        {
-            let mut primary = self.primary.lock().await;
-            if primary.lane.cursors.contains_key(id) {
-                check_cursor_owner(&primary.lane, id, principal)?;
-                close_cursor_now(&mut primary.lane, id).await?;
-                return finish_if_idle(&mut primary.lane).await;
-            }
-        }
-        if let Some(lane) = self.secondary.lock().await.as_mut()
-            && lane.cursors.contains_key(id)
-        {
-            check_cursor_owner(lane, id, principal)?;
-            close_cursor_now(lane, id).await?;
-            return finish_if_idle(lane).await;
-        }
-        let mut pinned = self.pinned.lock().await;
-        if let Some(position) = pinned.iter().position(|lane| lane.cursors.contains_key(id)) {
-            if let Some(lane) = pinned.get(position) {
-                check_cursor_owner(lane, id, principal)?;
-            }
-            let mut lane = pinned.remove(position);
-            close_cursor_now(&mut lane, id).await?;
-            let outcome = finish_if_idle(&mut lane).await;
-            if !lane.cursors.is_empty() {
-                pinned.push(lane);
-            }
-            return outcome;
-        }
-        Err(Error::HandleState {
-            handle: id.to_owned(),
-            state: HANDLE_UNKNOWN.to_owned(),
-        })
+        let shared_lane = self.cursor_lane(id, principal)?;
+        let mut held = self.wait_for(shared_lane).await;
+        let lane = held.lane().map_err(|_| unknown_cursor(id))?;
+        check_cursor_owner(lane, id, principal)?;
+        close_cursor_now(lane, id).await?;
+        finish_if_idle(lane).await?;
+        self.clean_up_lane(lane).await;
+        Ok(())
     }
 
     async fn ensure_progress_lane(&self, slot: &mut Option<Lane>) -> Result<()> {
@@ -907,8 +1119,8 @@ impl Engine {
             return Ok(());
         }
         tracing::debug!("opening the progress connection");
-        let session = self.connector.connect().await?;
-        *slot = Some(Lane::new(session));
+        let session = self.connect().await?;
+        *slot = Some(Lane::new(session, self.generation()));
         Ok(())
     }
 
@@ -917,96 +1129,47 @@ impl Engine {
         sql: &str,
         params: &[&dyn CatalogParam],
     ) -> Result<Vec<tokio_postgres::Row>> {
-        if self.pool.is_some() {
-            let mut lane = self.checkout().await?;
-            let _tracked = self.track(lane.connection.session())?;
-            return catalog_on_lane(&mut lane, self.transaction_prefix(), sql, params).await;
+        if self.shared.pool.is_some() {
+            let mut held = self.checkout().await?;
+            let _tracked = self.enter(held.view()?).await?;
+            return catalog_on_lane(
+                held.lane()?,
+                self.transaction_prefix().as_deref(),
+                sql,
+                params,
+            )
+            .await;
         }
-        let mut slot = self.progress.lock().await;
+        let mut slot = self.shared.progress.lock().await;
         self.ensure_progress_lane(&mut slot).await?;
         let lane = slot.as_mut().ok_or_else(|| Error::ProtocolFailed {
             detail: "the progress connection is missing".to_owned(),
         })?;
-        let _tracked = self.track(lane.connection.session())?;
-        catalog_on_lane(lane, self.transaction_prefix(), sql, params).await
+        let _tracked = self.enter(lane).await?;
+        catalog_on_lane(lane, self.transaction_prefix().as_deref(), sql, params).await
     }
 
     pub async fn drop_progress_lane(&self) {
-        *self.progress.lock().await = None;
+        *self.shared.progress.lock().await = None;
     }
 
-    fn transaction_prefix(&self) -> Option<&str> {
-        self.transaction_prefix.as_deref()
+    fn transaction_prefix(&self) -> Option<String> {
+        pooled_transaction_prefix(&self.settings, self.features().server_version_num)
     }
 
     fn timeout_plan(&self, per_call: Option<Duration>) -> TimeoutPlan {
         TimeoutPlan {
             per_call,
             transaction_timeout: self
-                .features
+                .features()
                 .supports_transaction_timeout()
                 .then_some(self.settings.limits.transaction_timeout.value),
             is_behind_pooler: self.settings.connection.pooled.value == Some(true),
         }
     }
 
-    async fn ensure_secondary(&self, slot: &mut Option<Lane>) -> Result<()> {
-        let alive = match slot {
-            Some(lane) => lane.connection.is_alive().await,
-            None => false,
-        };
-        if alive {
-            return Ok(());
-        }
-        tracing::debug!("opening the second connection");
-        let session = self.connector.connect().await?;
-        *slot = Some(Lane::new(session));
-        Ok(())
-    }
-
-    async fn drop_idle_secondary(&self) {
-        let mut slot = self.secondary.lock().await;
-        if slot.as_ref().is_some_and(|lane| lane.cursors.is_empty()) {
-            tracing::debug!("closing the second connection");
-            *slot = None;
-        }
-    }
-
-    async fn read_hold(&self) -> Result<LaneHold<'_>> {
-        if self.pool.is_some() {
-            if let Some(lane) = self.reuse_pinned().await {
-                return Ok(LaneHold::Pooled(Box::new(lane)));
-            }
-            return Ok(LaneHold::Pooled(Box::new(self.checkout().await?)));
-        }
-        let mut primary = self.primary.lock().await;
-        self.expire_write_handle(&mut primary).await?;
-        self.ensure_alive(&mut primary).await?;
-        if primary.write_handle.is_none() {
-            return Ok(LaneHold::Primary(primary));
-        }
-        drop(primary);
-        let mut slot = self.secondary.lock().await;
-        self.ensure_secondary(&mut slot).await?;
-        Ok(LaneHold::Secondary(slot))
-    }
-
-    async fn release_hold(&self, hold: LaneHold<'_>) {
-        if let LaneHold::Pooled(lane) = hold
-            && !lane.cursors.is_empty()
-        {
-            self.pinned.lock().await.push(*lane);
-        }
-    }
-
     pub async fn run_read(&self, sql: &str, caps: Caps) -> Result<ResultSet> {
-        let expiry = self.settings.limits.cursor_expiry.value;
-        let mut hold = self.read_hold().await?;
-        let lane = hold.lane()?;
-        let _tracked = self.track(lane.connection.session())?;
-        let read = read_on_lane(lane, self.transaction_prefix(), sql, None, caps, expiry).await;
-        self.release_hold(hold).await;
-        read
+        Box::pin(self.read_with(sql, None, caps)).await
     }
 
     pub async fn run_read_paged(
@@ -1016,53 +1179,46 @@ impl Engine {
         caps: Caps,
         principal: &str,
     ) -> Result<ResultSet> {
+        let owner = should_keep_cursor.then_some(CursorOwner {
+            principal,
+            schema: &self.settings.schema.value,
+        });
+        Box::pin(self.read_with(sql, owner, caps)).await
+    }
+
+    async fn read_with(
+        &self,
+        sql: &str,
+        owner: Option<CursorOwner<'_>>,
+        caps: Caps,
+    ) -> Result<ResultSet> {
         let expiry = self.settings.limits.cursor_expiry.value;
-        let owner = should_keep_cursor.then_some(principal);
-        let mut hold = self.read_hold().await?;
-        let lane = hold.lane()?;
-        let _tracked = self.track(lane.connection.session())?;
-        let read = read_on_lane(lane, self.transaction_prefix(), sql, owner, caps, expiry).await;
-        self.release_hold(hold).await;
-        read
+        let mut held = self.read_lane().await?;
+        let _tracked = self.enter(held.view()?).await?;
+        let rows = read_on_lane(
+            held.lane()?,
+            self.transaction_prefix().as_deref(),
+            sql,
+            owner,
+            caps,
+            expiry,
+        )
+        .await;
+        self.leave(&held, sql).await;
+        rows
     }
 
     pub async fn fetch(&self, id: &str, caps: Caps, principal: &str) -> Result<ResultSet> {
         let expiry = self.settings.limits.cursor_expiry.value;
-        {
-            let mut primary = self.primary.lock().await;
-            sweep_expired(&mut primary.lane).await?;
-            if primary.lane.cursors.contains_key(id) {
-                check_cursor_owner(&primary.lane, id, principal)?;
-                let _tracked = self.track(primary.lane.connection.session())?;
-                return fetch_on_lane(&mut primary.lane, id, caps, expiry).await;
-            }
-        }
-        if let Some(lane) = self.secondary.lock().await.as_mut() {
-            sweep_expired(lane).await?;
-            if lane.cursors.contains_key(id) {
-                check_cursor_owner(lane, id, principal)?;
-                let _tracked = self.track(lane.connection.session())?;
-                return fetch_on_lane(lane, id, caps, expiry).await;
-            }
-        }
-        let mut pinned = self.pinned.lock().await;
-        prune_pinned(&mut pinned).await;
-        if let Some(position) = pinned.iter().position(|lane| lane.cursors.contains_key(id)) {
-            if let Some(lane) = pinned.get(position) {
-                check_cursor_owner(lane, id, principal)?;
-            }
-            let mut lane = pinned.remove(position);
-            let _tracked = self.track(lane.connection.session())?;
-            let page = fetch_on_lane(&mut lane, id, caps, expiry).await;
-            if !lane.cursors.is_empty() {
-                pinned.push(lane);
-            }
-            return page;
-        }
-        Err(Error::HandleState {
-            handle: id.to_owned(),
-            state: HANDLE_UNKNOWN.to_owned(),
-        })
+        let shared_lane = self.cursor_lane(id, principal)?;
+        let mut held = self.wait_for(shared_lane).await;
+        let lane = held.lane().map_err(|_| unknown_cursor(id))?;
+        sweep_expired(lane).await?;
+        check_cursor_owner(lane, id, principal)?;
+        let _tracked = self.enter(lane).await?;
+        let page = fetch_on_lane(lane, id, caps, expiry).await;
+        self.clean_up_lane(lane).await;
+        page
     }
 
     pub fn catalog_rows<'a>(
@@ -1071,152 +1227,69 @@ impl Engine {
         params: &'a [&'a dyn CatalogParam],
     ) -> futures_util::future::BoxFuture<'a, Result<Vec<tokio_postgres::Row>>> {
         Box::pin(async move {
-            let mut hold = self.read_hold().await?;
-            let lane = hold.lane()?;
-            let _tracked = self.track(lane.connection.session())?;
-            let catalog_read = catalog_on_lane(lane, self.transaction_prefix(), sql, params).await;
-            self.release_hold(hold).await;
-            catalog_read
+            let mut held = self.read_lane().await?;
+            let _tracked = self.enter(held.view()?).await?;
+            catalog_on_lane(
+                held.lane()?,
+                self.transaction_prefix().as_deref(),
+                sql,
+                params,
+            )
+            .await
         })
     }
 
-    async fn ensure_alive(&self, primary: &mut Primary) -> Result<()> {
-        if primary.lane.connection.is_alive().await {
-            return Ok(());
-        }
-        tracing::warn!("the database connection was lost; reconnecting once");
-        self.drop_lost_write_handle(primary);
-        let fresh = self.connector.connect().await?;
-        primary.lane = Lane::new(fresh);
-        Ok(())
-    }
-
-    fn drop_lost_write_handle(&self, primary: &mut Primary) {
-        if let Some(handle) = primary.write_handle.take() {
-            self.note_ended(
-                &handle.id,
-                &handle.principal,
-                HandleState::Lost,
-                EndReason::ConnectionLost,
-            );
-            self.note_closed(&mut primary.closed, handle.id, HandleState::Lost);
-        }
-    }
-
-    async fn expire_write_handle(&self, primary: &mut Primary) -> Result<()> {
-        let now = Instant::now();
-        let expired = primary
-            .write_handle
-            .as_ref()
-            .is_some_and(|handle| handle.deadline() <= now);
-        if !expired {
-            return Ok(());
-        }
-        if let Some(handle) = primary.write_handle.take() {
-            let reason = handle.expiry_reason(now);
-            self.note_ended(&handle.id, &handle.principal, HandleState::Expired, reason);
-            self.note_closed(&mut primary.closed, handle.id, HandleState::Expired);
-            if primary.lane.connection.client().is_closed() {
-                return Ok(());
-            }
-            primary
-                .lane
-                .connection
-                .client()
-                .batch_execute("ROLLBACK")
-                .await
-                .map_err(|error| describe_sqlstate(&error))?;
-        }
-        Ok(())
-    }
-
-    fn check_handle<'a>(
-        primary: &'a mut Primary,
-        id: &str,
-        principal: &str,
-    ) -> Result<&'a mut WriteHandle> {
-        match primary.write_handle.as_mut() {
-            Some(handle) if handle.id == id => {
-                if handle.principal != principal {
-                    return Err(owned_by_another(id));
-                }
-                Ok(handle)
-            }
-            _ => {
-                let state = primary
-                    .closed
-                    .get(id)
-                    .map_or("unknown", |closed_handle| closed_handle.state.as_str());
-                Err(Error::HandleState {
-                    handle: id.to_owned(),
-                    state: state.to_owned(),
-                })
-            }
-        }
-    }
-
-    fn describe_handle(handle: &WriteHandle) -> HandleStatus {
-        HandleStatus {
-            id: handle.id.clone(),
-            state: HandleState::Open,
-            principal: handle.principal.clone(),
-            savepoints: handle.savepoints.clone(),
-            statement_count: handle.statement_count,
-            expires_in_seconds: handle
-                .deadline()
-                .saturating_duration_since(Instant::now())
-                .as_secs(),
-        }
-    }
-
     pub async fn begin_transaction(&self, principal: &str) -> Result<HandleStatus> {
-        if self.pool.is_some() {
-            return self.pooled_begin(principal).await;
+        self.begin(principal, false).await
+    }
+
+    pub async fn begin_change(&self, principal: &str) -> Result<HandleStatus> {
+        self.begin(principal, true).await
+    }
+
+    async fn begin(&self, principal: &str, is_opened_by_tool: bool) -> Result<HandleStatus> {
+        self.room_for_a_handle(principal, is_opened_by_tool).await?;
+        let held = self.unbound_lane().await?;
+        let _tracked = self.enter(held.view()?).await?;
+        if let Some(refusal) = self.handle_refusal(principal, is_opened_by_tool) {
+            return Err(refusal);
         }
-        let mut primary = self.primary.lock().await;
-        self.ensure_alive(&mut primary).await?;
-        self.expire_write_handle(&mut primary).await?;
-        if let Some(handle) = &primary.write_handle {
-            return Err(Error::HandleState {
-                handle: handle.id.clone(),
-                state: "open; commit or roll it back before opening another".to_owned(),
-            });
-        }
-        sweep_expired(&mut primary.lane).await?;
-        finish_if_idle(&mut primary.lane).await?;
-        if !primary.lane.cursors.is_empty() {
-            let open_cursor_names: Vec<&str> =
-                primary.lane.cursors.keys().map(String::as_str).collect();
-            return Err(Error::HandleState {
-                handle: "cursors".to_owned(),
-                state: format!(
-                    "open on this connection ({}); fetch them to the end, close them, or let them expire before opening a transaction",
-                    open_cursor_names.join(", ")
-                ),
-            });
-        }
-        rollback_all(&mut primary.lane).await?;
-        let _tracked = self.track(primary.lane.connection.session())?;
-        primary
-            .lane
-            .connection
-            .client()
-            .batch_execute(&begin_statement(self.transaction_prefix()))
+        let handle = self.new_write_handle(principal, is_opened_by_tool);
+        let handle_status = handle.describe();
+        self.handle_registry().open.insert(
+            handle.id.clone(),
+            OpenHandle {
+                handle,
+                shared_lane: held.shared_lane(),
+            },
+        );
+        let session = held.session()?;
+        let begun = session
+            .client
+            .batch_execute(&begin_statement(self.transaction_prefix().as_deref()))
             .await
-            .map_err(|error| describe_sqlstate(&error))?;
-        let handle = self.new_write_handle(principal);
-        let handle_status = Self::describe_handle(&handle);
-        primary.write_handle = Some(handle);
+            .map_err(|error| describe_sqlstate(&error));
+        if let Err(error) = begun {
+            let _ = end_block(session).await;
+            self.end_handle(
+                &mut self.handle_registry(),
+                &handle_status.id,
+                HandleState::RolledBack,
+                None,
+            );
+            return Err(error);
+        }
         Ok(handle_status)
     }
 
-    fn new_write_handle(&self, principal: &str) -> WriteHandle {
+    fn new_write_handle(&self, principal: &str, is_opened_by_tool: bool) -> WriteHandle {
         let now = Instant::now();
         let lifetime = Some(self.settings.limits.transaction_timeout.value)
             .filter(|lifetime| !lifetime.is_zero());
         WriteHandle {
             id: new_handle_id(),
             principal: principal.to_owned(),
+            is_opened_by_tool,
             savepoints: Vec::new(),
             statement_count: 0,
             expires_at: now + self.settings.limits.handle_expiry.value,
@@ -1226,176 +1299,107 @@ impl Engine {
     }
 
     pub async fn transaction_status(&self, id: &str, principal: &str) -> Result<HandleStatus> {
-        if self.pool.is_some() {
-            return self.pooled_status(id, principal).await;
-        }
-        let mut primary = self.primary.lock().await;
-        self.expire_write_handle(&mut primary).await?;
-        if primary.lane.connection.client().is_closed()
-            && let Some(handle) = primary.write_handle.take()
-        {
-            self.note_ended(
-                &handle.id,
-                &handle.principal,
-                HandleState::Lost,
-                EndReason::ConnectionLost,
-            );
-            self.note_closed(&mut primary.closed, handle.id, HandleState::Lost);
-        }
-        if let Some(handle) = primary
-            .write_handle
-            .as_ref()
-            .filter(|handle| handle.id == id)
-        {
-            if handle.principal != principal {
-                return Err(owned_by_another(id));
-            }
-            return Ok(Self::describe_handle(handle));
-        }
-        closed_handle_status(&primary.closed, id)
+        self.settle_handles().await;
+        self.handle_registry().status_of(id, principal)
     }
 
-    pub async fn open_transaction_count(&self) -> usize {
-        if self.pool.is_some() {
-            return self.pooled_handles.lock().await.open.len();
-        }
-        usize::from(self.primary.lock().await.write_handle.is_some())
+    #[must_use]
+    pub fn open_transaction_count(&self) -> usize {
+        self.handle_registry().open.len()
     }
 
     pub async fn commit(&self, id: &str, principal: &str) -> Result<HandleStatus> {
-        self.finish_transaction(id, principal, "COMMIT", HandleState::Committed)
-            .await
+        let held = self.handle_lane(id, principal).await?;
+        let session = held.session()?;
+        let tracked = self.track(session)?;
+        let outcome = commit_block(session, self.commit_probe(), id).await;
+        drop(tracked);
+        self.clean_up_lane(held.view()?).await;
+        self.finish_handle(held, id, principal, HandleState::Committed, outcome)
     }
 
     pub async fn rollback(&self, id: &str, principal: &str) -> Result<HandleStatus> {
-        self.finish_transaction(id, principal, "ROLLBACK", HandleState::RolledBack)
-            .await
+        let held = self.handle_lane(id, principal).await?;
+        let outcome = end_block(held.session()?).await;
+        self.clean_up_lane(held.view()?).await;
+        self.finish_handle(held, id, principal, HandleState::RolledBack, outcome)
     }
 
-    async fn finish_transaction(
+    fn finish_handle(
+        &self,
+        held: HeldLane<'_>,
+        id: &str,
+        principal: &str,
+        state: HandleState,
+        outcome: Result<()>,
+    ) -> Result<HandleStatus> {
+        let settled = match &outcome {
+            Ok(()) => state,
+            Err(_) if held.is_lost() => HandleState::Lost,
+            Err(_) => HandleState::RolledBack,
+        };
+        let described = {
+            let mut handle_registry = self.handle_registry();
+            let described = handle_registry
+                .open_for(id, principal)
+                .map(|open| open.handle.describe());
+            self.end_handle(&mut handle_registry, id, settled, None);
+            described
+        };
+        drop(held);
+        self.drop_idle_lanes();
+        outcome?;
+        Ok(HandleStatus {
+            state,
+            expires_in_seconds: 0,
+            ..described?
+        })
+    }
+
+    pub async fn savepoint(&self, id: &str, principal: &str, name: &str) -> Result<HandleStatus> {
+        let statement = format!("SAVEPOINT {}", crate::render::quote_identifier(name));
+        self.on_handle(id, principal, &statement, |handle| {
+            handle.savepoints.push(name.to_owned());
+        })
+        .await
+    }
+
+    pub async fn rollback_to(&self, id: &str, principal: &str, name: &str) -> Result<HandleStatus> {
+        check_savepoint(
+            &self.handle_registry().open_for(id, principal)?.handle,
+            id,
+            name,
+        )?;
+        let statement = format!(
+            "ROLLBACK TO SAVEPOINT {}",
+            crate::render::quote_identifier(name)
+        );
+        self.on_handle(id, principal, &statement, |handle| {
+            truncate_savepoints(handle, name);
+        })
+        .await
+    }
+
+    async fn on_handle(
         &self,
         id: &str,
         principal: &str,
         statement: &str,
-        state: HandleState,
+        update: impl FnOnce(&mut WriteHandle),
     ) -> Result<HandleStatus> {
-        if self.pool.is_some() {
-            return self.pooled_finish(id, principal, statement, state).await;
-        }
-        let outcome = {
-            let mut primary = self.primary.lock().await;
-            self.expire_write_handle(&mut primary).await?;
-            Self::check_handle(&mut primary, id, principal)?;
-            let _tracked = self.track(primary.lane.connection.session())?;
-            if primary.lane.connection.client().is_closed() {
-                if let Some(handle) = primary.write_handle.take() {
-                    self.note_closed(&mut primary.closed, handle.id, HandleState::Lost);
-                }
-                return Err(lost_handle(id));
-            }
-            let outcome = finish_block(
-                primary.lane.connection.client(),
-                self.commit_probe(),
-                id,
-                statement,
-            )
-            .await;
-            let Some(handle) = primary.write_handle.take() else {
-                return Err(Error::HandleState {
-                    handle: id.to_owned(),
-                    state: "unknown".to_owned(),
-                });
-            };
-            let mut handle_status = Self::describe_handle(&handle);
-            match outcome {
-                Ok(()) => {
-                    handle_status.state = state;
-                    handle_status.expires_in_seconds = 0;
-                    self.note_closed(&mut primary.closed, handle.id, state);
-                    Ok(handle_status)
-                }
-                Err(error) => {
-                    let settled_state = if primary.lane.connection.client().is_closed() {
-                        HandleState::Lost
-                    } else {
-                        HandleState::RolledBack
-                    };
-                    self.note_closed(&mut primary.closed, handle.id, settled_state);
-                    Err(error)
-                }
-            }
-        };
-        self.drop_idle_secondary().await;
-        outcome
-    }
-
-    pub async fn savepoint(&self, id: &str, principal: &str, name: &str) -> Result<HandleStatus> {
-        let quoted = crate::render::quote_identifier(name);
-        let statement = format!("SAVEPOINT {quoted}");
-        if self.pool.is_some() {
-            return self
-                .pooled_on_handle(
-                    id,
-                    principal,
-                    |_| Ok(()),
-                    |handle| {
-                        handle.savepoints.push(name.to_owned());
-                    },
-                    &statement,
-                )
-                .await;
-        }
-        let mut primary = self.primary.lock().await;
-        self.expire_write_handle(&mut primary).await?;
-        Self::check_handle(&mut primary, id, principal)?;
-        let _tracked = self.track(primary.lane.connection.session())?;
-        primary
-            .lane
-            .connection
-            .client()
-            .batch_execute(&statement)
+        let held = self.handle_lane(id, principal).await?;
+        let session = held.session()?;
+        let _tracked = self.track(session)?;
+        session
+            .client
+            .batch_execute(statement)
             .await
             .map_err(|error| describe_sqlstate(&error))?;
-        let expiry = self.settings.limits.handle_expiry.value;
-        let handle = Self::check_handle(&mut primary, id, principal)?;
-        handle.savepoints.push(name.to_owned());
-        handle.touch(expiry, None);
-        Ok(Self::describe_handle(handle))
-    }
-
-    pub async fn rollback_to(&self, id: &str, principal: &str, name: &str) -> Result<HandleStatus> {
-        let quoted = crate::render::quote_identifier(name);
-        let statement = format!("ROLLBACK TO SAVEPOINT {quoted}");
-        if self.pool.is_some() {
-            return self
-                .pooled_on_handle(
-                    id,
-                    principal,
-                    |handle| check_savepoint(handle, id, name),
-                    |handle| truncate_savepoints(handle, name),
-                    &statement,
-                )
-                .await;
-        }
-        let mut primary = self.primary.lock().await;
-        self.expire_write_handle(&mut primary).await?;
-        {
-            let handle = Self::check_handle(&mut primary, id, principal)?;
-            check_savepoint(handle, id, name)?;
-        }
-        let _tracked = self.track(primary.lane.connection.session())?;
-        primary
-            .lane
-            .connection
-            .client()
-            .batch_execute(&statement)
-            .await
-            .map_err(|error| describe_sqlstate(&error))?;
-        let expiry = self.settings.limits.handle_expiry.value;
-        let handle = Self::check_handle(&mut primary, id, principal)?;
-        truncate_savepoints(handle, name);
-        handle.touch(expiry, None);
-        Ok(Self::describe_handle(handle))
+        let mut handle_registry = self.handle_registry();
+        let handle = &mut handle_registry.open_for(id, principal)?.handle;
+        update(handle);
+        handle.touch(self.settings.limits.handle_expiry.value, None);
+        Ok(handle.describe())
     }
 
     pub async fn run_write(
@@ -1410,16 +1414,16 @@ impl Engine {
             .await
     }
 
-    pub async fn run_write_with(
-        &self,
-        sql: &str,
+    pub fn run_write_with<'a>(
+        &'a self,
+        sql: &'a str,
         caps: Caps,
-        principal: &str,
-        handle: Option<&str>,
+        principal: &'a str,
+        handle: Option<&'a str>,
         is_outside_transaction: bool,
         timeout: Option<Duration>,
-    ) -> Result<ResultSet> {
-        self.run_write_reporting_pid(
+    ) -> futures_util::future::BoxFuture<'a, Result<ResultSet>> {
+        Box::pin(self.run_write_reporting_pid(
             sql,
             caps,
             principal,
@@ -1427,8 +1431,48 @@ impl Engine {
             is_outside_transaction,
             timeout,
             None,
-        )
-        .await
+        ))
+    }
+
+    async fn run_in_handle(
+        &self,
+        id: &str,
+        principal: &str,
+        sql: &str,
+        caps: Caps,
+        timeout: Option<Duration>,
+        backend_pid: Option<&std::sync::atomic::AtomicI32>,
+    ) -> Result<ResultSet> {
+        let held = self.handle_lane(id, principal).await?;
+        let session = held.session()?;
+        let _tracked = self.enter_write(held.view()?, sql, true).await?;
+        report_backend_pid(&session.client, backend_pid).await;
+        let call = timeout.map(|per_call| (Instant::now(), per_call));
+        let statement = timed(session, self.timeout_plan(timeout), true, || {
+            guarded_statement(&session.client, sql, caps)
+        })
+        .await;
+        self.note_statement(&held, id, principal, statement.is_ok(), call);
+        statement
+    }
+
+    fn note_statement(
+        &self,
+        held: &HeldLane<'_>,
+        id: &str,
+        principal: &str,
+        has_run: bool,
+        call: Option<(Instant, Duration)>,
+    ) {
+        if held.is_lost() {
+            self.lose_handle(id);
+            return;
+        }
+        if let Ok(open) = self.handle_registry().open_for(id, principal) {
+            open.handle.statement_count += u64::from(has_run);
+            open.handle
+                .touch(self.settings.limits.handle_expiry.value, call);
+        }
     }
 
     pub async fn run_write_reporting_pid(
@@ -1448,106 +1492,26 @@ impl Engine {
                     mode: self.settings.mode.value.to_string(),
                 });
             }
-            if self.pool.is_some() {
-                return self
-                    .pooled_run_in_handle(id, principal, sql, caps, timeout)
-                    .await;
-            }
-            let mut primary = self.primary.lock().await;
-            self.expire_write_handle(&mut primary).await?;
-            Self::check_handle(&mut primary, id, principal)?;
-            let _tracked = self.track(primary.lane.connection.session())?;
-            if primary.lane.connection.client().is_closed() {
-                self.drop_lost_write_handle(&mut primary);
-                return Err(lost_handle(id));
-            }
-            report_backend_pid(primary.lane.connection.client(), backend_pid).await;
-            let call = timeout.map(|per_call| (Instant::now(), per_call));
-            let statement = timed(
-                primary.lane.connection.session(),
-                self.timeout_plan(timeout),
-                true,
-                || guarded_statement(primary.lane.connection.client(), sql, caps),
-            )
-            .await;
-            let expiry = self.settings.limits.handle_expiry.value;
-            if primary.lane.connection.client().is_closed() {
-                self.drop_lost_write_handle(&mut primary);
-            } else if let Ok(handle) = Self::check_handle(&mut primary, id, principal) {
-                if statement.is_ok() {
-                    handle.statement_count += 1;
-                }
-                handle.touch(expiry, call);
-            }
-            return statement;
+            return self
+                .run_in_handle(id, principal, sql, caps, timeout, backend_pid)
+                .await;
         }
-        if self.pool.is_some() {
-            let lane = self.checkout().await?;
-            let _tracked = self.track(lane.connection.session())?;
-            report_backend_pid(lane.connection.client(), backend_pid).await;
-            return autocommit(
-                lane.connection.session(),
-                self.commit_probe(),
-                self.transaction_prefix(),
-                self.timeout_plan(timeout),
-                is_outside_transaction,
-                sql,
-                caps,
-            )
-            .await;
-        }
-        let mut primary = self.primary.lock().await;
-        self.expire_write_handle(&mut primary).await?;
-        self.ensure_alive(&mut primary).await?;
-        if let Some(open) = &primary.write_handle {
-            return Err(Error::HandleState {
-                handle: open.id.clone(),
-                state: "open; pass it as `transaction`, or commit or roll it back first".to_owned(),
-            });
-        }
-        sweep_expired(&mut primary.lane).await?;
-        finish_if_idle(&mut primary.lane).await?;
-        if !primary.lane.is_in_read_transaction {
-            let _tracked = self.track(primary.lane.connection.session())?;
-            report_backend_pid(primary.lane.connection.client(), backend_pid).await;
-            return autocommit(
-                primary.lane.connection.session(),
-                self.commit_probe(),
-                self.transaction_prefix(),
-                self.timeout_plan(timeout),
-                is_outside_transaction,
-                sql,
-                caps,
-            )
-            .await;
-        }
-        drop(primary);
-        let mut slot = self.secondary.lock().await;
-        self.ensure_secondary(&mut slot).await?;
-        let lane = slot.as_mut().ok_or_else(|| Error::ProtocolFailed {
-            detail: SECOND_CONNECTION_MISSING.to_owned(),
-        })?;
-        sweep_expired(lane).await?;
-        finish_if_idle(lane).await?;
-        if lane.is_in_read_transaction {
-            return Err(Error::HandleState {
-                handle: "cursors".to_owned(),
-                state: "open on both connections; close a cursor or let it expire before writing"
-                    .to_owned(),
-            });
-        }
-        let _tracked = self.track(lane.connection.session())?;
-        report_backend_pid(lane.connection.client(), backend_pid).await;
-        autocommit(
-            lane.connection.session(),
+        let held = self.write_lane().await?;
+        let session = held.session()?;
+        let _tracked = self.enter_write(held.view()?, sql, false).await?;
+        report_backend_pid(&session.client, backend_pid).await;
+        let outcome = autocommit(
+            session,
             self.commit_probe(),
-            self.transaction_prefix(),
+            self.transaction_prefix().as_deref(),
             self.timeout_plan(timeout),
             is_outside_transaction,
             sql,
             caps,
         )
-        .await
+        .await;
+        self.leave(&held, sql).await;
+        outcome
     }
 
     pub async fn copy_in(
@@ -1556,551 +1520,269 @@ impl Engine {
         payload: &[u8],
         principal: &str,
         handle: Option<&str>,
+        timeout: Option<Duration>,
     ) -> Result<u64> {
-        if self.pool.is_some() {
-            return self.pooled_copy_in(sql, payload, principal, handle).await;
+        let held = match handle {
+            Some(id) => self.handle_lane(id, principal).await?,
+            None => self.write_lane().await?,
+        };
+        let session = held.session()?;
+        let _tracked = self
+            .enter_write(held.view()?, sql, handle.is_some())
+            .await?;
+        let call = timeout.map(|per_call| (Instant::now(), per_call));
+        let prefix = self.transaction_prefix();
+        let plan = self.timeout_plan(timeout);
+        let copied_rows = timed(session, plan, handle.is_some(), || {
+            copy_in_on(
+                &session.client,
+                self.commit_probe(),
+                prefix.as_deref(),
+                handle.is_some(),
+                sql,
+                payload,
+            )
+        })
+        .await;
+        match handle {
+            Some(id) => self.note_statement(&held, id, principal, copied_rows.is_ok(), call),
+            None => self.leave(&held, sql).await,
         }
-        let mut primary = self.primary.lock().await;
-        self.expire_write_handle(&mut primary).await?;
-        self.ensure_alive(&mut primary).await?;
-        match (handle, &primary.write_handle) {
-            (Some(id), _) => {
-                Self::check_handle(&mut primary, id, principal)?;
-            }
-            (None, Some(open)) => {
-                return Err(Error::HandleState {
-                    handle: open.id.clone(),
-                    state: "open; pass it as `transaction`, or commit or roll it back first"
-                        .to_owned(),
-                });
-            }
-            (None, None) => {
-                sweep_expired(&mut primary.lane).await?;
-                finish_if_idle(&mut primary.lane).await?;
-                if primary.lane.is_in_read_transaction {
-                    return Err(Error::HandleState {
-                        handle: "cursors".to_owned(),
-                        state: "open; close a cursor or let it expire before a COPY".to_owned(),
-                    });
-                }
-            }
-        }
-        let _tracked = self.track(primary.lane.connection.session())?;
-        let rows = copy_in_on(
-            primary.lane.connection.client(),
-            self.commit_probe(),
-            self.transaction_prefix(),
-            handle.is_some(),
-            sql,
-            payload,
-        )
-        .await?;
-        if let Some(id) = handle
-            && let Ok(open) = Self::check_handle(&mut primary, id, principal)
-        {
-            open.statement_count += 1;
-            open.touch(self.settings.limits.handle_expiry.value, None);
-        }
-        Ok(rows)
+        copied_rows
     }
 
     pub async fn copy_out(&self, sql: &str, byte_cap: usize) -> Result<(Vec<u8>, bool)> {
-        let mut hold = self.read_hold().await?;
-        let lane = hold.lane()?;
-        let _tracked = self.track(lane.connection.session())?;
-        let copy = copy_out_on_lane(lane, self.transaction_prefix(), sql, byte_cap).await;
-        self.release_hold(hold).await;
-        copy
+        let mut held = self.read_lane().await?;
+        let _tracked = self.enter(held.view()?).await?;
+        let prefix = self.transaction_prefix();
+        let copied = copy_out_on_lane(held.lane()?, prefix.as_deref(), sql, byte_cap).await;
+        self.leave(&held, sql).await;
+        copied
     }
 
     pub async fn run_and_rollback(&self, sql: &str, caps: Caps) -> Result<ResultSet> {
-        if self.pool.is_some() {
-            let lane = self.checkout().await?;
-            let _tracked = self.track(lane.connection.session())?;
-            return run_then_rollback(
-                lane.connection.client(),
-                self.transaction_prefix(),
-                sql,
-                caps,
-            )
-            .await;
-        }
-        let mut primary = self.primary.lock().await;
-        self.expire_write_handle(&mut primary).await?;
-        self.ensure_alive(&mut primary).await?;
-        if let Some(open) = &primary.write_handle {
-            return Err(Error::HandleState {
-                handle: open.id.clone(),
-                state: "open; commit or roll it back before an EXPLAIN ANALYZE of a write"
-                    .to_owned(),
-            });
-        }
-        sweep_expired(&mut primary.lane).await?;
-        finish_if_idle(&mut primary.lane).await?;
-        if !primary.lane.is_in_read_transaction {
-            let _tracked = self.track(primary.lane.connection.session())?;
-            return run_then_rollback(
-                primary.lane.connection.client(),
-                self.transaction_prefix(),
-                sql,
-                caps,
-            )
-            .await;
-        }
-        drop(primary);
-        let mut slot = self.secondary.lock().await;
-        self.ensure_secondary(&mut slot).await?;
-        let lane = slot.as_mut().ok_or_else(|| Error::ProtocolFailed {
-            detail: SECOND_CONNECTION_MISSING.to_owned(),
-        })?;
-        sweep_expired(lane).await?;
-        finish_if_idle(lane).await?;
-        if lane.is_in_read_transaction {
-            return Err(Error::HandleState {
-                handle: "cursors".to_owned(),
-                state: "open on both connections; close a cursor or let it expire first".to_owned(),
-            });
-        }
-        let _tracked = self.track(lane.connection.session())?;
-        run_then_rollback(
-            lane.connection.client(),
-            self.transaction_prefix(),
+        let held = self.unbound_lane().await?;
+        let _tracked = self.enter(held.view()?).await?;
+        let session = held.session()?;
+        let outcome = run_then_rollback(
+            &session.client,
+            self.transaction_prefix().as_deref(),
             sql,
             caps,
         )
-        .await
+        .await;
+        self.leave(&held, sql).await;
+        outcome
     }
 
     pub async fn release_everything(&self) -> Result<()> {
         let mut failure = None;
-        {
-            let mut primary = self.primary.lock().await;
-            if let Some(handle) = primary.write_handle.take() {
-                if !primary.lane.connection.client().is_closed() {
-                    let _ = primary
-                        .lane
-                        .connection
-                        .client()
-                        .batch_execute("ROLLBACK")
-                        .await;
-                }
-                self.note_ended(
-                    &handle.id,
-                    &handle.principal,
-                    HandleState::RolledBack,
-                    EndReason::Shutdown,
-                );
-                self.note_closed(&mut primary.closed, handle.id, HandleState::RolledBack);
-            }
-            if primary.lane.connection.client().is_closed() {
-                primary.lane.forget_state();
-            } else if let Err(error) = rollback_all(&mut primary.lane).await {
-                failure = Some(error);
-            }
-        }
-        if let Some(lane) = self.secondary.lock().await.as_mut() {
-            if lane.connection.client().is_closed() {
-                lane.forget_state();
-            } else if let Err(error) = rollback_all(lane).await {
+        let released =
+            futures_util::future::join_all(self.all_lanes().into_iter().map(|shared_lane| async {
+                let mut held = self.wait_for(shared_lane).await;
+                self.release_lane(&mut held).await
+            }))
+            .await;
+        for outcome in released {
+            if let Err(error) = outcome {
                 failure.get_or_insert(error);
             }
         }
-        *self.progress.lock().await = None;
-        let mut pinned_lanes = self.pinned.lock().await;
-        for lane in pinned_lanes.iter_mut() {
-            if lane.connection.client().is_closed() {
-                lane.forget_state();
-            } else {
-                let _ = rollback_all(lane).await;
-            }
-        }
-        pinned_lanes.clear();
-        {
-            let mut handles = self.pooled_handles.lock().await;
-            let open_handles: Vec<(String, PooledSlot)> = handles.open.drain().collect();
-            for (id, slot) in open_handles {
-                let held = slot.held.lock().await;
-                if !held.lane.connection.client().is_closed() {
-                    let _ = held
-                        .lane
-                        .connection
-                        .client()
-                        .batch_execute("ROLLBACK")
-                        .await;
-                }
-                self.note_ended(
-                    &id,
-                    &slot.principal,
-                    HandleState::RolledBack,
-                    EndReason::Shutdown,
-                );
-                self.note_closed(&mut handles.closed, id, HandleState::RolledBack);
-            }
-        }
-        if let Some(pool) = &self.pool {
+        *self.shared.progress.lock().await = None;
+        if let Some(pool) = &self.shared.pool {
             pool.close();
         }
         failure.map_or(Ok(()), Err)
     }
 
-    async fn pooled_sweep(&self, handles: &mut PooledHandles) -> usize {
-        let now = Instant::now();
-        let mut expired_guards = Vec::new();
-        for (id, slot) in &handles.open {
-            if let Ok(guard) = Arc::clone(&slot.held).try_lock_owned()
-                && guard.handle.deadline() <= now
-            {
-                expired_guards.push((id.clone(), guard));
-            }
-        }
-        let expired_count = expired_guards.len();
-        for (id, guard) in expired_guards {
-            handles.open.remove(&id);
-            let reason = guard.handle.expiry_reason(now);
-            roll_back_ignoring_failure(guard.lane.connection.client()).await;
-            self.note_ended(&id, &guard.handle.principal, HandleState::Expired, reason);
-            self.note_closed(&mut handles.closed, id, HandleState::Expired);
-        }
-        expired_count
-    }
-
-    fn open_handle_for(handles: &PooledHandles, principal: &str) -> Option<String> {
-        handles
+    async fn release_lane(&self, held: &mut HeldLane<'_>) -> Result<()> {
+        let shared_lane = held.shared_lane();
+        let handle = self
+            .handle_registry()
             .open
             .iter()
-            .find(|(_, slot)| slot.principal == principal)
-            .map(|(id, _)| id.clone())
-    }
-
-    async fn pooled_begin(&self, principal: &str) -> Result<HandleStatus> {
-        {
-            let mut handles = self.pooled_handles.lock().await;
-            self.pooled_sweep(&mut handles).await;
-            if let Some(open) = Self::open_handle_for(&handles, principal) {
-                return Err(second_handle(open));
+            .find(|(_, open)| Arc::ptr_eq(&open.shared_lane, &shared_lane))
+            .map(|(id, _)| id.clone());
+        let is_lost = held.is_lost();
+        if let Some(id) = handle {
+            if !is_lost {
+                let _ = end_block(held.session()?).await;
             }
-            if let Some(pool) = &self.pool
-                && handles.open.len() >= handle_cap(pool.status().max_size)
-            {
-                return Err(Error::HandleState {
-                    handle: "pool".to_owned(),
-                    state: format!(
-                        "at its limit; {} of the {} pooled connections hold open transaction handles, and the rest stay free for other calls",
-                        handles.open.len(),
-                        pool.status().max_size
-                    ),
-                });
-            }
-        }
-        let lane = self.checkout().await?;
-        let _tracked = self.track(lane.connection.session())?;
-        lane.connection
-            .client()
-            .batch_execute(&begin_statement(self.transaction_prefix()))
-            .await
-            .map_err(|error| describe_sqlstate(&error))?;
-        let handle = self.new_write_handle(principal);
-        let handle_status = Self::describe_handle(&handle);
-        let mut handles = self.pooled_handles.lock().await;
-        if let Some(open) = Self::open_handle_for(&handles, principal) {
-            roll_back_ignoring_failure(lane.connection.client()).await;
-            return Err(second_handle(open));
-        }
-        handles.open.insert(
-            handle.id.clone(),
-            PooledSlot {
-                principal: principal.to_owned(),
-                held: Arc::new(Mutex::new(PooledHandle { lane, handle })),
-            },
-        );
-        Ok(handle_status)
-    }
-
-    async fn pooled_status(&self, id: &str, principal: &str) -> Result<HandleStatus> {
-        let held = {
-            let mut handles = self.pooled_handles.lock().await;
-            self.pooled_sweep(&mut handles).await;
-            match handles.open.get(id) {
-                Some(slot) if slot.principal == principal => Arc::clone(&slot.held),
-                Some(_) => return Err(owned_by_another(id)),
-                None => return closed_handle_status(&handles.closed, id),
-            }
-        };
-        let guard = held.lock().await;
-        if guard.lane.connection.client().is_closed() {
-            drop(guard);
-            self.pooled_lose(id).await;
-            return Err(lost_handle(id));
-        }
-        Ok(Self::describe_handle(&guard.handle))
-    }
-
-    async fn pooled_lookup(&self, id: &str, principal: &str) -> Result<Arc<Mutex<PooledHandle>>> {
-        let mut handles = self.pooled_handles.lock().await;
-        self.pooled_sweep(&mut handles).await;
-        match handles.open.get(id) {
-            Some(slot) if slot.principal == principal => Ok(Arc::clone(&slot.held)),
-            Some(_) => Err(owned_by_another(id)),
-            None => Err(Error::HandleState {
-                handle: id.to_owned(),
-                state: handles
-                    .closed
-                    .get(id)
-                    .map_or("unknown", |closed_handle| closed_handle.state.as_str())
-                    .to_owned(),
-            }),
-        }
-    }
-
-    async fn pooled_lose(&self, id: &str) {
-        let mut handles = self.pooled_handles.lock().await;
-        if let Some(slot) = handles.open.remove(id) {
-            self.note_ended(
-                id,
-                &slot.principal,
-                HandleState::Lost,
-                EndReason::ConnectionLost,
+            self.end_handle(
+                &mut self.handle_registry(),
+                &id,
+                HandleState::RolledBack,
+                Some(EndReason::Shutdown),
             );
-            self.note_closed(&mut handles.closed, id.to_owned(), HandleState::Lost);
         }
-    }
-
-    async fn pooled_finish(
-        &self,
-        id: &str,
-        principal: &str,
-        statement: &str,
-        state: HandleState,
-    ) -> Result<HandleStatus> {
-        let held = {
-            let mut handles = self.pooled_handles.lock().await;
-            self.pooled_sweep(&mut handles).await;
-            match handles.open.get(id) {
-                Some(slot) if slot.principal == principal => {}
-                Some(_) => return Err(owned_by_another(id)),
-                None => {
-                    return Err(Error::HandleState {
-                        handle: id.to_owned(),
-                        state: handles
-                            .closed
-                            .get(id)
-                            .map_or("unknown", |closed_handle| closed_handle.state.as_str())
-                            .to_owned(),
-                    });
-                }
-            }
-            handles.open.remove(id).map(|slot| slot.held)
+        let Ok(lane) = held.lane() else {
+            return Ok(());
         };
-        let Some(held) = held else {
-            return Err(Error::HandleState {
-                handle: id.to_owned(),
-                state: "unknown".to_owned(),
-            });
+        if is_lost {
+            lane.forget_state();
+            return Ok(());
+        }
+        rollback_all(lane).await
+    }
+}
+
+async fn send_cancel(cancellers: Vec<crate::connect::Canceller>) -> Result<()> {
+    let sent = cancellers.iter().map(crate::connect::Canceller::cancel);
+    futures_util::future::join_all(sent)
+        .await
+        .into_iter()
+        .collect()
+}
+
+async fn end_block(session: &Session) -> Result<()> {
+    let client = &session.client;
+    let Err(first) = client.batch_execute("ROLLBACK").await else {
+        return Ok(());
+    };
+    if client.is_closed() || client.batch_execute("ROLLBACK").await.is_ok() {
+        return Ok(());
+    }
+    session.close();
+    Err(describe_sqlstate(&first))
+}
+
+async fn connect_to_fallback_database(settings: &Settings, hints: &Hints) -> Option<Session> {
+    for database in FALLBACK_DATABASES {
+        let Ok(fallback_settings) = settings.for_database(database) else {
+            continue;
         };
-        let guard = held.lock().await;
-        if guard.lane.connection.client().is_closed() {
-            drop(guard);
-            let mut handles = self.pooled_handles.lock().await;
-            self.note_closed(&mut handles.closed, id.to_owned(), HandleState::Lost);
-            return Err(lost_handle(id));
-        }
-        let _tracked = self.track(guard.lane.connection.session())?;
-        let outcome = finish_block(
-            guard.lane.connection.client(),
-            self.commit_probe(),
-            id,
-            statement,
-        )
-        .await;
-        let mut handle_status = Self::describe_handle(&guard.handle);
-        let is_closed = guard.lane.connection.client().is_closed();
-        drop(guard);
-        let mut handles = self.pooled_handles.lock().await;
-        match outcome {
-            Ok(()) => {
-                handle_status.state = state;
-                handle_status.expires_in_seconds = 0;
-                self.note_closed(&mut handles.closed, id.to_owned(), state);
-                Ok(handle_status)
-            }
-            Err(error) => {
-                let settled_state = if is_closed {
-                    HandleState::Lost
-                } else {
-                    HandleState::RolledBack
-                };
-                self.note_closed(&mut handles.closed, id.to_owned(), settled_state);
-                Err(error)
-            }
-        }
-    }
-
-    async fn pooled_on_handle<C, F>(
-        &self,
-        id: &str,
-        principal: &str,
-        check: C,
-        update: F,
-        statement: &str,
-    ) -> Result<HandleStatus>
-    where
-        C: FnOnce(&WriteHandle) -> Result<()>,
-        F: FnOnce(&mut WriteHandle),
-    {
-        let held = self.pooled_lookup(id, principal).await?;
-        let mut guard = held.lock().await;
-        check(&guard.handle)?;
-        if guard.lane.connection.client().is_closed() {
-            drop(guard);
-            self.pooled_lose(id).await;
-            return Err(lost_handle(id));
-        }
-        let _tracked = self.track(guard.lane.connection.session())?;
-        guard
-            .lane
-            .connection
-            .client()
-            .batch_execute(statement)
-            .await
-            .map_err(|error| describe_sqlstate(&error))?;
-        update(&mut guard.handle);
-        guard
-            .handle
-            .touch(self.settings.limits.handle_expiry.value, None);
-        Ok(Self::describe_handle(&guard.handle))
-    }
-
-    async fn pooled_run_in_handle(
-        &self,
-        id: &str,
-        principal: &str,
-        sql: &str,
-        caps: Caps,
-        timeout: Option<Duration>,
-    ) -> Result<ResultSet> {
-        let held = self.pooled_lookup(id, principal).await?;
-        let mut guard = held.lock().await;
-        if guard.lane.connection.client().is_closed() {
-            drop(guard);
-            self.pooled_lose(id).await;
-            return Err(lost_handle(id));
-        }
-        let _tracked = self.track(guard.lane.connection.session())?;
-        let client = guard.lane.connection.client();
-        let call = timeout.map(|per_call| (Instant::now(), per_call));
-        let statement = timed(
-            guard.lane.connection.session(),
-            self.timeout_plan(timeout),
-            true,
-            || guarded_statement(client, sql, caps),
-        )
-        .await;
-        if guard.lane.connection.client().is_closed() {
-            drop(guard);
-            self.pooled_lose(id).await;
-        } else {
-            if statement.is_ok() {
-                guard.handle.statement_count += 1;
-            }
-            guard
-                .handle
-                .touch(self.settings.limits.handle_expiry.value, call);
-        }
-        statement
-    }
-
-    async fn pooled_copy_in(
-        &self,
-        sql: &str,
-        payload: &[u8],
-        principal: &str,
-        handle: Option<&str>,
-    ) -> Result<u64> {
-        let Some(id) = handle else {
-            let lane = self.checkout().await?;
-            let _tracked = self.track(lane.connection.session())?;
-            return copy_in_on(
-                lane.connection.client(),
-                self.commit_probe(),
-                self.transaction_prefix(),
-                false,
-                sql,
-                payload,
-            )
+        let opened = Connector::new(Arc::new(fallback_settings))
+            .with_ssh_hints(hints.clone())
+            .connect()
             .await;
+        match opened {
+            Ok(session) => return Some(session),
+            Err(error) => tracing::debug!(%error, database, "no connection beside the database"),
+        }
+    }
+    None
+}
+
+pub const FALLBACK_DATABASES: [&str; 2] = ["postgres", "template1"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    Busy,
+    Absent,
+    Unreachable,
+}
+
+fn describe_unopened(error: Error, database: &str, role: &str) -> Error {
+    let Error::ConnectFailed { source, .. } = &error else {
+        return error;
+    };
+    let Some(refusal) = source
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::as_db_error)
+    else {
+        return error;
+    };
+    match refusal.code().code() {
+        "3D000" => Error::ArgumentInvalid {
+            argument: "database".to_owned(),
+            detail: format!("this server has no database `{database}`"),
+        },
+        "42501" => Error::PrivilegeMissing {
+            role: role.to_owned(),
+            privilege: format!("CONNECT on the database `{database}`"),
+            statement: format!(
+                "GRANT CONNECT ON DATABASE {} TO {}",
+                crate::render::quote_identifier(database),
+                crate::render::quote_identifier(role)
+            ),
+        },
+        code => Error::SqlFailed {
+            sqlstate: Some(code.to_owned()),
+            message: crate::shape::sanitize(refusal.message()),
+        },
+    }
+}
+
+const FUNCTIONS_WITHOUT_A_TRACE: [&str; 40] = [
+    "abs",
+    "array_agg",
+    "array_length",
+    "avg",
+    "ceil",
+    "concat",
+    "count",
+    "current_setting",
+    "date_trunc",
+    "dense_rank",
+    "floor",
+    "format",
+    "format_type",
+    "generate_series",
+    "json_agg",
+    "json_build_object",
+    "jsonb_agg",
+    "jsonb_build_object",
+    "lag",
+    "lead",
+    "left",
+    "length",
+    "lower",
+    "max",
+    "md5",
+    "min",
+    "now",
+    "pg_get_expr",
+    "pg_size_pretty",
+    "pg_total_relation_size",
+    "quote_ident",
+    "rank",
+    "replace",
+    "round",
+    "row_number",
+    "string_agg",
+    "sum",
+    "to_char",
+    "unnest",
+    "upper",
+];
+
+fn may_change_the_session(sql: &str) -> bool {
+    use pg_query::protobuf::Token;
+    let Ok(scanned) = pg_query::scan(sql) else {
+        return true;
+    };
+    let text = |token: &pg_query::protobuf::ScanToken| {
+        let (start, end) = (
+            usize::try_from(token.start).ok()?,
+            usize::try_from(token.end).ok()?,
+        );
+        sql.get(start..end)
+    };
+    let does_call = |pair: &[pg_query::protobuf::ScanToken]| {
+        let [name, bracket] = pair else {
+            return false;
         };
-        let held = self.pooled_lookup(id, principal).await?;
-        let mut guard = held.lock().await;
-        if guard.lane.connection.client().is_closed() {
-            drop(guard);
-            self.pooled_lose(id).await;
-            return Err(lost_handle(id));
-        }
-        let _tracked = self.track(guard.lane.connection.session())?;
-        let rows = copy_in_on(
-            guard.lane.connection.client(),
-            self.commit_probe(),
-            self.transaction_prefix(),
-            true,
-            sql,
-            payload,
+        name.token() == Token::Ident
+            && bracket.token() == Token::Ascii40
+            && !text(name).is_some_and(|name| {
+                FUNCTIONS_WITHOUT_A_TRACE
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known))
+            })
+    };
+    scanned.tokens.iter().any(|token| {
+        matches!(
+            token.token(),
+            Token::Do | Token::Call | Token::Refresh | Token::Listen
         )
-        .await?;
-        guard.handle.statement_count += 1;
-        guard
-            .handle
-            .touch(self.settings.limits.handle_expiry.value, None);
-        Ok(rows)
-    }
-}
-
-enum LaneHold<'a> {
-    Pooled(Box<Lane>),
-    Primary(tokio::sync::MutexGuard<'a, Primary>),
-    Secondary(tokio::sync::MutexGuard<'a, Option<Lane>>),
-}
-
-impl LaneHold<'_> {
-    fn lane(&mut self) -> Result<&mut Lane> {
-        match self {
-            Self::Pooled(lane) => Ok(lane),
-            Self::Primary(primary) => Ok(&mut primary.lane),
-            Self::Secondary(slot) => slot.as_mut().ok_or_else(|| Error::ProtocolFailed {
-                detail: SECOND_CONNECTION_MISSING.to_owned(),
-            }),
-        }
-    }
-}
-
-const fn handle_cap(pool_size: usize) -> usize {
-    if pool_size > 1 { pool_size - 1 } else { 1 }
+    }) || scanned.tokens.windows(2).any(does_call)
 }
 
 fn begin_statement(transaction_prefix: Option<&str>) -> String {
     match transaction_prefix {
         Some(transaction_prefix) => format!("BEGIN; {transaction_prefix}"),
         None => "BEGIN".to_owned(),
-    }
-}
-
-fn owned_by_another(id: &str) -> Error {
-    Error::HandleState {
-        handle: id.to_owned(),
-        state: "owned by another principal".to_owned(),
-    }
-}
-
-fn lost_handle(id: &str) -> Error {
-    Error::HandleState {
-        handle: id.to_owned(),
-        state: "lost".to_owned(),
-    }
-}
-
-fn second_handle(open: String) -> Error {
-    Error::HandleState {
-        handle: open,
-        state: "open; commit or roll it back before opening another".to_owned(),
     }
 }
 
@@ -2193,7 +1875,7 @@ async fn commit_checked(
 }
 
 async fn lost_commit_outcome(connector: &Connector, transaction: String) -> CommitResult {
-    let session = match connector.connect().await {
+    let session = match Box::pin(connector.connect()).await {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(%error, transaction, "the commit outcome could not be checked");
@@ -2232,23 +1914,13 @@ async fn lost_commit_outcome(connector: &Connector, transaction: String) -> Comm
     }
 }
 
-async fn finish_block(
-    client: &tokio_postgres::Client,
-    probe: Option<&Connector>,
-    id: &str,
-    statement: &str,
-) -> Result<()> {
-    if statement != "COMMIT" {
-        return client
-            .batch_execute(statement)
-            .await
-            .map_err(|error| describe_sqlstate(&error));
-    }
+async fn commit_block(session: &Session, probe: Option<&Connector>, id: &str) -> Result<()> {
     let rolled_back = |state: String| Error::HandleState {
         handle: id.to_owned(),
         state,
+        trouble: HandleTrouble::Ended,
     };
-    match commit_checked(client, probe).await {
+    match commit_checked(&session.client, probe).await {
         Ok(CommitResult::Committed) => Ok(()),
         Ok(CommitResult::NeverSent) => Err(rolled_back(
             "rolled back: the connection closed before COMMIT was sent, so nothing was committed"
@@ -2259,7 +1931,7 @@ async fn finish_block(
         ))),
         Ok(CommitResult::Unknown { transaction }) => Err(CommitResult::unknown_error(transaction)),
         Err(error) => {
-            roll_back_ignoring_failure(client).await;
+            let _ = end_block(session).await;
             if block_aborted(&error) {
                 return Err(rolled_back(
                     "aborted by a failed statement; it was rolled back and nothing was committed"
@@ -2271,32 +1943,6 @@ async fn finish_block(
     }
 }
 
-async fn roll_back_ignoring_failure(client: &tokio_postgres::Client) {
-    if client.is_closed() {
-        return;
-    }
-    if let Err(error) = client.batch_execute("ROLLBACK").await {
-        tracing::warn!(%error, "the transaction could not be rolled back after a failed check");
-    }
-}
-
-fn closed_handle_status(closed: &BTreeMap<String, ClosedHandle>, id: &str) -> Result<HandleStatus> {
-    match closed.get(id) {
-        Some(entry) => Ok(HandleStatus {
-            id: id.to_owned(),
-            state: entry.state,
-            principal: String::new(),
-            savepoints: Vec::new(),
-            statement_count: 0,
-            expires_in_seconds: 0,
-        }),
-        None => Err(Error::HandleState {
-            handle: id.to_owned(),
-            state: "unknown".to_owned(),
-        }),
-    }
-}
-
 fn check_savepoint(handle: &WriteHandle, id: &str, name: &str) -> Result<()> {
     if handle.savepoints.iter().any(|known| known == name) {
         return Ok(());
@@ -2304,6 +1950,7 @@ fn check_savepoint(handle: &WriteHandle, id: &str, name: &str) -> Result<()> {
     Err(Error::HandleState {
         handle: id.to_owned(),
         state: format!("holding no savepoint named `{name}`"),
+        trouble: HandleTrouble::NoSavepoint,
     })
 }
 
@@ -2317,10 +1964,7 @@ fn check_cursor_owner(lane: &Lane, id: &str, principal: &str) -> Result<()> {
     match lane.cursors.get(id) {
         Some(cursor) if cursor.principal == principal => Ok(()),
         Some(_) => Err(owned_by_another(id)),
-        None => Err(Error::HandleState {
-            handle: id.to_owned(),
-            state: HANDLE_UNKNOWN.to_owned(),
-        }),
+        None => Err(unknown_cursor(id)),
     }
 }
 
@@ -2546,16 +2190,6 @@ async fn copy_out_on_lane(
     outcome
 }
 
-fn summaries(lane: &Lane, now: Instant) -> Vec<CursorSummary> {
-    lane.cursors
-        .iter()
-        .map(|(id, cursor)| CursorSummary {
-            id: id.clone(),
-            expires_in_seconds: cursor.expires_at.saturating_duration_since(now).as_secs(),
-        })
-        .collect()
-}
-
 async fn query_rows(
     client: &tokio_postgres::Client,
     sql: &str,
@@ -2580,26 +2214,33 @@ async fn query_rows(
     Ok(rows)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CursorOwner<'a> {
+    principal: &'a str,
+    schema: &'a str,
+}
+
 async fn read_on_lane(
     lane: &mut Lane,
     transaction_prefix: Option<&str>,
     sql: &str,
-    owner: Option<&str>,
+    owner: Option<CursorOwner<'_>>,
     caps: Caps,
     expiry: Duration,
 ) -> Result<ResultSet> {
     sweep_expired(lane).await?;
     if owner.is_some() && lane.cursors.len() >= CURSOR_CAP {
         return Err(Error::HandleState {
-            handle: "cursors".to_owned(),
+            handle: CURSORS.to_owned(),
             state: format!(
                 "at the cap of {CURSOR_CAP} open cursors on this connection; fetch one to the end, close it, or let it expire"
             ),
+            trouble: HandleTrouble::CursorsOpen,
         });
     }
     begin_read(lane, transaction_prefix).await?;
     let outcome = match owner {
-        Some(principal) => read_through_cursor(lane, sql, principal, caps, expiry).await,
+        Some(owner) => read_through_cursor(lane, sql, owner, caps, expiry).await,
         None => guarded_statement(lane.connection.client(), sql, caps)
             .await
             .map(|mut rows| {
@@ -2618,10 +2259,7 @@ async fn fetch_on_lane(
     expiry: Duration,
 ) -> Result<ResultSet> {
     let Some(cursor) = lane.cursors.get_mut(id) else {
-        return Err(Error::HandleState {
-            handle: id.to_owned(),
-            state: HANDLE_UNKNOWN.to_owned(),
-        });
+        return Err(unknown_cursor(id));
     };
     let name = cursor.name.clone();
     let columns = cursor.columns.clone();
@@ -2666,7 +2304,7 @@ async fn fetch_on_lane(
 async fn read_through_cursor(
     lane: &mut Lane,
     sql: &str,
-    principal: &str,
+    owner: CursorOwner<'_>,
     caps: Caps,
     expiry: Duration,
 ) -> Result<ResultSet> {
@@ -2729,7 +2367,9 @@ async fn read_through_cursor(
             id.clone(),
             Cursor {
                 name,
-                principal: principal.to_owned(),
+                sql: sql.to_owned(),
+                schema: owner.schema.to_owned(),
+                principal: owner.principal.to_owned(),
                 columns,
                 estimate,
                 expires_at: Instant::now() + expiry,
@@ -2812,30 +2452,6 @@ async fn close_cursor_now(lane: &mut Lane, id: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-async fn prune_pinned(pinned_lanes: &mut Vec<Lane>) -> usize {
-    let mut swept = 0;
-    for lane in pinned_lanes.iter_mut() {
-        if lane.connection.client().is_closed() {
-            lane.forget_state();
-            continue;
-        }
-        match sweep_expired(lane).await {
-            Ok(count) => swept += count,
-            Err(error) => {
-                tracing::debug!(%error, "a pinned cursor could not be closed");
-                lane.forget_state();
-                continue;
-            }
-        }
-        if let Err(error) = finish_if_idle(lane).await {
-            tracing::debug!(%error, "a pinned read transaction could not be finished");
-            lane.forget_state();
-        }
-    }
-    pinned_lanes.retain(|lane| !lane.cursors.is_empty() && !lane.connection.client().is_closed());
-    swept
 }
 
 async fn sweep_expired(lane: &mut Lane) -> Result<usize> {
@@ -2996,15 +2612,15 @@ impl TimeoutPlan {
     }
 }
 
-async fn timed<F, Fut>(
+async fn timed<T, F, Fut>(
     session: &Session,
     plan: TimeoutPlan,
     is_inside_transaction: bool,
     run: F,
-) -> Result<ResultSet>
+) -> Result<T>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<ResultSet>>,
+    Fut: Future<Output = Result<T>>,
 {
     let Some(per_call) = plan.per_call else {
         return run().await;
@@ -3034,9 +2650,9 @@ where
     statement
 }
 
-async fn cancel_after<Fut>(session: &Session, limit: Duration, run: Fut) -> Result<ResultSet>
+async fn cancel_after<T, Fut>(session: &Session, limit: Duration, run: Fut) -> Result<T>
 where
-    Fut: Future<Output = Result<ResultSet>>,
+    Fut: Future<Output = Result<T>>,
 {
     let mut run = std::pin::pin!(run);
     tokio::select! {
@@ -3239,6 +2855,11 @@ mod tests {
     }
 
     async fn live_connector() -> Option<(Connector, tempfile::TempDir)> {
+        let (settings, directory) = live_settings()?;
+        Some((Connector::new(settings), directory))
+    }
+
+    fn live_settings() -> Option<(Arc<Settings>, tempfile::TempDir)> {
         let dsn = std::env::var("OWNPG_TEST_DSN")
             .ok()
             .filter(|text| !text.trim().is_empty())?;
@@ -3260,7 +2881,60 @@ mod tests {
             },
         )
         .unwrap();
-        Some((Connector::new(Arc::new(settings)), directory))
+        Some((Arc::new(settings), directory))
+    }
+
+    #[tokio::test]
+    async fn the_features_follow_the_server_after_an_upgrade_in_place() {
+        let Some((settings, _directory)) = live_settings() else {
+            eprintln!("OWNPG_TEST_DSN is not set; the live database test is skipped");
+            return;
+        };
+        let caps = Caps {
+            row_cap: 1,
+            byte_cap: 1_000,
+            cell_cap: 1_000,
+        };
+        for is_pooled in [false, true] {
+            let engine = if is_pooled {
+                Engine::start_pooled(Arc::clone(&settings), Hints::default()).await
+            } else {
+                Engine::start(Arc::clone(&settings), Hints::default()).await
+            }
+            .unwrap();
+            let server_major = engine.features().major();
+            lock(&engine.shared.details).server_version_num = 90_600;
+            assert_eq!(engine.features().major(), 9);
+            engine.release_connections().await;
+            engine.run_read("SELECT 1", caps).await.unwrap();
+            assert_eq!(
+                engine.features().major(),
+                server_major,
+                "pooled {is_pooled}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_statement_that_can_leave_something_is_cleaned_up_after() {
+        for quiet in [
+            "SELECT count(*), max(a) FROM t WHERE lower(b) = 'x'",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 'f(1)', \"count\" FROM t",
+        ] {
+            assert!(!may_change_the_session(quiet), "{quiet}");
+        }
+        for loud in [
+            "SELECT app.leave()",
+            "SELECT leave (1)",
+            "SELECT count(leave(a)) FROM t",
+            "CALL p()",
+            "DO $$ BEGIN END $$",
+            "SELECT \"Leave\"(1)",
+            "LISTEN jobs",
+        ] {
+            assert!(may_change_the_session(loud), "{loud}");
+        }
     }
 
     async fn finished_transaction(connector: &Connector, end: &str) -> String {
@@ -3307,7 +2981,7 @@ mod tests {
             .batch_execute("SELECT 1/0")
             .await
             .unwrap_err();
-        let error = finish_block(&session.client, Some(&connector), "h", "COMMIT")
+        let error = commit_block(&session, Some(&connector), "h")
             .await
             .unwrap_err();
         assert!(
@@ -3357,6 +3031,7 @@ mod tests {
         WriteHandle {
             id: "h".to_owned(),
             principal: "p".to_owned(),
+            is_opened_by_tool: false,
             savepoints: Vec::new(),
             statement_count: 0,
             expires_at: now + idle,

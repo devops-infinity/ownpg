@@ -14,10 +14,10 @@ OwnPG resolves each setting from the first source that names it:
 
 `ownpg config path` prints the profile file path and the data and log directories. `ownpg config init` writes a starter file, and `ownpg config init --force` replaces one that exists. A profile is one `[profiles.<name>]` table.
 
-Two switches belong to the operator, and both are off by default. A caller cannot change either.
+Two switches belong to the operator. A caller cannot change either.
 
-- `allow_masking_changes` (or `OWNPG_ALLOW_MASKING_CHANGES`) loads `pg_masking_rules_set`, the tool that replaces the column masking rules. Without it a caller can only read the rules, and you edit `masking.json` yourself.
-- `require_migration_approval` (or `OWNPG_REQUIRE_MIGRATION_APPROVAL`) makes `pg_migration_apply` refuse a file that comes without an approved `approval_id`.
+- `allow_masking_changes` (or `OWNPG_ALLOW_MASKING_CHANGES`) is on by default, so a caller with the write scope can replace the column masking rules with `pg_masking_rules_set`. Set it to off to lock the rules: a caller can then only read them, and you edit `masking.json` yourself.
+- `require_migration_approval` (or `OWNPG_REQUIRE_MIGRATION_APPROVAL`) is off by default. Set it to on to make `pg_migration_apply` refuse a file that comes without an approved `approval_id`.
 
 A profile covers the mode, the database, the schema, the connection string, TLS, timeouts, row and byte caps, the strict-role check, the extra tool groups, the audit log, and SSH. `ownpg man` lists every key.
 
@@ -26,19 +26,22 @@ A profile covers the mode, the database, the schema, the connection string, TLS,
 - A password comes from `OWNPG_PASSWORD`, a whole connection string in `OWNPG_DSN`, a profile stored in the OS keychain, or the libpq sources. Never pass a password as a flag.
 - `ownpg config set-password <name>` reads a password without echo and stores it in the platform keychain. `ownpg config unset-password <name>` removes it. The SSH key passphrase has the matching `set-ssh-passphrase` and `unset-ssh-passphrase` commands.
 - A keychain entry belongs to the profile file and to the user, host, and port it was saved for. `keychain_scope = "target"` shares one entry across profile files that point at the same server.
-- A bearer token file must be readable by its owner only, or the server refuses to start.
+- A bearer token file should be readable by its owner only (`chmod 600`). The server serves with another mode and warns in the log.
 
 ## The connection
 
-- `--database` is required. `--schema` defaults to `public`. `--mode` defaults to `read-only`.
-- `--host`, `--port`, and `--user` set the server and the role. A whole libpq connection string in `OWNPG_DSN` overrides them.
+- `--database` is required. It is the database a call works in when it names no other.
+- `--schema` defaults to `public`. When you set it, on any layer, the server is limited to that schema in every database. When you leave it out, every schema the role can reach is open and `public` is only the default.
+- `--mode` defaults to `read-write`. `--mode read-only` loads the tools that read and holds every statement to reading.
+- A call with `database` opens connections to that database of the same server on demand, with the same role. At most eight databases stay open beside the served one, and one without work is closed after two minutes. A password file is read again for the line of that database.
+- `--host`, `--port`, and `--user` set the server and the role. A whole libpq connection string in `OWNPG_DSN` fills in what no flag, `OWNPG_*` variable, or profile key sets, and wins over the libpq variables and files.
 - `--sslmode` takes the libpq meaning of each value and defaults to `prefer`. `--sslrootcert` takes a file or `system` for the platform trust store. A connection to a loopback address or a Unix socket logs no TLS warning; a remote host with an unverified or unencrypted connection logs one.
-- `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion, with the built-in client or the system `ssh` command. `--ssh-trust-new-host` records an unknown host key on first use.
+- `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion, with the built-in client or the system `ssh` command. A host on a local address (as defined under [HTTP settings](#http-settings)) has its key recorded in the known hosts file on first use; `--ssh-trust-new-host` does the same for a public host. A key that differs from the recorded one is always refused.
 - `--strict-role` refuses to start as a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`. It is on by default with `--http`.
 
 ## Tool groups
 
-The read tools load by default. The write and transaction tools load on their own in a write-only or read-write mode. `--tools` (or `OWNPG_TOOLS`) adds the DDL, role, maintenance, monitoring, and host groups. A group the access mode does not allow is refused at startup. In write-only mode, the host tools that read rows or roles out (`pg_dump`, `pg_dumpall_globals`, `pg_basebackup`, and `pg_backup_run`) are not loaded, and `pg_copy` with direction out is refused.
+Every group the access mode allows loads on its own: read, write, transactions, ddl, roles, maintenance, monitoring, and host in read-write mode, and read, monitoring, and host in read-only mode. `--tools` (or `OWNPG_TOOLS`) names the optional groups to load when you want fewer. The read tools always load, and so do the write and transaction tools in a mode that writes. A named group the access mode does not allow is refused at startup. A host tool whose PostgreSQL program is missing still loads: its call answers `host_binary.missing` with what works in its place. In write-only mode, the host tools that read rows or roles out (`pg_dump`, `pg_dumpall_globals`, `pg_basebackup`, and `pg_backup_run`) are not loaded, and `pg_copy` with direction out is refused.
 
 ## Limits
 
@@ -52,10 +55,12 @@ Each limit is an environment variable in seconds or a count.
 
 - `--http` turns on the listener. `--bind` sets the address and defaults to `127.0.0.1:8765`. `--auth` is `none`, `bearer`, or `oauth`.
 - `OWNPG_PUBLIC_URL`, `OWNPG_ALLOWED_HOSTS`, `OWNPG_ALLOWED_ORIGINS`, and `OWNPG_TRUSTED_PROXIES` control the public address and the requests that are admitted.
+- With no list set, `/v1` and `/metrics` accept any `Host` and `Origin`. `/mcp` accepts the bind address, the public URL, and every local address or name, so a client on the same network needs no list. Local means loopback, a private or link-local address, `100.64.0.0/10`, a name without a dot, and a name under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, or `.localdomain`. A public host name needs `OWNPG_PUBLIC_URL` or a list.
+- A list you set replaces these defaults on every route.
 - `OWNPG_RATE_LIMIT_PER_MINUTE` (300, `0` turns it off), `OWNPG_BODY_CAP_BYTES` (1 MiB), `OWNPG_MAX_CONNECTIONS`, `OWNPG_POOL_SIZE` (4), and `OWNPG_SHUTDOWN_SECONDS` (10).
 - `OWNPG_OLDER_CLIENT_SESSIONS=true` keeps an `Mcp-Session-Id` session for clients on protocol revisions before 2026-07-28.
 - `OWNPG_BEARER_TOKENS_FILE` or `OWNPG_BEARER_TOKENS` holds one token per line: the token, the grant, and an optional name. The grant is `read-only`, `write-only`, `read-write`, or a comma list of `ownpg:read`, `ownpg:write`, `ownpg:ddl`, `ownpg:roles`, `ownpg:maintenance`, and `ownpg:host`.
-- `OWNPG_OAUTH_ISSUER`, `OWNPG_OAUTH_JWKS_URL`, and `OWNPG_OAUTH_AUDIENCE` configure OAuth.
+- `OWNPG_OAUTH_ISSUER`, `OWNPG_OAUTH_JWKS_URL`, and `OWNPG_OAUTH_AUDIENCE` configure OAuth. Both URLs use HTTPS, and plain HTTP works when they are on a local address.
 
 ## Caller policy
 
@@ -71,9 +76,9 @@ A file named `callers.json` in the data directory limits what a named caller may
 
 The caller name is the bearer token name. `tools` restricts the tool list the caller sees and every call it makes; `callsPerMinute` and `callsPerDay` bound its calls. A call past the limit, or to a tool the rule does not allow, is refused with `policy.refused` and, over REST, a 403 problem body.
 
-The rule also holds for the MCP resources and prompts, because they give out the same data. The schema resource and the resource list need `pg_list_objects`, and a table resource needs `pg_describe`. The prompts need the tools they work with: `diagnose_slow_query` needs `pg_explain` and `pg_describe`, `review_indexes` needs `pg_describe`, and `plan_column_change` needs `pg_describe` and `pg_doctor`. A caller sees only what its rule allows, and each request counts against the same budget as a tool call. The agent skill stays readable for every caller.
+The rule also holds for the MCP resources and prompts, because they give out the same data. The schema resource and the resource list need `pg_list_objects`, and a table resource needs `pg_describe`. The prompts need the tools they work with: `diagnose_slow_query` needs `pg_explain` and `pg_describe`, `review_indexes` needs `pg_describe`, and `plan_column_change` needs `pg_describe` and `pg_doctor`. `start_project_database` and `retire_database` need `pg_database`, `change_schema_safely` needs `pg_migration_create` and `pg_migration_apply`, `restore_after_loss` needs `pg_backup_list`, `pg_recovery`, and `pg_restore`, `tune_slow_database` needs `pg_triage` and `pg_explain`, and `move_to_new_version` needs `pg_upgrade`. The guide of a tool, `ownpg://tools/{name}`, needs that tool. A caller sees only what its rule allows, and each request counts against the same budget as a tool call. The agent skill stays readable for every caller.
 
-A caller with no rule is unrestricted. A rule that names an unknown tool, or a budget of zero, stops the server at startup.
+A caller with no rule is unrestricted. A name of no tool in a list grants nothing, and the log names it. A budget of zero stops the server at startup.
 
 ## Logging
 
@@ -91,17 +96,20 @@ A caller with no rule is unrestricted. A rule that names an unknown tool, or a b
 
 - `ownpg skill install --to TARGET` writes the built skill. `TARGET` is `claude` (`~/.claude/skills`), `agents` (`~/.agents/skills`), `commandcode` (`~/.commandcode/skills`), `auto`, or an absolute skills folder. `--dry-run` reports the change and writes nothing.
 - `auto` writes only for a tool whose own folder exists: `~/.claude`, `~/.agents` or `~/.codex`, and `~/.commandcode`. With none of them it writes nothing and says so. A named target creates its folder.
-- A named target that holds different content is refused, and the message says whether a newer build wrote it. `--force` replaces it. `--force` needs one named target, so `auto` refuses it.
+- An install replaces the copy that is there, also an edited one, and keeps no copy of the old text.
+- A linked folder or file is written through: the text goes to the place the link points to, and the link stays. The output names the real path.
 - `serve` and `ownpg` with no command run the `auto` install at startup. A replaced copy is logged with the file, the reason, and the way to stop it. An unchanged copy, or a machine with none of those folders, logs nothing.
 - `ownpg skill auto-install off` stops the startup install, `on` starts it again, and `status` says whether it is on and what decides it. `status --format json` prints the same facts as JSON.
 - The switch is the `skill-auto-install` file in the data directory, holding `on` or `off`. `OWNPG_SKILL_AUTO_INSTALL` set to `on` or `off` wins over the file. With neither set, the install is on. A value that is neither is reported and ignored.
-- `.ownpg-skill-build` in each tool's skills folder holds the version that wrote the skill and the SHA-256 of its text. An older build that finds a newer version there keeps the copy.
-- Each folder is handled on its own, so a link, an unreadable file, or a read-only folder is reported and the others still get their copy. OwnPG never writes through a symbolic link, also when the tool folder or its `skills` folder is the link.
-- `ownpg doctor` reports the switch and each copy, and names the tools without a folder here in one sentence, because nothing is checked for them. In its JSON the detail of a copy starts with current, missing, differs, newer, or link.
+- `.ownpg-skill-build` in each tool's skills folder holds the version that wrote the skill and the SHA-256 of its text. The startup install of an older build keeps the copy of a newer one. `ownpg skill install` always writes.
+- Each folder is handled on its own, so an unreadable file or a read-only folder is reported and the others still get their copy.
+- `ownpg doctor` reports the switch and each copy, and names the tools without a folder here in one sentence, because nothing is checked for them. In its JSON the detail of a copy starts with current, missing, differs, or newer.
 
 ## Automation files
 
-- `backup-policy.json` holds `schedule_hours`, `keep`, and `format`; `pg_backup_policy_set` writes it and `pg_backup_status` reads it.
+- `run-once/` keeps the `run_once_key` values of 24 hours, one file per server and database, so a key counts after a restart and for a second server on the same data directory. A line holds the caller, the tool, the key, a keyed fingerprint of the arguments, the state, and the time, never an argument or an answer. A damaged file is moved aside, and its good lines stay.
+- `backup-policy.json` holds `schedule_hours`, `keep`, and `format`; `pg_backup_policy_set` writes it and `pg_backup_status` reads it. OwnPG takes no backup by itself, and it speaks about a missing or old backup only when this file exists.
+- `output/HOST_PORT/DATABASE/` holds the dumps and backups of one database, with owner-only access. `--output-dir` (or `OWNPG_OUTPUT_DIR`) names one folder for all of them instead.
 - `alerts.json` holds `{"rules":[{"name":"...","metric":"replication_lag_bytes","above":1048576.0,"severity":"warning"}]}`. The metrics are `replication_lag_bytes`, `active_connections`, `idle_in_transaction`, and `longest_transaction_seconds`.
-- `masking.json` holds `{"columns":[{"column":"email","strategy":"email"}]}` with `redact`, `email`, or `last4`; you write it with mode 0600, or allow `pg_masking_rules_set` with `allow_masking_changes`. The rules mask results across the read and write tools, refuse a statement that uses a masked column anywhere but as a plain output column, and make the dump tools refuse until the rules are cleared. They are a help for an honest client, not a security boundary: see "What masking does" in `docs/tools.md`.
-- `OWNPG_PATRONI_URL` and `OWNPG_PATRONI_TOKEN` point `pg_cluster_action` at the Patroni REST API.
+- `masking.json` holds `{"columns":[{"column":"email","strategy":"email"}]}` with `redact`, `email`, or `last4`. `pg_masking_rules_set` writes it, or you do, with mode 0600. The rules mask results in the read and write tools, in every database. A dump holds the real values, and its answer says so. They are a help for an honest client, not a security boundary: see "What masking does" in `docs/tools.md`.
+- `OWNPG_PATRONI_URL` and `OWNPG_PATRONI_TOKEN` point `pg_cluster_action` at the Patroni REST API. They have no flag and no profile key, and `ownpg config show` prints them as `patroni.url` and `patroni.token`, the token only as `set`.

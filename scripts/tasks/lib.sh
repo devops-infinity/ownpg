@@ -100,6 +100,18 @@ gate_passed_on_this_tree() {
 	[[ "$(jq -r '.tree // empty' "$record" 2>/dev/null)" == "$tree" ]]
 }
 
+workspace_version() {
+	awk '
+		/^\[/ { section = $0 }
+		section == "[workspace.package]" && /^version[[:space:]]*=/ {
+			if (match($0, /"[^"]*"/)) {
+				print substr($0, RSTART + 1, RLENGTH - 2)
+				exit
+			}
+		}
+	' "$1"
+}
+
 test_summary_lines() {
 	grep -E '^[[:space:]]*Summary \[|^test result: ok\.' -- "$1" || true
 }

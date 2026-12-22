@@ -136,14 +136,19 @@ impl Rig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_tool_list_is_the_nine_read_tools_in_registry_order() {
+async fn the_read_tools_come_first_and_a_read_only_server_loads_no_change() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
     seed_schema(&scratch).await;
     let rig = rig(&scratch, Mode::ReadOnly).await;
     let listed = rig.client.list_tools(None).await.unwrap();
-    let names: Vec<&str> = listed.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    let names: Vec<&str> = listed
+        .tools
+        .iter()
+        .take(9)
+        .map(|tool| tool.name.as_ref())
+        .collect();
     assert_eq!(
         names,
         [
@@ -162,7 +167,22 @@ async fn the_default_tool_list_is_the_nine_read_tools_in_registry_order() {
     assert_eq!(listed.cache_scope, None);
     for tool in &listed.tools {
         let annotations = tool.annotations.as_ref().unwrap();
-        assert_eq!(annotations.read_only_hint, Some(true), "{}", tool.name);
+        let writes_a_file = [
+            "pg_dump",
+            "pg_dumpall_globals",
+            "pg_basebackup",
+            "pg_upgrade_check",
+            "pg_upgrade",
+            "pg_recovery",
+            "pg_backup_run",
+        ]
+        .contains(&tool.name.as_ref());
+        assert_eq!(
+            annotations.read_only_hint,
+            Some(!writes_a_file),
+            "{}",
+            tool.name
+        );
         assert_eq!(annotations.open_world_hint, Some(false), "{}", tool.name);
         if let Some(schema) = &tool.output_schema {
             assert_eq!(
@@ -182,7 +202,7 @@ async fn the_default_tool_list_is_the_nine_read_tools_in_registry_order() {
             .instructions
             .as_ref()
             .unwrap()
-            .contains("Server features by version: maintain_privilege=")
+            .contains("ownpg://tools/{name}")
     );
     assert_eq!(rig.finish().await, ownpg_core::ExitClass::Success);
 }
@@ -196,25 +216,24 @@ async fn write_only_mode_hides_the_read_tools() {
     let rig = rig(&scratch, Mode::WriteOnly).await;
     let listed = rig.client.list_tools(None).await.unwrap();
     let names: Vec<&str> = listed.tools.iter().map(|tool| tool.name.as_ref()).collect();
-    assert_eq!(
-        names,
-        [
-            "pg_list_objects",
-            "pg_describe",
-            "pg_health",
-            "pg_doctor",
-            "pg_masking_rules",
-            "pg_insert",
-            "pg_update",
-            "pg_delete",
-            "pg_merge",
-            "pg_run_write",
-            "pg_explain_write",
-            "pg_copy",
-            "pg_transaction",
-            "pg_approval"
-        ]
-    );
+    for hidden in [
+        "pg_run_query",
+        "pg_count",
+        "pg_explain",
+        "pg_sample",
+        "pg_dump",
+    ] {
+        assert!(!names.contains(&hidden), "{hidden}");
+    }
+    for loaded in [
+        "pg_list_objects",
+        "pg_insert",
+        "pg_table",
+        "pg_role",
+        "pg_database",
+    ] {
+        assert!(names.contains(&loaded), "{loaded}");
+    }
     let missing = rig
         .client
         .call_tool(CallToolRequestParams::new("pg_run_query"))
@@ -401,7 +420,7 @@ async fn publications_event_triggers_and_default_privileges_can_be_read() {
     assert_eq!(publication[2], "insert, update");
     assert_eq!(
         publication[5],
-        "app.orders (id, customer) where (id > 10); 1 more table outside the scoped schema"
+        "app.orders (id, customer) where (id > 10); 1 more table outside the schema of the call"
     );
     assert!(!structured.to_string().contains("secrets"));
 
@@ -789,7 +808,9 @@ async fn health_and_doctor_report_without_secrets() {
     assert_eq!(structured["database"], scratch.database);
     assert_eq!(structured["schema"], "app");
     assert_eq!(structured["mode"], "read-only");
-    assert_eq!(structured["tools"].as_array().unwrap().len(), 9);
+    let tools = structured["tools"].as_array().unwrap();
+    assert!(tools.contains(&json!("pg_run_query")));
+    assert!(!tools.contains(&json!("pg_run_write")));
     assert!(
         structured["audit_path"]
             .as_str()
@@ -891,11 +912,7 @@ async fn a_discover_first_client_and_a_call_first_client_are_answered() {
             .unwrap();
         let line = lines.next_line().await.unwrap().unwrap();
         let body_json: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(
-            body_json["result"]["tools"].as_array().unwrap().len(),
-            9,
-            "{line}"
-        );
+        assert_eq!(body_json["result"]["tools"][0]["name"], "pg_list_objects");
         assert_eq!(body_json["result"]["ttlMs"], 60_000, "{line}");
         assert_eq!(body_json["result"]["cacheScope"], "private", "{line}");
         drop(client_write);
@@ -1025,38 +1042,214 @@ async fn the_caller_policy_also_rules_the_resources_and_the_prompts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_measured_write_is_confirmed_and_rolled_back() {
+async fn explain_measures_a_write_and_rolls_it_back() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    seed_schema(&scratch).await;
+    let client = scratch.client().await;
+    let changed = async || -> i64 {
+        client
+            .query_one("SELECT count(*) FROM app.orders WHERE total = 0", &[])
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let writing = rig(&scratch, Mode::ReadWrite).await;
+    for arguments in [
+        json!({"sql": "UPDATE orders SET total = 0", "analyze": true}),
+        json!({"sql": "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0 WHERE id = 1"}),
+        json!({"sql": "ANALYZE DELETE FROM orders"}),
+    ] {
+        let measured = writing.call("pg_explain", arguments.clone()).await;
+        assert_ne!(measured.is_error, Some(true), "{arguments}: {measured:?}");
+        let body = measured.structured_content.unwrap();
+        assert_eq!(body["rolled_back"], true, "{arguments}: {body}");
+        assert_eq!(body["analyzed"], true, "{arguments}: {body}");
+        assert!(body.to_string().to_lowercase().contains("actual"), "{body}");
+        assert_eq!(changed().await, 0, "{arguments}");
+    }
+    let read = writing
+        .call(
+            "pg_explain",
+            json!({"sql": "EXPLAIN (ANALYZE, COSTS off) SELECT 1"}),
+        )
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(read["rolled_back"], false);
+    let plan = read["plan_text"].as_str().unwrap();
+    assert!(plan.contains("actual") && !plan.contains("cost="), "{plan}");
+    let only_planned = writing
+        .call("pg_explain", json!({"sql": "UPDATE orders SET total = 0"}))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(only_planned["analyzed"], false);
+    assert_eq!(only_planned["rolled_back"], false);
+    let pointed = writing
+        .call(
+            "pg_run_query",
+            json!({"sql": "EXPLAIN ANALYZE UPDATE orders SET total = 0"}),
+        )
+        .await
+        .structured_content
+        .unwrap();
+    assert!(
+        pointed["rule"].as_str().unwrap().contains("pg_explain"),
+        "{pointed}"
+    );
+    writing.finish().await;
+    let reading = rig(&scratch, Mode::ReadOnly).await;
+    let refused = reading
+        .call(
+            "pg_explain",
+            json!({"sql": "UPDATE orders SET total = 0", "analyze": true}),
+        )
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(refused["code"], "statement.refused", "{refused}");
+    assert!(
+        refused["rule"]
+            .as_str()
+            .unwrap()
+            .contains("leave analyze out")
+    );
+    reading.finish().await;
+    assert_eq!(changed().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_that_reads_a_query_from_text_runs_in_read_only_mode() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    seed_schema(&scratch).await;
+    let rig = rig(&scratch, Mode::ReadOnly).await;
+    for sql in [
+        "SELECT query_to_xml('SELECT id FROM app.orders WHERE id = 1', true, false, '')::text",
+        "SELECT table_to_xmlschema('app.orders', true, false, '')::text",
+        "SELECT query_to_xml('SELECT id FROM ' || quote_ident('app') || '.orders LIMIT 1', true, false, '')::text",
+        "SELECT word FROM ts_stat('SELECT to_tsvector(customer) FROM app.orders') LIMIT 1",
+    ] {
+        let reply = rig.call("pg_run_query", json!({ "sql": sql })).await;
+        assert_ne!(reply.is_error, Some(true), "{sql}: {reply:?}");
+        let body = reply.structured_content.unwrap();
+        assert_eq!(body["row_count"], 1, "{sql}: {body}");
+    }
+    let writes = rig
+        .call(
+            "pg_run_query",
+            json!({"sql": "SELECT query_to_xml('DELETE FROM app.orders' || ' RETURNING id' || lower(''), true, false, '')"}),
+        )
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(writes["code"], "sql.failed", "{writes}");
+    let kept = rig
+        .call("pg_count", json!({"table": "orders", "exact": true}))
+        .await
+        .structured_content
+        .unwrap();
+    assert_ne!(kept["row_count"], 0, "{kept}");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setting_is_written_through_pg_settings_and_a_filter_without_a_column_just_runs() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
     seed_schema(&scratch).await;
     let rig = rig(&scratch, Mode::ReadWrite).await;
-    let sql = "UPDATE orders SET total = 0 WHERE id = 1";
-    let from_the_read_tool = rig
-        .call("pg_explain", json!({"sql": sql, "analyze": true}))
+    let set = rig
+        .call(
+            "pg_run_write",
+            json!({"sql": "UPDATE pg_settings SET setting = '8192' WHERE name = 'work_mem'"}),
+        )
+        .await;
+    assert_ne!(set.is_error, Some(true), "{set:?}");
+    for sql in [
+        "DELETE FROM app.orders WHERE EXISTS (SELECT 1 WHERE false)",
+        "UPDATE app.orders SET total = total WHERE now() > '2020-01-01'",
+    ] {
+        let reply = rig.call("pg_run_write", json!({ "sql": sql })).await;
+        assert_ne!(reply.is_error, Some(true), "{sql}: {reply:?}");
+    }
+    let every_row = rig
+        .call(
+            "pg_run_write",
+            json!({"sql": "DELETE FROM app.orders WHERE true"}),
+        )
         .await;
     assert_eq!(
-        from_the_read_tool.structured_content.unwrap()["code"],
-        "statement.refused"
-    );
-    let unconfirmed = rig.call("pg_explain_write", json!({"sql": sql})).await;
-    assert_eq!(
-        unconfirmed.structured_content.unwrap()["code"],
+        every_row.structured_content.unwrap()["code"],
         "confirmation.required"
     );
-    let measured = rig
-        .call("pg_explain_write", json!({"sql": sql, "confirm": true}))
-        .await;
-    assert_ne!(measured.is_error, Some(true), "{measured:?}");
-    assert_eq!(measured.structured_content.unwrap()["rolled_back"], true);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_file_names_another_schema() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    seed_schema(&scratch).await;
     let client = scratch.client().await;
-    let changed: i64 = client
-        .query_one("SELECT count(*) FROM app.orders WHERE total = 0", &[])
+    client
+        .batch_execute(
+            "CREATE SCHEMA beside; CREATE TABLE beside.t (id int); \
+             CREATE FUNCTION beside.f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+        )
+        .await
+        .unwrap();
+    let migrations = tempfile::tempdir().expect("a temporary migration folder");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(migrations.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("the migration folder mode");
+    }
+    std::fs::write(
+        migrations.path().join("0001_beside.sql"),
+        "GRANT USAGE ON SCHEMA beside TO PUBLIC;\n\
+         GRANT SELECT ON beside.t TO PUBLIC;\n\
+         COMMENT ON TABLE beside.t IS 'shared';\n\
+         CREATE TYPE beside.mood AS ENUM ('a');\n\
+         CREATE TRIGGER g BEFORE INSERT ON app.orders FOR EACH ROW EXECUTE FUNCTION beside.f();\n",
+    )
+    .expect("the migration file");
+    let audit_directory = tempfile::tempdir().unwrap();
+    let rig = rig_flags(
+        &scratch,
+        FlagLayer {
+            mode: Some(Mode::ReadWrite),
+            tools: Some(vec![ToolGroup::Ddl, ToolGroup::Host]),
+            audit_path: Some(audit_directory.path().join("migration.jsonl")),
+            ..FlagLayer::default()
+        },
+        &[],
+    )
+    .await;
+    let applied = rig
+        .call(
+            "pg_migration_apply",
+            json!({
+                "directory": migrations.path().display().to_string(),
+                "version": "0001_beside",
+                "confirm": true
+            }),
+        )
+        .await;
+    assert_ne!(applied.is_error, Some(true), "{applied:?}");
+    rig.finish().await;
+    let comment: Option<String> = client
+        .query_one("SELECT obj_description('beside.t'::regclass)", &[])
         .await
         .unwrap()
         .get(0);
-    assert_eq!(changed, 0);
-    rig.finish().await;
+    assert_eq!(comment.as_deref(), Some("shared"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1237,7 +1430,7 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
             output_dir: Some(backups.path().to_path_buf()),
             ..FlagLayer::default()
         },
-        &[("OWNPG_ALLOW_MASKING_CHANGES", "true")],
+        &[],
     )
     .await;
     let directory = migrations.path().display().to_string();
@@ -1472,10 +1665,12 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
     let dump_while_masked = rig
         .call("pg_dump", json!({ "file": "masked.dump", "dry_run": true }))
         .await;
-    assert_eq!(dump_while_masked.is_error, Some(true));
-    assert_eq!(
-        dump_while_masked.structured_content.unwrap()["code"],
-        "statement.refused"
+    assert_ne!(dump_while_masked.is_error, Some(true));
+    assert!(
+        dump_while_masked.structured_content.unwrap()["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("real values")
     );
     let cleared = rig
         .call(
@@ -1499,7 +1694,7 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
         planned_backup.structured_content.clone().unwrap()["dry_run"],
         true
     );
-    let run = rig.call("pg_backup_run", json!({ "confirm": true })).await;
+    let run = rig.call("pg_backup_run", json!({})).await;
     assert_ne!(run.is_error, Some(true), "{run:?}");
     let file = run
         .structured_content
@@ -1536,10 +1731,7 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
         true
     );
     let rehearsal = rig
-        .call(
-            "pg_restore_rehearsal",
-            json!({ "file": name, "confirm": true }),
-        )
+        .call("pg_restore_rehearsal", json!({ "file": name }))
         .await;
     assert_ne!(rehearsal.is_error, Some(true), "{rehearsal:?}");
     let restored = rehearsal
@@ -1600,6 +1792,7 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
              CREATE VIEW app.contacts AS SELECT id, email AS e FROM app.users; \
              CREATE VIEW app.people AS SELECT id, email FROM app.users; \
              CREATE FUNCTION app.leak() RETURNS TABLE(b text) LANGUAGE sql AS 'SELECT email FROM app.users'; \
+             CREATE FUNCTION app.folded() RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT email FROM app.users WHERE id = 1'; \
              CREATE FUNCTION app.row_leak(app.orders) RETURNS text LANGUAGE plpgsql AS \
                'BEGIN RETURN (SELECT min(email) FROM app.users); END'; \
              ANALYZE app.users;"
@@ -1615,7 +1808,7 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
             audit_path: Some(audit_directory.path().join("masking.jsonl")),
             ..FlagLayer::default()
         },
-        &[("OWNPG_ALLOW_MASKING_CHANGES", "true")],
+        &[],
     )
     .await;
     let set = rig
@@ -1635,19 +1828,7 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
         ),
         (
             "pg_explain",
-            json!({ "sql": format!("ANALYZE SELECT 1 FROM app.users WHERE {cast}") }),
-        ),
-        (
-            "pg_explain",
-            json!({ "sql": "SELECT 1 FROM app.users WHERE email < 'm'", "format": "json" }),
-        ),
-        (
-            "pg_explain_write",
-            json!({ "sql": format!("DELETE FROM app.users WHERE {cast}"), "confirm": true }),
-        ),
-        (
-            "pg_count",
-            json!({ "table": "users", "filter": "email LIKE 'a%'", "exact": true }),
+            json!({ "sql": format!("DELETE FROM app.users WHERE {cast}"), "analyze": true }),
         ),
         (
             "pg_delete",
@@ -1659,24 +1840,70 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
         ),
         (
             "pg_copy",
+            json!({ "direction": "out", "query": format!("SELECT id FROM app.users WHERE {cast}") }),
+        ),
+    ] {
+        let reply = rig.call(tool, arguments.clone()).await;
+        let shown = format!("{reply:?}");
+        assert_eq!(reply.is_error, Some(true), "{tool} {arguments}: {shown}");
+        assert!(!shown.contains("alice"), "{tool} {arguments}: {shown}");
+        let body = reply.structured_content.unwrap();
+        assert_eq!(body["code"], "sql.failed", "{tool} {arguments}: {body}");
+        assert_eq!(body["sqlstate"], "22P02", "{tool} {arguments}: {body}");
+    }
+    for (tool, arguments) in [
+        (
+            "pg_explain",
+            json!({ "sql": "SELECT 1 FROM app.users WHERE email < 'm'", "format": "json" }),
+        ),
+        (
+            "pg_explain",
+            json!({ "sql": "SELECT 1 WHERE app.folded() = 'x'" }),
+        ),
+        (
+            "pg_count",
+            json!({ "table": "users", "filter": "email LIKE 'a%'", "exact": true }),
+        ),
+        (
+            "pg_copy",
             json!({ "direction": "out", "query": "SELECT u.to_jsonb FROM app.users u" }),
         ),
+        ("pg_copy", json!({ "direction": "out", "table": "users" })),
         ("pg_sample", json!({ "table": "contacts" })),
+        (
+            "pg_update",
+            json!({ "table": "users", "set": { "note": "n" }, "filter": "email = 'alice@example' || '.com'", "returning": ["*"] }),
+        ),
         query("SELECT u.to_jsonb FROM app.users u"),
         query("SELECT u.row_to_json FROM app.users u"),
+        query("SELECT u FROM app.users u"),
         query("SELECT (1, 'm', NULL) < (SELECT * FROM app.users WHERE id = 1) AS hit"),
         query("SELECT id, email FROM app.users ORDER BY 2"),
+        query("SELECT DISTINCT email AS contact FROM app.users WHERE email LIKE 'a%'"),
+        query("SELECT email AS who, count(*) FROM app.users GROUP BY email HAVING count(*) > 0"),
+        query("SELECT u.email AS x FROM app.users u JOIN app.users v ON v.email = u.email"),
+        query(
+            "SELECT reverse(email) AS r, substr(email, 2) AS s, email || '!' AS t FROM app.users",
+        ),
+        query("SELECT string_agg(email, ',') AS everyone FROM app.users"),
+        query("SELECT (SELECT email FROM app.users WHERE id = 1) AS first"),
+        query("SELECT 'q' AS x UNION SELECT email FROM app.users"),
         query("SELECT e FROM app.contacts"),
         query("SELECT b FROM app.leak()"),
+        query("SELECT app.folded()"),
         query("SELECT o.row_leak FROM app.orders o"),
-        query("SELECT query FROM pg_stat_activity"),
-        query("SELECT most_common_vals FROM pg_stats WHERE tablename = 'users'"),
+        query("SELECT query_to_xml('SELECT * FROM app.users', true, false, '')::text AS document"),
+        query("SELECT pid, state, query FROM pg_stat_activity"),
+        query("SELECT * FROM pg_prepared_statements"),
+        query("SELECT * FROM pg_cursors"),
+        query("SELECT * FROM pg_stats WHERE tablename = 'users'"),
         write(
             "INSERT INTO app.log (note) SELECT s.b FROM (SELECT id, email FROM app.users) AS s(a, b) RETURNING note",
         ),
         write(
             "WITH d AS (UPDATE app.users SET note = note WHERE id = 1 RETURNING email AS e) INSERT INTO app.log (note) SELECT e FROM d RETURNING note",
         ),
+        write("DELETE FROM app.log"),
         (
             "pg_routine",
             json!({
@@ -1684,14 +1911,98 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
                 "returns": "TABLE(a int, b text, c text)", "body": "SELECT * FROM app.users"
             }),
         ),
+        query("SELECT * FROM app.f()"),
+        query("SELECT * FROM app.users ORDER BY id"),
+        query("SELECT id, email FROM app.people ORDER BY id"),
+        query("WITH a AS (SELECT id, email FROM app.users) SELECT id, email FROM a ORDER BY id"),
+        ("pg_sample", json!({ "table": "users" })),
+        (
+            "pg_merge",
+            json!({ "table": "users", "rows": [{ "id": 2, "email": "new@example.com" }], "match_on": ["id"] }),
+        ),
+        query("SELECT id FROM app.orders WHERE note = 'email'"),
     ] {
         let reply = rig.call(tool, arguments.clone()).await;
-        assert_eq!(reply.is_error, Some(true), "{tool} {arguments}: {reply:?}");
-        assert!(
-            !format!("{reply:?}").contains("alice"),
-            "{tool} {arguments}: {reply:?}"
-        );
+        let shown = format!("{reply:?}");
+        assert_ne!(reply.is_error, Some(true), "{tool} {arguments}: {shown}");
+        for secret in ["alice@", "lice@", "moc.elpmaxe", "alice'"] {
+            let is_own = arguments.to_string().contains(secret);
+            assert!(
+                is_own || !shown.contains(secret),
+                "{tool} {arguments}: {shown}"
+            );
+        }
     }
+    let shown_in = async |sql: &str| {
+        rig.call("pg_run_query", json!({ "sql": sql }))
+            .await
+            .structured_content
+            .unwrap()
+    };
+    let activity =
+        shown_in("SELECT pid, query FROM pg_stat_activity WHERE pid = pg_backend_pid()").await;
+    assert!(
+        activity["rows"][0][1]
+            .as_str()
+            .unwrap()
+            .starts_with("FETCH FORWARD ?"),
+        "{activity}"
+    );
+    let statistics = shown_in(
+        "SELECT attname, n_distinct, histogram_bounds FROM pg_stats WHERE tablename = 'users' AND attname = 'email'",
+    )
+    .await;
+    assert_eq!(statistics["rows"][0][0], "email", "{statistics}");
+    assert_eq!(statistics["rows"][0][2], "***", "{statistics}");
+    let unknown = shown_in("SELECT o.row_leak AS value FROM app.orders o").await;
+    assert_eq!(unknown["rows"][0][0], "***", "{unknown}");
+    assert!(
+        unknown["notes"][0].as_str().unwrap().contains("row_leak"),
+        "{unknown}"
+    );
+    let document = shown_in("SELECT to_jsonb(u) AS doc FROM app.users u WHERE id = 1").await;
+    assert_eq!(document["rows"][0][0]["email"], "***", "{document}");
+    assert_eq!(document["rows"][0][0]["id"], 1, "{document}");
+    let copied = rig
+        .call(
+            "pg_run_write",
+            json!({ "sql": "INSERT INTO app.log (note) SELECT email FROM app.users" }),
+        )
+        .await
+        .structured_content
+        .unwrap();
+    assert!(
+        copied["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("pg_masking_rules_set"),
+        "{copied}"
+    );
+
+    let mut page = rig
+        .call(
+            "pg_run_query",
+            json!({ "sql": "SELECT u.id, u.email AS contact FROM app.users u, generate_series(1, 3) g ORDER BY u.id, g", "row_cap": 2 }),
+        )
+        .await
+        .structured_content
+        .unwrap();
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        for row in page["rows"].as_array().unwrap() {
+            assert_eq!(row[1], "***", "{page}");
+        }
+        let Some(cursor) = page["cursor"].as_str().map(str::to_owned) else {
+            break;
+        };
+        let next = rig
+            .call("pg_run_query", json!({ "cursor": cursor, "row_cap": 2 }))
+            .await;
+        assert_ne!(next.is_error, Some(true), "{next:?}");
+        page = next.structured_content.unwrap();
+    }
+    assert_eq!(pages, 3);
 
     let duplicate = rig
         .call(
@@ -1706,28 +2017,6 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
     assert!(message.contains("withheld"), "{message}");
     assert!(!message.contains("users_pkey"), "{message}");
 
-    for (tool, arguments) in [
-        query("SELECT * FROM app.users ORDER BY id"),
-        query("SELECT id, email FROM app.people ORDER BY id"),
-        query("WITH a AS (SELECT id, email FROM app.users) SELECT id, email FROM a ORDER BY id"),
-        ("pg_sample", json!({ "table": "users" })),
-        (
-            "pg_update",
-            json!({ "table": "users", "set": { "note": "x" }, "filter": "id = 1", "returning": ["id", "email"] }),
-        ),
-        (
-            "pg_merge",
-            json!({ "table": "users", "rows": [{ "id": 2, "email": "new@example.com" }], "match_on": ["id"] }),
-        ),
-        query("SELECT id FROM app.orders WHERE note = 'email'"),
-    ] {
-        let reply = rig.call(tool, arguments.clone()).await;
-        assert_ne!(reply.is_error, Some(true), "{tool} {arguments}: {reply:?}");
-        assert!(
-            !format!("{reply:?}").contains("alice"),
-            "{tool} {arguments}: {reply:?}"
-        );
-    }
     let masked = rig
         .call(
             "pg_run_query",
@@ -1772,10 +2061,7 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
             }),
         )
         .await;
-    assert_eq!(
-        copied_row.structured_content.unwrap()["code"],
-        "statement.refused"
-    );
+    assert_ne!(copied_row.is_error, Some(true), "{copied_row:?}");
     rig.call(
         "pg_transaction",
         json!({ "operation": "rollback", "handle": handle }),
@@ -1784,10 +2070,16 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
     rig.finish().await;
     let files = files_under(audit_directory.path());
     assert!(!files.is_empty());
+    let mut has_rule_change = false;
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         assert!(!text.contains("alice"), "{}: {text}", file.display());
+        has_rule_change |= text.contains("masked columns: email redact");
     }
+    assert!(
+        has_rule_change,
+        "the change of the rules is not in the audit log"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

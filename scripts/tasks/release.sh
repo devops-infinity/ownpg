@@ -319,11 +319,19 @@ publish_github_release() {
 		while IFS= read -r name; do
 			[[ -n "$name" ]] && want_names+=("$name")
 		done < <(printf '%s\n' "${assets[@]##*/}" | sort)
-		if [[ "${have_names[*]}" == "${want_names[*]}" ]]; then
-			say WARNING "GitHub release v$VERSION on $where already carries every asset just built, leaving it alone"
+		local -a absent_names=()
+		local -A is_there=()
+		for name in "${have_names[@]}"; do
+			is_there["$name"]=1
+		done
+		for name in "${want_names[@]}"; do
+			[[ -n "${is_there["$name"]:-}" ]] || absent_names+=("$name")
+		done
+		if [[ ${#absent_names[@]} -eq 0 ]]; then
+			say WARNING "GitHub release v$VERSION on $where already holds a file under every name built here, so its ${#have_names[@]} files stay as they are"
 			return 0
 		fi
-		say WARNING "GitHub release v$VERSION on $where exists but its assets do not match what was just built"
+		say WARNING "GitHub release v$VERSION on $where exists and lacks: ${absent_names[*]}"
 		say INFO "  on the release: ${have_names[*]:-none}"
 		say INFO "  built here:     ${want_names[*]}"
 		if [[ $RESUME_REQUESTED -eq 1 ]]; then
@@ -453,5 +461,5 @@ step "container image"
 publish_container_image
 
 FINISHED=1
-say HINT "publish to the MCP Registry by hand: cd $DISTRIBUTION_DIR, run mcp-publisher login github --token with a classic PAT that has only read:org, then mcp-publisher publish; the browser login grants only your personal namespace"
+say HINT "publish to the MCP Registry by hand: cd $DISTRIBUTION_DIR, export MCP_GITHUB_TOKEN with a classic token that has only read:org, run mcp-publisher login github and mcp-publisher publish, then unset it; the browser login grants only your personal namespace"
 say SUCCESS "released $VERSION"

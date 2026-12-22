@@ -20,7 +20,7 @@ scripts/setup.sh -- --install-tools
 scripts/setup.sh
 ```
 
-`scripts/setup.sh` points git at `.githooks/`, so `.githooks/pre-commit` scans staged changes for secrets with gitleaks and `.githooks/pre-push` runs `scripts/verify.sh`. It also writes the manual page and the shell completions.
+`scripts/setup.sh` points git at `.githooks/`, so `.githooks/pre-commit` scans staged changes for secrets with gitleaks and `.githooks/pre-push` runs `scripts/verify.sh`, unless the gate already passed on exactly this clean tree. It also writes the manual page and the shell completions.
 
 ## Test database
 
@@ -31,6 +31,28 @@ export OWNPG_TEST_DSN='host=127.0.0.1 port=5432 user=<role> dbname=postgres'
 ```
 
 Replace `<role>` with a local role that can create databases. `scripts/verify.sh` stops when the variable is unset. Set `OWNPG_SKIP_LIVE_TESTS=1` for the reduced run without the live tests.
+
+Some tests need more than a role that can create databases. They are marked `ignored` with the reason, so the gate counts them as skipped and never as passed. Most of them need a superuser, because they change server settings, make roles, or replicate. Run those on a throwaway server that only listens on this machine:
+
+```bash
+folder=$(mktemp -d)
+initdb -D "$folder/data" -U tester --auth=trust --locale=C.UTF-8 -E UTF8
+pg_ctl -D "$folder/data" -l "$folder/log" -w start \
+  -o "-p 54321 -k $folder -c listen_addresses=127.0.0.1 -c wal_level=logical -c max_connections=200 -c max_prepared_transactions=4"
+OWNPG_TEST_DSN='postgresql://tester@127.0.0.1:54321/postgres' OWNPG_TEST_SOCKET_DIR="$folder" \
+  cargo nextest run --workspace --all-features --locked --run-ignored only \
+  -E 'not (test(pgbouncer) or test(keychain))'
+pg_ctl -D "$folder/data" -m fast -w stop
+```
+
+`initdb` and `pg_ctl` belong to the PostgreSQL server package. Delete the folder afterward.
+
+Four more variables serve single tests:
+
+- `OWNPG_TEST_SOCKET_DIR`: the folder with the Unix socket of the test server, `/tmp` by default, for the ignored socket test.
+- `OWNPG_TEST_PGBOUNCER_DSN`: a connection string for a PgBouncer in front of the test server, for the ignored test of `pg_pool_status`.
+- `OWNPG_TEST_KEYCHAIN`: set it to `1` to let the ignored keychain test store and remove a password in the keychain of this machine.
+- `OWNPG_TEST_PG_BINDIR`: the folder with the PostgreSQL programs for the tests of the host tools, when the ones on `PATH` do not fit the server.
 
 ## Build and install
 
@@ -44,8 +66,8 @@ cargo check --workspace --all-targets --all-features --locked
 ## Run
 
 ```bash
-ownpg doctor --database app --user app_reader
-ownpg serve --database app --user app_reader
+ownpg doctor --database app --user app_owner
+ownpg serve --database app --user app_owner
 ```
 
 `ownpg serve` serves the MCP protocol over stdio by default. Add `--http` for Streamable HTTP on `127.0.0.1:8765`.

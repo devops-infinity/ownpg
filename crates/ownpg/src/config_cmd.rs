@@ -187,9 +187,9 @@ fn show_settings(
 
 fn section_of(name: &str) -> &'static str {
     match name {
-        "database" | "schema" | "dsn" | "service" | "host" | "hostaddr" | "port" | "user"
-        | "password" | "channel_binding" | "connect_timeout" | "application_name" | "options"
-        | "pooled" => CONNECTION,
+        "database" | "schema" | "schema_reach" | "dsn" | "service" | "host" | "hostaddr"
+        | "port" | "user" | "password" | "channel_binding" | "connect_timeout"
+        | "application_name" | "options" | "pooled" => CONNECTION,
         "row_cap"
         | "byte_cap"
         | "handle_expiry"
@@ -538,8 +538,8 @@ mod tests {
     #[test]
     fn the_settings_stand_in_sections_with_their_source_in_its_own_column() {
         let lines = [
-            line("mode", "read-only", "built-in default"),
-            line("allow_masking_changes", "false", "built-in default"),
+            line("mode", "read-write", "built-in default"),
+            line("allow_masking_changes", "true", "built-in default"),
             line("sslmode", "prefer", "built-in default"),
             line("database", "app", "flag"),
             line("password", "set", "environment"),

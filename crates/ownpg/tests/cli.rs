@@ -27,6 +27,31 @@ fn program() -> std::process::Command {
     command
 }
 
+fn clean_program() -> std::process::Command {
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ownpg"));
+    command.env_clear();
+    for name in ["PATH", "LLVM_PROFILE_FILE"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+}
+
+#[test]
+fn a_program_with_a_clean_environment_keeps_the_place_of_its_coverage_file() {
+    let kept_variables: Vec<_> = clean_program()
+        .get_envs()
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    assert_eq!(
+        kept_variables
+            .iter()
+            .any(|name| name == "LLVM_PROFILE_FILE"),
+        std::env::var_os("LLVM_PROFILE_FILE").is_some()
+    );
+}
+
 fn ownpg() -> Command {
     Command::from_std(program())
 }
@@ -336,7 +361,10 @@ fn doctor_reports_the_live_connection_in_json_and_text() {
         "{verdict}"
     );
     assert_eq!(verdict["report"]["database"], live.database);
-    assert_eq!(verdict["report"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        verdict["report"]["tools"].as_array().unwrap().len(),
+        ownpg_core::tool_specs::TOOLS.len()
+    );
 
     let mut text = connected(&live, &home);
     text.arg("doctor")
@@ -412,11 +440,7 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
         return;
     };
     let home = Home::new();
-    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ownpg"));
-    command.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        command.env("PATH", path);
-    }
+    let mut command = clean_program();
     home.apply_std(&mut command);
     command.envs(live.vars());
     command.args(["serve", "--mode", "read-only"]);
@@ -481,7 +505,9 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
             .unwrap()
     };
     assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 9);
+    let tools = by_id(2)["result"]["tools"].as_array().unwrap().clone();
+    assert!(tools.iter().any(|tool| tool["name"] == "pg_run_query"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "pg_run_write"));
     assert_eq!(by_id(3)["result"]["structuredContent"]["rows"][0][0], 1);
     let audit_directory_entries =
         std::fs::read_dir(home.directory.path().join("data").join("ownpg")).unwrap();
@@ -505,11 +531,7 @@ fn serve_stops_on_sigint_while_stdin_stays_open() {
         return;
     };
     let home = Home::new();
-    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ownpg"));
-    command.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        command.env("PATH", path);
-    }
+    let mut command = clean_program();
     home.apply_std(&mut command);
     command.envs(live.vars());
     command.args(["serve", "--mode", "read-only"]);
@@ -647,7 +669,7 @@ fn skill_install_auto_writes_nothing_without_a_tool_folder() {
 }
 
 #[test]
-fn skill_install_needs_force_over_different_content() {
+fn skill_install_replaces_an_edited_copy_and_writes_no_other_file() {
     let home = Home::new();
     let install = ["skill", "install", "--to", "commandcode"];
     at_home(&home, &install)
@@ -663,31 +685,40 @@ fn skill_install_needs_force_over_different_content() {
             "Left the commandcode copy of the ownpg skill as it is",
         ));
     let file = skill_file(&home, ".commandcode");
-    std::fs::write(&file, "edited\n").expect("the edit");
-    at_home(&home, &install)
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("  code: skill.refused\n"))
-        .stderr(predicate::str::contains(
-            "\n    ownpg skill install --to commandcode --force\n",
-        ));
-    assert_eq!(
-        std::fs::read_to_string(&file).expect("the edited copy"),
-        "edited\n"
-    );
+    std::fs::write(&file, "my own words\n").expect("the edit");
     at_home(
         &home,
-        &["skill", "install", "--to", "commandcode", "--force"],
+        &["skill", "install", "--to", "commandcode", "--dry-run"],
     )
     .assert()
     .success()
-    .stdout(predicate::str::starts_with(
-        "Replaced the commandcode copy of the ownpg skill.\n  File: ",
+    .stdout(predicate::str::contains(
+        "Would replace the commandcode copy",
     ));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the copy"),
+        "my own words\n"
+    );
+    at_home(&home, &install)
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "Replaced the commandcode copy of the ownpg skill.\n  File: ",
+        ));
+    let folder = file.parent().expect("the skill folder");
+    let names: Vec<_> = std::fs::read_dir(folder)
+        .expect("the skill folder")
+        .map(|directory_entry| directory_entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(names, ["SKILL.md"]);
+    assert_ne!(
+        std::fs::read_to_string(&file).expect("the new copy"),
+        "my own words\n"
+    );
     at_home(&home, &["skill", "install", "--force"])
         .assert()
-        .code(2)
-        .stderr(predicate::str::contains("--force"));
+        .failure()
+        .code(2);
 }
 
 #[test]
@@ -991,8 +1022,12 @@ fn the_text_settings_say_not_set_and_none_and_the_json_keeps_its_words() {
         .success()
         .stdout(setting("profile", "not set", "built-in default"))
         .stdout(setting("password", "not set", "built-in default"))
-        .stdout(setting("output_dir", "not set", "built-in default"))
-        .stdout(setting("tools", "none", "built-in default"))
+        .stdout(setting("mode", "read-write", "built-in default"))
+        .stdout(setting("schema_reach", "every schema", "built-in default"))
+        .stdout(predicate::str::contains("output/local_5432/app"))
+        .stdout(predicate::str::contains(
+            "write, transactions, ddl, roles, maintenance, monitoring, host",
+        ))
         .stdout(setting("http.trusted_proxies", "none", "built-in default"))
         .stdout(predicate::str::contains("unset").not());
     at_home(&home, &["config", "show", "-d", "unset"])
@@ -1206,11 +1241,7 @@ fn health_reports_a_running_http_server_as_ready() {
         .unwrap()
         .port();
     let bind = format!("127.0.0.1:{port}");
-    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ownpg"));
-    command.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        command.env("PATH", path);
-    }
+    let mut command = clean_program();
     home.apply_std(&mut command);
     command.envs(live.vars());
     command.args(["serve", "--http", "--auth", "none", "--bind", &bind]);
@@ -1261,11 +1292,7 @@ fn the_first_discover_answer_arrives_quickly() {
         return;
     };
     let home = Home::new();
-    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ownpg"));
-    command.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        command.env("PATH", path);
-    }
+    let mut command = clean_program();
     home.apply_std(&mut command);
     command.envs(live.vars());
     command.arg("serve");
@@ -1311,10 +1338,12 @@ fn the_first_discover_answer_arrives_quickly() {
 }
 
 #[test]
+#[ignore = "writes into the keychain of this machine; set OWNPG_TEST_KEYCHAIN=1"]
 fn the_platform_keychain_holds_the_password_and_the_ssh_passphrase() {
-    if std::env::var("OWNPG_TEST_KEYCHAIN").is_err() {
-        return;
-    }
+    assert!(
+        std::env::var("OWNPG_TEST_KEYCHAIN").is_ok(),
+        "OWNPG_TEST_KEYCHAIN is not set"
+    );
     let directory = tempfile::tempdir().unwrap();
     let profiles = directory.path().join("profiles.toml");
     let profile = format!("kc-test-{}", std::process::id());
@@ -1472,6 +1501,7 @@ fn audit_verify_checks_a_written_log_and_names_the_bad_line() {
 }
 
 #[test]
+#[ignore = "needs a superuser on a throwaway server"]
 fn a_role_the_policy_refuses_exits_with_the_refused_class() {
     let Some(live) = live() else {
         return;
@@ -1480,9 +1510,7 @@ fn a_role_the_policy_refuses_exits_with_the_refused_class() {
     let mut probe = connected(&live, &home);
     let report = probe.args(["doctor", "--format", "json"]).assert();
     let text = String::from_utf8_lossy(&report.get_output().stdout).into_owned();
-    if text.contains("carries no elevated attribute") {
-        return;
-    }
+    assert!(!text.contains("carries no elevated attribute"), "{text}");
     let mut serve = connected(&live, &home);
     serve
         .args(["serve", "--strict-role", "--no-input"])

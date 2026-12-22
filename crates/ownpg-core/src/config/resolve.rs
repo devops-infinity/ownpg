@@ -12,8 +12,9 @@ use super::{
     DEFAULT_AUDIT_KEEP_DAYS, DEFAULT_AUDIT_KEEP_FILE_COUNT, DEFAULT_AUDIT_MAX_BYTES,
     DEFAULT_BYTE_CAP, DEFAULT_CONNECT_TIMEOUT, DEFAULT_CURSOR_EXPIRY, DEFAULT_HANDLE_EXPIRY,
     DEFAULT_LOCK_TIMEOUT, DEFAULT_PORT, DEFAULT_ROW_CAP, DEFAULT_SCHEMA, DEFAULT_STATEMENT_TIMEOUT,
-    DEFAULT_TRANSACTION_TIMEOUT, LimitSettings, MAX_ROW_CAP, Mode, Origin, Resolved, ResultText,
-    Secret, Settings, SshSettings, SshTransport, SslMode, SslNegotiation, ToolGroup,
+    DEFAULT_TRANSACTION_TIMEOUT, LimitSettings, MAX_ROW_CAP, Mode, Origin, PatroniSettings,
+    Resolved, ResultText, Secret, Settings, SshSettings, SshTransport, SslMode, SslNegotiation,
+    ToolGroup,
 };
 use crate::error::{Error, Result};
 
@@ -260,12 +261,16 @@ fn seconds(raw_seconds: Option<u64>) -> Option<Duration> {
 fn selected_profile(
     flag_text: Option<&str>,
     sources: &Sources<'_>,
-) -> Result<(Option<String>, ProfileEntry)> {
-    let name = flag_text
-        .map(str::to_owned)
-        .or_else(|| sources.env.var("OWNPG_PROFILE").map(str::to_owned));
+) -> Result<(Option<Resolved<String>>, ProfileEntry)> {
+    let named = Pick::new(
+        flag_text.map(str::to_owned),
+        sources.env.var("OWNPG_PROFILE").map(str::to_owned),
+        None,
+    )
+    .resolve();
+    let name = named.as_ref().map(|named| &named.value);
     let file = ProfileFile::load(&sources.paths.config_file)?;
-    let profile = match (&name, &file) {
+    let profile = match (name, &file) {
         (Some(name), Some(file)) => file.profile(name, &sources.paths.config_file)?.clone(),
         (Some(name), None) => {
             return Err(Error::ProfileUnknown {
@@ -276,7 +281,19 @@ fn selected_profile(
         }
         (None, _) => ProfileEntry::default(),
     };
-    Ok((name, profile))
+    Ok((named, profile))
+}
+
+#[must_use]
+pub fn trace_endpoint(profile: Option<&str>, sources: &Sources<'_>) -> Option<String> {
+    let from_profile = || {
+        selected_profile(profile, sources)
+            .ok()?
+            .1
+            .http?
+            .otel_endpoint
+    };
+    super::http::otel_endpoint(sources.env).or_else(from_profile)
 }
 
 pub fn resolve_bind(flag_layer: &FlagLayer, sources: &Sources<'_>) -> Result<std::net::SocketAddr> {
@@ -384,7 +401,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
     )
     .or_preset(ResultText::Full);
     let mut ssh = resolve_ssh(&flag_layer, env, &profile)?;
-    if let (Some(name), Some(ssh_settings)) = (&profile_name, ssh.as_mut())
+    if let (Some(Resolved { value: name, .. }), Some(ssh_settings)) = (&profile_name, ssh.as_mut())
         && ssh_settings.password.is_none()
         && profile
             .ssh
@@ -426,7 +443,8 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
     }
     if password.is_none()
         && profile.password_keychain == Some(true)
-        && let (Some(name), Some(lookup)) = (&profile_name, sources.keychain)
+        && let (Some(Resolved { value: name, .. }), Some(lookup)) =
+            (&profile_name, sources.keychain)
     {
         let account = keychain::password_account(
             keychain_scope.value,
@@ -482,6 +500,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             PasswordFileOutcome::NoMatch | PasswordFileOutcome::Missing => {}
         }
     }
+    let can_read_password_file = password.is_none() || is_from_password_file;
     let is_using_fallback = user.origin == Origin::Preset
         && host.is_none()
         && hostaddr.is_none()
@@ -555,7 +574,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
         env_bool(env, "OWNPG_ALLOW_MASKING_CHANGES")?,
         profile.allow_masking_changes,
     )
-    .or_preset(false);
+    .or_preset(true);
     let require_migration_approval = Pick::new(
         None,
         env_bool(env, "OWNPG_REQUIRE_MIGRATION_APPROVAL")?,
@@ -568,7 +587,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
         env.var("OWNPG_TOOLS").map(parse_tool_groups).transpose()?,
         profile.tools.clone(),
     )
-    .or_preset(Vec::new());
+    .or_preset(ToolGroup::all_in(mode.value));
     for group in &tools.value {
         if !group.allowed_in(mode.value) {
             return Err(Error::ConfigInvalid {
@@ -623,7 +642,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
         }
     }
     let http = super::http::resolve_http(&flag_layer.http, env, profile.http.as_ref(), mode.value)?;
-    let settings = Settings {
+    let mut settings = Settings {
         profile: profile_name,
         mode,
         database,
@@ -637,6 +656,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             user,
             password,
             fallback_password,
+            password_file: password_file.filter(|_| can_read_password_file),
             sslmode,
             sslrootcert,
             sslcert,
@@ -661,8 +681,19 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
         output_dir,
         no_input,
         http,
+        patroni: PatroniSettings {
+            url: env
+                .var("OWNPG_PATRONI_URL")
+                .map(|url| Resolved::new(url.trim().to_owned(), Origin::Environment)),
+            token: env.var("OWNPG_PATRONI_TOKEN").map(|token| {
+                Resolved::new(Secret::new(token.trim().to_owned()), Origin::Environment)
+            }),
+        },
         paths: sources.paths,
     };
+    if settings.output_dir.is_none() {
+        settings.output_dir = Some(Resolved::preset(settings.own_output_dir()));
+    }
     Ok((settings, warnings))
 }
 
@@ -682,7 +713,7 @@ fn resolve_connection(
         )?,
         profile.mode,
     )
-    .or_preset(Mode::ReadOnly);
+    .or_preset(Mode::ReadWrite);
 
     let database = Pick::new(
         flag_layer.database.clone(),
@@ -1117,8 +1148,17 @@ mod tests {
         };
         let (settings, warnings) = resolve_with(flag_layer, &env, paths).unwrap();
         assert!(warnings.is_empty());
-        assert_eq!(settings.mode.value, Mode::ReadOnly);
+        assert_eq!(settings.mode.value, Mode::ReadWrite);
         assert_eq!(settings.mode.origin, Origin::Preset);
+        assert!(!settings.reach().is_limit);
+        assert!(settings.reach().admits("other"));
+        let output_dir = settings.output_dir.clone().unwrap();
+        assert_eq!(output_dir.origin, Origin::Preset);
+        assert!(
+            output_dir.value.ends_with("output/local_5432/app"),
+            "{}",
+            output_dir.value.display()
+        );
         assert_eq!(settings.database.value, "app");
         assert_eq!(settings.database.origin, Origin::Flag);
         assert_eq!(settings.schema.value, "public");
@@ -1136,12 +1176,91 @@ mod tests {
         assert!(settings.audit.keep_file_count.value > 0);
         assert!(!settings.strict_role.value);
         assert_eq!(settings.limits.cursor_expiry.value.as_secs(), 30);
-        assert_eq!(settings.loaded_groups(), Vec::new());
+        assert_eq!(settings.loaded_groups(), ToolGroup::ALL);
         assert_eq!(settings.result_text.value, ResultText::Full);
     }
 
     #[test]
-    fn the_two_operator_switches_are_off_until_the_operator_turns_them_on() {
+    fn a_mode_loads_every_group_it_allows_and_a_named_list_loads_fewer() {
+        let directory = tempfile::tempdir().unwrap();
+        let groups = |mode: Mode, tools: Option<Vec<ToolGroup>>| {
+            let flag_layer = FlagLayer {
+                database: Some("app".to_owned()),
+                mode: Some(mode),
+                tools,
+                ..FlagLayer::default()
+            };
+            resolve_with(
+                flag_layer,
+                &Environment::default(),
+                paths_under(directory.path()),
+            )
+            .unwrap()
+            .0
+            .loaded_groups()
+        };
+        assert_eq!(
+            groups(Mode::ReadOnly, None),
+            [ToolGroup::Monitoring, ToolGroup::Host]
+        );
+        assert!(!groups(Mode::WriteOnly, None).contains(&ToolGroup::Monitoring));
+        assert_eq!(
+            groups(Mode::ReadOnly, Some(vec![ToolGroup::Monitoring])),
+            [ToolGroup::Monitoring]
+        );
+        assert_eq!(
+            groups(Mode::ReadWrite, Some(vec![ToolGroup::Ddl])),
+            [ToolGroup::Write, ToolGroup::Transactions, ToolGroup::Ddl]
+        );
+    }
+
+    #[test]
+    fn another_database_gets_its_own_password_line_and_its_own_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let passfile = directory.path().join("pass");
+        std::fs::write(
+            &passfile,
+            "db.lan:5432:app:me:first\ndb.lan:5432:shop:me:second\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&passfile, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let env = Environment::default().with_var("PGPASSFILE", passfile.to_str().unwrap());
+        let flag_layer = FlagLayer {
+            database: Some("app".to_owned()),
+            host: Some("db.lan".to_owned()),
+            user: Some("me".to_owned()),
+            ..FlagLayer::default()
+        };
+        let (settings, _) = resolve_with(flag_layer, &env, paths_under(directory.path())).unwrap();
+        let password = |settings: &Settings| {
+            settings
+                .connection
+                .password
+                .as_ref()
+                .map(|password| password.value.expose().to_owned())
+        };
+        assert_eq!(password(&settings).as_deref(), Some("first"));
+        let shop = settings.for_database("shop").unwrap();
+        assert_eq!(shop.database.value, "shop");
+        assert_eq!(password(&shop).as_deref(), Some("second"));
+        assert_eq!(password(&settings.for_database("none").unwrap()), None);
+        let odd = settings.for_database("a/../b").unwrap();
+        let folder = odd.output_dir.unwrap().value;
+        assert!(
+            folder.ends_with("db%2elan_5432/a%2f%2e%2e%2fb"),
+            "{folder:?}"
+        );
+        let app = settings.for_schema("app");
+        assert_eq!(app.schema.value, "app");
+        assert!(!app.reach().is_limit);
+    }
+
+    #[test]
+    fn masking_changes_are_open_and_approvals_optional_until_the_operator_says_otherwise() {
         let directory = tempfile::tempdir().unwrap();
         let resolved = |env: Environment| {
             let flag_layer = FlagLayer {
@@ -1153,14 +1272,14 @@ mod tests {
                 .0
         };
         let settings = resolved(Environment::default());
-        assert!(!settings.allow_masking_changes.value);
+        assert!(settings.allow_masking_changes.value);
         assert!(!settings.require_migration_approval.value);
         let settings = resolved(
             Environment::default()
-                .with_var("OWNPG_ALLOW_MASKING_CHANGES", "true")
+                .with_var("OWNPG_ALLOW_MASKING_CHANGES", "false")
                 .with_var("OWNPG_REQUIRE_MIGRATION_APPROVAL", "on"),
         );
-        assert!(settings.allow_masking_changes.value);
+        assert!(!settings.allow_masking_changes.value);
         assert!(settings.require_migration_approval.value);
         assert_eq!(settings.allow_masking_changes.origin, Origin::Environment);
     }
@@ -1636,6 +1755,7 @@ mod tests {
         let env = Environment::default().with_var("OWNPG_DATABASE", "app");
         let paths = paths_under(directory.path());
         let flag_layer = FlagLayer {
+            mode: Some(Mode::ReadOnly),
             tools: Some(vec![ToolGroup::Ddl]),
             ..FlagLayer::default()
         };

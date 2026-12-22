@@ -64,21 +64,23 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
     let connection = &settings.connection;
     let limits = &settings.limits;
     let mut lines = vec![
-        SettingLine::new(
-            "profile",
-            settings
-                .profile
-                .clone()
-                .unwrap_or_else(|| "none".to_owned()),
-            if settings.profile.is_some() {
-                Origin::Flag
-            } else {
-                Origin::Preset
-            },
+        settings.profile.as_ref().map_or_else(
+            || SettingLine::new("profile", "none", Origin::Preset),
+            |profile| SettingLine::resolved("profile", profile),
         ),
+        SettingLine::resolved("keychain_scope", &settings.keychain_scope),
         SettingLine::resolved("mode", &settings.mode),
         SettingLine::resolved("database", &settings.database),
         SettingLine::resolved("schema", &settings.schema),
+        SettingLine::new(
+            "schema_reach",
+            if settings.reach().is_limit {
+                "this schema only"
+            } else {
+                "every schema"
+            },
+            settings.schema.origin,
+        ),
         SettingLine::secret("dsn", connection.dsn.as_ref()),
         SettingLine::optional("service", connection.service.as_ref()),
         SettingLine::optional("host", connection.host.as_ref()),
@@ -118,7 +120,14 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
         ),
         SettingLine::resolved("row_cap", &limits.row_cap),
         SettingLine::resolved("byte_cap", &limits.byte_cap),
-        SettingLine::resolved("strict_role", &settings.strict_role),
+        SettingLine::new(
+            "strict_role",
+            match (settings.strict_role.value, settings.strict_role.origin) {
+                (false, Origin::Preset) => "false, on with --http".to_owned(),
+                (is_strict, _) => is_strict.to_string(),
+            },
+            settings.strict_role.origin,
+        ),
         SettingLine::resolved("result_text", &settings.result_text),
         SettingLine::new(
             "tools",
@@ -284,6 +293,14 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
         "http.max_connections",
         &http.max_connections,
     ));
+    lines.push(SettingLine::optional(
+        "patroni.url",
+        settings.patroni.url.as_ref(),
+    ));
+    lines.push(SettingLine::secret(
+        "patroni.token",
+        settings.patroni.token.as_ref(),
+    ));
     lines.push(SettingLine::new(
         "config_file",
         display(&settings.paths.config_file),
@@ -315,6 +332,11 @@ mod tests {
             BTreeMap::from([
                 ("OWNPG_DATABASE".to_owned(), "app".to_owned()),
                 ("PGPASSWORD".to_owned(), "hunter2".to_owned()),
+                ("OWNPG_PATRONI_TOKEN".to_owned(), "hunter2".to_owned()),
+                (
+                    "OWNPG_PATRONI_URL".to_owned(),
+                    "http://127.0.0.1:8009".to_owned(),
+                ),
             ]),
             Some(directory.path().to_path_buf()),
             Some("tester".to_owned()),
@@ -334,9 +356,55 @@ mod tests {
         assert!(!rendered.contains("hunter2"));
         let password = lines.iter().find(|line| line.name == "password").unwrap();
         assert_eq!(password.text, MASKED);
-        assert!(lines.iter().all(|line| !line.origin.is_empty()));
+        assert!(lines.iter().all(|line_named| !line_named.origin.is_empty()));
         let database = lines.iter().find(|line| line.name == "database").unwrap();
         assert_eq!(database.text, "app");
         assert_eq!(database.origin, "environment");
+        let line_named = |name: &str| lines.iter().find(|line| line.name == name).unwrap();
+        assert_eq!(line_named("patroni.token").text, MASKED);
+        assert_eq!(line_named("patroni.url").text, "http://127.0.0.1:8009");
+        assert_eq!(line_named("keychain_scope").text, "file");
+        assert_eq!(line_named("strict_role").text, "false, on with --http");
+        assert_eq!(line_named("profile").text, "none");
+    }
+
+    #[test]
+    fn a_profile_names_its_true_source_and_gives_its_trace_endpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_base(directory.path().join("c"), directory.path().join("d"));
+        let file: crate::config::profile::ProfileFile = toml::from_str(
+            "[profiles.work]\ndatabase = \"app\"\n[profiles.work.http]\notel_endpoint = \"http://127.0.0.1:4318\"\n",
+        )
+        .unwrap();
+        file.save(&paths.config_file).unwrap();
+        for (profile_flag, variable, origin) in [
+            (Some("work"), "other", "flag"),
+            (None, "work", "environment"),
+        ] {
+            let env = Environment::new(
+                BTreeMap::from([("OWNPG_PROFILE".to_owned(), variable.to_owned())]),
+                Some(directory.path().to_path_buf()),
+                None,
+            );
+            let sources = || Sources {
+                env: &env,
+                paths: paths.clone(),
+                keychain: None,
+            };
+            let flag_layer = FlagLayer {
+                profile: profile_flag.map(str::to_owned),
+                ..FlagLayer::default()
+            };
+            let (settings, _) = resolve(flag_layer, sources()).unwrap();
+            let lines = describe(&settings);
+            assert_eq!(
+                (lines[0].text.as_str(), lines[0].origin.as_str()),
+                ("work", origin)
+            );
+            assert_eq!(
+                crate::config::trace_endpoint(profile_flag, &sources()).as_deref(),
+                Some("http://127.0.0.1:4318")
+            );
+        }
     }
 }

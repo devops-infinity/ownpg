@@ -122,6 +122,20 @@ fn permission_bits(path: &std::path::Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(unix)]
+fn folder_of_links(programs: &std::path::Path, folder: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir(folder).unwrap();
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for program in ["pg_dump", "pg_dumpall", "pg_upgrade", "pg_ctl", "postgres"] {
+        let place = programs.join(program);
+        if place.exists() {
+            std::os::unix::fs::symlink(place, folder.join(program)).unwrap();
+        }
+    }
+    folder.to_path_buf()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_host_tools_dump_restore_and_report_their_programs() {
     let Some(scratch) = support::scratch().await else {
@@ -197,7 +211,7 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         .iter()
         .map(|field_value| field_value.as_str().unwrap())
         .collect();
-    assert!(arguments.contains(&format!("--dbname={}", rig.database).as_str()));
+    assert!(arguments.contains(&format!("--dbname=dbname='{}'", rig.database).as_str()));
     assert!(arguments.contains(&"--schema=\"app\""), "{arguments:?}");
     assert!(arguments.contains(&"--format=custom"));
     assert!(arguments.contains(&"--table=\"app\".\"items\""));
@@ -239,13 +253,13 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
         .await;
     assert_eq!(failure["code"], "argument.invalid", "{failure}");
 
-    let old_bindir = PathBuf::from(&dump_path).parent().unwrap().to_path_buf();
+    let programs_folder = PathBuf::from(&dump_path).parent().unwrap().to_path_buf();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&old_bindir, std::fs::Permissions::from_mode(0o700))
-            .expect("the bindir mode");
-    }
+    let mode_before = permission_bits(&programs_folder);
+    #[cfg(unix)]
+    let old_bindir = folder_of_links(&programs_folder, &output_directory.path().join("old-bin"));
+    #[cfg(not(unix))]
+    let old_bindir = programs_folder.clone();
     let upgrade = rig
         .ok(
             "pg_upgrade_check",
@@ -268,6 +282,8 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
     assert_eq!(arguments[0], "--check");
     assert!(arguments.contains(&"--old-port=5433"));
     assert!(arguments.contains(&"--link"));
+    #[cfg(unix)]
+    assert_eq!(permission_bits(&programs_folder), mode_before);
 
     if client_major < server_major {
         eprintln!(
@@ -423,31 +439,11 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
             json!({"directory": "base", "wal_method": "none"}),
         )
         .await;
-    assert_eq!(backup["code"], "subprocess.failed", "{backup}");
-    rig.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_tools_refuse_to_run_without_an_output_directory() {
-    let Some(scratch) = support::scratch().await else {
-        return;
-    };
-    scratch
-        .client()
-        .await
-        .batch_execute("CREATE SCHEMA app")
-        .await
-        .unwrap();
-    let rig = rig(&scratch, None).await;
-    let failure = rig.failed("pg_dump", json!({"file": "app.dump"})).await;
-    assert_eq!(failure["code"], "config.invalid", "{failure}");
-    assert!(failure["message"].as_str().unwrap().contains("output_dir"));
-    let backup = rig.failed("pg_backup_run", json!({})).await;
-    assert_eq!(backup["code"], "config.invalid", "{backup}");
-    let rehearsal = rig
-        .failed("pg_restore_rehearsal", json!({"file": "missing.dump"}))
-        .await;
-    assert_eq!(rehearsal["code"], "config.invalid", "{rehearsal}");
+    assert_eq!(backup["code"], "privilege.missing", "{backup}");
+    assert!(
+        backup["remedy"].as_str().unwrap().contains("REPLICATION"),
+        "{backup}"
+    );
     rig.finish().await;
 }
 

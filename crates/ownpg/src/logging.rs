@@ -122,6 +122,7 @@ pub(crate) fn init(
     global: &GlobalArgs,
     paths: &AppPaths,
     is_human_output: bool,
+    trace_endpoint: Option<&str>,
 ) -> Result<LogGuard> {
     let rust_log = std::env::var("RUST_LOG").ok();
     let env_filter = log_filter(global, rust_log.as_deref());
@@ -182,12 +183,12 @@ pub(crate) fn init(
         ),
         None => (None, None),
     };
-    let (otel_layer, tracer) = match std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
-        Ok(endpoint) if !endpoint.trim().is_empty() => {
+    let (otel_layer, tracer) = match trace_endpoint {
+        Some(endpoint) => {
             ownpg_core::connect::tls::ensure_tls_provider();
             match opentelemetry_otlp::SpanExporter::builder()
                 .with_http()
-                .with_endpoint(trace_url(&endpoint))
+                .with_endpoint(trace_url(endpoint))
                 .build()
             {
                 Ok(exporter) => {
@@ -207,7 +208,7 @@ pub(crate) fn init(
                 }
             }
         }
-        _ => (None, None),
+        None => (None, None),
     };
     tracing_subscriber::registry()
         .with(env_filter)

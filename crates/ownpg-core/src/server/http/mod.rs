@@ -24,6 +24,7 @@ use self::limit::Limiter;
 use super::Server;
 use super::stdio::StopReason;
 use crate::config::{AuthMode, MCP_PATH, Settings};
+use crate::engine::Readiness;
 use crate::error::{Error, ExitClass, Result};
 use crate::identity::Principal;
 
@@ -92,8 +93,8 @@ pub struct Gatekeeper {
     pub authorization_server: Option<String>,
     pub cancel: CancellationToken,
     pub trusted_proxies: Vec<IpAddr>,
-    pub allowed_hosts: Vec<String>,
-    pub allowed_origins: Vec<String>,
+    pub allowed_hosts: crate::config::Resolved<Vec<String>>,
+    pub allowed_origins: crate::config::Resolved<Vec<String>>,
     pub max_connections: usize,
     pub header_timeout: Duration,
     pub body_timeout: Duration,
@@ -114,7 +115,7 @@ impl std::fmt::Debug for Gatekeeper {
 }
 
 impl Gatekeeper {
-    fn challenge(&self, rejection: &Rejection, client: IpAddr) -> Response {
+    fn challenge(&self, rejection: &Rejection, client: IpAddr, is_rest: bool) -> Response {
         let reason = rejection.error.unwrap_or(if rejection.status == 503 {
             "key_endpoint_unavailable"
         } else {
@@ -130,12 +131,16 @@ impl Gatekeeper {
             "error_description".to_owned(),
             serde_json::json!(rejection.description),
         );
+        let status = StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::UNAUTHORIZED);
+        let answer = |status: StatusCode, body: serde_json::Map<String, serde_json::Value>| {
+            if is_rest {
+                rest::rejected(status, rejection)
+            } else {
+                (status, axum::Json(serde_json::Value::Object(body))).into_response()
+            }
+        };
         if let Some(seconds) = rejection.retry_after_seconds {
-            let mut http_response = (
-                StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::Value::Object(body)),
-            )
-                .into_response();
+            let mut http_response = answer(StatusCode::SERVICE_UNAVAILABLE, body);
             if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
                 http_response
                     .headers_mut()
@@ -160,11 +165,7 @@ impl Gatekeeper {
             .clone()
             .unwrap_or_else(|| crate::tool_specs::SCOPE_READ.to_owned());
         parts.push(format!("scope=\"{scope}\""));
-        let mut http_response = (
-            StatusCode::from_u16(rejection.status).unwrap_or(StatusCode::UNAUTHORIZED),
-            axum::Json(serde_json::Value::Object(body)),
-        )
-            .into_response();
+        let mut http_response = answer(status, body);
         let header_value = HeaderValue::from_str(&format!("Bearer {}", parts.join(", ")))
             .unwrap_or_else(|_| HeaderValue::from_static("Bearer"));
         http_response
@@ -255,8 +256,8 @@ impl Gatekeeper {
             authorization_server,
             cancel: CancellationToken::new(),
             trusted_proxies: http.trusted_proxies.value.clone(),
-            allowed_hosts: http.allowed_hosts.value.clone(),
-            allowed_origins: http.allowed_origins.value.clone(),
+            allowed_hosts: http.allowed_hosts.clone(),
+            allowed_origins: http.allowed_origins.clone(),
             max_connections: usize::try_from(http.max_connections.value).unwrap_or(usize::MAX),
             header_timeout: crate::config::http::DEFAULT_HEADER_TIMEOUT,
             body_timeout: crate::config::http::DEFAULT_BODY_TIMEOUT,
@@ -300,28 +301,32 @@ fn retry_after_seconds(wait: Duration) -> u64 {
 }
 
 impl Gatekeeper {
-    fn rate_limited(&self, wait: Duration, client: IpAddr) -> Response {
+    fn rate_limited(&self, wait: Duration, client: IpAddr, is_rest: bool) -> Response {
         tracing::info!(%client, wait_seconds = retry_after_seconds(wait), "a request was rate limited");
         self.server.note_http_rejection("rate_limited");
-        too_many_requests(wait)
+        too_many_requests(wait, is_rest)
     }
 }
 
-fn too_many_requests(wait: Duration) -> Response {
+fn too_many_requests(wait: Duration, is_rest: bool) -> Response {
     let seconds = retry_after_seconds(wait);
-    let mut http_response = (
-        StatusCode::TOO_MANY_REQUESTS,
-        axum::Json(serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "error": {
-                "code": RATE_LIMITED_CODE,
-                "message": format!("rate_limited: the limit of calls per minute was reached; retry after {seconds} seconds"),
-                "data": {"retry_after_seconds": seconds},
-            },
-        })),
-    )
-        .into_response();
+    let mut http_response = if is_rest {
+        rest::rate_limited(seconds)
+    } else {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "error": {
+                    "code": RATE_LIMITED_CODE,
+                    "message": format!("rate_limited: the limit of calls per minute was reached; retry after {seconds} seconds"),
+                    "data": {"retry_after_seconds": seconds},
+                },
+            })),
+        )
+            .into_response()
+    };
     if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
         http_response
             .headers_mut()
@@ -434,6 +439,15 @@ pub async fn guard(
         gatekeeper.server.note_http_rejection(reason);
         return rest::source_refused(reason);
     }
+    if !is_rest {
+        let uri = request.uri().clone();
+        allowlist::admit_local(
+            &uri,
+            request.headers_mut(),
+            &gatekeeper.allowed_hosts,
+            &gatekeeper.allowed_origins,
+        );
+    }
     let authorization = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -447,9 +461,9 @@ pub async fn guard(
         Ok(found) => found,
         Err(rejection) => {
             if let Err(wait) = gatekeeper.limiter.check(&format!("auth-fail:{client}")) {
-                return gatekeeper.rate_limited(wait, client);
+                return gatekeeper.rate_limited(wait, client, is_rest);
             }
-            return gatekeeper.challenge(&rejection, client);
+            return gatekeeper.challenge(&rejection, client, is_rest);
         }
     };
     if is_rest {
@@ -458,7 +472,7 @@ pub async fn guard(
             && let Some(route) = gatekeeper.server.route(name)
             && !principal.allows(route.spec.scope)
         {
-            return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client);
+            return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client, true);
         }
     } else {
         let method_header = request
@@ -475,7 +489,7 @@ pub async fn guard(
             && let Some(route) = gatekeeper.server.route(name)
             && !principal.allows(route.spec.scope)
         {
-            return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client);
+            return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client, false);
         }
         if matches!(
             method_header.as_str(),
@@ -495,6 +509,7 @@ pub async fn guard(
             return gatekeeper.challenge(
                 &Rejection::insufficient(crate::tool_specs::SCOPE_READ),
                 client,
+                false,
             );
         }
     }
@@ -505,7 +520,7 @@ pub async fn guard(
         format!("addr:{client}")
     };
     if let Err(wait) = gatekeeper.limiter.check(&bucket) {
-        return gatekeeper.rate_limited(wait, client);
+        return gatekeeper.rate_limited(wait, client, is_rest);
     }
     let session = request
         .headers()
@@ -585,15 +600,22 @@ async fn ready(
         .readiness_limiter
         .check(&format!("ready:{client}"))
     {
-        return gatekeeper.rate_limited(wait, client);
+        return gatekeeper.rate_limited(wait, client, true);
     }
-    if !gatekeeper.server.engine().is_alive().await {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "not ready: PostgreSQL is not reachable",
-        )
-            .into_response();
-    }
+    let readiness_text = match gatekeeper.server.engine().readiness().await {
+        Readiness::Ready => "ready",
+        Readiness::Busy => "ready: every pooled connection is busy, and new calls wait their turn",
+        Readiness::Absent => {
+            "ready: the database does not exist yet, and pg_database with operation create makes it"
+        }
+        Readiness::Unreachable => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not ready: PostgreSQL is not reachable",
+            )
+                .into_response();
+        }
+    };
     if gatekeeper.server.audit().on_failure() == crate::config::AuditFailure::RefuseAll
         && let Err(error) = gatekeeper.server.audit_admits(true).await
     {
@@ -612,7 +634,7 @@ async fn ready(
         )
             .into_response();
     }
-    (StatusCode::OK, "ready").into_response()
+    (StatusCode::OK, readiness_text).into_response()
 }
 
 async fn metadata(State(gatekeeper): State<Arc<Gatekeeper>>) -> Response {
@@ -654,9 +676,7 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
             Arc::clone(&gatekeeper),
             guard,
         ));
-    if let Some(cors) = cors_layer(&http.allowed_origins.value) {
-        app = app.layer(cors);
-    }
+    app = app.layer(cors_layer(&http.allowed_origins));
     app.route(LIVE_PATH, get(live))
         .route(READY_PATH, get(ready))
         .route(METADATA_PATH, get(metadata))
@@ -668,21 +688,21 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
         .with_state(gatekeeper)
 }
 
-fn cors_layer(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
-    let allowed_origins: Vec<HeaderValue> = origins
+fn cors_layer(origins: &crate::config::Resolved<Vec<String>>) -> tower_http::cors::CorsLayer {
+    let listed_origins: Vec<HeaderValue> = origins
+        .value
         .iter()
         .filter_map(|origin| origin.parse().ok())
         .collect();
-    if allowed_origins.is_empty() {
-        return None;
-    }
-    Some(
-        tower_http::cors::CorsLayer::new()
-            .allow_methods([Method::GET, Method::POST])
-            .allow_headers([header::ACCEPT, header::AUTHORIZATION, header::CONTENT_TYPE])
-            .allow_origin(tower_http::cors::AllowOrigin::list(allowed_origins))
-            .max_age(Duration::from_secs(600)),
-    )
+    let does_admit_local = origins.origin == crate::config::Origin::Preset;
+    let is_allowed = move |origin: &HeaderValue, _: &axum::http::request::Parts| {
+        listed_origins.contains(origin) || (does_admit_local && allowlist::is_local_origin(origin))
+    };
+    tower_http::cors::CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::ACCEPT, header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_origin(tower_http::cors::AllowOrigin::predicate(is_allowed))
+        .max_age(Duration::from_secs(600))
 }
 
 pub async fn shutdown_signal() -> StopReason {
@@ -826,15 +846,7 @@ pub async fn serve(
     } else {
         Duration::from_secs(10)
     };
-    if tokio::time::timeout(teardown, gatekeeper.server.shutdown())
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            "the audited teardown did not finish within {} seconds",
-            teardown.as_secs()
-        );
-    }
+    super::stdio::tear_down(gatekeeper.server.shutdown(), teardown, shutdown_signal()).await;
     Ok(super::stdio::exit_for(reason))
 }
 
@@ -926,7 +938,7 @@ mod tests {
     #[tokio::test]
     async fn a_rate_limited_response_carries_a_schema_valid_id() {
         use http_body_util::BodyExt;
-        let http_response = too_many_requests(Duration::from_secs(1));
+        let http_response = too_many_requests(Duration::from_secs(1), false);
         let body = http_response
             .into_body()
             .collect()

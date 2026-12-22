@@ -97,6 +97,8 @@ pub struct Session {
     driver: tokio::task::JoinHandle<()>,
     reopen: Option<Arc<ssh::Reopen>>,
     lifetime_guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    has_moved_schema: std::sync::atomic::AtomicBool,
+    needs_clean_up: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -170,6 +172,61 @@ impl Session {
             tokio::time::timeout(LIVENESS_TIMEOUT, self.client.check_connection()).await,
             Ok(Ok(()))
         )
+    }
+
+    pub async fn use_schema(&self, schema: &str) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.details.pooled
+            || (schema == self.details.search_path
+                && !self.has_moved_schema.load(Ordering::Relaxed))
+        {
+            return Ok(());
+        }
+        self.has_moved_schema.store(true, Ordering::Relaxed);
+        self.client
+            .batch_execute(&format!("SET search_path = {}", search_path_text(schema)))
+            .await
+            .map_err(|error| describe_sqlstate(&error))
+    }
+
+    pub fn close(&self) {
+        self.driver.abort();
+    }
+
+    pub async fn clean_up(&self, transaction_timeout: Option<std::time::Duration>) -> Result<()> {
+        let is_needed = self
+            .needs_clean_up
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        if !is_needed || self.details.pooled || self.client.is_closed() {
+            return Ok(());
+        }
+        let mut statements =
+            "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ROLE; RESET ALL; UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all()"
+                .to_owned();
+        if let Some(timeout) = transaction_timeout {
+            statements.push_str(&format!(
+                "; SET transaction_timeout = {}",
+                timeout.as_millis()
+            ));
+        }
+        self.expect_other_schema();
+        self.client
+            .batch_execute(&statements)
+            .await
+            .map_err(|error| {
+                self.expect_a_block();
+                describe_sqlstate(&error)
+            })
+    }
+
+    pub fn expect_a_block(&self) {
+        self.needs_clean_up
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn expect_other_schema(&self) {
+        self.has_moved_schema
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub async fn ready_for_reuse(&self) -> bool {
@@ -359,6 +416,11 @@ impl Connector {
     }
 
     #[must_use]
+    pub const fn ssh_hints(&self) -> &ssh::Hints {
+        &self.ssh_hints
+    }
+
+    #[must_use]
     pub fn with_ssh_hints(mut self, hints: ssh::Hints) -> Self {
         self.ssh_hints = hints;
         self
@@ -540,7 +602,10 @@ impl Connector {
                         user: candidate.user.clone(),
                         outcome: Err(error.to_string()),
                     });
-                    last_error = Some(error);
+                    let is_told = last_error.as_deref().is_some_and(is_absent_database);
+                    if !is_told {
+                        last_error = Some(error);
+                    }
                 }
             }
         }
@@ -736,7 +801,10 @@ impl Connector {
                 self.settings.connection.connect_timeout.value,
                 client.query_typed(
                     "SELECT pg_catalog.set_config('search_path', $1, false)",
-                    &[(&schema, tokio_postgres::types::Type::TEXT)],
+                    &[(
+                        &search_path_text(&schema),
+                        tokio_postgres::types::Type::TEXT,
+                    )],
                 ),
             )
             .await
@@ -795,7 +863,22 @@ impl Connector {
             driver,
             reopen: None,
             lifetime_guards: Vec::new(),
+            has_moved_schema: std::sync::atomic::AtomicBool::new(false),
+            needs_clean_up: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+}
+
+fn search_path_text(schema: &str) -> String {
+    let is_plain = schema.chars().enumerate().all(|(place, character)| {
+        character == '_'
+            || character.is_ascii_lowercase()
+            || (place > 0 && character.is_ascii_digit())
+    });
+    if is_plain && !schema.is_empty() {
+        schema.to_owned()
+    } else {
+        crate::render::quote_identifier(schema)
     }
 }
 
@@ -897,11 +980,37 @@ impl SessionDetails {
     }
 }
 
+const DEPENDENT_OBJECTS_STATE: &str = "2BP01";
+const ABSENT_DATABASE_STATE: &str = "3D000";
+
+fn is_absent_database(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    source
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::as_db_error)
+        .is_some_and(|refusal| refusal.code().code() == ABSENT_DATABASE_STATE)
+}
+
+#[must_use]
+pub fn names_no_database(error: &Error) -> bool {
+    matches!(error, Error::ConnectFailed { source, .. } if is_absent_database(source.as_ref()))
+}
+
+fn with_dependents(db: &tokio_postgres::error::DbError) -> String {
+    match db.detail() {
+        Some(detail) if db.code().code() == DEPENDENT_OBJECTS_STATE => format!(
+            "{}: {}",
+            db.message(),
+            detail.lines().collect::<Vec<_>>().join("; ")
+        ),
+        _ => db.message().to_owned(),
+    }
+}
+
 pub fn describe_sqlstate(error: &tokio_postgres::Error) -> Error {
     match error.as_db_error() {
         Some(db) => Error::SqlFailed {
             sqlstate: Some(db.code().code().to_owned()),
-            message: crate::shape::sanitize(db.message()),
+            message: crate::shape::sanitize(&with_dependents(db)),
         },
         None => Error::SqlFailed {
             sqlstate: None,

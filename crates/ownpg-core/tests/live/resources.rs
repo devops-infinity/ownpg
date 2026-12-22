@@ -159,10 +159,24 @@ async fn resources_mirror_the_catalog_tools_and_refuse_foreign_uris() {
         uris,
         [
             "postgres://{database}/{schema}",
-            "postgres://{database}/{schema}/{table}"
+            "postgres://{database}/{schema}/{table}",
+            "ownpg://tools/{name}"
         ]
     );
     assert_eq!(templates.ttl_ms, None);
+    let guide = rig
+        .client
+        .read_resource(ReadResourceRequestParams::new("ownpg://tools/pg_run_query"))
+        .await
+        .unwrap();
+    let guide = serde_json::to_string(&guide.contents[0]).unwrap();
+    assert!(guide.contains("outputSchema"), "{guide}");
+    assert!(
+        rig.client
+            .read_resource(ReadResourceRequestParams::new("ownpg://tools/pg_nothing"))
+            .await
+            .is_err()
+    );
     assert_eq!(templates.cache_scope, None);
 
     let listed = rig.client.list_resources(None).await.unwrap();
@@ -241,10 +255,24 @@ async fn prompts_render_with_arguments_and_complete_names() {
         [
             "diagnose_slow_query",
             "review_indexes",
-            "plan_column_change"
-        ]
+            "plan_column_change",
+            "start_project_database",
+            "tune_slow_database",
+            "retire_database"
+        ],
+        "a job is listed only when the tools it needs are loaded"
     );
     assert_eq!(listed.ttl_ms, None);
+
+    let mut request = GetPromptRequestParams::new("retire_database");
+    request.arguments = Some(json!({"name": "old_shop"}).as_object().cloned().unwrap());
+    let plan = rig.client.get_prompt(request).await.unwrap();
+    let plan = serde_json::to_string(&plan.messages[0]).unwrap();
+    assert!(
+        plan.contains("old_shop") && plan.contains("pg_database"),
+        "{plan}"
+    );
+    assert!(!plan.to_ascii_lowercase().contains("backup"), "{plan}");
 
     let mut request = GetPromptRequestParams::new("review_indexes");
     request.arguments = Some(json!({"table": "orders"}).as_object().cloned().unwrap());

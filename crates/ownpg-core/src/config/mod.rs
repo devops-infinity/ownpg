@@ -21,7 +21,7 @@ pub use http::{
 };
 pub use resolve::{
     FlagLayer, KeychainLookup, Sources, SshTarget, Warning, ci_no_input, no_input_from_env,
-    parse_ssh_target, parse_tool_groups, resolve, resolve_bind,
+    parse_ssh_target, parse_tool_groups, resolve, resolve_bind, trace_endpoint,
 };
 
 pub(crate) use resolve::bool_word;
@@ -403,6 +403,14 @@ impl ToolGroup {
     }
 
     #[must_use]
+    pub fn all_in(mode: Mode) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|group| group.allowed_in(mode))
+            .collect()
+    }
+
+    #[must_use]
     pub const fn loads_by_mode(self, mode: Mode) -> bool {
         matches!(self, Self::Write | Self::Transactions) && mode.allows_writes()
     }
@@ -509,6 +517,7 @@ pub struct ConnectionSettings {
     pub user: Resolved<String>,
     pub password: Option<Resolved<Secret>>,
     pub fallback_password: Option<Resolved<Secret>>,
+    pub password_file: Option<PathBuf>,
     pub sslmode: Resolved<SslMode>,
     pub sslrootcert: Option<Resolved<PathBuf>>,
     pub sslcert: Option<Resolved<PathBuf>>,
@@ -519,6 +528,27 @@ pub struct ConnectionSettings {
     pub application_name: Resolved<String>,
     pub options: Option<Resolved<String>>,
     pub pooled: Resolved<Option<bool>>,
+}
+
+impl ConnectionSettings {
+    fn read_password_file(&mut self, database: &str) -> crate::error::Result<()> {
+        let Some(path) = &self.password_file else {
+            return Ok(());
+        };
+        let outcome = libpq::password_from_file(
+            path,
+            self.host.as_ref().map(|host| host.value.as_str()),
+            self.hostaddr.as_ref().map(|address| address.value.as_str()),
+            self.port.value,
+            database,
+            &self.user.value,
+        )?;
+        self.password = match outcome {
+            libpq::PasswordFileOutcome::Found(secret) => Some(Resolved::new(secret, Origin::Libpq)),
+            _ => None,
+        };
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -594,7 +624,7 @@ impl AppPaths {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    pub profile: Option<String>,
+    pub profile: Option<Resolved<String>>,
     pub mode: Resolved<Mode>,
     pub database: Resolved<String>,
     pub schema: Resolved<String>,
@@ -612,10 +642,99 @@ pub struct Settings {
     pub output_dir: Option<Resolved<PathBuf>>,
     pub no_input: Resolved<bool>,
     pub http: HttpSettings,
+    pub patroni: PatroniSettings,
     pub paths: AppPaths,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatroniSettings {
+    pub url: Option<Resolved<String>>,
+    pub token: Option<Resolved<Secret>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reach<'a> {
+    pub schema: &'a str,
+    pub is_limit: bool,
+}
+
+impl<'a> Reach<'a> {
+    #[must_use]
+    pub const fn limited_to(schema: &'a str) -> Self {
+        Self {
+            schema,
+            is_limit: true,
+        }
+    }
+
+    #[must_use]
+    pub fn admits(&self, schema: &str) -> bool {
+        !self.is_limit
+            || schema == self.schema
+            || crate::classify::CATALOG_SCHEMAS.contains(&schema)
+    }
+}
+
+fn folder_name(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut name = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            name.push(char::from(byte));
+        } else {
+            let _ = write!(name, "%{byte:02x}");
+        }
+    }
+    name
+}
+
+pub const OUTPUT_FOLDER: &str = "output";
+
 impl Settings {
+    #[must_use]
+    pub fn reach(&self) -> Reach<'_> {
+        Reach {
+            schema: &self.schema.value,
+            is_limit: self.schema.origin != Origin::Preset,
+        }
+    }
+
+    #[must_use]
+    pub fn for_schema(&self, schema: &str) -> Self {
+        let mut settings = self.clone();
+        settings.schema.value = schema.to_owned();
+        settings
+    }
+
+    pub fn for_database(&self, database: &str) -> crate::error::Result<Self> {
+        let mut settings = self.clone();
+        settings.database.value = database.to_owned();
+        settings.connection.read_password_file(database)?;
+        if settings
+            .output_dir
+            .as_ref()
+            .is_some_and(|directory| directory.origin == Origin::Preset)
+        {
+            settings.output_dir = Some(Resolved::preset(settings.own_output_dir()));
+        }
+        Ok(settings)
+    }
+
+    #[must_use]
+    pub fn own_output_dir(&self) -> PathBuf {
+        let connection = &self.connection;
+        let host = connection
+            .host
+            .as_ref()
+            .or(connection.hostaddr.as_ref())
+            .map_or("local", |host| host.value.as_str());
+        self.paths
+            .data_dir
+            .join(OUTPUT_FOLDER)
+            .join(format!("{}_{}", folder_name(host), connection.port.value))
+            .join(folder_name(&self.database.value))
+    }
+
     #[must_use]
     pub fn loaded_groups(&self) -> Vec<ToolGroup> {
         let mode = self.mode.value;
@@ -673,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn write_groups_load_by_mode_and_the_rest_need_a_name() {
+    fn write_groups_load_in_every_writing_mode_and_each_group_fits_its_modes() {
         assert!(ToolGroup::Write.loads_by_mode(Mode::ReadWrite));
         assert!(ToolGroup::Transactions.loads_by_mode(Mode::WriteOnly));
         assert!(!ToolGroup::Write.loads_by_mode(Mode::ReadOnly));

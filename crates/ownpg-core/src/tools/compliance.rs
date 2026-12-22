@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const COMPLIANCE_DESCRIPTION: &str = "Report the security-relevant settings and their state: SCRAM password storage, SSL, connection and disconnection logging, the number of superuser roles, tables in the scoped schema without row level security, whether pgaudit is installed, whether the public schema grants CREATE to PUBLIC, and data checksums. Each check reports pass, fail, or unknown with a short detail, and the report counts the passes and fails. A setting the server does not report is unknown rather than a failure.";
+const COMPLIANCE_DESCRIPTION: &str = "Report the security-relevant settings and their state: SCRAM password storage, SSL, connection and disconnection logging, the number of superuser roles, tables in the schema of the call without row level security, whether pgaudit is installed, whether the public schema grants CREATE to PUBLIC, and data checksums. Each check reports pass, fail, or unknown with a short detail, and the report counts the passes and fails. A setting the server does not report is unknown rather than a failure.";
 
 const SETTINGS_SQL: &str = "SELECT name, setting FROM pg_catalog.pg_settings \
      WHERE name IN ('password_encryption', 'ssl', 'log_connections', 'log_disconnections', 'data_checksums')";

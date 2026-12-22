@@ -123,7 +123,7 @@ const EXPECTED: [&str; 10] = [
 
 fn section_of(name: &str) -> &'static str {
     match name {
-        "profile_file" | "settings" | "runtime" | "audit" => SETUP,
+        "profile_file" | "settings" | "access" | "runtime" | "audit" => SETUP,
         "connection" | "tls" | "server_version" | "search_path" => CONNECTION,
         "role" | "public_schema" => PERMISSIONS,
         _ if name.starts_with("skill_") => AGENT_SKILL,
@@ -287,6 +287,31 @@ fn profile_file_check(config_file: &Path) -> Check {
     }
 }
 
+fn access_check(settings: &Settings) -> Check {
+    let groups: Vec<&str> = settings
+        .loaded_groups()
+        .into_iter()
+        .map(ownpg_core::config::ToolGroup::as_str)
+        .collect();
+    let change = if settings.mode.value.allows_writes() {
+        "a call can change data; `--mode read-only` keeps a server to reading"
+    } else {
+        "a call can only read"
+    };
+    let schemas = if settings.reach().is_limit {
+        "only this schema"
+    } else {
+        "every schema the role can reach"
+    };
+    check(
+        "access",
+        CheckStatus::Ok,
+        true,
+        format!("{change}; tool groups: {}; {schemas}", groups.join(", ")),
+    )
+    .valued(format!("{}, {schemas}", settings.mode.value))
+}
+
 fn settings_warning(message: &str) -> Check {
     check("settings", CheckStatus::Warning, false, message).valued("see the problem below")
 }
@@ -328,6 +353,7 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
             settings.database.value, settings.schema.value, settings.mode.value
         ),
     ));
+    checks.push(access_check(&settings));
     checks.extend(
         warnings
             .iter()
@@ -527,14 +553,12 @@ fn skill_copy_check(copy: &SkillClientCopy) -> Check {
         },
         Ok(SkillCopy::Differs) => {
             let mut row = warned(
-                format!("differs: {file} is not this build's copy; run {install_command} --force"),
+                format!("differs: {file} is not this build's copy; run {install_command}"),
                 "differs from this build".to_owned(),
                 format!("the {client} copy of the skill is not this build's copy"),
                 "Replace it:",
             );
-            row.problem
-                .commands
-                .push(format!("{install_command} --force"));
+            row.problem.commands.push(install_command);
             row
         }
         Ok(SkillCopy::Newer { build }) => warned(
@@ -543,19 +567,6 @@ fn skill_copy_check(copy: &SkillClientCopy) -> Check {
             format!("the newer ownpg build {build} wrote the {client} copy of the skill"),
             "Use that build. ownpg serve keeps the copy.",
         ),
-        Ok(SkillCopy::Link { path }) => {
-            let mut row = warned(
-                format!(
-                    "link: {} is a symbolic link, and ownpg never writes through one",
-                    path.display()
-                ),
-                "a symbolic link".to_owned(),
-                format!("the {client} copy of the skill lies behind a symbolic link"),
-                "Replace the link with a real folder or file. ownpg never writes through one.",
-            );
-            row.problem.file = path.display().to_string();
-            row
-        }
         Err(error) => {
             let detail = format!(
                 "{error}: {}. {}",
@@ -572,7 +583,7 @@ async fn run_connected_checks(
     settings: &Settings,
     checks: &mut Vec<Check>,
 ) -> Option<DoctorReport> {
-    let details = engine.details().await;
+    let details = engine.details();
     push_connection_checks(&details, checks);
     push_role_check(engine, checks).await;
     push_search_path_check(&details, checks);
@@ -848,13 +859,6 @@ mod tests {
                 }),
                 CheckStatus::Warning,
                 "newer: ownpg 9999.0.0",
-            ),
-            (
-                Ok(SkillCopy::Link {
-                    path: PathBuf::from("/tmp/link"),
-                }),
-                CheckStatus::Warning,
-                "link: /tmp/link",
             ),
             (
                 Err(Error::ConfigUnreadable {

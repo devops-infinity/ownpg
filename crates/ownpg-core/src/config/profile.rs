@@ -188,32 +188,12 @@ impl ProfileFile {
                 known_names: self.profiles.keys().cloned().collect(),
             })
     }
-
-    #[must_use]
-    pub fn example() -> Self {
-        let mut profiles = BTreeMap::new();
-        profiles.insert(
-            "local".to_owned(),
-            ProfileEntry {
-                mode: Some(Mode::ReadOnly),
-                database: Some("your-database".to_owned()),
-                schema: Some("public".to_owned()),
-                ..ProfileEntry::default()
-            },
-        );
-        Self {
-            format: Some(PROFILE_FORMAT),
-            profiles,
-        }
-    }
 }
 
 pub const PROFILE_TEMPLATE: &str = r#"format = 1
 
 [profiles.local]
-mode = "read-only"
 database = "your-database"
-schema = "public"
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,7 +486,14 @@ mod tests {
     #[test]
     fn the_starter_template_parses_and_carries_no_comment_lines() {
         let parsed: ProfileFile = toml::from_str(PROFILE_TEMPLATE).unwrap();
-        assert_eq!(parsed, ProfileFile::example());
+        assert_eq!(parsed.format, Some(PROFILE_FORMAT));
+        assert_eq!(
+            parsed.profiles["local"],
+            ProfileEntry {
+                database: Some("your-database".to_owned()),
+                ..ProfileEntry::default()
+            }
+        );
         assert!(
             PROFILE_TEMPLATE
                 .lines()
@@ -590,18 +577,19 @@ mod tests {
         );
     }
 
+    fn starter() -> ProfileFile {
+        toml::from_str(PROFILE_TEMPLATE).unwrap()
+    }
+
     #[test]
     fn a_profile_round_trips_through_the_file() {
-        let example = ProfileFile::example();
+        let example = starter();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested").join("profiles.toml");
         example.save(&path).unwrap();
         let loaded = ProfileFile::load(&path).unwrap().unwrap();
         assert_eq!(loaded, example);
-        assert_eq!(
-            loaded.profile("local", &path).unwrap().mode,
-            Some(Mode::ReadOnly)
-        );
+        assert_eq!(loaded.profile("local", &path).unwrap().mode, None);
     }
 
     #[cfg(unix)]
@@ -610,7 +598,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("private").join("profiles.toml");
-        ProfileFile::example().save(&path).unwrap();
+        starter().save(&path).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(
             fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
@@ -679,7 +667,7 @@ tokens_file = "/etc/ownpg/tokens"
 
     #[test]
     fn an_unknown_profile_lists_the_known_ones() {
-        let file = ProfileFile::example();
+        let file = starter();
         let error = file.profile("staging", Path::new("/p")).unwrap_err();
         assert_eq!(error.id(), ErrorId::ProfileUnknown);
         assert_eq!(error.remedy(), "Use one of: local.");

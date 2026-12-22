@@ -11,9 +11,9 @@ use crate::error::Error;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const LIST_OBJECTS_DESCRIPTION: &str = "List objects in the scoped schema: tables, views, materialized views, sequences, functions, procedures, types, and indexes, plus the database's extensions, publications, event triggers, and schemas. Publications and event triggers belong to no schema, so their schema is empty; pg_replication reports what a publication publishes. Filter by object type and by a LIKE pattern on the name (% and _ are wildcards). The list is sorted by schema, then name, then OID, so repeated calls return the same order. At most 200 objects return per call; when more remain, truncated is true and cursor carries a token to pass back for the next page.";
+const LIST_OBJECTS_DESCRIPTION: &str = "List objects in the schema of the call: tables, views, materialized views, sequences, functions, procedures, types, and indexes, plus the database's extensions, publications, event triggers, and schemas. Publications and event triggers belong to no schema, so their schema is empty; pg_replication reports what a publication publishes. Filter by object type and by a LIKE pattern on the name (% and _ are wildcards). The list is sorted by schema, then name, then OID, so repeated calls return the same order. At most 200 objects return per call; when more remain, truncated is true and cursor carries a token to pass back for the next page.";
 
-const DESCRIBE_DESCRIPTION: &str = "Describe one object in detail. For a table, view, or materialized view: columns with types, defaults, identity and generated markers, constraints with validity, indexes with validity and size, triggers, row-level security policies, comments, size, and the estimated row count. Also describes sequences, functions and procedures (every overload), types (enum labels, composite attributes, domain constraints), extensions, roles, and the privileges granted on a relation. Names may be schema-qualified; unqualified names resolve in the scoped schema.";
+const DESCRIBE_DESCRIPTION: &str = "Describe one object in detail. For a table, view, or materialized view: columns with types, defaults, identity and generated markers, constraints with validity, indexes with validity and size, triggers, row-level security policies, comments, size, and the estimated row count. Also describes sequences, functions and procedures (every overload), types (enum labels, composite attributes, domain constraints), extensions, roles, and the privileges granted on a relation. Names may be schema-qualified; unqualified names resolve in the schema of the call.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -34,7 +34,7 @@ pub struct ListObjectsArgs {
     pub name_pattern: String,
     #[serde(default)]
     #[schemars(
-        description = "names returns schema, name, and kind only; wants_summary adds owner, comment, size, and row estimate."
+        description = "names returns schema, name, and kind only; summary adds owner, comment, size, and row estimate."
     )]
     pub detail_level: DetailLevel,
     #[serde(default)]
@@ -98,6 +98,7 @@ fn decode_cursor(cursor: &str) -> Result<Keyset, Error> {
     let invalid = || Error::HandleState {
         handle: cursor.to_owned(),
         state: "not a cursor this tool issued".to_owned(),
+        trouble: crate::error::HandleTrouble::CursorGone,
     };
     if !cursor.len().is_multiple_of(2) || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(invalid());

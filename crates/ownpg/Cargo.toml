@@ -1,6 +1,6 @@
 [package]
 name = "ownpg"
-description = "OwnPG serves PostgreSQL DBA tools to AI clients over the Model Context Protocol, one database and one schema per run"
+description = "OwnPG serves PostgreSQL DBA tools to AI clients over the Model Context Protocol, for the full life of a database"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,7 +19,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-ownpg-core = { path = "../ownpg-core", version = "4.0.0" }
+ownpg-core = { path = "../ownpg-core", version = "5.0.0" }
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true

@@ -284,6 +284,33 @@ async fn the_endpoint_answers_calls_and_enforces_the_transport_rules() {
         foreign_host.status()
     );
 
+    for host in [
+        "192.168.1.5",
+        "10.0.0.8:8765",
+        "100.64.1.2",
+        "[fd00::5]:8765",
+        "nas",
+        "db.lan",
+        "db.home.arpa",
+    ] {
+        let local = remote
+            .post(&remote.call_body("pg_health", json!({})))
+            .header("Mcp-Name", "pg_health")
+            .header("Host", host)
+            .header("Origin", format!("http://{host}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local.status(), 200, "{host}");
+        assert_eq!(
+            local
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("http://{host}").as_str())
+        );
+    }
+
     let huge = "x".repeat(1024 * 1024 + 1);
     let oversized = remote
         .client
@@ -399,18 +426,20 @@ async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
     let answered: Value = answered.json().await.unwrap();
     assert_eq!(answered["structuredContent"]["rows"][0][0], 1);
 
-    for (header, value) in [("Host", "evil.example"), ("Origin", "http://evil.example")] {
-        let rebound = remote
-            .client
-            .post(format!("{base}/v1/tools/pg_run_query"))
-            .header(header, value)
-            .json(&json!({"sql": "SELECT 1"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(rebound.status(), 403, "{header}");
-        let rebound: Value = rebound.json().await.unwrap();
-        assert_eq!(rebound["code"], "source.refused", "{header}");
+    for (header, header_value) in [
+        ("Host", "metrics.example.com"),
+        ("Origin", "https://app.example.com"),
+    ] {
+        for path in ["/v1/tools", "/metrics", "/metrics/prometheus"] {
+            let open = remote
+                .client
+                .get(format!("{base}{path}"))
+                .header(header, header_value)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(open.status(), 200, "{header} {path}");
+        }
     }
 
     let unknown = remote
@@ -481,6 +510,63 @@ async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
         .unwrap();
     assert_eq!(capabilities["name"], "ownpg");
 
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_refusal_of_rest_is_a_problem_body_with_its_own_status() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let tokens = format!("{TOKEN_READ} read-only reader");
+    let remote = remote(
+        &scratch,
+        Some(AuthMode::Bearer),
+        &[
+            ("OWNPG_BEARER_TOKENS", tokens.as_str()),
+            ("OWNPG_BODY_CAP_BYTES", "2048"),
+            ("OWNPG_RATE_LIMIT_PER_MINUTE", "6"),
+        ],
+    )
+    .await;
+    let base = &remote.base_url;
+    let read = format!("{base}/v1/tools/pg_run_query");
+    let request = |request: reqwest::RequestBuilder| async move {
+        let answer = request.send().await.unwrap();
+        let headers = answer.headers().clone();
+        let status = answer.status().as_u16();
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "application/problem+json",
+            "{status}"
+        );
+        let body: Value = answer.json().await.unwrap();
+        assert_eq!(body["status"], status, "{body}");
+        assert!(!body["remedy"].as_str().unwrap().is_empty(), "{body}");
+        (status, body["code"].as_str().unwrap().to_owned(), headers)
+    };
+    let post = |url: &str| remote.client.post(url).bearer_auth(TOKEN_READ);
+    let (status, code, headers) = request(remote.client.get(format!("{base}/v1/tools"))).await;
+    assert_eq!((status, code.as_str()), (401, "token.missing"));
+    assert!(headers.contains_key("www-authenticate"));
+    let wrong = remote.client.get(format!("{base}/metrics"));
+    let (status, code, _) = request(wrong.bearer_auth("wrong-token-0123456789")).await;
+    assert_eq!((status, code.as_str()), (401, "token.invalid"));
+    let write = post(&format!("{base}/v1/tools/pg_run_write")).json(&json!({}));
+    let (status, code, headers) = request(write).await;
+    assert_eq!((status, code.as_str()), (403, "scope.insufficient"));
+    assert!(headers.contains_key("www-authenticate"));
+    let (status, code, _) = request(post(&read).body("SELECT 1")).await;
+    assert_eq!((status, code.as_str()), (415, "request.media_type"));
+    let large = json!({"sql": "x".repeat(4096)});
+    let (status, code, _) = request(post(&read).json(&large)).await;
+    assert_eq!((status, code.as_str()), (413, "request.too_large"));
+    for _ in 0..6 {
+        let _ = post(&read).body("{").send().await.unwrap();
+    }
+    let (status, code, headers) = request(post(&read).json(&json!({"sql": "SELECT 1"}))).await;
+    assert_eq!((status, code.as_str()), (429, "rate.limited"));
+    assert!(headers.contains_key("retry-after"));
     remote.finish().await;
 }
 
@@ -745,6 +831,52 @@ async fn cors_answers_an_allowed_origin_and_omits_an_unlisted_one() {
         "https://dash.example.com"
     );
 
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_the_operator_sets_counts_on_every_route() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let remote = remote(
+        &scratch,
+        None,
+        &[
+            ("OWNPG_ALLOWED_HOSTS", "localhost,127.0.0.1"),
+            ("OWNPG_ALLOWED_ORIGINS", "https://dash.example.com"),
+        ],
+    )
+    .await;
+    for path in ["/v1/tools", "/metrics"] {
+        for (header, header_value, expected) in [
+            ("Host", "evil.example", 403),
+            ("Host", "192.168.1.5", 403),
+            ("Origin", "http://evil.example", 403),
+            ("Origin", "https://dash.example.com", 200),
+        ] {
+            let answer = remote
+                .client
+                .get(format!("{}{path}", remote.base_url))
+                .header(header, header_value)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), expected, "{path} {header}: {header_value}");
+        }
+    }
+    let local = remote
+        .post(&remote.call_body("pg_health", json!({})))
+        .header("Mcp-Name", "pg_health")
+        .header("Host", "192.168.1.5")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        [403, 421].contains(&local.status().as_u16()),
+        "{}",
+        local.status()
+    );
     remote.finish().await;
 }
 
@@ -1116,23 +1248,6 @@ async fn a_read_scoped_token_cannot_use_explain_analyze_to_run_a_write() {
     .await;
 
     let body = remote.call_body(
-        "pg_explain_write",
-        json!({"sql": "UPDATE app.t SET id = 0", "confirm": true}),
-    );
-    let http_response = remote
-        .post(&body)
-        .header("Mcp-Name", "pg_explain_write")
-        .bearer_auth(TOKEN_READ)
-        .send()
-        .await
-        .unwrap();
-    let status = http_response.status();
-    let text = http_response.text().await.unwrap();
-    assert_eq!(status, 403, "{text}");
-    let refused: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(refused["error"], "insufficient_scope", "{refused}");
-
-    let body = remote.call_body(
         "pg_explain",
         json!({"sql": "UPDATE app.t SET id = 0", "analyze": true}),
     );
@@ -1149,17 +1264,17 @@ async fn a_read_scoped_token_cannot_use_explain_analyze_to_run_a_write() {
     assert_eq!(result_of(&answer)["isError"], true, "{answer}");
     assert_eq!(
         result_of(&answer)["structuredContent"]["code"],
-        "statement.refused",
+        "scope.insufficient",
         "{answer}"
     );
 
     let body = remote.call_body(
-        "pg_explain_write",
-        json!({"sql": "UPDATE app.t SET id = 0", "confirm": true}),
+        "pg_explain",
+        json!({"sql": "UPDATE app.t SET id = 0", "analyze": true}),
     );
     let http_response = remote
         .post(&body)
-        .header("Mcp-Name", "pg_explain_write")
+        .header("Mcp-Name", "pg_explain")
         .bearer_auth(TOKEN_WRITE)
         .send()
         .await

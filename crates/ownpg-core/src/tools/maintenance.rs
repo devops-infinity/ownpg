@@ -6,26 +6,29 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::added_reports;
 use super::catalog;
+use super::change::{self, AddedReport, WithChange};
 use super::confirm::{Verdict, ask};
 use super::ddl::{Toggle, parse_integer, scoped_name};
 use super::read::facts_for;
 use super::write::dry_run_reply;
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route, text_rows};
+use crate::audit::Decision;
 use crate::error::{Error, Result};
-use crate::render::{QualifiedName, identifier_list, quote_identifier, verify};
+use crate::render::{QualifiedName, identifier_list, quote_identifier, quote_literal, verify};
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
-const VACUUM_DESCRIPTION: &str = "Run VACUUM on tables of the scoped schema (every table when none is named), with full, freeze, analyze, disable_page_skipping, skip_locked, index_cleanup, truncate, parallel workers, and a buffer usage limit, or run CHECKPOINT with operation checkpoint. VACUUM runs outside any transaction under its own statement timeout and reports progress from pg_stat_progress_vacuum when the client sent a progress token. VACUUM FULL rewrites the table under an exclusive lock and needs confirm: true or the confirmation prompt.";
+const VACUUM_DESCRIPTION: &str = "Run VACUUM on tables of the schema of the call (every table when none is named), with full, freeze, analyze, disable_page_skipping, skip_locked, index_cleanup, truncate, parallel workers, and a buffer usage limit, or run CHECKPOINT with operation checkpoint. VACUUM runs outside any transaction under its own statement timeout and reports progress from pg_stat_progress_vacuum when the client sent a progress token. full rewrites the table under an exclusive lock, so nobody reads or writes it until the end.";
 
-const ANALYZE_DESCRIPTION: &str = "Run ANALYZE on tables of the scoped schema (every table when none is named), optionally on named columns of one table, with skip_locked and its own statement timeout.";
+const ANALYZE_DESCRIPTION: &str = "Run ANALYZE on tables of the schema of the call (every table when none is named), optionally on named columns of one table, with skip_locked and its own statement timeout.";
 
-const REINDEX_DESCRIPTION: &str = "Rebuild one index, every index of a table, or every index in the scoped schema with REINDEX, concurrently when asked (which runs outside any transaction), under its own statement timeout.";
+const REINDEX_DESCRIPTION: &str = "Rebuild one index, every index of a table, or every index in the schema of the call with REINDEX, concurrently when asked (which runs outside any transaction), under its own statement timeout.";
 
-const REFRESH_DESCRIPTION: &str = "Refresh a materialized view in the scoped schema, concurrently when a unique index allows it, with or without data, under its own statement timeout.";
+const REFRESH_DESCRIPTION: &str = "Refresh a materialized view in the schema of the call, concurrently when a unique index allows it, with or without data, under its own statement timeout.";
 
-const VACUUM_NEEDS_DESCRIPTION: &str = "Report which tables in the scoped schema need a vacuum or an analyze, using the autovacuum threshold formula (threshold + scale factor times live rows) with per-table reloptions applied, alongside dead and live row counts and the last vacuum and analyze times. Sorted by dead rows, largest first, then name.";
+const VACUUM_NEEDS_DESCRIPTION: &str = "Report which tables in the schema of the call need a vacuum or an analyze, using the autovacuum threshold formula (threshold + scale factor times live rows) with per-table reloptions applied, alongside dead and live row counts and the last vacuum and analyze times. Sorted by dead rows, largest first, then name.";
 
 const BACKEND_DESCRIPTION: &str = "Cancel the running statement of a backend with pg_cancel_backend, or terminate the backend with pg_terminate_backend. Termination drops that session's connection and needs confirm: true or the confirmation prompt. Both work through pg_signal_backend rules: the target must belong to the same role or the connected role must be a member of pg_signal_backend.";
 
@@ -56,7 +59,9 @@ pub struct VacuumArgs {
     #[serde(default)]
     pub operation: VacuumOperation,
     #[serde(default)]
-    #[schemars(description = "Tables to vacuum; empty means every table in the scoped schema.")]
+    #[schemars(
+        description = "Tables to vacuum; empty means every table in the schema of the call."
+    )]
     pub tables: Vec<String>,
     #[serde(default)]
     pub full: bool,
@@ -85,8 +90,6 @@ pub struct VacuumArgs {
     pub timeout_seconds: u64,
     #[serde(default)]
     pub dry_run: bool,
-    #[serde(default)]
-    pub confirm: bool,
 }
 
 async fn scoped_tables(call: &Call) -> Result<Vec<QualifiedName>> {
@@ -122,47 +125,128 @@ async fn table_list(call: &Call, names: &[String]) -> Result<Vec<QualifiedName>>
 
 #[derive(Debug, Clone)]
 struct Job {
-    tool: &'static str,
     sql: String,
     kinds: &'static [&'static str],
     dry_run: bool,
-    confirm: bool,
     timeout_seconds: u64,
     progress_sql: Option<&'static str>,
-    destructive_reason: Option<String>,
+}
+
+async fn skipped_tables(
+    call: &Call,
+    tables: &[QualifiedName],
+    dry_run: bool,
+) -> std::result::Result<Vec<String>, ToolFailure> {
+    if dry_run {
+        return Ok(Vec::new());
+    }
+    let has_maintain = call.engine().features().supports_maintain_privilege();
+    let pairs: Vec<String> = tables
+        .iter()
+        .map(|table| {
+            format!(
+                "({}, {})",
+                quote_literal(&table.schema),
+                quote_literal(&table.name)
+            )
+        })
+        .collect();
+    let sql = format!(
+        "SELECT pg_catalog.format('%I.%I', n.nspname, c.relname)::text FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() \
+         WHERE (n.nspname::text, c.relname::text) IN ({}) AND NOT pg_catalog.pg_has_role(c.relowner, 'USAGE') \
+         AND (c.relisshared OR NOT pg_catalog.pg_has_role(d.datdba, 'USAGE')){} ORDER BY 1",
+        pairs.join(", "),
+        if has_maintain {
+            " AND NOT pg_catalog.has_table_privilege(c.oid, 'MAINTAIN')"
+        } else {
+            ""
+        }
+    );
+    let rows = call.engine().catalog_rows(&sql, &[]).await?;
+    let skipped = rows
+        .iter()
+        .map(|row| catalog::read_column::<String>(row, 0))
+        .collect::<Result<Vec<String>>>()?;
+    if skipped.is_empty() || skipped.len() < tables.len() {
+        return Ok(skipped);
+    }
+    let role = change::connected_role(call).await;
+    let names = skipped.join(", ");
+    let grantee = quote_identifier(&role);
+    let (required_privilege, statement) = if has_maintain {
+        (
+            format!("MAINTAIN on {names}"),
+            format!("GRANT MAINTAIN ON TABLE {names} TO {grantee}"),
+        )
+    } else {
+        (
+            format!("ownership of {names}"),
+            skipped
+                .iter()
+                .map(|name| format!("ALTER TABLE {name} OWNER TO {grantee}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    };
+    Err(Error::PrivilegeMissing {
+        role,
+        privilege: required_privilege,
+        statement,
+    }
+    .into())
+}
+
+async fn add_tables_report(
+    call: &Call,
+    outcome: Outcome,
+    tool: &str,
+    verb: &str,
+    table_count: usize,
+    skipped_names: &[String],
+) -> Outcome {
+    if !change::is_done(&outcome) {
+        return outcome;
+    }
+    let what = format!(
+        "{verb} {} table(s)",
+        table_count.saturating_sub(skipped_names.len())
+    );
+    let mut added_report = added_reports::rows::upkeep(call, tool, what);
+    if !skipped_names.is_empty() {
+        added_report = added_report.note(format!(
+            "PostgreSQL skipped {}, because this role neither owns them nor may maintain them",
+            skipped_names.join(", ")
+        ));
+    }
+    change::add_report(call, outcome, "", added_report).await
+}
+
+async fn add_upkeep_report(call: &Call, outcome: Outcome, tool: &str, what: String) -> Outcome {
+    if !change::is_done(&outcome) {
+        return outcome;
+    }
+    let added_report = added_reports::rows::upkeep(call, tool, what);
+    change::add_report(call, outcome, "", added_report).await
 }
 
 async fn run_maintenance(call: &Call, job: Job) -> Outcome {
     let Job {
-        tool,
         sql,
         kinds,
         dry_run,
-        confirm,
         timeout_seconds,
         progress_sql,
-        destructive_reason,
     } = job;
-    let mut classification = verify(&sql, kinds)?;
-    if destructive_reason.is_some() {
-        classification.destructive_reason = destructive_reason;
-    }
+    let classification = verify(&sql, kinds)?;
     let guard = crate::tools::masking::guard(call, &sql, None)
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts_for(&classification)))?;
     if dry_run {
         return dry_run_reply(&sql, &classification);
     }
-    let decision = match call
-        .context
-        .gate
-        .check(call, tool, &classification, confirm, true)?
-    {
-        Verdict::Proceed(decision) => decision,
-        Verdict::Ask(result) => return Ok(ask(*result)),
-    };
     let mut facts = facts_for(&classification);
-    facts.decision = Some(decision);
+    facts.decision = Some(Decision::Allowed);
     let timeout = Duration::from_secs(timeout_seconds.clamp(1, 86_400));
     let engine = call.engine().clone();
     let principal = call.principal.clone();
@@ -236,29 +320,29 @@ const VACUUM_PROGRESS_SQL: &str = "SELECT phase::text || ' ' || relid::regclass:
 pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         if args.operation == VacuumOperation::Checkpoint {
-            return run_maintenance(
+            let outcome = run_maintenance(
                 &call,
                 Job {
-                    tool: "pg_vacuum",
                     sql: "CHECKPOINT".to_owned(),
                     kinds: &["CheckPointStmt"],
                     dry_run: args.dry_run,
-                    confirm: args.confirm,
                     timeout_seconds: args.timeout_seconds,
                     progress_sql: None,
-                    destructive_reason: None,
                 },
             )
             .await;
+            let what = "wrote every changed page to disk".to_owned();
+            return add_upkeep_report(&call, outcome, "checkpoint", what).await;
         }
         let tables = table_list(&call, &args.tables).await?;
         if tables.is_empty() {
             return Err(Error::ArgumentInvalid {
                 argument: "tables".to_owned(),
-                detail: "the scoped schema holds no table to vacuum".to_owned(),
+                detail: "the schema of the call holds no table to vacuum".to_owned(),
             }
             .into());
         }
+        let skipped = skipped_tables(&call, &tables, args.dry_run).await?;
         let mut options = Vec::new();
         if args.full {
             options.push("FULL".to_owned());
@@ -313,20 +397,24 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
         } else {
             format!("VACUUM ({}) {}", options.join(", "), names.join(", "))
         };
-        run_maintenance(
+        let outcome = run_maintenance(
             &call,
             Job {
-                tool: "pg_vacuum",
                 sql,
                 kinds: &["VacuumStmt"],
                 dry_run: args.dry_run,
-                confirm: args.confirm,
                 timeout_seconds: args.timeout_seconds,
                 progress_sql: Some(VACUUM_PROGRESS_SQL),
-                destructive_reason: args
-                    .full
-                    .then(|| "VACUUM FULL rewrites the table under an exclusive lock".to_owned()),
             },
+        )
+        .await;
+        add_tables_report(
+            &call,
+            outcome,
+            "pg_vacuum",
+            "vacuumed",
+            tables.len(),
+            &skipped,
         )
         .await
     })
@@ -336,7 +424,9 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeArgs {
     #[serde(default)]
-    #[schemars(description = "Tables to analyze; empty means every table in the scoped schema.")]
+    #[schemars(
+        description = "Tables to analyze; empty means every table in the schema of the call."
+    )]
     pub tables: Vec<String>,
     #[serde(default)]
     #[schemars(description = "Columns to analyze, for a single table.")]
@@ -356,7 +446,7 @@ pub fn analyze(call: Call, args: AnalyzeArgs) -> BoxFuture<'static, Outcome> {
         if tables.is_empty() {
             return Err(Error::ArgumentInvalid {
                 argument: "tables".to_owned(),
-                detail: "the scoped schema holds no table to analyze".to_owned(),
+                detail: "the schema of the call holds no table to analyze".to_owned(),
             }
             .into());
         }
@@ -367,6 +457,7 @@ pub fn analyze(call: Call, args: AnalyzeArgs) -> BoxFuture<'static, Outcome> {
             }
             .into());
         }
+        let skipped = skipped_tables(&call, &tables, args.dry_run).await?;
         let mut names: Vec<String> = tables.iter().map(QualifiedName::sql).collect();
         if !args.columns.is_empty()
             && let Some(first) = names.first_mut()
@@ -382,18 +473,24 @@ pub fn analyze(call: Call, args: AnalyzeArgs) -> BoxFuture<'static, Outcome> {
             ""
         };
         let sql = format!("ANALYZE{options} {}", names.join(", "));
-        run_maintenance(
+        let outcome = run_maintenance(
             &call,
             Job {
-                tool: "pg_analyze",
                 sql,
                 kinds: &["VacuumStmt"],
                 dry_run: args.dry_run,
-                confirm: false,
                 timeout_seconds: args.timeout_seconds,
                 progress_sql: None,
-                destructive_reason: None,
             },
+        )
+        .await;
+        add_tables_report(
+            &call,
+            outcome,
+            "pg_analyze",
+            "collected the planner statistics of",
+            tables.len(),
+            &skipped,
         )
         .await
     })
@@ -414,7 +511,7 @@ pub struct ReindexArgs {
     #[serde(default)]
     pub target: ReindexScope,
     #[serde(default)]
-    #[schemars(description = "Index or table name; empty for the scoped schema.")]
+    #[schemars(description = "Index or table name; empty for the schema of the call.")]
     pub name: String,
     #[serde(default)]
     pub concurrently: bool,
@@ -446,18 +543,22 @@ pub fn reindex(call: Call, args: ReindexArgs) -> BoxFuture<'static, Outcome> {
                 quote_identifier(&call.settings().schema.value)
             ),
         };
-        run_maintenance(
+        let outcome = run_maintenance(
             &call,
             Job {
-                tool: "pg_reindex",
                 sql,
                 kinds: &["ReindexStmt"],
                 dry_run: args.dry_run,
-                confirm: false,
                 timeout_seconds: args.timeout_seconds,
                 progress_sql: None,
-                destructive_reason: None,
             },
+        )
+        .await;
+        add_upkeep_report(
+            &call,
+            outcome,
+            "pg_reindex",
+            "built the indexes anew".to_owned(),
         )
         .await
     })
@@ -500,18 +601,22 @@ pub fn refresh(call: Call, args: RefreshArgs) -> BoxFuture<'static, Outcome> {
                 " WITH NO DATA"
             }
         );
-        run_maintenance(
+        let outcome = run_maintenance(
             &call,
             Job {
-                tool: "pg_refresh",
                 sql,
                 kinds: &["RefreshMatViewStmt"],
                 dry_run: args.dry_run,
-                confirm: false,
                 timeout_seconds: args.timeout_seconds,
                 progress_sql: None,
-                destructive_reason: None,
             },
+        )
+        .await;
+        add_upkeep_report(
+            &call,
+            outcome,
+            "pg_refresh",
+            format!("filled `{}` with the rows of now", view.name),
         )
         .await
     })
@@ -740,30 +845,60 @@ pub fn backend(call: Call, args: BackendArgs) -> BoxFuture<'static, Outcome> {
             .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
         let facts = facts.with_result(&rows);
         let text = rows.render_text();
-        Ok(ToolOutput::structured(&rows, text)?
+        let was_reached = change::first_cell_text(&rows).as_deref() == Some("t")
+            || change::first_cell_text(&rows).as_deref() == Some("true");
+        let outcome = Ok(ToolOutput::structured(&rows, text)?
             .with_facts(facts)
-            .into())
+            .into());
+        let is_end = args.operation == BackendOperation::Terminate;
+        let added_report = AddedReport::new(
+            format!(
+                "asked PostgreSQL to {} the backend {}",
+                if is_end { "end" } else { "stop the statement of" },
+                args.pid
+            ),
+            change::known_check(
+                was_reached,
+                if was_reached {
+                    "PostgreSQL sent the signal"
+                } else {
+                    "PostgreSQL knows no backend with that pid"
+                },
+            ),
+            change::no_undo(if is_end {
+                "the session is gone and its open transaction was rolled back; its client connects again"
+            } else {
+                "the statement was rolled back; its client can send it again"
+            }),
+        )
+        .next(change::next_call(
+            &call,
+            tool_specs::PG_ACTIVITY.name,
+            serde_json::json!({}),
+            "see whether it is gone",
+        ));
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<VacuumArgs, crate::tools::write::StatementOutput, _>(
+        route::<VacuumArgs, WithChange<crate::tools::write::StatementOutput>, _>(
             &tool_specs::PG_VACUUM,
             VACUUM_DESCRIPTION,
             vacuum,
         )?,
-        route::<AnalyzeArgs, crate::tools::write::StatementOutput, _>(
+        route::<AnalyzeArgs, WithChange<crate::tools::write::StatementOutput>, _>(
             &tool_specs::PG_ANALYZE,
             ANALYZE_DESCRIPTION,
             analyze,
         )?,
-        route::<ReindexArgs, crate::tools::write::StatementOutput, _>(
+        route::<ReindexArgs, WithChange<crate::tools::write::StatementOutput>, _>(
             &tool_specs::PG_REINDEX,
             REINDEX_DESCRIPTION,
             reindex,
         )?,
-        route::<RefreshArgs, crate::tools::write::StatementOutput, _>(
+        route::<RefreshArgs, WithChange<crate::tools::write::StatementOutput>, _>(
             &tool_specs::PG_REFRESH,
             REFRESH_DESCRIPTION,
             refresh,
@@ -773,7 +908,7 @@ pub fn routes() -> Result<Vec<Route>> {
             VACUUM_NEEDS_DESCRIPTION,
             vacuum_needs,
         )?,
-        route::<BackendArgs, crate::tools::write::StatementOutput, _>(
+        route::<BackendArgs, WithChange<crate::tools::write::StatementOutput>, _>(
             &tool_specs::PG_BACKEND,
             BACKEND_DESCRIPTION,
             backend,

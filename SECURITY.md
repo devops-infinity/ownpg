@@ -5,16 +5,37 @@
 A report is in scope when it affects OwnPG itself (the binary, published crates, or a release artifact):
 
 - A statement running despite a disallowed access mode.
-- A statement or `DROP ... CASCADE` reaching an object outside the served schema.
+- With `--schema` set, a statement or `DROP ... CASCADE` reaching an object outside that schema, in any database of the server, except where `docs/tools.md` says that the database role decides.
 - A destructive statement executing without confirmation.
-- An HTTP authorization bypass: a token or JWT accepted despite a failed audience, issuer, expiry, or signature check, `--auth none` outside loopback, or a disallowed `Host` or `Origin`.
+- An HTTP authorization bypass: a token or JWT accepted despite a failed audience, issuer, expiry, or signature check, `--auth none` outside loopback, a public `Host` or `Origin` on `/mcp` that is not listed, or a `Host` or `Origin` outside a list the operator set.
 - A credential in a log, audit entry, or debug output.
 - A TLS or SSH host-key verification bypass the setting does not call for.
 - A compromised release artifact, or a checksum or signature mismatch.
 
+A server without `--mode` can change data, schemas, roles, server settings, and whole databases, within the rights of its database role. The firm limits are that role, `--mode read-only`, and the grant of each bearer token: a token line without a grant can only read. `--auth none` stays on the loopback interface, and `--http` refuses a superuser role unless `strict_role` is off. A right a role holds in PostgreSQL counts in every database it can connect to.
+
+A few tools reach further than one database, always within the rights of the role:
+
+- `pg_extension` and `pg_routine` install any extension and use any language that PostgreSQL allows the role. With a superuser role, a function in an untrusted language such as `plpython3u` runs programs as the operating system user of the server. Connect as a role that is no superuser to rule that out.
+- `pg_subscription`, `pg_foreign_server`, and `dblink` make the PostgreSQL server connect to an address that the caller names.
+- `pg_restore` loads a plain SQL dump with `psql`. OwnPG reads the file first and refuses a `psql` command that `pg_dump` does not write, because such a command can run a program on the host.
+- `pg_upgrade` with `transfer` copies the password hashes of the roles to the new server through a private temporary file, and `prepare` lets the operating system user that runs OwnPG sign in to the new server over its local socket.
+
+A password for another server goes to PostgreSQL, which stores it in its catalog. OwnPG hides it in answers, dry runs, errors, and the audit log.
+
 OwnPG reads database content to answer a call and writes only when a tool changes data. Credentials and keys come from `OWNPG_PASSWORD`, `OWNPG_DSN`, `OWNPG_BEARER_TOKENS`, `OWNPG_BEARER_TOKENS_FILE`, `OWNPG_PATRONI_TOKEN`, `OWNPG_STATE_KEY_FILE`, profiles and the keychain, libpq environment and files, TLS certificate and key files, and SSH keys, passwords, passphrases, or the agent. The host tools pass the database password through a temporary owner-only pgpass file, never on the command line. The audit log records each call's tool, statement class, fingerprint, relations, principal, and outcome. It keeps a normalized statement of 200 bytes or less and a host command line of 200 characters or less, and never a password or unparsable statement. Closed audit files are removed after 366 days, and at most 30 closed files per profile are kept, unless `audit_keep_days` or `audit_keep_file_count` says otherwise.
 
 OwnPG sends data to PostgreSQL and PgBouncer's admin console, an SSH bastion when `--ssh` is set, the MCP client, the OAuth key endpoint, Patroni when `OWNPG_PATRONI_URL` is set, the GitHub releases API in `ownpg update`, and OpenTelemetry when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (metrics in HTTP mode, tracing spans on every transport). No statement text or principal goes into the metrics.
+
+## Who is protected from whom
+
+- One caller from another: handles, cursors, MCP sessions, tasks, budgets, and `run_once_key` values belong to the caller that made them. Callers that share one token, and every call over stdio, count as one caller.
+- The database from a caller: the token or its scope, the caller policy in `callers.json`, the access mode, the schema limit, and last the database role. The role is the only wall that holds against any SQL.
+- The machine from a file: a plain dump is read the way `psql` reads it before `psql` runs it, and a `psql` command in it is refused. A migration folder that other users can write to is refused.
+- The user of an agent from the content of a database: rows, names, and server messages are marked as data. OwnPG cannot stop a model from following them.
+- Not protected: the operating system user that runs OwnPG can read the data directory, the token file, and the dumps. A process of that user can do what OwnPG can do.
+
+The layers and their order are in `ARCHITECTURE.md`.
 
 ## Supported versions
 
@@ -36,6 +57,10 @@ Report a vulnerability through [GitHub's private reporting](https://github.com/d
 OwnPG acknowledges a report within 3 business days and sends a triage update. A confirmed vulnerability is scored with CVSS 4.0, fixes target the next release, and disclosure is within 90 days, or earlier when the reporter agrees. The GitHub security advisory requests a CVE from GitHub's CNA and names the fixing release. Reporters are credited unless they ask to stay anonymous, and a fix that needs more time gets an update before 90 days end.
 
 ## Out of scope
+
+An SSH host on a local address has its key recorded on first use, so the first connection to it is not checked against anything. A public host needs `--ssh-trust-new-host` for that, and a changed key is refused everywhere.
+
+A dump, a base backup, and a globals dump hold real values, also while masking rules exist. The files are readable by their owner only, and no tool returns their content.
 
 A report about your PostgreSQL server, role, or network, or an over-privileged role, is out of scope. OwnPG warns on a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`, and `--strict-role` refuses to start, but the grant is the operator's decision. Client, network, or database misconfiguration is out of scope.
 

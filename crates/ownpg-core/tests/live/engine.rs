@@ -55,7 +55,7 @@ async fn a_large_select_is_paged_through_a_cursor_in_order() {
     );
     assert!(first.estimate.is_some());
     let cursor = first.cursor.clone().expect("a cursor handle");
-    assert_eq!(engine.open_cursors().await.len(), 1);
+    assert_eq!(engine.open_cursors().len(), 1);
 
     let second = engine.fetch(&cursor, caps, "tester").await.unwrap();
     assert_eq!(
@@ -69,7 +69,7 @@ async fn a_large_select_is_paged_through_a_cursor_in_order() {
     assert_eq!(third.row_count, 50);
     assert!(third.cursor.is_none());
     assert!(!third.truncated);
-    assert!(engine.open_cursors().await.is_empty());
+    assert!(engine.open_cursors().is_empty());
 
     let gone = engine.fetch(&cursor, caps, "tester").await.unwrap_err();
     assert_eq!(gone.id(), ErrorId::HandleState);
@@ -103,7 +103,7 @@ async fn a_failing_fetch_closes_only_its_own_cursor() {
         .unwrap()
         .cursor
         .expect("bob holds a cursor");
-    assert_eq!(engine.open_cursors().await.len(), 2);
+    assert_eq!(engine.open_cursors().len(), 2);
     let error = engine.fetch(&failing, caps, "bob").await.unwrap_err();
     assert_eq!(error.id(), ErrorId::SqlFailed);
     let gone = engine.fetch(&failing, caps, "bob").await.unwrap_err();
@@ -136,7 +136,7 @@ async fn a_small_select_leaves_no_cursor_and_the_transaction_ends() {
         Some("5")
     );
     assert!(outcome.cursor.is_none());
-    assert!(engine.open_cursors().await.is_empty());
+    assert!(engine.open_cursors().is_empty());
     let state = engine
         .run_read("SHOW transaction_read_only", caps)
         .await
@@ -187,7 +187,7 @@ async fn a_lost_connection_is_reconnected_once_and_cursors_are_gone() {
         .await
         .unwrap();
     let cursor = first.cursor.clone().unwrap();
-    let details = engine.details().await;
+    let details = engine.details();
     let killer = scratch.client().await;
     killer
         .execute(
@@ -315,7 +315,7 @@ async fn expired_cursors_are_swept_and_the_transaction_ends() {
     assert!(first.cursor.is_some());
     tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
     assert_eq!(engine.sweep().await.unwrap(), 1);
-    assert!(engine.open_cursors().await.is_empty());
+    assert!(engine.open_cursors().is_empty());
     let state = engine
         .run_read_paged("SELECT 1", true, caps, "tester")
         .await
@@ -353,7 +353,7 @@ async fn a_cursor_answers_only_the_principal_that_opened_it() {
     let second = engine.fetch(&cursor, caps, "alice").await.unwrap();
     assert_eq!(second.row_count, 100);
     engine.close_cursor(&cursor, "alice").await.unwrap();
-    assert!(engine.open_cursors().await.is_empty());
+    assert!(engine.open_cursors().is_empty());
 }
 
 #[tokio::test]
@@ -377,7 +377,7 @@ async fn pooled_mode_pins_every_setting_per_transaction_with_set_local() {
     let engine = Engine::start(Arc::new(settings), Hints::default())
         .await
         .unwrap();
-    assert!(engine.details().await.pooled);
+    assert!(engine.details().pooled);
     let caps = Caps {
         row_cap: 10,
         byte_cap: 100_000,
@@ -470,7 +470,7 @@ async fn pooled_handles_give_each_principal_its_own_connection() {
     let alice = engine.begin_transaction("alice").await.unwrap();
     let bob = engine.begin_transaction("bob").await.unwrap();
     assert_ne!(alice.id, bob.id);
-    assert_eq!(engine.open_transaction_count().await, 2);
+    assert_eq!(engine.open_transaction_count(), 2);
     let again = engine.begin_transaction("alice").await.unwrap_err();
     assert!(again.to_string().contains(&alice.id), "{again}");
     engine
@@ -517,7 +517,7 @@ async fn pooled_handles_give_each_principal_its_own_connection() {
     assert_eq!(committed.statement_count, 1);
     let rolled = engine.rollback(&bob.id, "bob").await.unwrap();
     assert_eq!(rolled.state.as_str(), "rolled_back");
-    assert_eq!(engine.open_transaction_count().await, 0);
+    assert_eq!(engine.open_transaction_count(), 0);
     let status = engine.transaction_status(&alice.id, "alice").await.unwrap();
     assert_eq!(status.state.as_str(), "committed");
     let seen = engine
@@ -637,6 +637,7 @@ async fn a_failed_copy_inside_a_handle_leaves_the_handle_usable_and_committable(
             b"not-a-number\tx\n",
             "tester",
             Some(&handle.id),
+            None,
         )
         .await
         .unwrap_err();
@@ -668,7 +669,7 @@ async fn a_failed_copy_inside_a_handle_leaves_the_handle_usable_and_committable(
 }
 
 #[tokio::test]
-async fn a_handle_refuses_to_open_over_live_cursors_and_close_releases_them() {
+async fn a_handle_opens_beside_a_live_cursor_and_close_releases_the_cursor() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -683,9 +684,10 @@ async fn a_handle_refuses_to_open_over_live_cursors_and_close_releases_them() {
         .await
         .unwrap();
     let cursor = page.cursor.clone().expect("a cursor for the paged read");
-    let refused = engine.begin_transaction("tester").await.unwrap_err();
-    assert_eq!(refused.id(), ErrorId::HandleState, "{refused}");
-    assert!(refused.to_string().contains(&cursor), "{refused}");
+    let beside = engine.begin_transaction("tester").await.unwrap();
+    let next = engine.fetch(&cursor, caps, "tester").await.unwrap();
+    assert_eq!(next.row_count, 5);
+    engine.rollback(&beside.id, "tester").await.unwrap();
     let stranger = engine
         .close_cursor(&cursor, "someone-else")
         .await
@@ -805,7 +807,7 @@ async fn abandoned_pooled_cursors_are_released_by_the_sweep() {
     tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
     let swept = engine.sweep().await.unwrap();
     assert!(swept >= 3, "{swept}");
-    assert!(engine.open_cursors().await.is_empty());
+    assert!(engine.open_cursors().is_empty());
     let handle = engine.begin_transaction("a").await.unwrap();
     engine.rollback(&handle.id, "a").await.unwrap();
     engine.release_everything().await.unwrap();

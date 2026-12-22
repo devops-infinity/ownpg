@@ -16,8 +16,8 @@ use crate::ui::{self, ColorWhen, GLOBAL_OPTIONS, Stream};
     name = "ownpg",
     version,
     about = "PostgreSQL DBA tools for AI clients over the Model Context Protocol",
-    long_about = "OwnPG serves one PostgreSQL database and one schema to an AI client over the \
-                  Model Context Protocol, in read-only, write-only, or read-write mode.\n\n\
+    long_about = "OwnPG serves a PostgreSQL server to an AI client over the Model Context \
+                  Protocol, in read-write (the default), read-only, or write-only mode.\n\n\
                   With no command, ownpg serves over stdio with the default settings.",
     disable_help_subcommand = true,
     disable_help_flag = true,
@@ -210,8 +210,8 @@ pub(crate) struct ConnectionArgs {
         long,
         value_name = "NAME",
         help_heading = CONNECTION,
-        help = "Schema for every call (default: public)",
-        long_help = "Schema that every call is held to. The default is public."
+        help = "Default schema, and the only one if set",
+        long_help = "Default schema of a call. When you set it, every call is held to it. Without it, public is the default and every schema the role can reach is open."
     )]
     pub schema: Option<String>,
 
@@ -277,8 +277,8 @@ pub(crate) struct ConnectionArgs {
         value_enum,
         value_name = "MODE",
         help_heading = ACCESS,
-        help = "read-only, write-only, or read-write",
-        long_help = "Access mode for this run. The default is read-only."
+        help = "read-write (default), read-only, or write-only",
+        long_help = "Access mode for this run. The default is read-write; read-only holds every statement to reading."
     )]
     pub mode: Option<ModeOption>,
 
@@ -287,8 +287,8 @@ pub(crate) struct ConnectionArgs {
         value_name = "GROUPS",
         value_delimiter = ',',
         help_heading = ACCESS,
-        help = "Extra tool groups to load, such as write,ddl",
-        long_help = "Extra tool groups to load, separated by commas: write, transactions, ddl, roles, maintenance, monitoring, host."
+        help = "Load only these tool groups (default: all)",
+        long_help = "Load fewer tool groups than the mode allows, separated by commas: write, transactions, ddl, roles, maintenance, monitoring, host."
     )]
     pub tools: Vec<String>,
 
@@ -393,7 +393,7 @@ pub(crate) struct ServeArgs {
         value_hint = ValueHint::DirPath,
         help_heading = AUDIT_AND_FILES,
         help = "Directory the host tools write into",
-        long_help = "Directory that the tools which run a PostgreSQL program write their files into."
+        long_help = "Directory that the tools which run a PostgreSQL program write their files into. The default is a folder per database in the data directory."
     )]
     pub output_dir: Option<PathBuf>,
 }
@@ -626,13 +626,6 @@ pub(crate) struct SkillInstallArgs {
     )]
     pub to: String,
 
-    #[arg(
-        long,
-        help = "Replace a copy whose content differs",
-        long_help = "Replace a copy whose content differs, also one that a newer build wrote. It needs one named target."
-    )]
-    pub force: bool,
-
     #[arg(long, help = "Say what would change and write nothing")]
     pub dry_run: bool,
 }
@@ -763,6 +756,35 @@ mod tests {
     #[test]
     fn the_command_tree_is_well_formed() {
         command(Some(80)).debug_assert();
+    }
+
+    #[test]
+    fn the_command_of_the_registry_entry_starts_the_server() {
+        let registry_entry: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../server.json"
+        )))
+        .unwrap();
+        let packages = registry_entry["packages"].as_array().unwrap();
+        assert!(!packages.is_empty());
+        for package in packages {
+            let mut words = Vec::new();
+            for argument in package["packageArguments"].as_array().unwrap() {
+                let argument_text = argument["value"]
+                    .as_str()
+                    .or_else(|| argument["default"].as_str())
+                    .unwrap_or("app");
+                if argument["type"] == "named" {
+                    words.push(argument["name"].as_str().unwrap());
+                }
+                words.push(argument_text);
+            }
+            let parsed = parse(&words).unwrap_or_else(|error| panic!("{words:?}: {error}"));
+            assert!(
+                matches!(parsed.command, Some(Command::Serve(_))),
+                "{words:?}"
+            );
+        }
     }
 
     #[test]
@@ -958,7 +980,7 @@ mod tests {
         };
         assert_eq!(options.to, "claude");
         assert!(!options.dry_run);
-        assert!(!options.force);
+        assert!(parse(&["skill", "install", "--force"]).is_err());
     }
 
     #[test]

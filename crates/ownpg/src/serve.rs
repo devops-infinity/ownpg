@@ -52,12 +52,8 @@ pub(crate) fn run(
         tell(|page| page.sentence(notice));
     }
     let outcome = runtime.block_on(async move {
-        let engine = if over_http {
-            Engine::start_pooled(Arc::clone(&settings), ssh_hints).await?
-        } else {
-            Engine::start(Arc::clone(&settings), ssh_hints).await?
-        };
-        let details = engine.details().await;
+        let engine = Engine::start_to_serve(Arc::clone(&settings), ssh_hints, over_http).await?;
+        let details = engine.details();
         if let Some(warning) = details.tls_warning() {
             tracing::warn!("{warning}");
         }

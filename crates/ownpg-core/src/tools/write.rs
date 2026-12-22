@@ -3,27 +3,30 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::approvals::refuse_direct_change;
+use super::change::{self, WithChange};
 use super::confirm::{Verdict, ask};
 use super::ddl::scoped_name;
 use super::read::{classify_checked, facts_for, require_scope_for_rows};
-use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
+use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, added_reports, route};
 use crate::audit::Decision;
 use crate::classify::{self, Classification, SchemaScope, StatementClass};
 use crate::config::Mode;
 use crate::error::Error;
-use crate::render::{expression, identifier_list, quote_identifier, quote_literal, verify};
+use crate::render::{
+    QualifiedName, expression, identifier_list, quote_identifier, quote_literal, verify,
+};
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
-const INSERT_DESCRIPTION: &str = "Insert one or more rows into a table of the scoped schema. Rows are JSON objects keyed by column name; values are converted to the column types by PostgreSQL. One statement inserts every row with the union of the columns the rows name: a column a row leaves out becomes NULL, and only a column no row names takes its default. Send a decimal with more than 15 significant digits as a JSON string so it arrives exactly; PostgreSQL converts the string to the column type. on_conflict can ignore duplicates or update the listed columns; with update, every row must name the same columns. returning lists the columns to return (\"*\" for all). dry_run shows the statement without running it; transaction runs it inside an open handle.";
+const INSERT_DESCRIPTION: &str = "Insert one or more rows into a table of the schema of the call. Rows are JSON objects keyed by column name; values are converted to the column types by PostgreSQL. One statement inserts every row with the union of the columns the rows name: a column a row leaves out becomes NULL, and only a column no row names takes its default. Send a decimal with more than 15 significant digits as a JSON string so it arrives exactly; PostgreSQL converts the string to the column type. on_conflict can ignore duplicates or update the listed columns; with update, every row must name the same columns. returning lists the columns to return (\"*\" for all). dry_run shows the statement without running it; transaction runs it inside an open handle.";
 
-const UPDATE_DESCRIPTION: &str = "Update rows of a table in the scoped schema. set is a JSON object of column values (send a decimal with more than 15 significant digits as a JSON string); filter is a SQL boolean expression placed after WHERE. An update without a filter, or with a filter that is always true, touches every row and needs confirm: true (or the confirmation prompt when the client supports it). returning lists columns to return; on PostgreSQL 18, returning_old_new adds the old and new row images.";
+const UPDATE_DESCRIPTION: &str = "Update rows of a table in the schema of the call. set is a JSON object of column values (send a decimal with more than 15 significant digits as a JSON string); filter is a SQL boolean expression placed after WHERE. An update without a filter, or with a filter that is always true, touches every row and needs confirm: true (or the confirmation prompt when the client supports it). returning lists columns to return; on PostgreSQL 18, returning_old_new adds the old and new row images.";
 
-const DELETE_DESCRIPTION: &str = "Delete rows from a table in the scoped schema. filter is a SQL boolean expression placed after WHERE. A delete without a filter, or with a filter that is always true, removes every row and needs confirm: true (or the confirmation prompt). returning lists columns to return from the deleted rows.";
+const DELETE_DESCRIPTION: &str = "Delete rows from a table in the schema of the call. filter is a SQL boolean expression placed after WHERE. A delete without a filter, or with a filter that is always true, removes every row and needs confirm: true (or the confirmation prompt). returning lists columns to return from the deleted rows.";
 
 const MERGE_DESCRIPTION: &str = "Upsert rows with MERGE (PostgreSQL 15 and later). rows are JSON objects; match_on names the columns that identify a row. A matched row updates only the update_columns it names (default: every column the rows name except match_on), so a column a row leaves out keeps its stored value; unmatched rows are inserted when insert_unmatched is true. Two sessions that MERGE the same new key at the same time can hit a unique violation instead of one updating the other's row; for upserts that race, use pg_insert with on_conflict update, which PostgreSQL resolves safely. Send a decimal with more than 15 significant digits as a JSON string. returning (PostgreSQL 17 and later) lists columns to return. dry_run shows the statement without running it; confirm is accepted for the same reason it exists on pg_update and pg_delete, though match_on always builds a real join on named columns, so this tool never generates the unconditional MERGE the classifier would flag.";
 
-const RUN_WRITE_DESCRIPTION: &str = "Run one write statement written in SQL: INSERT, UPDATE, DELETE, MERGE, or CALL. Exactly one statement per call. COPY ... FROM STDIN is refused here (use pg_copy), and a DO block is refused because its body cannot be checked against the served schema or the refused statements: create the routine with pg_routine and call it, or send each statement in its own call. The statement is parsed and classified first: reads are refused (use pg_run_query), schema changes are refused (use the DDL tools), and destructive shapes (a DELETE or UPDATE without a narrowing WHERE) need confirm: true or the confirmation prompt. dry_run returns the classification without running anything. A statement the parser cannot read is refused in every mode and never runs, because a statement without a class cannot be held to the access mode or the scoped schema; dry_run still reports it, with the kind unparsed and the class unknown.";
+const RUN_WRITE_DESCRIPTION: &str = "Run one write statement written in SQL: INSERT, UPDATE, DELETE, MERGE, CALL, DO, SET LOCAL, COMMIT PREPARED, ROLLBACK PREPARED, NOTIFY, or a SELECT that writes, such as set_config with true. Exactly one statement per call. COPY ... FROM STDIN goes through pg_copy. A local setting needs an open transaction, passed as transaction. The statement is parsed and classified first: reads are refused (use pg_run_query), schema changes are refused (use the DDL tools), and a DELETE or UPDATE without a narrowing WHERE, and a DO or CALL outside an open transaction, need confirm: true or the confirmation prompt. dry_run returns the classification without running anything. A statement the parser cannot read is refused in every mode and never runs, because a statement without a class cannot be held to the access mode or to a schema limit; dry_run still reports it, with the kind unparsed and the class unknown.";
 
 const COPY_DESCRIPTION: &str = "Move rows in bulk. direction in loads data into a table from the data argument through COPY FROM STDIN; direction out returns the rows of a table or a read query through COPY TO STDOUT, cut at the byte cap. Formats are text and csv; binary is refused. COPY never touches a file or a program on the database host.";
 
@@ -269,6 +272,9 @@ pub struct CopyOutResult {
     pub data: String,
     pub data_bytes: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(description = "What a masking rule changed in this answer.")]
+    pub notes: Vec<String>,
     pub notice: &'static str,
 }
 
@@ -400,6 +406,8 @@ fn dry_run_listing(
     classification: &Classification,
     cascade_targets: Vec<String>,
 ) -> Outcome {
+    let shown = crate::secrets::sql_without_secrets(&classification.kind, sql);
+    let sql = shown.as_str();
     let dry_run = DryRun {
         dry_run: true,
         sql: sql.to_owned(),
@@ -444,66 +452,95 @@ pub async fn execute(
     confirm: bool,
     transaction: &str,
 ) -> Outcome {
-    let settings = call.settings();
-    let pooled = call.engine().details().await.pooled;
-    let scope = SchemaScope {
-        schema: &settings.schema.value,
-        require_qualified_names: pooled,
-    };
-    classify::authorize(classification, settings.mode.value, &scope)
-        .and_then(|()| require_scope_for_rows(call.scopes.as_deref(), classification))
-        .and_then(|()| {
-            if tool == tool_specs::PG_APPROVAL.name {
-                return Ok(());
-            }
-            refuse_direct_change(classification, &settings.schema.value, settings.mode.value)
-        })
-        .map_err(|error| ToolFailure::from(error).with_facts(facts_for(classification)))?;
-    let handle_id = (!transaction.trim().is_empty()).then(|| transaction.trim());
-    let guard = super::masking::guard(call, sql, handle_id)
-        .await
-        .map_err(|error| ToolFailure::from(error).with_facts(facts_for(classification)))?;
-    let cascade_targets = cascade_listing(call, classification)
-        .await
-        .map_err(|error| error.with_facts(facts_for(classification)))?;
-    if dry_run {
-        return dry_run_listing(sql, classification, cascade_targets);
-    }
-    let mut checked = classification.clone();
-    if !cascade_targets.is_empty() {
-        let also = format!("CASCADE also drops {}", cascade_targets.join(", "));
-        checked.destructive_reason = Some(match &classification.destructive_reason {
-            Some(reason) => format!("{reason}; {also}"),
-            None => also,
-        });
-    }
-    let decision = match call
-        .context
-        .gate
-        .check(call, tool, &checked, confirm, true)?
-    {
-        Verdict::Proceed(decision) => decision,
-        Verdict::Ask(result) => return Ok(ask(*result)),
-    };
-    let mut facts = facts_for(classification);
-    facts.decision = Some(decision);
-    facts.handle_id = handle_id.map(str::to_owned);
-    let mut outcome = call
-        .engine()
-        .run_write(
-            sql,
-            call.caps(0),
-            &call.principal,
-            handle_id,
-            classification.runs_outside_transaction,
-        )
-        .await
-        .map_err(|error| ToolFailure::from(guard.shown(error)).with_facts(facts.clone()))?;
-    guard.mask(&mut outcome);
-    rows_reply(outcome, facts)
+    execute_within(
+        call,
+        tool,
+        sql,
+        classification,
+        dry_run,
+        confirm,
+        transaction,
+        None,
+    )
+    .await
 }
 
-async fn cascade_listing(
+pub fn execute_within<'a>(
+    call: &'a Call,
+    tool: &'a str,
+    sql: &'a str,
+    classification: &'a Classification,
+    dry_run: bool,
+    confirm: bool,
+    transaction: &'a str,
+    timeout: Option<std::time::Duration>,
+) -> BoxFuture<'a, Outcome> {
+    Box::pin(async move {
+        let settings = call.settings();
+        let pooled = call.engine().details().pooled;
+        let scope = SchemaScope {
+            reach: settings.reach(),
+            require_qualified_names: pooled,
+        };
+        classify::authorize(classification, settings.mode.value, &scope)
+            .and_then(|()| require_scope_for_rows(call.scopes.as_deref(), classification))
+            .and_then(|()| {
+                if tool == tool_specs::PG_APPROVAL.name {
+                    return Ok(());
+                }
+                refuse_direct_change(classification, settings.mode.value)
+            })
+            .map_err(|error| ToolFailure::from(error).with_facts(facts_for(classification)))?;
+        let handle_id = (!transaction.trim().is_empty()).then(|| transaction.trim());
+        let guard = super::masking::guard(call, sql, handle_id)
+            .await
+            .map_err(|error| ToolFailure::from(error).with_facts(facts_for(classification)))?;
+        let cascade_targets = cascade_listing(call, classification)
+            .await
+            .map_err(|error| error.with_facts(facts_for(classification)))?;
+        if dry_run {
+            return dry_run_listing(sql, classification, cascade_targets);
+        }
+        let mut checked = classification.clone();
+        if handle_id.is_some() && checked.asks_only_for_its_unseen_body() {
+            checked.destructive_reason = None;
+        }
+        if !cascade_targets.is_empty() {
+            let also = format!("CASCADE also drops {}", cascade_targets.join(", "));
+            checked.destructive_reason = Some(match &classification.destructive_reason {
+                Some(reason) => format!("{reason}; {also}"),
+                None => also,
+            });
+        }
+        let decision = match call
+            .context
+            .gate
+            .check(call, tool, &checked, confirm, true)?
+        {
+            Verdict::Proceed(decision) => decision,
+            Verdict::Ask(result) => return Ok(ask(*result)),
+        };
+        let mut facts = facts_for(classification);
+        facts.decision = Some(decision);
+        facts.handle_id = handle_id.map(str::to_owned);
+        let mut outcome = call
+            .engine()
+            .run_write_with(
+                sql,
+                call.caps(0),
+                &call.principal,
+                handle_id,
+                classification.runs_outside_transaction,
+                timeout,
+            )
+            .await
+            .map_err(|error| ToolFailure::from(guard.shown(error)).with_facts(facts.clone()))?;
+        guard.mask(&mut outcome);
+        rows_reply(outcome, facts)
+    })
+}
+
+pub(super) async fn cascade_listing(
     call: &Call,
     classification: &Classification,
 ) -> Result<Vec<String>, ToolFailure> {
@@ -511,10 +548,11 @@ async fn cascade_listing(
         return Ok(Vec::new());
     }
     let dependents = super::cascade::dependents(call.engine(), classification).await?;
-    let served = &call.settings().schema.value;
+    let reach = call.settings().reach();
+    let served = reach.schema;
     let outside_dependents: Vec<&super::cascade::Dependent> = dependents
         .iter()
-        .filter(|dependent| dependent.schema.as_deref() != Some(served.as_str()))
+        .filter(|dependent| reach.is_limit && dependent.schema.as_deref() != Some(served))
         .collect();
     if !outside_dependents.is_empty() {
         let named_columns: Vec<String> = outside_dependents
@@ -540,6 +578,21 @@ fn rows_reply(rows: ResultSet, facts: AuditFacts) -> Outcome {
     Ok(ToolOutput::structured(&rows, text)?
         .with_facts(facts)
         .into())
+}
+
+async fn add_rows_report(
+    call: &Call,
+    outcome: Outcome,
+    verb: &str,
+    table: &QualifiedName,
+    transaction: &str,
+) -> Outcome {
+    if !change::is_done(&outcome) {
+        return outcome;
+    }
+    let row_count = added_reports::rows::affected(&outcome);
+    let added_report = added_reports::rows::rows(call, verb, Some(table), row_count, transaction);
+    change::add_report(call, outcome, transaction, added_report).await
 }
 
 pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
@@ -606,7 +659,7 @@ pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
         }
         sql.push_str(&returning_clause(&args.returning)?);
         let classification = verify(&sql, &["InsertStmt"])?;
-        execute(
+        let outcome = execute(
             &call,
             "pg_insert",
             &sql,
@@ -615,7 +668,8 @@ pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
             false,
             &args.transaction,
         )
-        .await
+        .await;
+        add_rows_report(&call, outcome, "inserted", &table, &args.transaction).await
     })
 }
 
@@ -667,7 +721,7 @@ pub fn update(call: Call, args: UpdateArgs) -> BoxFuture<'static, Outcome> {
             sql.push_str(&returning_clause(&args.returning)?);
         }
         let classification = verify(&sql, &["UpdateStmt"])?;
-        execute(
+        let outcome = execute(
             &call,
             "pg_update",
             &sql,
@@ -676,7 +730,8 @@ pub fn update(call: Call, args: UpdateArgs) -> BoxFuture<'static, Outcome> {
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        add_rows_report(&call, outcome, "updated", &table, &args.transaction).await
     })
 }
 
@@ -689,7 +744,7 @@ pub fn delete(call: Call, args: DeleteArgs) -> BoxFuture<'static, Outcome> {
         }
         sql.push_str(&returning_clause(&args.returning)?);
         let classification = verify(&sql, &["DeleteStmt"])?;
-        execute(
+        let outcome = execute(
             &call,
             "pg_delete",
             &sql,
@@ -698,7 +753,8 @@ pub fn delete(call: Call, args: DeleteArgs) -> BoxFuture<'static, Outcome> {
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        add_rows_report(&call, outcome, "deleted", &table, &args.transaction).await
     })
 }
 
@@ -796,7 +852,7 @@ pub fn merge(call: Call, args: MergeArgs) -> BoxFuture<'static, Outcome> {
         }
         sql.push_str(&returning_prefixed(&args.returning, "target.")?);
         let classification = verify(&sql, &["MergeStmt"])?;
-        execute(
+        let outcome = execute(
             &call,
             "pg_merge",
             &sql,
@@ -805,7 +861,8 @@ pub fn merge(call: Call, args: MergeArgs) -> BoxFuture<'static, Outcome> {
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        add_rows_report(&call, outcome, "merged", &table, &args.transaction).await
     })
 }
 
@@ -857,12 +914,21 @@ pub fn run_write(call: Call, args: RunWriteArgs) -> BoxFuture<'static, Outcome> 
                 "COPY runs through pg_copy, which streams the data".to_owned(),
             ));
         }
-        if classification.kind == "DoStmt" {
+        if classification.local_setting.as_deref() == Some("search_path") {
+            return Err(super::configure::refuse_local_search_path(&call).into());
+        }
+        if classification.local_setting.is_some()
+            && matches!(
+                classification.kind.as_str(),
+                "VariableSetStmt" | "SelectStmt"
+            )
+            && args.transaction.trim().is_empty()
+        {
             return Err(refuse(
-                "a DO block is a procedural body the classifier cannot inspect, so it could hide a statement this server refuses; create the routine with pg_routine and call it, or send each statement in its own call".to_owned(),
+                "a local setting holds until its transaction ends, so it needs a handle: begin one with pg_transaction and pass it as `transaction`".to_owned(),
             ));
         }
-        execute(
+        let outcome = execute(
             &call,
             "pg_run_write",
             &sql,
@@ -871,7 +937,18 @@ pub fn run_write(call: Call, args: RunWriteArgs) -> BoxFuture<'static, Outcome> 
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let row_count = added_reports::rows::affected(&outcome);
+        let added_report = added_reports::rows::free_statement(
+            &call,
+            &classification.kind,
+            row_count,
+            &args.transaction,
+        );
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -901,7 +978,7 @@ fn unparsed_reply(sql: &str, args: &RunWriteArgs, failure: ToolFailure) -> Outco
             notice: UNTRUSTED_NOTICE,
         };
         let text = format!(
-            "dry run: unparsed statement; it is refused rather than run, because a statement without a class cannot be held to the access mode or the scoped schema
+            "dry run: unparsed statement; it is refused rather than run, because a statement without a class cannot be held to the access mode or to a schema limit
 {sql}
 "
         );
@@ -958,14 +1035,39 @@ async fn checked_copy(
     }
     let settings = call.settings();
     require_scope_for_rows(call.scopes.as_deref(), &classification)
-        .and_then(|()| {
-            refuse_direct_change(&classification, &settings.schema.value, settings.mode.value)
-        })
+        .and_then(|()| refuse_direct_change(&classification, settings.mode.value))
         .map_err(|error| ToolFailure::from(error).with_facts(facts_for(&classification)))?;
     let guard = super::masking::guard(call, sql, handle)
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts_for(&classification)))?;
     Ok((classification, guard))
+}
+
+struct MaskedCopy {
+    sql: String,
+    guard: super::masking::Guard,
+    notes: Vec<String>,
+}
+
+async fn masked_copy(
+    call: &Call,
+    args: &CopyArgs,
+    table: Option<&crate::render::QualifiedName>,
+) -> Result<Option<MaskedCopy>, ToolFailure> {
+    let query = match table {
+        Some(table) => super::masking::table_query(call, table, &args.columns).await?,
+        None => Some(args.query.trim().to_owned()),
+    };
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let guard = super::masking::guard(call, &query, None).await?;
+    let columns = super::masking::answer_columns(call, &query)
+        .await
+        .map_err(|error| guard.shown(error))?;
+    Ok(guard
+        .copy_out(&query, &columns)
+        .map(|(sql, notes)| MaskedCopy { sql, guard, notes }))
 }
 
 pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
@@ -1007,7 +1109,7 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                 facts.handle_id = handle_id.map(str::to_owned);
                 let loaded = call
                     .engine()
-                    .copy_in(&sql, args.data.as_bytes(), &call.principal, handle_id)
+                    .copy_in(&sql, args.data.as_bytes(), &call.principal, handle_id, None)
                     .await
                     .map_err(|error| {
                         ToolFailure::from(guard.shown(error)).with_facts(facts.clone())
@@ -1018,11 +1120,13 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     sql,
                 };
                 let text = format!("loaded {} rows into {}\n", loaded, table.display());
-                Ok(ToolOutput::structured(&copy_in_result, text)?
+                let outcome = Ok(ToolOutput::structured(&copy_in_result, text)?
                     .with_facts(facts)
-                    .into())
+                    .into());
+                add_rows_report(&call, outcome, "loaded", &table, &args.transaction).await
             }
             CopyDirection::Out => {
+                let mut table = None;
                 let source = if args.query.trim().is_empty() {
                     if args.table.trim().is_empty() {
                         return Err(Error::ArgumentInvalid {
@@ -1031,8 +1135,10 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                         }
                         .into());
                     }
-                    let table = scoped_name(&call, "table", &args.table)?;
-                    format!("{}{column_sql}", table.sql())
+                    let named = scoped_name(&call, "table", &args.table)?;
+                    let source = format!("{}{column_sql}", named.sql());
+                    table = Some(named);
+                    source
                 } else {
                     let query = args.query.trim();
                     let inner = classify_checked(&call, query).await?;
@@ -1047,7 +1153,17 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     format!("({query})")
                 };
                 let sql = format!("COPY {source} TO STDOUT WITH ({options})");
-                let (classification, guard) = checked_copy(&call, &sql, None).await?;
+                let (mut classification, mut guard) = checked_copy(&call, &sql, None).await?;
+                let mut sql = sql;
+                let mut notes = Vec::new();
+                if guard.has_rules()
+                    && let Some(masked) = masked_copy(&call, &args, table.as_ref()).await?
+                {
+                    sql = format!("COPY ({}) TO STDOUT WITH ({options})", masked.sql);
+                    classification = classify_checked(&call, &sql).await?;
+                    guard = masked.guard;
+                    notes = masked.notes;
+                }
                 if args.dry_run {
                     return dry_run_reply(&sql, &classification);
                 }
@@ -1060,15 +1176,22 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                         .map_err(|error| {
                             ToolFailure::from(guard.shown(error)).with_facts(facts.clone())
                         })?;
-                let sanitized_text = crate::shape::sanitize(&String::from_utf8_lossy(&bytes));
+                let sanitized_text =
+                    guard.hide_logins(&crate::shape::sanitize(&String::from_utf8_lossy(&bytes)));
                 let copy_out_result = CopyOutResult {
                     data_bytes: sanitized_text.len(),
                     truncated,
                     data: sanitized_text,
+                    notes,
                     notice: UNTRUSTED_NOTICE,
                 };
+                let noted: String = copy_out_result
+                    .notes
+                    .iter()
+                    .map(|note| format!("note: {note}\n"))
+                    .collect();
                 let text = format!(
-                    "{}\n{}{}",
+                    "{}\n{noted}{}{}",
                     UNTRUSTED_NOTICE,
                     copy_out_result.data,
                     if truncated {
@@ -1087,34 +1210,65 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
 
 pub fn routes() -> Result<Vec<Route>, Error> {
     Ok(vec![
-        route::<InsertArgs, StatementOutput, _>(
+        route::<InsertArgs, WithChange<StatementOutput>, _>(
             &tool_specs::PG_INSERT,
             INSERT_DESCRIPTION,
             insert,
         )?,
-        route::<UpdateArgs, StatementOutput, _>(
+        route::<UpdateArgs, WithChange<StatementOutput>, _>(
             &tool_specs::PG_UPDATE,
             UPDATE_DESCRIPTION,
             update,
         )?,
-        route::<DeleteArgs, StatementOutput, _>(
+        route::<DeleteArgs, WithChange<StatementOutput>, _>(
             &tool_specs::PG_DELETE,
             DELETE_DESCRIPTION,
             delete,
         )?,
-        route::<MergeArgs, StatementOutput, _>(&tool_specs::PG_MERGE, MERGE_DESCRIPTION, merge)?,
-        route::<RunWriteArgs, StatementOutput, _>(
+        route::<MergeArgs, WithChange<StatementOutput>, _>(
+            &tool_specs::PG_MERGE,
+            MERGE_DESCRIPTION,
+            merge,
+        )?,
+        route::<RunWriteArgs, WithChange<StatementOutput>, _>(
             &tool_specs::PG_RUN_WRITE,
             RUN_WRITE_DESCRIPTION,
             run_write,
         )?,
-        route::<CopyArgs, CopyOutput, _>(&tool_specs::PG_COPY, COPY_DESCRIPTION, copy)?,
+        route::<CopyArgs, WithChange<CopyOutput>, _>(&tool_specs::PG_COPY, COPY_DESCRIPTION, copy)?,
     ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_shows_in_no_dry_run_no_audit_fact_and_no_statement_of_an_answer() {
+        for sql in [
+            "CREATE SUBSCRIPTION s CONNECTION 'host=a password=hunter2 dbname=x' PUBLICATION p",
+            "ALTER SUBSCRIPTION s CONNECTION 'postgresql://ann:hunter2@db/x'",
+            "CREATE USER MAPPING FOR ann SERVER far OPTIONS (user 'ann', password 'hunter2')",
+            "ALTER USER MAPPING FOR ann SERVER far OPTIONS (SET password 'hunter2')",
+            "CREATE SERVER far FOREIGN DATA WRAPPER x OPTIONS (host 'a', password 'hunter2')",
+            "CREATE ROLE ann PASSWORD 'hunter2'",
+        ] {
+            let classification = classify::classify(sql).unwrap();
+            let facts = format!("{:?}", facts_for(&classification));
+            assert!(!facts.contains("hunter2"), "{facts}");
+            let shown = crate::secrets::text_without_secrets(sql);
+            assert!(!shown.contains("hunter2"), "{shown}");
+            if !crate::secrets::may_hold_a_connection(&classification.kind) {
+                continue;
+            }
+            let Ok(super::super::Reply::Output(dry)) = dry_run_reply(sql, &classification) else {
+                panic!("a dry run answers");
+            };
+            let answer = format!("{}{}{:?}", dry.text, dry.structured, dry.facts);
+            assert!(!answer.contains("hunter2"), "{answer}");
+            assert_eq!(dry.structured["dry_run"], true);
+        }
+    }
 
     #[test]
     fn returning_renders_star_or_a_quoted_list() {

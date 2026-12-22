@@ -2,25 +2,29 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::added_reports;
 use super::catalog;
+use super::change;
 use super::ddl::{
     Missing, Toggle, cascade_suffix, if_exists_clause, parse_integer, run_ddl, scoped_name,
 };
+use super::write::execute;
 use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route, text_rows};
+use crate::classify::Classification;
 use crate::error::{Error, Result};
 use crate::render::{
-    expression, identifier_list, quote_identifier, quote_literal, validate_identifier,
+    expression, identifier_list, quote_identifier, quote_literal, validate_identifier, verify,
 };
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
 const ROLE_DESCRIPTION: &str = "Create, alter, rename, or drop a role, grant or revoke membership in another role, and set or reset a configuration parameter for a role. Attributes cover login, createdb, createrole, inherit, replication, bypassrls, superuser, connection limit, password, and validity. A password is hashed on this side with SCRAM-SHA-256 before it is sent, so the clear text never reaches the server, its logs, or the audit trail; a value that is already a SCRAM-SHA-256 hash is stored as given. drop is destructive and needs confirm: true or the confirmation prompt.";
 
-const GRANT_DESCRIPTION: &str = "Grant or revoke privileges on tables, sequences, routines, the scoped schema, the served database, or configuration parameters, including every table or sequence in the scoped schema, and set default privileges for objects created later. revoke can cascade to dependent grants.";
+const GRANT_DESCRIPTION: &str = "Grant or revoke privileges on tables, sequences, routines, the schema of the call, the served database, or configuration parameters, including every table or sequence in the schema of the call, and set default privileges for objects created later. revoke can cascade to dependent grants.";
 
-const POLICY_DESCRIPTION: &str = "Manage row-level security on a table in the scoped schema: create, alter, rename, or drop a policy, and enable, disable, force, or unforce row-level security on the table. A policy names the command it covers, the roles it applies to, whether it is permissive or restrictive, and its USING and WITH CHECK expressions.";
+const POLICY_DESCRIPTION: &str = "Manage row-level security on a table in the schema of the call: create, alter, rename, or drop a policy, and enable, disable, force, or unforce row-level security on the table. A policy names the command it covers, the roles it applies to, whether it is permissive or restrictive, and its USING and WITH CHECK expressions. disable_rls and no_force_rls need confirm, because every role with a privilege on the table, or its owner, then sees every row.";
 
-const PRIVILEGES_DESCRIPTION: &str = "List privileges, or apply a least-privilege template. object lists the grants on one table, view, or sequence; role lists what a role can do on every table in the scoped schema and which roles it belongs to; defaults lists the default privileges that apply to new objects in the scoped schema, including those set for every schema, optionally for one creating role named in name; template applies the read_only, write_only, or read_write set to a role in one statement (schema usage, table and sequence privileges, default privileges, and the read-only session default), with dry_run showing the statements first.";
+const PRIVILEGES_DESCRIPTION: &str = "List privileges, or apply a least-privilege template. object lists the grants on one table, view, or sequence; role lists what a role can do on every table in the schema of the call and which roles it belongs to; defaults lists the default privileges that apply to new objects in the schema of the call, including those set for every schema, optionally for one creating role named in name; template applies the read_only, write_only, or read_write set to a role in one statement (schema usage, table and sequence privileges, default privileges, and the read-only session default), with dry_run showing the statements first.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -35,7 +39,7 @@ pub enum RoleOperation {
     ResetConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoleArgs {
     pub operation: RoleOperation,
@@ -105,6 +109,15 @@ pub struct RoleArgs {
     pub confirm: bool,
     #[serde(default)]
     pub transaction: String,
+}
+
+impl std::fmt::Debug for RoleArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoleArgs")
+            .field("operation", &self.operation)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 const REDACTED_PASSWORD: &str = "'***'";
@@ -265,24 +278,17 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
                     .need("parameter", !args.parameter.trim().is_empty())
                     .need("value", !args.parameter_value.trim().is_empty());
                 missing.finish("set_config")?;
-                validate_identifier("parameter", args.parameter.trim())?;
-                let parameter_value = args.parameter_value.trim();
-                let rendered = if parameter_value.starts_with('\'') {
-                    expression("value", parameter_value)?
-                } else if parameter_value.chars().all(|character| {
-                    character.is_alphanumeric()
-                        || character == '_'
-                        || character == '.'
-                        || character == '-'
-                }) {
-                    parameter_value.to_owned()
-                } else {
-                    quote_literal(parameter_value)
-                };
+                let parameter = args.parameter.trim();
+                let given = args.parameter_value.trim();
+                let setting_value = given
+                    .strip_prefix('\'')
+                    .and_then(|rest| rest.strip_suffix('\''))
+                    .map_or_else(|| given.to_owned(), |inner| inner.replace("''", "'"));
                 (
                     format!(
-                        "ALTER ROLE {name} SET {} = {rendered}",
-                        quote_identifier(args.parameter.trim())
+                        "ALTER ROLE {name} SET {} = {}",
+                        super::configure::quoted_parameter(parameter)?,
+                        super::configure::value_sql(parameter, &setting_value)
                     ),
                     &["AlterRoleSetStmt"],
                 )
@@ -301,16 +307,26 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
                 )
             }
         };
-        run_ddl(
+        let before = added_reports::roles::role_before(&call, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_role",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::roles::role(&call, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -441,43 +457,7 @@ fn role_list(roles: &[String]) -> Result<String> {
     Ok(buffer.join(", "))
 }
 
-async fn refuse_privileged_settings(call: &Call, names: &[String]) -> Result<()> {
-    let requested: Vec<String> = names.iter().map(|name| name.trim().to_owned()).collect();
-    let rows = call
-        .engine()
-        .catalog_rows(
-            "SELECT name::text, context::text FROM pg_catalog.pg_settings WHERE name = ANY($1)",
-            &[&requested],
-        )
-        .await?;
-    if rows.len() != requested.len() {
-        return Err(Error::StatementRefused { file: None,
-            rule: "a named setting is not listed in pg_settings, so its security context cannot be checked; check its spelling".to_owned(),
-            mode: call.settings().mode.value.to_string(),
-        });
-    }
-    for row in &rows {
-        let name: String = catalog::read_column(row, 0)?;
-        let context: String = catalog::read_column(row, 1)?;
-        if context != "user" {
-            return Err(Error::StatementRefused {
-                file: None,
-                rule: format!(
-                    "`{name}` is a {context} setting, so SET or ALTER SYSTEM on it changes behavior beyond this database; grant on a setting whose context is user"
-                ),
-                mode: call.settings().mode.value.to_string(),
-            });
-        }
-    }
-    Ok(())
-}
-
-async fn grant_target_object(
-    call: &Call,
-    args: &GrantArgs,
-    schema: &str,
-    privileges_sql: &str,
-) -> Result<String> {
+fn grant_target_object(call: &Call, args: &GrantArgs, schema: &str) -> Result<String> {
     let named = |kind: &str| -> Result<String> {
         if args.names.is_empty() {
             return Err(Error::ArgumentInvalid {
@@ -529,15 +509,6 @@ async fn grant_target_object(
         )),
         GrantTarget::Parameter => {
             identifier_list("names", &args.names)?;
-            let touches_settings = privileges_sql.split(',').any(|privilege| {
-                matches!(
-                    privilege.trim().to_ascii_uppercase().as_str(),
-                    "SET" | "ALTER SYSTEM"
-                )
-            });
-            if touches_settings && matches!(args.operation, GrantOperation::Grant) {
-                refuse_privileged_settings(call, &args.names).await?;
-            }
             let parameters: Vec<String> = args
                 .names
                 .iter()
@@ -653,7 +624,15 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
             call.engine().features().supports_maintain_privilege(),
         )?;
         let roles_sql = role_list(&args.roles)?;
-        let target_object = grant_target_object(&call, &args, &schema, &privileges_sql).await?;
+        let has_object = matches!(
+            args.operation,
+            GrantOperation::Grant | GrantOperation::Revoke
+        );
+        let target_object = if has_object {
+            grant_target_object(&call, &args, &schema)?
+        } else {
+            String::new()
+        };
         let (sql, kinds) = match args.operation {
             GrantOperation::Grant => {
                 grant_statement(&args, &privileges_sql, &target_object, &roles_sql)
@@ -668,16 +647,21 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
                 default_revoke_statement(&args, &privileges_sql, &roles_sql, &schema)?
             }
         };
-        run_ddl(
+        let outcome = run_ddl(
             &call,
             "pg_grant",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::roles::grant(&call, &args).ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -843,16 +827,26 @@ pub fn policy(call: Call, args: PolicyArgs) -> BoxFuture<'static, Outcome> {
                 &["AlterTableStmt"],
             ),
         };
-        run_ddl(
+        let before = added_reports::roles::policy_before(&call, &table, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_policy",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::roles::policy(&call, &table, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -889,9 +883,6 @@ pub struct PrivilegesArgs {
     pub template: Template,
     #[serde(default)]
     pub dry_run: bool,
-    #[serde(default)]
-    #[schemars(description = "apply_template: run the grants of the template.")]
-    pub confirm: bool,
     #[serde(default)]
     pub transaction: String,
 }
@@ -1180,16 +1171,25 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                 validate_identifier("name", args.name.trim())?;
                 let statements = template_statements(args.template, args.name.trim(), &scoped);
                 let sql = template_block(&statements);
-                run_ddl(
+                let known_block = Classification {
+                    destructive_reason: None,
+                    ..verify(&sql, &["DoStmt"])?
+                };
+                let outcome = execute(
                     &call,
                     "pg_privileges",
-                    sql,
-                    &["DoStmt"],
+                    &sql,
+                    &known_block,
                     args.dry_run,
-                    args.confirm,
+                    false,
                     &args.transaction,
                 )
-                .await
+                .await;
+                if !change::is_done(&outcome) {
+                    return outcome;
+                }
+                let added_report = added_reports::roles::template(&call, &args).ran(&sql);
+                change::add_report(&call, outcome, &args.transaction, added_report).await
             }
         }
     })
@@ -1197,22 +1197,22 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<RoleArgs, crate::tools::write::StatementOutput, _>(
+        route::<RoleArgs, crate::tools::change::WithChange<crate::tools::write::StatementOutput>, _>(
             &tool_specs::PG_ROLE,
             ROLE_DESCRIPTION,
             role,
         )?,
-        route::<GrantArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_GRANT,
-            GRANT_DESCRIPTION,
-            grant,
-        )?,
-        route::<PolicyArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_POLICY,
-            POLICY_DESCRIPTION,
-            policy,
-        )?,
-        route::<PrivilegesArgs, PrivilegesOutput, _>(
+        route::<
+            GrantArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_GRANT, GRANT_DESCRIPTION, grant)?,
+        route::<
+            PolicyArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_POLICY, POLICY_DESCRIPTION, policy)?,
+        route::<PrivilegesArgs, crate::tools::change::WithChange<PrivilegesOutput>, _>(
             &tool_specs::PG_PRIVILEGES,
             PRIVILEGES_DESCRIPTION,
             privileges,

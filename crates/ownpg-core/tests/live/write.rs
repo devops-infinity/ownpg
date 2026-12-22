@@ -622,83 +622,90 @@ async fn write_only_mode_refuses_reads_and_runs_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn masking_applies_to_returning_and_refuses_copy_out() {
+async fn masking_follows_the_value_through_returning_a_copy_and_a_write() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
     seed_schema(&scratch).await;
-    let (engine, audit) = engine_and_audit_with(
-        &scratch,
-        Mode::ReadWrite,
-        &[("OWNPG_ALLOW_MASKING_CHANGES", "true")],
-    )
-    .await;
+    let client = scratch.client().await;
+    client
+        .batch_execute(
+            "CREATE TABLE app.parent (id int, name text, shout text GENERATED ALWAYS AS (upper(name)) STORED); \
+             CREATE TABLE app.child () INHERITS (app.parent); \
+             INSERT INTO app.parent (id, name) VALUES (1, 'needle-parent'), (2, NULL); \
+             INSERT INTO app.child (id, name) VALUES (3, 'needle-child'); \
+             UPDATE app.items SET name = 'needle-' || id",
+        )
+        .await
+        .unwrap();
+    let (engine, audit) = engine_and_audit(&scratch, Mode::ReadWrite).await;
     let rig = rig(engine, audit, "writer", (), ClientLifecycleMode::Initialize).await;
+    let rules = |columns: serde_json::Value| json!({"columns": columns, "confirm": true});
     let set = rig
         .call(
             "pg_masking_rules_set",
-            json!({
-                "columns": [{ "column": "name", "strategy": "redact" }],
-                "confirm": true
-            }),
+            rules(json!([{ "column": "name", "strategy": "last4" }])),
         )
         .await;
     assert_ne!(set.is_error, Some(true), "{set:?}");
-    let returned = rig
-        .call(
-            "pg_update",
-            json!({
-                "table": "items",
-                "set": { "qty": 9 },
-                "filter": "id = 1",
-                "returning": ["name"]
-            }),
-        )
-        .await;
-    assert_ne!(returned.is_error, Some(true), "{returned:?}");
-    assert_eq!(structured(&returned)["rows"][0][0], "***");
-    let expression = rig
-        .call(
-            "pg_run_write",
-            json!({"sql": "UPDATE items SET qty = 8 WHERE id = 1 RETURNING upper(name)"}),
-        )
-        .await;
-    assert_eq!(structured(&expression)["code"], "statement.refused");
-    let copied = rig
-        .call(
-            "pg_run_write",
-            json!({"sql": "INSERT INTO items (id, name, qty) SELECT id + 100, name, length(name) FROM items"}),
-        )
-        .await;
-    assert_eq!(structured(&copied)["code"], "statement.refused");
-    let copy_all = rig
-        .call(
-            "pg_copy",
-            json!({"direction": "out", "table": "items", "format": "csv"}),
-        )
-        .await;
-    assert_eq!(structured(&copy_all)["code"], "statement.refused");
-    let copy_safe = rig
-        .call(
-            "pg_copy",
-            json!({"direction": "out", "table": "items", "columns": ["id", "qty"], "format": "csv"}),
-        )
-        .await;
-    assert_ne!(copy_safe.is_error, Some(true), "{copy_safe:?}");
-    let copy_query = rig
-        .call(
-            "pg_copy",
-            json!({"direction": "out", "query": "SELECT name FROM items", "format": "csv"}),
-        )
-        .await;
-    assert_eq!(structured(&copy_query)["code"], "statement.refused");
-    let clear = rig
-        .call(
-            "pg_masking_rules_set",
-            json!({"columns": [], "confirm": true}),
-        )
-        .await;
-    assert_ne!(clear.is_error, Some(true), "{clear:?}");
+    let run = async |tool: &str, arguments: serde_json::Value| {
+        let reply = rig.call(tool, arguments.clone()).await;
+        assert_ne!(reply.is_error, Some(true), "{tool} {arguments}: {reply:?}");
+        assert!(
+            !format!("{reply:?}").contains("needle"),
+            "{tool} {arguments}: {reply:?}"
+        );
+        structured(&reply).clone()
+    };
+    let returned = run(
+        "pg_update",
+        json!({"table": "items", "set": {"qty": 9}, "filter": "name = 'needle-1'", "returning": ["name"]}),
+    )
+    .await;
+    assert_eq!(returned["rows"][0][0], "***le-1");
+    let computed = run(
+        "pg_run_write",
+        json!({"sql": "UPDATE items SET qty = 8 WHERE id = 1 RETURNING substr(name, 2) AS part"}),
+    )
+    .await;
+    assert_eq!(computed["rows"][0][0], "***");
+    let copied = run(
+        "pg_run_write",
+        json!({"sql": "INSERT INTO items (id, name, qty) SELECT id + 100, name, length(name) FROM items RETURNING *"}),
+    )
+    .await;
+    assert_eq!(copied["rows_affected"], 3, "{copied}");
+    assert!(
+        copied["notes"].to_string().contains("`qty` of `items`"),
+        "{copied}"
+    );
+    let table = run(
+        "pg_copy",
+        json!({"direction": "out", "table": "items", "columns": ["id", "name"], "format": "csv", "header": true}),
+    )
+    .await;
+    let copied_text = table["data"].as_str().unwrap();
+    assert!(
+        copied_text.starts_with("id,name\n") && copied_text.contains("\n1,***le-1\n"),
+        "{copied_text}"
+    );
+    let query = run(
+        "pg_copy",
+        json!({"direction": "out", "query": "SELECT upper(name) AS a, name || '!' AS b, qty FROM items WHERE id = 2 ORDER BY name"}),
+    )
+    .await;
+    assert_eq!(query["data"], "***LE-2\t***\t2\n", "{query}");
+    assert_eq!(query["notes"].as_array().unwrap().len(), 2, "{query}");
+    let inherited = run("pg_copy", json!({"direction": "out", "table": "parent"})).await;
+    assert_eq!(inherited["data"], "1\t***rent\n2\t\\N\n", "{inherited}");
+    let plain = run(
+        "pg_copy",
+        json!({"direction": "out", "table": "items", "columns": ["id", "qty"], "format": "csv"}),
+    )
+    .await;
+    assert!(plain.get("notes").is_none(), "{plain}");
+    let cleared = rig.call("pg_masking_rules_set", rules(json!([]))).await;
+    assert_ne!(cleared.is_error, Some(true), "{cleared:?}");
     rig.finish().await;
 }
 
@@ -827,7 +834,7 @@ async fn an_unparsed_statement_cannot_smuggle_ddl_through_the_write_tool() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_do_body_is_refused_from_free_form_sql() {
+async fn a_do_body_from_free_form_sql_asks_first() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -841,12 +848,12 @@ async fn a_do_body_is_refused_from_free_form_sql() {
         )
         .await;
     assert_eq!(unconfirmed.is_error, Some(true), "{unconfirmed:?}");
-    assert_eq!(structured(&unconfirmed)["code"], "statement.refused");
+    assert_eq!(structured(&unconfirmed)["code"], "confirmation.required");
     rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_write_cancelled_while_it_waits_for_the_connection_never_runs() {
+async fn a_write_cancelled_while_it_waits_never_runs() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -854,21 +861,11 @@ async fn a_write_cancelled_while_it_waits_for_the_connection_never_runs() {
     let (engine, audit) = engine_and_audit(&scratch, Mode::ReadWrite).await;
     let rig = rig(engine, audit, "writer", (), ClientLifecycleMode::Initialize).await;
     let peer = rig.client.peer().clone();
-    let slow = tokio::spawn({
-        let peer = peer.clone();
-        async move {
-            peer.call_tool(
-                CallToolRequestParams::new("pg_run_query").with_arguments(
-                    json!({"sql": "SELECT count(*) FROM generate_series(1, 30000000)"})
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                ),
-            )
-            .await
-        }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let blocker = scratch.client().await;
+    blocker
+        .batch_execute("BEGIN; LOCK TABLE app.items IN SHARE MODE")
+        .await
+        .unwrap();
     let queued = peer
         .send_cancellable_request(
             rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
@@ -888,9 +885,8 @@ async fn a_write_cancelled_while_it_waits_for_the_connection_never_runs() {
         .cancel(Some("the user gave up".to_owned()))
         .await
         .unwrap();
-    let finished = slow.await.unwrap();
-    assert!(finished.is_ok(), "{finished:?}");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    blocker.batch_execute("COMMIT").await.unwrap();
     let landed: i64 = scratch
         .client()
         .await

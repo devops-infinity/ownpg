@@ -3,8 +3,8 @@ source: crates/ownpg/src/config_cmd.rs
 expression: shown
 ---
 General:
-  mode:                   read-only  built-in default
-  allow_masking_changes:  false      built-in default
+  mode:                   read-write  built-in default
+  allow_masking_changes:  true        built-in default
 
 Connection:
   sslmode:   prefer  built-in default

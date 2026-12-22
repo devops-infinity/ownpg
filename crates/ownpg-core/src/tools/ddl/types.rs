@@ -12,43 +12,43 @@ use crate::render::{
 };
 use crate::shape::ResultSet;
 use crate::tool_specs;
+use crate::tools::added_reports;
 use crate::tools::catalog;
+use crate::tools::change;
 use crate::tools::{AuditFacts, Call, Outcome, Route, ToolOutput, route, text_rows};
 
-const TYPE_DESCRIPTION: &str = "Create, alter, rename, or drop a type in the scoped schema: enum (create_enum, add_value, rename_value), composite (create_composite, add_attribute, drop_attribute, alter_attribute), domain (create_domain, set_default, drop_default, set_not_null, drop_not_null, add_check, drop_constraint, validate_constraint), and range (create_range). An enum value added inside a transaction cannot be used until that transaction commits (SQLSTATE 55P04), so add the value in one call and use it in the next. drop is destructive and needs confirm: true or the confirmation prompt.";
+const TYPE_DESCRIPTION: &str = "Create, alter, rename, or drop a type in the schema of the call: enum (create_enum, add_value, rename_value), composite (create_composite, add_attribute, drop_attribute, alter_attribute), domain (create_domain, set_default, drop_default, set_not_null, drop_not_null, add_check, drop_constraint, validate_constraint), and range (create_range). An enum value added inside a transaction cannot be used until that transaction commits (SQLSTATE 55P04), so add the value in one call and use it in the next. drop is destructive and needs confirm: true or the confirmation prompt.";
 
-const EXTENSION_DESCRIPTION: &str = "Create, update, or drop an extension, or list the extensions available on the server. create installs the extension into the scoped schema unless the extension is not relocatable. A short, fixed list of extensions that grant OS-level or arbitrary-network access is refused. drop is destructive and needs confirm: true or the confirmation prompt.";
+const EXTENSION_DESCRIPTION: &str = "Create, update, or drop an extension, or list the extensions available on the server. create installs the extension into the schema of the call unless the extension is not relocatable. dblink and the foreign-data wrappers install like any other; pg_foreign_server, pg_user_mapping, and pg_foreign_table use them. PostgreSQL's own rights decide which extension the role may install; the answer says what one that reaches outside the database can do. drop is destructive and needs confirm: true or the confirmation prompt.";
 
-const DENIED_EXTENSIONS: [&str; 16] = [
-    "plpythonu",
-    "plpython3u",
-    "plperlu",
-    "pltclu",
-    "plv8",
-    "dblink",
-    "postgres_fdw",
-    "file_fdw",
-    "adminpack",
-    "http",
-    "pg_net",
-    "aws_s3",
-    "mysql_fdw",
-    "oracle_fdw",
-    "tds_fdw",
-    "ogr_fdw",
-];
-
-fn refuse_dangerous_extension(name: &str) -> Result<()> {
-    if DENIED_EXTENSIONS.contains(&name.to_ascii_lowercase().as_str()) {
-        return Err(Error::ArgumentInvalid {
-            argument: "name".to_owned(),
-            detail: format!("`{name}` grants OS-level or arbitrary-network access and is refused"),
-        });
+pub(crate) fn extension_warning(extension: &str) -> Option<&'static str> {
+    match extension.to_ascii_lowercase().as_str() {
+        "plpythonu" | "plpython2u" | "plpython3u" | "plperlu" | "pltclu" | "plsh" => Some(
+            "a function in this language runs any program and reads any file with the rights of the operating system user of the server, so PostgreSQL lets only a superuser write one",
+        ),
+        "adminpack" => Some(
+            "its functions write, rename, and delete files in the folders of the server, for a superuser only",
+        ),
+        "file_fdw" => Some(
+            "its foreign tables read files and the output of programs on the server, for a superuser and the roles that may do that",
+        ),
+        "http" | "pg_net" => Some(
+            "its functions send web requests from the server to any address it reaches, so a query can carry rows out of the database",
+        ),
+        "aws_s3" | "aws_lambda" => Some(
+            "its functions send rows from the server to AWS and bring data back, with the access that the server or the caller has there",
+        ),
+        "dblink" => Some(
+            "its functions connect from the server to any other PostgreSQL server and run statements there",
+        ),
+        "pg_cron" => Some(
+            "it runs statements on a schedule inside the server, also when nobody is connected",
+        ),
+        _ => None,
     }
-    Ok(())
 }
 
-const COMMENT_DESCRIPTION: &str = "Set or remove the comment on an object in the scoped schema: a table, column, index, view, materialized view, sequence, function, procedure, type, domain, constraint, trigger, policy, or the schema itself, and on a role, an extension, or the database.";
+const COMMENT_DESCRIPTION: &str = "Set or remove the comment on an object in the schema of the call: a table, column, index, view, materialized view, sequence, function, procedure, type, domain, constraint, trigger, policy, or the schema itself, and on a role, an extension, or the database.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -493,16 +493,26 @@ pub fn type_tool(call: Call, args: TypeArgs) -> BoxFuture<'static, Outcome> {
             TypeOperation::SetOwner => set_owner(&head, &args),
             TypeOperation::Drop => drop_type(&name, &args),
         }?;
-        run_ddl(
+        let before = added_reports::types::type_before(&call, &name, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_type",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::types::type_report(&call, &name, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -565,6 +575,17 @@ pub struct AvailableExtensions {
     pub notice: &'static str,
 }
 
+async fn names_its_own_schema(call: &Call, name: &str, transaction: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT (EXISTS (SELECT 1 FROM pg_catalog.pg_available_extension_versions v WHERE v.name = {} AND v.schema IS NOT NULL))::text",
+        quote_literal(name)
+    );
+    Ok(change::fetch_text(call, &sql, transaction)
+        .await?
+        .as_deref()
+        == Some("true"))
+}
+
 pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         if args.operation == ExtensionOperation::ListAvailable {
@@ -621,9 +642,8 @@ pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome>
                 .into());
         }
         validate_identifier("name", &args.name)?;
-        if args.operation == ExtensionOperation::Create {
-            refuse_dangerous_extension(&args.name)?;
-        }
+        let has_its_own_schema = args.operation == ExtensionOperation::Create
+            && names_its_own_schema(&call, args.name.trim(), &args.transaction).await?;
         let name = quote_identifier(&args.name);
         let version = if args.version.trim().is_empty() {
             String::new()
@@ -633,9 +653,16 @@ pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome>
         let (sql, kinds): (String, &[&str]) = match args.operation {
             ExtensionOperation::Create => (
                 format!(
-                    "CREATE EXTENSION{} {name} SCHEMA {}{version}{}",
+                    "CREATE EXTENSION{} {name}{}{version}{}",
                     if_not_exists_clause(args.if_not_exists),
-                    quote_identifier(&call.settings().schema.value),
+                    if has_its_own_schema {
+                        String::new()
+                    } else {
+                        format!(
+                            " SCHEMA {}",
+                            quote_identifier(&call.settings().schema.value)
+                        )
+                    },
                     cascade_suffix(args.cascade)
                 ),
                 &["CreateExtensionStmt"],
@@ -661,16 +688,26 @@ pub fn extension(call: Call, args: ExtensionArgs) -> BoxFuture<'static, Outcome>
             ),
             ExtensionOperation::ListAvailable => (String::new(), &[]),
         };
-        run_ddl(
+        let before = added_reports::types::extension_before(&call, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_extension",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::types::extension(&call, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -837,36 +874,51 @@ pub fn comment(call: Call, args: CommentArgs) -> BoxFuture<'static, Outcome> {
             quote_literal(&args.comment)
         };
         let sql = format!("COMMENT ON {target_object} IS {comment_text}");
-        run_ddl(
+        let qualified = match args.target {
+            CommentTarget::Schema
+            | CommentTarget::Role
+            | CommentTarget::Extension
+            | CommentTarget::Database => None,
+            _ => Some(scoped_name(&call, "name", &args.name)?),
+        };
+        let before = added_reports::types::comment_before(&call, qualified.as_ref(), &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_comment",
-            sql,
+            sql.clone(),
             &["CommentStmt"],
             args.dry_run,
             false,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report =
+            added_reports::types::comment(&call, qualified.as_ref(), &args, before.as_deref())
+                .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<TypeArgs, crate::tools::write::StatementOutput, _>(
+        route::<TypeArgs, crate::tools::change::WithChange<crate::tools::write::StatementOutput>, _>(
             &tool_specs::PG_TYPE,
             TYPE_DESCRIPTION,
             type_tool,
         )?,
-        route::<ExtensionArgs, ExtensionOutput, _>(
+        route::<ExtensionArgs, crate::tools::change::WithChange<ExtensionOutput>, _>(
             &tool_specs::PG_EXTENSION,
             EXTENSION_DESCRIPTION,
             extension,
         )?,
-        route::<CommentArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_COMMENT,
-            COMMENT_DESCRIPTION,
-            comment,
-        )?,
+        route::<
+            CommentArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_COMMENT, COMMENT_DESCRIPTION, comment)?,
     ])
 }
 
@@ -875,22 +927,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extensions_that_reach_outside_the_database_are_refused() {
-        for denied in DENIED_EXTENSIONS {
-            assert!(
-                refuse_dangerous_extension(denied).is_err(),
-                "{denied} should be refused"
-            );
-            assert!(
-                refuse_dangerous_extension(&denied.to_ascii_uppercase()).is_err(),
-                "{denied} should be refused case-insensitively"
-            );
+    fn an_extension_that_reaches_outside_is_explained_and_not_refused() {
+        for (name, word) in [
+            ("plpython3u", "any program"),
+            ("PLPERLU", "any program"),
+            ("http", "web requests"),
+            ("pg_net", "web requests"),
+            ("adminpack", "files"),
+            ("aws_s3", "AWS"),
+        ] {
+            assert!(extension_warning(name).unwrap().contains(word), "{name}");
         }
-        for allowed in ["pgcrypto", "citext", "hstore", "uuid-ossp", "pg_trgm"] {
-            assert!(
-                refuse_dangerous_extension(allowed).is_ok(),
-                "{allowed} should not be refused"
-            );
+        for name in ["pgcrypto", "citext", "pg_trgm"] {
+            assert!(extension_warning(name).is_none(), "{name}");
         }
     }
 }
