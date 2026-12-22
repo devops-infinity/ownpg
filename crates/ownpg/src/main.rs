@@ -31,6 +31,7 @@ fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_details| {
         let has_backtrace = backtrace_requested();
+        tracing::error!(panic = %panic_details, "ownpg stopped unexpectedly; this is a bug");
         output::tell(|page| page.error(&panic_problem(panic_details, has_backtrace)));
         if has_backtrace {
             previous(panic_details);

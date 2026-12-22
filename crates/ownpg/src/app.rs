@@ -27,6 +27,25 @@ pub(crate) fn run(args: Cli) -> ExitClass {
     }
 }
 
+fn trace_endpoint_of(
+    command: &Option<Command>,
+    process: &context::ProcessContext,
+) -> Option<String> {
+    let connection = match command {
+        Some(Command::Serve(serve_args)) => Some(&serve_args.connection),
+        Some(Command::Doctor(doctor_args)) => Some(&doctor_args.connection),
+        _ => None,
+    };
+    ownpg_core::config::trace_endpoint(
+        connection.and_then(|connection| connection.profile.as_deref()),
+        &ownpg_core::config::Sources {
+            env: &process.env,
+            paths: process.paths.clone(),
+            keychain: None,
+        },
+    )
+}
+
 fn dispatch(args: Cli) -> Result<ExitClass> {
     match &args.command {
         Some(Command::Man { command_words }) => return show_manual(command_words),
@@ -38,7 +57,13 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
     }
     let process = context::detect(&args.global)?;
     let is_human_output = !matches!(args.command, None | Some(Command::Serve(_)));
-    let _log_guard = logging::init(&args.global, &process.paths, is_human_output)?;
+    let trace_endpoint = trace_endpoint_of(&args.command, &process);
+    let _log_guard = logging::init(
+        &args.global,
+        &process.paths,
+        is_human_output,
+        trace_endpoint.as_deref(),
+    )?;
     match args.command {
         None => serve::run(&args.global, &ServeArgs::default(), &process),
         Some(Command::Serve(serve_args)) => serve::run(&args.global, &serve_args, &process),

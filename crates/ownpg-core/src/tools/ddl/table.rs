@@ -13,14 +13,16 @@ use crate::render::{
     quote_identifier, type_name, validate_identifier,
 };
 use crate::tool_specs;
+use crate::tools::added_reports;
+use crate::tools::change;
 use crate::tools::ddl::index::index_expression;
 use crate::tools::{Call, Outcome, Route, route};
 
-const TABLE_DESCRIPTION: &str = "Create, alter, rename, truncate, or drop a table in the scoped schema, and attach or detach partitions. create takes columns with types, defaults, identity, generated expressions, and inline constraints, plus a composite primary key, partitioning, LIKE, and inheritance. drop, truncate, and detach_partition are destructive and need confirm: true or the confirmation prompt. dry_run returns the rendered SQL.";
+const TABLE_DESCRIPTION: &str = "Create, alter, rename, truncate, or drop a table in the schema of the call, and attach or detach partitions. create takes columns with types, defaults, identity, generated expressions, and inline constraints, plus a composite primary key, partitioning, LIKE, and inheritance. drop and truncate are destructive and need confirm: true or the confirmation prompt. dry_run returns the rendered SQL.";
 
-const COLUMN_DESCRIPTION: &str = "Change one column of a table in the scoped schema: add, drop, rename, alter_type (with an optional USING expression), set_default, drop_default, set_not_null, drop_not_null, add_identity, drop_identity, set_statistics, set_storage, or set_compression. drop and a type change with USING are destructive and need confirm: true or the confirmation prompt.";
+const COLUMN_DESCRIPTION: &str = "Change one column of a table in the schema of the call: add, drop, rename, alter_type (with an optional USING expression), set_default, drop_default, set_not_null, drop_not_null, add_identity, drop_identity, set_statistics, set_storage, or set_compression. drop and a type change with USING are destructive and need confirm: true or the confirmation prompt.";
 
-const CONSTRAINT_DESCRIPTION: &str = "Manage constraints on a table in the scoped schema: add a primary key, unique, check, foreign key, exclusion, or named not-null constraint (with NOT VALID, DEFERRABLE, NULLS NOT DISTINCT on 15 and later, WITHOUT OVERLAPS and NOT ENFORCED on 18 and later), then validate, rename, alter, or drop it. drop is destructive and needs confirm: true or the confirmation prompt.";
+const CONSTRAINT_DESCRIPTION: &str = "Manage constraints on a table in the schema of the call: add a primary key, unique, check, foreign key, exclusion, or named not-null constraint (with NOT VALID, DEFERRABLE, NULLS NOT DISTINCT on 15 and later, WITHOUT OVERLAPS and NOT ENFORCED on 18 and later), then validate, rename, alter, or drop it. drop is destructive and needs confirm: true or the confirmation prompt.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -420,16 +422,26 @@ pub fn table(call: Call, args: TableArgs) -> BoxFuture<'static, Outcome> {
             TableOperation::AttachPartition => table_attach_partition(&call, &name, &args),
             TableOperation::DetachPartition => table_detach_partition(&call, &name, &args),
         }?;
-        run_ddl(
+        let before = added_reports::table::table_before(&call, &name, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_table",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::table::table(&call, &name, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -731,16 +743,26 @@ pub fn column(call: Call, args: ColumnArgs) -> BoxFuture<'static, Outcome> {
             ColumnOperation::SetStorage => column_set_storage(&head, &column, &args),
             ColumnOperation::SetCompression => column_set_compression(&head, &column, &args),
         }?;
-        run_ddl(
+        let before = added_reports::table::column_before(&call, &table, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_column",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::table::column(&call, &table, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -1135,32 +1157,46 @@ pub fn constraint(call: Call, args: ConstraintArgs) -> BoxFuture<'static, Outcom
                 )
             }
         };
-        run_ddl(
+        let before = added_reports::table::constraint_before(&call, &table, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_constraint",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::table::constraint(&call, &table, &args, &before).await,
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<TableArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_TABLE,
-            TABLE_DESCRIPTION,
-            table,
-        )?,
-        route::<ColumnArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_COLUMN,
-            COLUMN_DESCRIPTION,
-            column,
-        )?,
-        route::<ConstraintArgs, crate::tools::write::StatementOutput, _>(
+        route::<
+            TableArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_TABLE, TABLE_DESCRIPTION, table)?,
+        route::<
+            ColumnArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_COLUMN, COLUMN_DESCRIPTION, column)?,
+        route::<
+            ConstraintArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(
             &tool_specs::PG_CONSTRAINT,
             CONSTRAINT_DESCRIPTION,
             constraint,

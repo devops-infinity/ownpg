@@ -45,6 +45,7 @@ pub enum ErrorId {
     ConfigUnwritable,
     ProfileUnknown,
     DatabaseMissing,
+    DatabaseNotCreated,
     DsnInvalid,
     ConnectFailed,
     TlsFailed,
@@ -69,8 +70,10 @@ pub enum ErrorId {
     ServerNotReady,
     UpdateCheckFailed,
     PolicyRefused,
-    SkillRefused,
     RunOnceFull,
+    RunOnceAnswered,
+    PrivilegeMissing,
+    ObjectBusy,
 }
 
 impl ErrorId {
@@ -96,6 +99,7 @@ impl ErrorId {
             Self::DsnInvalid => "dsn.invalid",
             Self::ConnectFailed => "connect.failed",
             Self::TlsFailed => "connect.tls",
+            Self::DatabaseNotCreated => "database.not_created",
             Self::RoleRefused => "role.refused",
             Self::SshFailed => "ssh.failed",
             Self::SshHostKeyUnknown => "ssh.host_key_unknown",
@@ -117,8 +121,10 @@ impl ErrorId {
             Self::ServerNotReady => "server.not_ready",
             Self::UpdateCheckFailed => "update.failed",
             Self::PolicyRefused => "policy.refused",
-            Self::SkillRefused => "skill.refused",
             Self::RunOnceFull => "run_once.full",
+            Self::RunOnceAnswered => "run_once.answered",
+            Self::PrivilegeMissing => "privilege.missing",
+            Self::ObjectBusy => "object.busy",
         }
     }
 }
@@ -133,6 +139,50 @@ impl fmt::Display for ErrorId {
 pub struct StatementFile {
     pub file: String,
     pub statement: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleTrouble {
+    Ended,
+    StillOpen,
+    OfAnother,
+    NoSavepoint,
+    CursorGone,
+    CursorsOpen,
+    AtTheLimit,
+    ChangeRunning,
+    InUse,
+}
+
+impl HandleTrouble {
+    #[must_use]
+    pub const fn remedy(self) -> &'static str {
+        match self {
+            Self::Ended => {
+                "Open a new handle with `begin` and send the statements again; what this one had not committed is gone."
+            }
+            Self::StillOpen => {
+                "Pass this handle as `transaction`, or end it with pg_transaction `commit` or `rollback`, then send the call again."
+            }
+            Self::OfAnother => "Only the caller who opened it can use it. Open one of your own.",
+            Self::NoSavepoint => {
+                "The transaction itself is fine. pg_transaction `status` lists its savepoints."
+            }
+            Self::CursorGone => "Run the query again; it starts from the first page.",
+            Self::CursorsOpen => {
+                "Read the open cursors to the end, close them, or wait until they expire, then send the call again."
+            }
+            Self::AtTheLimit => {
+                "Wait until another caller ends a transaction, or send the statements without a handle."
+            }
+            Self::ChangeRunning => {
+                "A change that this server runs for another call ends on its own. Send the call again in a moment."
+            }
+            Self::InUse => {
+                "Let the call, transaction, or cursor that works there finish, then send the call again."
+            }
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -228,6 +278,9 @@ pub enum Error {
     #[error("no database was named")]
     DatabaseMissing,
 
+    #[error("the database `{database}` does not exist on this server yet")]
+    DatabaseNotCreated { database: String },
+
     #[error("the connection string could not be read: {detail}")]
     DsnInvalid { detail: String },
 
@@ -261,7 +314,11 @@ pub enum Error {
     SshHostKeyUnknown { host: String, fingerprint: String },
 
     #[error("the handle `{handle}` is {state}")]
-    HandleState { handle: String, state: String },
+    HandleState {
+        handle: String,
+        state: String,
+        trouble: HandleTrouble,
+    },
 
     #[error("the audit log at {path} could not be written")]
     AuditUnwritable {
@@ -335,14 +392,26 @@ pub enum Error {
     )]
     RunOnceFull { capacity: usize, wait_seconds: u64 },
 
+    #[error(
+        "the call with this run_once_key already ran at {started_at}, before this server started or in another one, so nothing ran now"
+    )]
+    RunOnceAnswered { started_at: String },
+
     #[error("the policy of this server refused the call: {reason}")]
     PolicyRefused { reason: String },
 
-    #[error("the agent skill was not written: {path} {reason}")]
-    SkillRefused {
-        path: PathBuf,
-        reason: String,
-        step: String,
+    #[error("the role `{role}` lacks a privilege for this: {privilege}")]
+    PrivilegeMissing {
+        role: String,
+        privilege: String,
+        statement: String,
+    },
+
+    #[error("{object} is in use by {}", sessions.join("; "))]
+    ObjectBusy {
+        object: String,
+        sessions: Vec<String>,
+        remedy: &'static str,
     },
 }
 
@@ -371,6 +440,7 @@ impl Error {
             Self::ConfigUnwritable { .. } => ErrorId::ConfigUnwritable,
             Self::ProfileUnknown { .. } => ErrorId::ProfileUnknown,
             Self::DatabaseMissing => ErrorId::DatabaseMissing,
+            Self::DatabaseNotCreated { .. } => ErrorId::DatabaseNotCreated,
             Self::DsnInvalid { .. } => ErrorId::DsnInvalid,
             Self::ConnectFailed { .. } => ErrorId::ConnectFailed,
             Self::TlsFailed { .. } => ErrorId::TlsFailed,
@@ -395,8 +465,10 @@ impl Error {
             Self::ServerNotReady { .. } => ErrorId::ServerNotReady,
             Self::UpdateCheckFailed { .. } => ErrorId::UpdateCheckFailed,
             Self::PolicyRefused { .. } => ErrorId::PolicyRefused,
-            Self::SkillRefused { .. } => ErrorId::SkillRefused,
             Self::RunOnceFull { .. } => ErrorId::RunOnceFull,
+            Self::RunOnceAnswered { .. } => ErrorId::RunOnceAnswered,
+            Self::PrivilegeMissing { .. } => ErrorId::PrivilegeMissing,
+            Self::ObjectBusy { .. } => ErrorId::ObjectBusy,
         }
     }
 
@@ -414,8 +486,7 @@ impl Error {
             | Self::ProfileUnknown { .. }
             | Self::DatabaseMissing
             | Self::DsnInvalid { .. }
-            | Self::ArgumentInvalid { .. }
-            | Self::SkillRefused { .. } => ExitClass::Usage,
+            | Self::ArgumentInvalid { .. } => ExitClass::Usage,
             Self::OutputUnwritable { .. }
             | Self::InputUnreadable { .. }
             | Self::AuditTampered { .. }
@@ -425,6 +496,8 @@ impl Error {
             | Self::ExtensionMissing { .. }
             | Self::ExtensionOutdated { .. }
             | Self::CommitOutcomeUnknown { .. }
+            | Self::RunOnceAnswered { .. }
+            | Self::ObjectBusy { .. }
             | Self::ServerNotReady { .. } => ExitClass::Runtime,
             Self::StatementUnparsable { .. }
             | Self::StatementMultiple { .. }
@@ -434,8 +507,10 @@ impl Error {
             | Self::ConfirmationRequired { .. }
             | Self::ScopeInsufficient { .. }
             | Self::AuditDegraded { .. }
+            | Self::PrivilegeMissing { .. }
             | Self::PolicyRefused { .. } => ExitClass::Refused,
             Self::ConnectFailed { .. }
+            | Self::DatabaseNotCreated { .. }
             | Self::TlsFailed { .. }
             | Self::SshFailed { .. }
             | Self::AuditUnwritable { .. }
@@ -454,8 +529,7 @@ impl Error {
             Self::CommandUnknown { .. }
             | Self::OutputUnwritable { .. }
             | Self::InputUnreadable { .. }
-            | Self::ArgumentInvalid { .. }
-            | Self::SkillRefused { .. } => self.remedy_cli(),
+            | Self::ArgumentInvalid { .. } => self.remedy_cli(),
             Self::StatementUnparsable { .. }
             | Self::StatementMultiple { .. }
             | Self::StatementRefused { .. } => self.remedy_statement(),
@@ -468,6 +542,7 @@ impl Error {
             | Self::ConfigUnwritable { .. }
             | Self::ProfileUnknown { .. } => self.remedy_config(),
             Self::DatabaseMissing
+            | Self::DatabaseNotCreated { .. }
             | Self::DsnInvalid { .. }
             | Self::ConnectFailed { .. }
             | Self::TlsFailed { .. }
@@ -486,6 +561,9 @@ impl Error {
             | Self::CommitOutcomeUnknown { .. }
             | Self::ServerNotReady { .. }
             | Self::RunOnceFull { .. }
+            | Self::RunOnceAnswered { .. }
+            | Self::PrivilegeMissing { .. }
+            | Self::ObjectBusy { .. }
             | Self::CallCancelled => self.remedy_runtime(),
             Self::HostBinaryMissing { .. } | Self::SubprocessFailed { .. } => self.remedy_host(),
             Self::ConfirmationRequired { .. }
@@ -512,7 +590,6 @@ impl Error {
                     .to_owned()
             }
             Self::ArgumentInvalid { argument, .. } => argument_remedy(argument),
-            Self::SkillRefused { step, .. } => step.clone(),
             _ => String::new(),
         }
     }
@@ -590,8 +667,16 @@ impl Error {
             Self::DsnInvalid { .. } => {
                 "Use the `postgresql://user@host:port/database` form or `key=value` pairs.".to_owned()
             }
+            Self::DatabaseNotCreated { database } => {
+                format!(
+                    "Create it with pg_database, operation create and name `{database}`; the next call finds it, and nothing has to restart. In read-only mode, create it with another client."
+                )
+            }
             Self::ConnectFailed { tried_addresses, .. } => {
-                if tried_addresses.is_empty() {
+                if crate::connect::names_no_database(self) {
+                    "The server answers, but this database does not exist. Start with `--database postgres` and create it with pg_database, or name one that exists."
+                        .to_owned()
+                } else if tried_addresses.is_empty() {
                     "Run `ownpg doctor` to see what was tried.".to_owned()
                 } else {
                     format!("Tried: {}. Run `ownpg doctor` for the details.", tried_addresses.join(", "))
@@ -639,14 +724,12 @@ impl Error {
 
     fn remedy_runtime(&self) -> String {
         match self {
-            Self::HandleState { .. } => {
-                "Open a new handle with `begin`; a handle in this state cannot be used again.".to_owned()
-            }
+            Self::HandleState { trouble, .. } => trouble.remedy().to_owned(),
             Self::ProtocolFailed { .. } => {
                 "Check the client's protocol version and the request shape.".to_owned()
             }
-            Self::SqlFailed { .. } => {
-                "Read the PostgreSQL message above; the SQLSTATE code names the failure class.".to_owned()
+            Self::SqlFailed { sqlstate, message } => {
+                sql_remedy(sqlstate.as_deref(), message).to_owned()
             }
             Self::ExtensionMissing { name } => {
                 format!("Run `CREATE EXTENSION {name}` as a role that may install extensions.")
@@ -663,6 +746,13 @@ impl Error {
             Self::RunOnceFull { wait_seconds, .. } => {
                 format!("Send the call again without `run_once_key`, once and only once, or wait {wait_seconds} seconds until the oldest key expires.")
             }
+            Self::RunOnceAnswered { .. } => {
+                "The work is done and does not have to run again; only its answer is gone. Read the rows or the object when you need the result, and use a new key for new work.".to_owned()
+            }
+            Self::PrivilegeMissing { statement, .. } => {
+                format!("A database administrator runs: {statement}")
+            }
+            Self::ObjectBusy { remedy, .. } => (*remedy).to_owned(),
             Self::CallCancelled => {
                 "Call the tool again if the work is still wanted; statements that finished before the cancel keep their effect.".to_owned()
             }
@@ -673,8 +763,20 @@ impl Error {
     fn remedy_host(&self) -> String {
         match self {
             Self::HostBinaryMissing { name } => {
+                let instead = match name.as_str() {
+                    "pg_dump" => {
+                        " Until then, pg_copy with direction out returns the rows of a table, and pg_describe shows its definition."
+                    }
+                    "pg_dumpall" => {
+                        " Until then, pg_describe with target role shows one role at a time."
+                    }
+                    "pg_restore" => {
+                        " Until then, pg_migration_apply runs a file of SQL statements, and pg_copy loads rows."
+                    }
+                    _ => "",
+                };
                 format!(
-                    "Install the PostgreSQL client tools, or set `pg_bindir` to the directory that holds `{name}`."
+                    "Install the PostgreSQL client tools, or set `pg_bindir` to the directory that holds `{name}`.{instead}"
                 )
             }
             Self::SubprocessFailed { .. } => "Read the program's own message above.".to_owned(),
@@ -711,6 +813,58 @@ impl Error {
             }
             _ => String::new(),
         }
+    }
+}
+
+pub const END_THE_SESSIONS: &str =
+    "End these sessions with pg_backend, or wait until they are gone, then send the call again.";
+
+fn sql_remedy(sqlstate: Option<&str>, message: &str) -> &'static str {
+    match sqlstate {
+        Some("0A000") if message.contains("extension") && message.contains("not available") => {
+            "Its package has to be installed on the database host first. pg_extension list_available shows what is there."
+        }
+        Some("42704") if message.contains("configuration parameter") => {
+            "Find the exact name with pg_settings, then send the call again."
+        }
+        Some("2BP01") => {
+            "Drop the objects that depend on it first, or send `cascade: true`; with `dry_run: true` beside it, the answer lists everything that would go too."
+        }
+        Some("42704") if message.starts_with("role ") => {
+            "Read the role names in pg_roles, or make the role with pg_role, then send the call again."
+        }
+        Some("42704") if message.starts_with("extension ") => {
+            "pg_extension list_available shows what this server can install."
+        }
+        Some("42883") if message.starts_with("operator ") => {
+            "The two sides have types that do not fit together. Cast one of them, such as `id::text`, then send the call again."
+        }
+        Some("42601") => {
+            "Correct the syntax at the place the message names, then send the call again."
+        }
+        Some("42804" | "22P02") => {
+            "A value does not have the type of its column. Read the types with pg_describe, then cast the value or send another one."
+        }
+        Some("3F000") => {
+            "Name the schemas with pg_list_objects and object_types [\"schema\"], or make this one with pg_schema."
+        }
+        Some("42P01" | "42883" | "42704") => {
+            "Look the name up with pg_list_objects, and pass `schema` or `database` when the object lives in another one."
+        }
+        Some("42703") => "Read the column names with pg_describe, then send the call again.",
+        Some("55P03" | "40P01") => {
+            "Another session holds the lock. See who with pg_locks, then send the call again."
+        }
+        Some("57014") if message.contains("user request") => {
+            "Somebody cancelled the statement, here or with pg_backend. Send the call again when the work is still wanted."
+        }
+        Some("57014") => {
+            "The statement ran out of time. Narrow it, look at its plan with pg_explain, or use a tool that takes `timeout_seconds`."
+        }
+        Some("25P02") => {
+            "An earlier statement in this transaction failed. Roll back with pg_transaction, to a savepoint or as a whole."
+        }
+        _ => "Read the PostgreSQL message above; the SQLSTATE code names the failure class.",
     }
 }
 
@@ -774,10 +928,14 @@ fn config_invalid_remedy(setting: &str) -> String {
         "auth" => ("--auth", "OWNPG_AUTH", "auth"),
         "profile" => ("--profile", "OWNPG_PROFILE", "profile"),
         "config" => ("--config", "OWNPG_CONFIG", "config"),
-        "masking" | "backup-policy" | "alerts" => {
-            return format!(
-                "Fix the JSON file named in the message; `{setting}` is read from the data directory."
-            );
+        "masking" => {
+            return "pg_masking_rules_set writes the rules anew, over the damaged file; or fix the JSON file named in the message by hand.".to_owned();
+        }
+        "backup-policy" => {
+            return "pg_backup_policy_set writes the policy anew, over the damaged file; or fix the JSON file named in the message by hand.".to_owned();
+        }
+        "alerts" => {
+            return "Fix the JSON file named in the message; the alert rules are read from the data directory.".to_owned();
         }
         _ => {
             return format!(
@@ -874,6 +1032,9 @@ mod tests {
                 known_names: vec![],
             },
             Error::DatabaseMissing,
+            Error::DatabaseNotCreated {
+                database: "app".to_owned(),
+            },
             Error::DsnInvalid {
                 detail: "x".to_owned(),
             },
@@ -902,6 +1063,7 @@ mod tests {
             Error::HandleState {
                 handle: "h1".to_owned(),
                 state: "expired".to_owned(),
+                trouble: HandleTrouble::Ended,
             },
             Error::AuditUnwritable {
                 path: "/tmp/a".into(),
@@ -964,10 +1126,18 @@ mod tests {
                 capacity: 4_096,
                 wait_seconds: 60,
             },
-            Error::SkillRefused {
-                path: "/tmp/skills/ownpg/SKILL.md".into(),
-                reason: "holds different content".to_owned(),
-                step: "Pass --force to replace it.".to_owned(),
+            Error::RunOnceAnswered {
+                started_at: "2026-12-22T00:00:00Z".to_owned(),
+            },
+            Error::PrivilegeMissing {
+                role: "app".to_owned(),
+                privilege: "CREATEDB".to_owned(),
+                statement: "ALTER ROLE \"app\" CREATEDB".to_owned(),
+            },
+            Error::ObjectBusy {
+                object: "the database `app`".to_owned(),
+                sessions: vec!["pid 42".to_owned()],
+                remedy: END_THE_SESSIONS,
             },
         ]
     }
@@ -1002,6 +1172,57 @@ mod tests {
     }
 
     #[test]
+    fn a_common_sql_error_names_the_next_step() {
+        for (state, message, word) in [
+            ("2BP01", "cannot drop table t", "cascade: true"),
+            ("42P01", "relation \"t\" does not exist", "pg_list_objects"),
+            ("42703", "column \"c\" does not exist", "pg_describe"),
+            (
+                "42704",
+                "unrecognized configuration parameter \"x\"",
+                "pg_settings",
+            ),
+            (
+                "0A000",
+                "extension \"http\" is not available",
+                "list_available",
+            ),
+            (
+                "55P03",
+                "canceling statement due to lock timeout",
+                "pg_locks",
+            ),
+            (
+                "57014",
+                "canceling statement due to statement timeout",
+                "timeout_seconds",
+            ),
+            ("25P02", "current transaction is aborted", "pg_transaction"),
+            ("42704", "role \"x\" does not exist", "pg_role"),
+            ("42883", "operator does not exist: text = integer", "Cast"),
+            ("42601", "syntax error at or near \"x\"", "syntax"),
+            (
+                "57014",
+                "canceling statement due to user request",
+                "cancelled",
+            ),
+            ("23505", "duplicate key", "SQLSTATE"),
+        ] {
+            let error = Error::SqlFailed {
+                sqlstate: Some(state.to_owned()),
+                message: message.to_owned(),
+            };
+            assert!(error.remedy().contains(word), "{state}: {}", error.remedy());
+        }
+        let busy = Error::ObjectBusy {
+            object: "the tablespace `fast`".to_owned(),
+            sessions: vec!["objects of the database `shop`".to_owned()],
+            remedy: "Move the objects out first.",
+        };
+        assert_eq!(busy.remedy(), "Move the objects out first.");
+    }
+
+    #[test]
     fn every_error_has_a_distinct_id_and_a_remedy() {
         let errors = every_error();
         let mut ids: Vec<&str> = errors.iter().map(|case| case.id().as_str()).collect();
@@ -1032,8 +1253,7 @@ mod tests {
                 | ErrorId::ProfileUnknown
                 | ErrorId::DatabaseMissing
                 | ErrorId::DsnInvalid
-                | ErrorId::ArgumentInvalid
-                | ErrorId::SkillRefused => ExitClass::Usage,
+                | ErrorId::ArgumentInvalid => ExitClass::Usage,
                 ErrorId::OutputUnwritable
                 | ErrorId::InputUnreadable
                 | ErrorId::AuditTampered
@@ -1043,6 +1263,8 @@ mod tests {
                 | ErrorId::ExtensionMissing
                 | ErrorId::ExtensionOutdated
                 | ErrorId::CommitOutcomeUnknown
+                | ErrorId::RunOnceAnswered
+                | ErrorId::ObjectBusy
                 | ErrorId::ServerNotReady => ExitClass::Runtime,
                 ErrorId::StatementUnparsable
                 | ErrorId::StatementMultiple
@@ -1052,8 +1274,10 @@ mod tests {
                 | ErrorId::ConfirmationRequired
                 | ErrorId::ScopeInsufficient
                 | ErrorId::AuditDegraded
+                | ErrorId::PrivilegeMissing
                 | ErrorId::PolicyRefused => ExitClass::Refused,
                 ErrorId::ConnectFailed
+                | ErrorId::DatabaseNotCreated
                 | ErrorId::TlsFailed
                 | ErrorId::SshFailed
                 | ErrorId::AuditUnwritable

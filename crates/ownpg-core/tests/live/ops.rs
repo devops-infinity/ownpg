@@ -183,18 +183,8 @@ async fn maintenance_tools_vacuum_analyze_reindex_and_refresh_with_progress() {
     let vacuumed = rig.client.call_tool(params).await.unwrap();
     assert_ne!(vacuumed.is_error, Some(true), "{vacuumed:?}");
 
-    let full_needs_confirm = rig
-        .call("pg_vacuum", json!({"tables": ["events"], "full": true}))
+    rig.ok("pg_vacuum", json!({"tables": ["events"], "full": true}))
         .await;
-    assert_eq!(
-        full_needs_confirm.structured_content.unwrap()["code"],
-        "confirmation.required"
-    );
-    rig.ok(
-        "pg_vacuum",
-        json!({"tables": ["events"], "full": true, "confirm": true}),
-    )
-    .await;
 
     rig.ok(
         "pg_analyze",
@@ -325,7 +315,7 @@ async fn triage_returns_a_bounded_verdict_and_a_next_step() {
             .as_array()
             .is_some_and(|steps| !steps.is_empty())
     );
-    assert_eq!(planned["next_calls"][0]["tool"], "pg_triage");
+    assert_eq!(planned["nextCalls"][0]["tool"], "pg_triage");
 
     let run = rig.ok("pg_triage", json!({})).await;
     assert!(run["verdict"].is_string());
@@ -339,7 +329,29 @@ async fn triage_returns_a_bounded_verdict_and_a_next_step() {
     let focused = rig
         .ok("pg_triage", json!({"focus": "locks", "table": "events"}))
         .await;
-    assert_eq!(focused["checks"].as_array().map(Vec::len), Some(2));
+    assert_eq!(focused["checks"].as_array().map(Vec::len), Some(3));
+    assert_eq!(focused["checks"][2]["name"], "table");
+
+    let life = rig.ok("pg_triage", json!({"focus": "lifecycle"})).await;
+    let names: Vec<&str> = life["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|check| check["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "version_support",
+            "migration_history",
+            "settings_fit",
+            "extension_versions",
+            "idle_slots",
+            "left_rehearsals"
+        ],
+        "a backup is a point only with a stored policy"
+    );
+    assert_eq!(life["checks"][1]["status"], "warn", "{life}");
     rig.finish().await;
 }
 
@@ -351,9 +363,11 @@ async fn a_repeated_run_once_key_replays_the_first_answer() {
     let rig = rig(&scratch, Mode::ReadWrite, Vec::new()).await;
     let arguments = json!({
         "sql": "UPDATE app.events SET payload = 'once' WHERE id = 1",
-        "dry_run": true,
         "run_once_key": "rehearsal-key-0001"
     });
+    let mut looked = arguments.clone();
+    looked["dry_run"] = json!(true);
+    rig.ok("pg_run_write", looked).await;
     let first = rig.ok("pg_run_write", arguments.clone()).await;
     let second = rig.ok("pg_run_write", arguments).await;
     assert_eq!(first, second);
@@ -363,7 +377,6 @@ async fn a_repeated_run_once_key_replays_the_first_answer() {
             "pg_run_write",
             json!({
                 "sql": "UPDATE app.events SET payload = 'twice' WHERE id = 1",
-                "dry_run": true,
                 "run_once_key": "rehearsal-key-0001"
             }),
         )

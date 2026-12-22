@@ -6,11 +6,15 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio_util::sync::CancellationToken;
 
 use super::approvals::APPROVALS_TABLE;
+use super::change::{self, AddedReport, WithChange, next_call};
 use super::confirm::Verdict;
 use super::ddl::{Toggle, parse_integer, scoped_name};
+use super::leftover_files;
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::classify::{Classification, StatementClass};
@@ -19,7 +23,8 @@ use crate::config::{Mode, Settings};
 use crate::connect::{Endpoint, Via};
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
-use crate::render::{append_indented_lines, quote_identifier};
+use crate::render::{append_indented_lines, quote_identifier, quote_literal};
+use crate::secrets::quoted_connection_value;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -32,11 +37,12 @@ pub const PROGRAMS: [&str; 5] = [
 ];
 pub const TAIL_LINES: usize = 50;
 pub const PROGRESS_LINES: usize = 1_000;
+const FAILURE_LINES: usize = 6;
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
-const DUMP_DESCRIPTION: &str = "Run pg_dump on the host against the connected database, pinned to the scoped schema, and write the archive into the configured output_dir with mode 0600. Choose the plain, custom, directory, or tar format, restrict it to named tables, and dump only the data or only the definitions. Progress comes from the program's own verbose output when the client sends a progress token. The password never reaches the command line.";
+const DUMP_DESCRIPTION: &str = "Run pg_dump on the host against the connected database, of one schema, of named tables, or with whole_database of every schema and extension, and write the archive into the configured output_dir with mode 0600. Choose the plain, custom, directory, or tar format, restrict it to named tables, and dump only the data or only the definitions. Progress comes from the program's own verbose output when the client sends a progress token. The password never reaches the command line.";
 const DUMPALL_DESCRIPTION: &str = "Run pg_dumpall --globals-only on the host to dump roles and tablespaces (no database contents) into the configured output_dir with mode 0600. Role password hashes are left out unless no_role_passwords is false. The maintenance connection uses the connected database.";
-const RESTORE_DESCRIPTION: &str = "Run pg_restore on the host to load a custom, directory, or tar archive from the configured output_dir into the connected database, pinned to the scoped schema. It runs as one transaction by default, so a failed restore leaves the database untouched; parallel jobs or transaction_size switch that off and stop at the first error instead. clean drops the objects first (skipping ones that do not exist yet) and needs confirm or a confirmation prompt. An archive that would bring back the ownpg_approvals table is refused: name the other tables in tables. A restore that starts and ends without a clear answer reports commit.outcome_unknown, because part of it may be committed. Runs only in a write mode.";
+const RESTORE_DESCRIPTION: &str = "Load a dump from the backup folder with pg_restore, or with psql when it is a plain SQL file. Without new_database it goes into the database of the call, limited to one schema. new_database makes a database of that name first and restores the whole archive into it, or only the parts in schemas or tables; when the restore fails or is cancelled, the new database is dropped again. from_database names the database whose backup folder holds the file. It runs as one transaction by default, so a failed restore leaves the database untouched; parallel jobs or transaction_size switch that off and stop at the first error instead. clean drops the objects first (skipping ones that do not exist yet) and needs confirm or a confirmation prompt. A new database gets no subscription of the archive, and with only parts of it no publication; the notes say so. The ownpg_approvals table never comes back: an archive is restored without it, a new database made from a plain SQL dump loses it before the answer, and a plain SQL dump that holds it goes only into a new database. A restore that starts and ends without a clear answer reports commit.outcome_unknown, because part of it may be committed. Runs only in a write mode.";
 const BASEBACKUP_DESCRIPTION: &str = "Run pg_basebackup on the host to take a physical copy of the whole cluster into a new directory under the configured output_dir (mode 0700). The connected role needs the REPLICATION attribute. Progress comes from the program's own progress output when the client sends a progress token.";
 const UPGRADE_CHECK_DESCRIPTION: &str = "Run pg_upgrade --check on the host to test whether the old cluster can be upgraded to the new binaries without changing anything. Both data directories and the old binary directory must be absolute paths on this host; the new binary directory defaults to the one that holds pg_upgrade. pg_upgrade 15 and later write their logs to pg_upgrade_output.d inside the new data directory and remove them when the check passes; earlier versions write them to the configured output_dir, where the check runs.";
 
@@ -100,25 +106,95 @@ pub(crate) async fn capture_program(
     arguments: &[String],
     timeout: Duration,
 ) -> Result<Captured> {
-    let settings = call.settings();
-    let Some(path) = find_program(settings, program) else {
+    let Some(path) = find_program(call.settings(), program) else {
         return Err(Error::HostBinaryMissing {
             name: program.to_owned(),
         });
     };
-    let environment = connection_env(call).await?;
-    let mut command = base_command(&path);
+    capture_on_other_server(call, &path, arguments, &[], None, timeout).await
+}
+
+pub(crate) async fn capture_on_other_server(
+    call: &Call,
+    path: &Path,
+    arguments: &[String],
+    changed_variables: &[(&str, String)],
+    folder: Option<&Path>,
+    timeout: Duration,
+) -> Result<Captured> {
+    let environment = connection_env(call, SignIn::At(changed_variables)).await?;
+    let mut command = base_command(path);
     for (key, variable_value) in &environment.vars {
         command.env(key, variable_value);
     }
-    for argument in arguments {
-        command.arg(argument);
+    for (key, variable_value) in changed_variables {
+        command.env(key, variable_value);
+    }
+    capture(
+        command,
+        path,
+        arguments,
+        folder,
+        Some(&call.cancel),
+        timeout,
+    )
+    .await
+}
+
+pub(crate) async fn capture_with_login(
+    call: &Call,
+    path: &Path,
+    arguments: &[String],
+    folder: &Path,
+    timeout: Duration,
+) -> Result<Captured> {
+    let login = connection_env(call, SignIn::Anywhere).await.ok();
+    let mut command = base_command(path);
+    for (key, variable_value) in login.iter().flat_map(|login| &login.vars) {
+        if key == "PGPASSFILE" && !variable_value.is_empty() {
+            command.env(key, variable_value);
+        }
+    }
+    capture(command, path, arguments, Some(folder), None, timeout).await
+}
+
+pub(crate) async fn capture_offline(
+    path: &Path,
+    arguments: &[String],
+    folder: Option<&Path>,
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<Captured> {
+    capture(base_command(path), path, arguments, folder, cancel, timeout).await
+}
+
+async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(cancel) if !crate::engine::is_cleaning_up() => cancel.cancelled().await,
+        _ => std::future::pending().await,
+    }
+}
+
+async fn capture(
+    mut command: tokio::process::Command,
+    path: &Path,
+    arguments: &[String],
+    folder: Option<&Path>,
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<Captured> {
+    let program = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    command.args(arguments);
+    if let Some(folder) = folder {
+        command.current_dir(folder);
     }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command.kill_on_drop(true);
     let mut child = command.spawn().map_err(|error| Error::SubprocessFailed {
-        program: program.to_owned(),
+        program: program.clone(),
         status: error.to_string(),
     })?;
     let stdout_pipe = child.stdout.take();
@@ -141,7 +217,21 @@ pub(crate) async fn capture_program(
         let status = child.wait().await?;
         Ok::<_, std::io::Error>((status, stdout?, stderr?))
     };
-    match tokio::time::timeout(timeout, collect).await {
+    let ended = {
+        let collected = tokio::time::timeout(timeout, collect);
+        tokio::select! {
+            collected = collected => Some(collected),
+            () = wait_for_cancel(cancel) => None,
+        }
+    };
+    let Some(ended) = ended else {
+        let _ = child.kill().await;
+        return Err(Error::CallCancelled);
+    };
+    if ended.is_err() {
+        let _ = child.kill().await;
+    }
+    match ended {
         Ok(Ok((status, stdout, stderr))) => Ok(Captured {
             exit_code: status.code(),
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -149,7 +239,7 @@ pub(crate) async fn capture_program(
             timed_out: false,
         }),
         Ok(Err(error)) => Err(Error::SubprocessFailed {
-            program: program.to_owned(),
+            program,
             status: error.to_string(),
         }),
         Err(_) => Ok(Captured {
@@ -216,16 +306,57 @@ pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
 
 struct ConnectionEnv {
     vars: Vec<(String, String)>,
-    _passfile: Option<tempfile::NamedTempFile>,
+    _passfile: Option<PrivateFile>,
 }
 
-fn pgpass_escape(password: &str) -> String {
-    password.replace('\\', "\\\\").replace(':', "\\:")
+fn pgpass_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace(':', "\\:")
 }
 
-async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
+#[derive(Clone, Copy)]
+enum SignIn<'a> {
+    At(&'a [(&'a str, String)]),
+    Anywhere,
+}
+
+pub(super) fn connect_to(database: &str) -> String {
+    format!("--dbname=dbname={}", quoted_connection_value(database))
+}
+
+fn password_lines(addresses: &[(String, String)], user: &str, password: &str) -> String {
+    let (user, password) = (pgpass_escape(user), pgpass_escape(password));
+    addresses
+        .iter()
+        .map(|(host, port)| format!("{host}:{port}:*:{user}:{password}\n"))
+        .collect()
+}
+
+fn sign_in_addresses(vars: &[(String, String)], sign_in: SignIn<'_>) -> Vec<(String, String)> {
+    let SignIn::At(changed) = sign_in else {
+        return vec![("*".to_owned(), "*".to_owned())];
+    };
+    let chosen = |name: &str| {
+        changed
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, given)| given)
+            .or_else(|| {
+                vars.iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, given)| given)
+            })
+            .map_or_else(|| "*".to_owned(), |given| pgpass_escape(given))
+    };
+    let (host, port) = (chosen("PGHOST"), chosen("PGPORT"));
+    if host.starts_with('/') {
+        return vec![(host, port.clone()), ("localhost".to_owned(), port)];
+    }
+    vec![(host, port)]
+}
+
+async fn connection_env(call: &Call, sign_in: SignIn<'_>) -> Result<ConnectionEnv> {
     let settings = call.settings();
-    let details = call.engine().details().await;
+    let details = call.engine().details();
     let endpoint = match (details.via, details.endpoint) {
         (Via::Ssh, _) | (_, None) => {
             return Err(Error::ConfigInvalid {
@@ -297,28 +428,16 @@ async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
                 source: error,
             },
         )?;
-        sweep_stale_passfiles(&settings.paths.data_dir);
-        let mut file = tempfile::Builder::new()
-            .prefix(PASSFILE_PREFIX)
-            .tempfile_in(&settings.paths.data_dir)
-            .map_err(|error| Error::ConfigUnwritable {
-                path: settings.paths.data_dir.clone(),
-                source: error,
-            })?;
-        restrict_mode(file.path(), 0o600)?;
-        std::io::Write::write_all(
-            &mut file,
-            format!(
-                "*:*:*:{}:{}\n",
-                pgpass_escape(&details.user),
-                pgpass_escape(password.value.expose())
-            )
-            .as_bytes(),
-        )
-        .map_err(|error| Error::ConfigUnwritable {
-            path: file.path().to_path_buf(),
-            source: error,
-        })?;
+        leftover_files::sweep_secrets(&settings.paths.data_dir);
+        let file = private_file_in(
+            &settings.paths.data_dir,
+            leftover_files::PASSWORD_PREFIX,
+            &password_lines(
+                &sign_in_addresses(&vars, sign_in),
+                &details.user,
+                password.value.expose(),
+            ),
+        )?;
         vars.push(("PGPASSFILE".to_owned(), file.path().display().to_string()));
         passfile = Some(file);
     } else {
@@ -328,30 +447,6 @@ async fn connection_env(call: &Call) -> Result<ConnectionEnv> {
         vars,
         _passfile: passfile,
     })
-}
-
-const PASSFILE_PREFIX: &str = "ownpg-pgpass-";
-const STALE_PASSFILE_AGE: Duration = Duration::from_secs(86_400);
-
-pub fn sweep_stale_passfiles(data_dir: &Path) {
-    let Ok(directory_entries) = std::fs::read_dir(data_dir) else {
-        return;
-    };
-    for directory_entry in directory_entries.filter_map(|candidate| candidate.ok()) {
-        let name = directory_entry.file_name();
-        if !name.to_string_lossy().starts_with(PASSFILE_PREFIX) {
-            continue;
-        }
-        let stale = directory_entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= STALE_PASSFILE_AGE);
-        if stale && let Err(error) = std::fs::remove_file(directory_entry.path()) {
-            tracing::debug!(%error, "a stale password file could not be removed");
-        }
-    }
 }
 
 fn restrict_mode(path: &Path, mode: u32) -> Result<()> {
@@ -371,7 +466,11 @@ fn restrict_mode(path: &Path, mode: u32) -> Result<()> {
 }
 
 pub(crate) fn output_dir(call: &Call) -> Result<PathBuf> {
-    let Some(directory) = &call.settings().output_dir else {
+    output_dir_of(call.settings())
+}
+
+pub(crate) fn output_dir_of(settings: &Settings) -> Result<PathBuf> {
+    let Some(directory) = &settings.output_dir else {
         return Err(Error::ConfigInvalid {
             setting: "output_dir".to_owned(),
             value: String::new(),
@@ -401,7 +500,8 @@ pub(crate) fn output_dir(call: &Call) -> Result<PathBuf> {
             ),
         });
     }
-    sweep_stale_partials(path);
+    leftover_files::sweep_partials(path);
+    leftover_files::sweep_secrets(path);
     Ok(path.clone())
 }
 
@@ -476,10 +576,34 @@ fn staging_path(directory: &Path, name: &str) -> PathBuf {
     directory.join(format!("{name}{PARTIAL_SUFFIX}"))
 }
 
-pub(crate) fn prepared_file(directory: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
+fn clear_abandoned_staging(staging: &Path, name: &str) -> Result<()> {
+    if std::fs::symlink_metadata(staging).is_err() {
+        return Ok(());
+    }
+    if leftover_files::is_abandoned(staging) {
+        leftover_files::remove(staging);
+        return Ok(());
+    }
+    Err(Error::ArgumentInvalid {
+        argument: "file".to_owned(),
+        detail: format!(
+            "another run writes `{name}` right now; choose another name, or wait until it ends"
+        ),
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    pub(crate) path: PathBuf,
+    pub(crate) staging: PathBuf,
+    pub(crate) in_use: leftover_files::InUse,
+}
+
+pub(crate) fn prepared_file(directory: &Path, name: &str) -> Result<Prepared> {
     let path = directory.join(name);
     refuse_existing(&path)?;
     let staging = staging_path(directory, name);
+    clear_abandoned_staging(&staging, name)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -494,19 +618,39 @@ pub(crate) fn prepared_file(directory: &Path, name: &str) -> Result<(PathBuf, Pa
             source: error,
         })?;
     restrict_mode(&staging, 0o600)?;
-    Ok((path, staging))
+    Ok(Prepared {
+        in_use: leftover_files::mark_in_use(&staging),
+        path,
+        staging,
+    })
 }
 
-pub(crate) fn prepared_directory(directory: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn prepared_directory(directory: &Path, name: &str) -> Result<Prepared> {
     let path = directory.join(name);
     refuse_existing(&path)?;
     let staging = staging_path(directory, name);
+    clear_abandoned_staging(&staging, name)?;
     std::fs::create_dir(&staging).map_err(|error| Error::ConfigUnwritable {
         path: staging.clone(),
         source: error,
     })?;
     restrict_mode(&staging, 0o700)?;
-    Ok((path, staging))
+    Ok(Prepared {
+        in_use: leftover_files::mark_in_use(&staging),
+        path,
+        staging,
+    })
+}
+
+fn split_prepared(
+    prepared: Option<Prepared>,
+    directory: &Path,
+    name: &str,
+) -> (PathBuf, Option<PathBuf>, Option<leftover_files::InUse>) {
+    match prepared {
+        Some(prepared) => (prepared.path, Some(prepared.staging), Some(prepared.in_use)),
+        None => (directory.join(name), None, None),
+    }
 }
 
 pub(crate) fn existing_input(directory: &Path, name: &str) -> Result<PathBuf> {
@@ -540,35 +684,6 @@ impl Drop for StagingGuard {
     }
 }
 
-const STALE_PARTIAL_AGE: Duration = Duration::from_secs(90_000);
-
-fn sweep_stale_partials(directory: &Path) {
-    let Ok(directory_entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
-        if !directory_entry
-            .file_name()
-            .to_string_lossy()
-            .ends_with(PARTIAL_SUFFIX)
-        {
-            continue;
-        }
-        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
-            continue;
-        };
-        let stale = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= STALE_PARTIAL_AGE);
-        if stale && !metadata.file_type().is_symlink() {
-            tracing::info!(path = %directory_entry.path().display(), "removing a partial output left by an earlier run");
-            discard_staging(&directory_entry.path(), metadata.is_dir());
-        }
-    }
-}
-
 fn discard_staging(staging: &Path, is_directory: bool) {
     let outcome = if is_directory {
         std::fs::remove_dir_all(staging)
@@ -582,7 +697,7 @@ fn discard_staging(staging: &Path, is_directory: bool) {
     }
 }
 
-fn absolute_directory(argument: &str, directory_text: &str) -> Result<PathBuf> {
+pub(super) fn absolute_directory(argument: &str, directory_text: &str) -> Result<PathBuf> {
     let path = PathBuf::from(directory_text.trim());
     if !path.is_absolute() || !path.is_dir() {
         return Err(Error::ArgumentInvalid {
@@ -593,7 +708,7 @@ fn absolute_directory(argument: &str, directory_text: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn private_bindir(argument: &str, path: PathBuf) -> Result<PathBuf> {
+pub(super) fn private_bindir(argument: &str, path: PathBuf) -> Result<PathBuf> {
     if let Some(mode) = others_write_mode(&path)? {
         return Err(Error::ArgumentInvalid {
             argument: argument.to_owned(),
@@ -677,6 +792,8 @@ pub struct HostRun {
     pub duration_ms: u64,
     pub stdout_tail: Vec<String>,
     pub stderr_tail: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub notice: &'static str,
 }
 
@@ -688,6 +805,9 @@ impl HostRun {
             text.push_str(argument);
         }
         text.push('\n');
+        for note in &self.notes {
+            text.push_str(&format!("note: {note}\n"));
+        }
         if self.dry_run {
             text.push_str("dry run: the program did not run\n");
             return text;
@@ -715,21 +835,44 @@ impl HostRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DatabaseEffect {
     None,
+    NewDatabase,
     OneTransaction,
     ManyTransactions,
 }
 
 impl DatabaseEffect {
-    fn is_settled(self, status: Option<&std::process::ExitStatus>) -> bool {
+    fn is_settled(
+        self,
+        status: Option<&std::process::ExitStatus>,
+        has_lost_the_server: bool,
+    ) -> bool {
         match self {
-            Self::None => true,
-            Self::OneTransaction => status.is_some_and(|status| status.code().is_some()),
+            Self::None | Self::NewDatabase => true,
+            Self::OneTransaction => {
+                status.is_some_and(|status| status.code().is_some()) && !has_lost_the_server
+            }
             Self::ManyTransactions => status.is_some_and(std::process::ExitStatus::success),
         }
     }
 }
 
+fn reports_lost_connection(line: &str) -> bool {
+    [
+        "server closed the connection unexpectedly",
+        "connection to server was lost",
+        "could not receive data from server",
+        "could not send data to server",
+        "SSL connection has been closed unexpectedly",
+        "SSL SYSCALL error",
+        "terminating connection",
+        "no connection to the server",
+    ]
+    .iter()
+    .any(|sign| line.contains(sign))
+}
+
 struct Job {
+    notes: Vec<String>,
     tool: &'static str,
     program: &'static str,
     arguments: Vec<String>,
@@ -737,6 +880,7 @@ struct Job {
     staging: Option<PathBuf>,
     is_output_directory: bool,
     cwd: Option<PathBuf>,
+    bindir: Option<PathBuf>,
     dry_run: bool,
     confirm: bool,
     destructive_reason: Option<String>,
@@ -744,7 +888,7 @@ struct Job {
     effect: DatabaseEffect,
 }
 
-fn synthetic_classification(
+pub(crate) fn synthetic_classification(
     kind: &str,
     command: &str,
     destructive_reason: Option<String>,
@@ -764,8 +908,9 @@ fn synthetic_classification(
         returning: false,
         returns_rows: false,
         cascade_targets: Vec::new(),
-        named_schemas: Vec::new(),
         routine_bodies: Vec::new(),
+        local_setting: None,
+        has_dotted_name: false,
     }
 }
 
@@ -811,6 +956,7 @@ fn dry_run_outcome(
         duration_ms: 0,
         stdout_tail: Vec::new(),
         stderr_tail: Vec::new(),
+        notes: job.notes,
         notice: UNTRUSTED_NOTICE,
     };
     let text = run.render();
@@ -837,13 +983,16 @@ struct Supervised {
     status: Result<std::process::ExitStatus>,
     stdout_tail: VecDeque<String>,
     stderr_tail: VecDeque<String>,
+    has_lost_the_server: bool,
 }
 
-fn shown_line(line: String, is_withheld: bool) -> String {
+fn shown_line(raw_line: &[u8], is_withheld: bool) -> String {
     if is_withheld {
         "(withheld: masking rules are set, and a line of pg_restore can hold row values)".to_owned()
     } else {
-        line
+        String::from_utf8_lossy(raw_line)
+            .trim_end_matches('\r')
+            .to_owned()
     }
 }
 
@@ -860,29 +1009,32 @@ async fn supervise_child(
     let mut stderr_lines = VecDeque::with_capacity(TAIL_LINES);
     let progress = call.progress.clone();
     let mut sent = 0usize;
-    let mut out_reader = stdout.map(|pipe| BufReader::new(pipe).lines());
-    let mut stderr_reader = stderr.map(|pipe| BufReader::new(pipe).lines());
+    let mut has_lost_the_server = false;
+    let mut out_reader = stdout.map(|pipe| BufReader::new(pipe).split(b'\n'));
+    let mut stderr_reader = stderr.map(|pipe| BufReader::new(pipe).split(b'\n'));
     let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds.clamp(1, 86_400)));
     tokio::pin!(deadline);
     let status = loop {
         tokio::select! {
             line = async {
                 match out_reader.as_mut() {
-                    Some(reader) => reader.next_line().await,
+                    Some(reader) => reader.next_segment().await,
                     None => std::future::pending().await,
                 }
             } => match line {
-                Ok(Some(line)) => push_tail(&mut stdout_lines, shown_line(line, is_output_withheld)),
+                Ok(Some(line)) => push_tail(&mut stdout_lines, shown_line(&line, is_output_withheld)),
                 _ => out_reader = None,
             },
             line = async {
                 match stderr_reader.as_mut() {
-                    Some(reader) => reader.next_line().await,
+                    Some(reader) => reader.next_segment().await,
                     None => std::future::pending().await,
                 }
             } => match line {
                 Ok(Some(line)) => {
-                    let line = shown_line(line, is_output_withheld);
+                    has_lost_the_server |=
+                        reports_lost_connection(&String::from_utf8_lossy(&line));
+                    let line = shown_line(&line, is_output_withheld);
                     if let Some(progress) = &progress
                         && sent < PROGRESS_LINES
                     {
@@ -919,10 +1071,16 @@ async fn supervise_child(
         status,
         stdout_tail: stdout_lines,
         stderr_tail: stderr_lines,
+        has_lost_the_server,
     }
 }
 
-fn settle_staging(job: &Job, has_succeeded: bool) -> Result<()> {
+async fn discard_later(staging: &Path, is_directory: bool) {
+    let staging = staging.to_path_buf();
+    let _ = super::off_the_runtime(move || discard_staging(&staging, is_directory)).await;
+}
+
+async fn settle_staging(job: &Job, has_succeeded: bool) -> Result<()> {
     let Some(staging) = &job.staging else {
         return Ok(());
     };
@@ -931,29 +1089,53 @@ fn settle_staging(job: &Job, has_succeeded: bool) -> Result<()> {
             &job.output,
             std::fs::rename(staging, job.output.as_deref().unwrap_or(staging)),
         ) {
-            discard_staging(staging, job.is_output_directory);
+            discard_later(staging, job.is_output_directory).await;
             return Err(Error::ConfigUnwritable {
                 path: output.clone(),
                 source: error,
             });
         }
     } else {
-        discard_staging(staging, job.is_output_directory);
+        discard_later(staging, job.is_output_directory).await;
     }
     Ok(())
+}
+
+pub(crate) fn error_line<'a>(lines: impl DoubleEndedIterator<Item = &'a str> + Clone) -> &'a str {
+    let mut newest_first = lines.rev().map(str::trim).filter(|line| !line.is_empty());
+    let last = newest_first.clone().next().unwrap_or_default();
+    newest_first
+        .find(|line| line.contains("ERROR:") || line.contains("FATAL:"))
+        .unwrap_or(last)
+}
+
+pub(crate) fn tail_error(program: &str, captured: &Captured) -> Error {
+    let last = error_line(captured.stderr.lines());
+    let status = match captured.exit_code {
+        Some(code) => format!("code {code}"),
+        None if captured.timed_out => "a timeout, so it was stopped".to_owned(),
+        None => "a signal".to_owned(),
+    };
+    Error::SubprocessFailed {
+        program: program.to_owned(),
+        status: if last.is_empty() {
+            status
+        } else {
+            format!("{status}: {}", crate::shape::sanitize(last))
+        },
+    }
 }
 
 fn subprocess_failure(
     program: &str,
     status: &std::process::ExitStatus,
+    stdout_lines: &VecDeque<String>,
     stderr_lines: &VecDeque<String>,
 ) -> Error {
-    let last = stderr_lines
-        .iter()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .cloned()
-        .unwrap_or_default();
+    let mut last = error_line(stderr_lines.iter().map(String::as_str)).to_owned();
+    if last.is_empty() {
+        last = last_lines(stdout_lines);
+    }
     Error::SubprocessFailed {
         program: program.to_owned(),
         status: format!(
@@ -970,6 +1152,20 @@ fn subprocess_failure(
     }
 }
 
+fn last_lines(lines: &VecDeque<String>) -> String {
+    let words: Vec<&str> = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let start = words.len().saturating_sub(FAILURE_LINES);
+    words
+        .into_iter()
+        .skip(start)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn unknown_outcome(failure: &Error) -> Error {
     Error::CommitOutcomeUnknown {
         operation: match failure {
@@ -980,13 +1176,10 @@ fn unknown_outcome(failure: &Error) -> Error {
 }
 
 async fn output_measurements(job: &Job) -> (Option<u64>, Option<String>) {
-    let output_bytes = job.output.as_ref().and_then(|path| {
-        if job.is_output_directory {
-            directory_size(path)
-        } else {
-            std::fs::metadata(path).ok().map(|meta| meta.len())
-        }
-    });
+    let output_bytes = match &job.output {
+        Some(path) => size_of(path).await,
+        None => None,
+    };
     let output_sha256 = match job.output.clone().filter(|_| !job.is_output_directory) {
         Some(file) => tokio::task::spawn_blocking(move || file_sha256(&file))
             .await
@@ -997,17 +1190,27 @@ async fn output_measurements(job: &Job) -> (Option<u64>, Option<String>) {
     (output_bytes, output_sha256)
 }
 
+pub(super) fn program_in(
+    settings: &Settings,
+    bindir: Option<&Path>,
+    name: &str,
+) -> Result<PathBuf> {
+    match bindir {
+        Some(folder) => Some(folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+            .filter(|path| path.is_file()),
+        None => find_program(settings, name),
+    }
+    .ok_or_else(|| Error::HostBinaryMissing {
+        name: name.to_owned(),
+    })
+}
+
 async fn run_program(call: &Call, job: Job) -> Outcome {
     let _staging = StagingGuard {
         path: job.staging.clone(),
         is_directory: job.is_output_directory,
     };
-    let Some(path) = find_program(call.settings(), job.program) else {
-        return Err(Error::HostBinaryMissing {
-            name: job.program.to_owned(),
-        }
-        .into());
-    };
+    let path = program_in(call.settings(), job.bindir.as_deref(), job.program)?;
     let command = command_line(&path, &job.arguments);
     let classification =
         synthetic_classification(job.tool, &command, job.destructive_reason.clone());
@@ -1028,8 +1231,8 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         };
     facts.decision = Some(decision);
     let is_output_withheld = job.effect != DatabaseEffect::None
-        && !super::masking::read_rules(&call.settings().paths.data_dir)?.is_empty();
-    let env = connection_env(call)
+        && super::masking::may_hide_something(&call.settings().paths.data_dir);
+    let env = connection_env(call, SignIn::At(&[]))
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
     let mut command = configured_command(&path, &job, &env);
@@ -1055,15 +1258,19 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         .status
         .as_ref()
         .is_ok_and(std::process::ExitStatus::success);
-    if let Err(error) = settle_staging(&job, has_succeeded) {
+    if let Err(error) = settle_staging(&job, has_succeeded).await {
         return Err(ToolFailure::from(error).with_facts(facts));
     }
-    let is_settled = job.effect.is_settled(supervised.status.as_ref().ok());
+    let is_settled = job.effect.is_settled(
+        supervised.status.as_ref().ok(),
+        supervised.has_lost_the_server,
+    );
     let status = match supervised.status {
         Ok(status) if status.success() => Ok(status),
         Ok(status) => Err(subprocess_failure(
             job.program,
             &status,
+            &supervised.stdout_tail,
             &supervised.stderr_tail,
         )),
         Err(error) => Err(error),
@@ -1089,6 +1296,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         duration_ms,
         stdout_tail: tail(&supervised.stdout_tail),
         stderr_tail: tail(&supervised.stderr_tail),
+        notes: job.notes,
         notice: UNTRUSTED_NOTICE,
     };
     let text = run.render();
@@ -1115,6 +1323,18 @@ fn file_sha256(path: &Path) -> Option<String> {
             .map(|byte| format!("{byte:02x}"))
             .collect(),
     )
+}
+
+async fn size_of(path: &Path) -> Option<u64> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_dir() {
+        return Some(metadata.len());
+    }
+    let path = path.to_path_buf();
+    super::off_the_runtime(move || directory_size(&path))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn directory_size(path: &Path) -> Option<u64> {
@@ -1175,12 +1395,17 @@ pub struct DumpArgs {
     pub format: DumpFormat,
     #[serde(default)]
     #[schemars(
-        description = "Tables in the scoped schema to include; empty dumps the whole schema."
+        description = "Tables in the schema of the call to include; empty dumps the whole schema."
     )]
     pub tables: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Tables in the scoped schema to leave out.")]
+    #[schemars(description = "Tables in the schema of the call to leave out.")]
     pub exclude_tables: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Dump every schema and extension of the database, not only the one schema."
+    )]
+    pub whole_database: bool,
     #[serde(default)]
     pub data_only: bool,
     #[serde(default)]
@@ -1204,9 +1429,72 @@ pub struct DumpArgs {
     pub dry_run: bool,
 }
 
+async fn file_report(call: &Call, outcome: &Outcome, what: &str, name: &str) -> AddedReport {
+    let written = match outcome {
+        Ok(super::Reply::Output(output)) => output
+            .structured
+            .get("output_path")
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from),
+        _ => None,
+    };
+    let path = written.unwrap_or_default();
+    let bytes = size_of(&path).await.unwrap_or_default();
+    let is_base = what == "base backup";
+    let next = if is_base {
+        next_call(
+            call,
+            tool_specs::PG_RECOVERY.name,
+            json!({"operation": "prepare", "backup": name, "data_directory": "/absolute/path/of/a/new/folder", "dry_run": true}),
+            "bring this backup back to a point in time, in a folder of its own",
+        )
+    } else if what == "plain dump" {
+        next_call(
+            call,
+            tool_specs::PG_RESTORE.name,
+            json!({"file": name, "new_database": "NEW_DATABASE", "dry_run": true}),
+            "bring it back into a new database of its own",
+        )
+    } else {
+        next_call(
+            call,
+            tool_specs::PG_BACKUP_CHECK.name,
+            json!({"file": name}),
+            "prove that the archive can be read",
+        )
+    };
+    AddedReport::new(
+        format!("wrote a {what} to {}", path.display()),
+        change::known_check(
+            bytes > 0,
+            format!("the file is there and holds {bytes} bytes"),
+        ),
+        change::no_undo(format!(
+            "it changed nothing in the database; delete {} when it is no longer needed",
+            path.display()
+        )),
+    )
+    .next(next)
+}
+
+pub(crate) fn refuse_beyond_the_limit(settings: &Settings) -> Result<()> {
+    let reach = settings.reach();
+    if !reach.is_limit {
+        return Ok(());
+    }
+    Err(Error::StatementRefused {
+        file: None,
+        rule: format!(
+            "the operator limited this server to the schema `{}`, and this call reads the whole database",
+            reach.schema
+        ),
+        mode: settings.mode.value.to_string(),
+    })
+}
+
 pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        super::masking::refuse_when_rules_exist(&call, "pg_dump")?;
+        let notes = super::masking::file_notes(&call);
         if args.data_only && args.schema_only {
             return Err(Error::ArgumentInvalid {
                 argument: "data_only".to_owned(),
@@ -1218,11 +1506,18 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         let name = output_name("file", &args.file)?;
         let settings = call.settings();
         let mut arguments = vec![
-            format!("--dbname={}", settings.database.value),
-            format!("--schema={}", quote_identifier(&settings.schema.value)),
+            connect_to(&settings.database.value),
             format!("--format={}", args.format.format_value()),
             "--no-password".to_owned(),
         ];
+        if args.whole_database {
+            refuse_beyond_the_limit(settings)?;
+        } else {
+            arguments.insert(
+                1,
+                format!("--schema={}", quote_identifier(&settings.schema.value)),
+            );
+        }
         for table in table_patterns(&call, "tables", &args.tables)? {
             arguments.push(format!("--table={table}"));
         }
@@ -1257,22 +1552,22 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         if call.progress.is_some() {
             arguments.push("--verbose".to_owned());
         }
-        let (output, staging) = if args.dry_run {
-            (directory.join(&name), None)
+        let prepared = if args.dry_run {
+            None
         } else if args.format == DumpFormat::Directory {
-            let (output, staging) = prepared_directory(&directory, &name)?;
-            (output, Some(staging))
+            Some(prepared_directory(&directory, &name)?)
         } else {
-            let (output, staging) = prepared_file(&directory, &name)?;
-            (output, Some(staging))
+            Some(prepared_file(&directory, &name)?)
         };
+        let (output, staging, in_use) = split_prepared(prepared, &directory, &name);
         arguments.push(format!(
             "--file={}",
             staging.as_deref().unwrap_or(&output).display()
         ));
-        run_program(
+        let outcome = run_program(
             &call,
             Job {
+                notes,
                 tool: "pg_dump",
                 program: "pg_dump",
                 arguments,
@@ -1280,6 +1575,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
                 staging,
                 is_output_directory: args.format == DumpFormat::Directory,
                 cwd: None,
+                bindir: None,
                 dry_run: args.dry_run,
                 confirm: true,
                 destructive_reason: None,
@@ -1287,7 +1583,15 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
                 effect: DatabaseEffect::None,
             },
         )
-        .await
+        .await;
+        drop(in_use);
+        let what = if args.format == DumpFormat::Plain {
+            "plain dump"
+        } else {
+            "dump"
+        };
+        let added_report = file_report(&call, &outcome, what, &name).await;
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
@@ -1310,13 +1614,16 @@ pub struct DumpallArgs {
 
 pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        super::masking::refuse_when_rules_exist(&call, "pg_dumpall_globals")?;
+        let notes = super::masking::file_notes(&call);
         let directory = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
         let settings = call.settings();
         let mut arguments = vec![
             "--globals-only".to_owned(),
-            format!("--database={}", settings.database.value),
+            format!(
+                "--database=dbname={}",
+                quoted_connection_value(&settings.database.value)
+            ),
             "--no-password".to_owned(),
         ];
         if args.no_role_passwords {
@@ -1325,19 +1632,20 @@ pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outc
         if call.progress.is_some() {
             arguments.push("--verbose".to_owned());
         }
-        let (output, staging) = if args.dry_run {
-            (directory.join(&name), None)
+        let prepared = if args.dry_run {
+            None
         } else {
-            let (output, staging) = prepared_file(&directory, &name)?;
-            (output, Some(staging))
+            Some(prepared_file(&directory, &name)?)
         };
+        let (output, staging, in_use) = split_prepared(prepared, &directory, &name);
         arguments.push(format!(
             "--file={}",
             staging.as_deref().unwrap_or(&output).display()
         ));
-        run_program(
+        let outcome = run_program(
             &call,
             Job {
+                notes,
                 tool: "pg_dumpall_globals",
                 program: "pg_dumpall",
                 arguments,
@@ -1345,6 +1653,7 @@ pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outc
                 staging,
                 is_output_directory: false,
                 cwd: None,
+                bindir: None,
                 dry_run: args.dry_run,
                 confirm: true,
                 destructive_reason: None,
@@ -1352,7 +1661,11 @@ pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outc
                 effect: DatabaseEffect::None,
             },
         )
-        .await
+        .await;
+        drop(in_use);
+        let added_report =
+            file_report(&call, &outcome, "dump of the roles and tablespaces", &name).await;
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
@@ -1362,8 +1675,23 @@ pub struct RestoreArgs {
     #[schemars(description = "Archive file or directory name inside output_dir.")]
     pub file: String,
     #[serde(default)]
-    #[schemars(description = "Tables to restore; empty restores everything in the scoped schema.")]
+    #[schemars(
+        description = "Tables to restore; empty restores everything in the schema of the call."
+    )]
     pub tables: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Make this database and restore into it: the whole archive, or only `schemas` or `tables`. Empty restores into the database of the call."
+    )]
+    pub new_database: String,
+    #[serde(default)]
+    #[schemars(description = "With new_database: only these schemas of the archive.")]
+    pub schemas: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "The database whose backup folder holds the file; empty is the database of the call."
+    )]
+    pub from_database: String,
     #[serde(default)]
     pub data_only: bool,
     #[serde(default)]
@@ -1407,19 +1735,8 @@ pub struct RestoreArgs {
     pub confirm: bool,
 }
 
-fn refuse_approvals_restore(
-    schema: &str,
-    tables: &[String],
-    listing: &str,
-    mode: Mode,
-) -> Result<()> {
-    let entry = format!(" {schema} {APPROVALS_TABLE} ");
-    let is_named = tables.iter().any(|table| table == APPROVALS_TABLE);
-    let is_listed = tables.is_empty()
-        && listing
-            .lines()
-            .any(|line| !line.starts_with(';') && line.contains(&entry));
-    if !is_named && !is_listed {
+fn refuse_approvals_restore(tables: &[String], mode: Mode) -> Result<()> {
+    if !tables.iter().any(|table| table == APPROVALS_TABLE) {
         return Ok(());
     }
     Err(match super::approvals::refused_change(mode) {
@@ -1434,7 +1751,7 @@ fn refuse_approvals_restore(
     })
 }
 
-async fn archive_listing(call: &Call, archive: &Path) -> Result<String> {
+pub(super) async fn archive_listing(call: &Call, archive: &Path) -> Result<String> {
     let arguments = [
         "--list".to_owned(),
         "--".to_owned(),
@@ -1448,6 +1765,638 @@ async fn archive_listing(call: &Call, archive: &Path) -> Result<String> {
         program: "pg_restore --list".to_owned(),
         status: "no complete list of what the archive holds, so nothing was restored".to_owned(),
     })
+}
+
+const ARCHIVE_PEEK: u64 = 4_096;
+const ARCHIVE_START: &[u8] = b"PGDMP";
+const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
+const COUNTED_TABLES_CAP: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    Listed,
+    Plain,
+}
+
+fn archive_kind(path: &Path) -> Result<ArchiveKind> {
+    use std::io::Read as _;
+    if path.is_dir() {
+        return Ok(ArchiveKind::Listed);
+    }
+    let mut first_bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(ARCHIVE_PEEK).read_to_end(&mut first_bytes))
+        .map_err(|source| Error::ConfigUnreadable {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let is_archive = first_bytes.starts_with(ARCHIVE_START)
+        || first_bytes.get(257..262) == Some(b"ustar")
+        || first_bytes.starts_with(b"toc.dat");
+    let looks_like_sql =
+        first_bytes.contains(&b';') || first_bytes.windows(2).any(|pair| pair == b"--");
+    Ok(if !is_archive && looks_like_sql {
+        ArchiveKind::Plain
+    } else {
+        ArchiveKind::Listed
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PlainDump {
+    creates_public_schema: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Approvals {
+    Refused,
+    DroppedLater,
+}
+
+fn refuse_approvals_line(line: &str, mode: Mode) -> Result<()> {
+    if !line.contains(APPROVALS_TABLE) {
+        return Ok(());
+    }
+    Err(match super::approvals::refused_change(mode) {
+        Error::StatementRefused { rule, mode, file } => Error::StatementRefused {
+            rule: format!(
+                "{rule}; this plain SQL dump brings that table back, so restore it into a new database with new_database, where OwnPG drops that table again, and bring the rest over with pg_copy_objects"
+            ),
+            mode,
+            file,
+        },
+        other => other,
+    })
+}
+
+fn refuse_psql_command(line: &str, command_start: usize, mode: Mode) -> Result<()> {
+    if super::sql_file::is_dump_command(line, command_start) {
+        return Ok(());
+    }
+    let word = line
+        .get(command_start..)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or("\\");
+    Err(Error::StatementRefused {
+        file: None,
+        rule: format!(
+            "the file holds the psql command `{word}`, which no pg_dump file has and which can reach the shell of this host"
+        ),
+        mode: mode.to_string(),
+    })
+}
+
+fn check_plain_file(path: &Path, approvals: Approvals, mode: Mode) -> Result<PlainDump> {
+    use std::io::BufRead as _;
+    let unreadable = |source| Error::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).map_err(unreadable)?);
+    let mut is_in_rows = false;
+    let mut found = PlainDump::default();
+    let mut scanner = super::sql_file::Scanner::default();
+    let mut line_bytes = Vec::new();
+    let mut is_first = true;
+    loop {
+        line_bytes.clear();
+        if reader
+            .read_until(b'\n', &mut line_bytes)
+            .map_err(unreadable)?
+            == 0
+        {
+            return Ok(found);
+        }
+        let read = line_bytes
+            .strip_prefix(BYTE_ORDER_MARK)
+            .filter(|_| is_first)
+            .unwrap_or(&line_bytes);
+        is_first = false;
+        let text: String = read.iter().map(|byte| char::from(*byte)).collect();
+        if is_in_rows {
+            is_in_rows = !super::sql_file::ends_rows(&text) || scanner.next_rows();
+            continue;
+        }
+        let text = text.trim_end_matches(['\n', '\r']);
+        if approvals == Approvals::Refused {
+            refuse_approvals_line(text, mode)?;
+        }
+        found.creates_public_schema |=
+            scanner.is_between_statements() && text.trim_end() == "CREATE SCHEMA public;";
+        if let Some(command_start) = scanner.command_in(text) {
+            refuse_psql_command(text, command_start, mode)?;
+        }
+        is_in_rows = scanner.next_rows();
+    }
+}
+
+fn listing_without_approvals(listing: &str) -> (String, bool) {
+    let mut has_left_out = false;
+    let lines: Vec<String> = listing
+        .lines()
+        .map(|line| {
+            let names_approvals_table = !line.starts_with(';')
+                && line
+                    .split_whitespace()
+                    .any(|word| word.starts_with(APPROVALS_TABLE));
+            if names_approvals_table {
+                has_left_out = true;
+                format!(";{line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    (lines.join("\n") + "\n", has_left_out)
+}
+
+fn creates_public_schema(listing: &str) -> bool {
+    listing
+        .lines()
+        .filter(|line| !line.starts_with(';'))
+        .filter_map(|line| line.split_once(';'))
+        .any(|(_, line)| {
+            line.split_whitespace()
+                .skip(2)
+                .take(3)
+                .eq(["SCHEMA", "-", "public"])
+        })
+}
+
+fn approvals_left_out_note() -> String {
+    format!("left out the table {APPROVALS_TABLE}, because only pg_approval writes approvals")
+}
+
+async fn drop_restored_approvals(call: &Call, name: &str) -> Result<bool> {
+    let target_call = super::new_database::call_in_database(call, name).await?;
+    let rows = target_call
+        .engine()
+        .catalog_rows(
+            "SELECT n.nspname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = $1 AND c.relkind IN ('r', 'p')",
+            &[&APPROVALS_TABLE],
+        )
+        .await?;
+    for row in &rows {
+        let schema = super::catalog::read_column::<String>(row, 0)?;
+        let sql = format!(
+            "DROP TABLE {}.{} CASCADE",
+            quote_identifier(&schema),
+            quote_identifier(APPROVALS_TABLE)
+        );
+        target_call
+            .engine()
+            .run_write(
+                &sql,
+                target_call.caps(1),
+                &target_call.principal,
+                None,
+                false,
+            )
+            .await?;
+    }
+    Ok(!rows.is_empty())
+}
+
+fn lists_kind(listing: &str, kind: &str) -> bool {
+    listing
+        .lines()
+        .filter(|line| !line.starts_with(';'))
+        .filter_map(|line| line.split_once(';'))
+        .any(|(_, line)| line.split_whitespace().nth(2) == Some(kind))
+}
+
+fn listed_tables(listing: &str) -> Vec<(String, String)> {
+    listing
+        .lines()
+        .filter(|line| !line.starts_with(';'))
+        .filter_map(|line| {
+            let mut words = line.split_once(';')?.1.split_whitespace().skip(2);
+            (words.next() == Some("TABLE")).then_some(())?;
+            let schema = words.next()?;
+            (schema != "DATA").then_some(())?;
+            Some((schema.to_owned(), words.next()?.to_owned()))
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+pub(crate) struct PrivateFile {
+    file: tempfile::NamedTempFile,
+    _in_use: leftover_files::InUse,
+}
+
+impl PrivateFile {
+    pub(crate) fn path(&self) -> &Path {
+        self.file.path()
+    }
+}
+
+fn private_file_in(directory: &Path, prefix: &str, text: &str) -> Result<PrivateFile> {
+    let unwritable = |source| Error::ConfigUnwritable {
+        path: directory.to_path_buf(),
+        source,
+    };
+    crate::config::profile::create_private_directory(directory).map_err(unwritable)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempfile_in(directory)
+        .map_err(unwritable)?;
+    let in_use = leftover_files::mark_in_use(file.path());
+    restrict_mode(file.path(), 0o600)?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(unwritable)?;
+    Ok(PrivateFile {
+        file,
+        _in_use: in_use,
+    })
+}
+
+pub(super) fn private_file(call: &Call, prefix: &str, text: &str) -> Result<PrivateFile> {
+    private_file_in(&call.settings().paths.data_dir, prefix, text)
+}
+
+fn archive_path(call: &Call, args: &RestoreArgs) -> Result<PathBuf> {
+    let from = args.from_database.trim();
+    let directory = if from.is_empty() {
+        output_dir(call)?
+    } else {
+        crate::render::validate_identifier("from_database", from)?;
+        output_dir_of(&call.settings().for_database(from)?)?
+    };
+    existing_input(&directory, &output_name("file", &args.file)?)
+}
+
+fn psql_restore_arguments(database: &str, path: &Path) -> Vec<String> {
+    vec![
+        connect_to(database),
+        "--no-psqlrc".to_owned(),
+        "--no-password".to_owned(),
+        "--quiet".to_owned(),
+        "--set=ON_ERROR_STOP=1".to_owned(),
+        "--single-transaction".to_owned(),
+        format!("--file={}", path.display()),
+    ]
+}
+
+async fn check_plain(
+    call: &Call,
+    args: &RestoreArgs,
+    path: &Path,
+    approvals: Approvals,
+) -> Result<PlainDump> {
+    if !args.tables.is_empty() || !args.schemas.is_empty() || args.data_only || args.schema_only {
+        return Err(Error::ArgumentInvalid {
+            argument: "file".to_owned(),
+            detail: "this is a plain SQL dump, which comes back whole; make the dump with format custom to restore parts of it".to_owned(),
+        });
+    }
+    if args.clean {
+        return Err(Error::ArgumentInvalid {
+            argument: "clean".to_owned(),
+            detail: "a plain SQL dump cannot drop the objects first; make the dump with format custom, or restore it with new_database".to_owned(),
+        });
+    }
+    refuse_beyond_the_limit(call.settings())?;
+    let (path, mode) = (path.to_path_buf(), call.settings().mode.value);
+    super::off_the_runtime(move || check_plain_file(&path, approvals, mode)).await?
+}
+
+async fn restore_report(
+    call: &Call,
+    name: &str,
+    tables: &[(String, String)],
+    is_new: bool,
+) -> AddedReport {
+    let pairs: Vec<String> = tables
+        .iter()
+        .take(COUNTED_TABLES_CAP)
+        .map(|(schema, table)| format!("({}, {})", quote_literal(schema), quote_literal(table)))
+        .collect();
+    let check = match super::new_database::call_in_database(call, name).await {
+        Err(error) => {
+            change::known_check(false, format!("the database could not be opened: {error}"))
+        }
+        Ok(target_call) if pairs.is_empty() => {
+            let sql = "SELECT count(*)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'";
+            match change::fetch_text(&target_call, sql, "").await {
+                Ok(count) => change::known_check(
+                    true,
+                    format!(
+                        "the program ended without an error, and the database `{name}` now holds {} relation(s)",
+                        count.unwrap_or_default()
+                    ),
+                ),
+                Err(error) => {
+                    change::known_check(false, format!("the check could not run: {error}"))
+                }
+            }
+        }
+        Ok(target_call) => {
+            let sql = format!(
+                "SELECT count(*)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE (n.nspname::text, c.relname::text) IN ({})",
+                pairs.join(", ")
+            );
+            match change::fetch_text(&target_call, &sql, "").await {
+                Ok(found) => change::known_check(
+                    found.as_deref() == Some(pairs.len().to_string().as_str()),
+                    format!(
+                        "{} of the {} table(s) of the archive are in the database `{name}`",
+                        found.unwrap_or_default(),
+                        pairs.len()
+                    ),
+                ),
+                Err(error) => {
+                    change::known_check(false, format!("the check could not run: {error}"))
+                }
+            }
+        }
+    };
+    let undo = if is_new {
+        change::undo_with(
+            next_call(
+                call,
+                tool_specs::PG_DATABASE.name,
+                json!({"operation": "drop", "name": name}),
+                "removes the new database; the archive stays",
+            ),
+            "drop the new database; the archive stays",
+        )
+    } else {
+        change::no_undo(
+            "nothing brings back what the restore replaced; restored tables can be dropped with pg_table",
+        )
+    };
+    let changed = if is_new {
+        format!("restored the archive into the new database `{name}`")
+    } else {
+        format!("restored the archive into the database `{name}`")
+    };
+    let first_schema = tables.first().map(|(schema, _)| schema.clone());
+    let mut describe_fields = json!({"database": name});
+    if let (Some(fields), Some(schema)) = (describe_fields.as_object_mut(), first_schema) {
+        fields.insert("schema".to_owned(), json!(schema));
+    }
+    let added_report = AddedReport::new(changed, check, undo).next(next_call(
+        call,
+        tool_specs::PG_LIST_OBJECTS.name,
+        describe_fields,
+        "see what came back",
+    ));
+    let named: std::collections::BTreeSet<&str> =
+        tables.iter().map(|(schema, _)| schema.as_str()).collect();
+    named
+        .into_iter()
+        .fold(added_report, |added_report, schema| {
+            added_report.next(next_call(
+                call,
+                tool_specs::PG_ANALYZE.name,
+                json!({"database": name, "schema": schema}),
+                "give the planner statistics for the restored tables",
+            ))
+        })
+}
+
+fn parts_to_restore(call: &Call, args: &RestoreArgs) -> Result<(Vec<String>, Vec<String>)> {
+    let mut schemas: Vec<String> = Vec::new();
+    let mut tables: Vec<String> = Vec::new();
+    for schema in &args.schemas {
+        crate::render::validate_identifier("schemas", schema)?;
+        if !call.settings().reach().admits(schema) {
+            return Err(Error::StatementRefused {
+                file: None,
+                rule: format!(
+                    "the schema `{schema}` is outside the schema the operator limited this server to"
+                ),
+                mode: call.settings().mode.value.to_string(),
+            });
+        }
+        schemas.push(schema.clone());
+    }
+    for table in &args.tables {
+        let named = scoped_name(call, "tables", table)?;
+        if !schemas.contains(&named.schema) {
+            schemas.push(named.schema);
+        }
+        tables.push(named.name);
+    }
+    if schemas.is_empty() {
+        refuse_beyond_the_limit(call.settings())?;
+    }
+    Ok((schemas, tables))
+}
+
+struct NewRestore {
+    creates_public_schema: bool,
+    program: &'static str,
+    arguments: Vec<String>,
+    list_file: Option<PrivateFile>,
+    expected_tables: Vec<(String, String)>,
+    left_out: Vec<String>,
+}
+
+fn archive_arguments(
+    args: &RestoreArgs,
+    name: &str,
+    list: &Path,
+    parts: &(Vec<String>, Vec<String>),
+    path: &Path,
+) -> Result<Vec<String>> {
+    let mut arguments = vec![
+        connect_to(name),
+        "--no-password".to_owned(),
+        "--no-subscriptions".to_owned(),
+        format!("--use-list={}", list.display()),
+    ];
+    if !parts.0.is_empty() {
+        arguments.push("--no-publications".to_owned());
+    }
+    arguments.extend(parts.0.iter().map(|schema| format!("--schema={schema}")));
+    arguments.extend(parts.1.iter().map(|table| format!("--table={table}")));
+    let jobs = parse_integer("jobs", &args.jobs)?;
+    let size = parse_integer("transaction_size", &args.transaction_size)?;
+    let is_one_transaction = jobs.is_none() && size.is_none();
+    for (flag_name, is_set) in [
+        ("--data-only", args.data_only),
+        ("--schema-only", args.schema_only),
+        ("--no-owner", args.no_owner),
+        ("--no-privileges", args.no_privileges),
+        ("--single-transaction", is_one_transaction),
+        ("--exit-on-error", !is_one_transaction),
+    ] {
+        if is_set {
+            arguments.push(flag_name.to_owned());
+        }
+    }
+    arguments.extend(jobs.map(|jobs| format!("--jobs={}", jobs.clamp(1, 64))));
+    arguments.extend(size.map(|size| format!("--transaction-size={}", size.max(1))));
+    arguments.push("--".to_owned());
+    arguments.push(path.display().to_string());
+    Ok(arguments)
+}
+
+async fn new_restore(
+    call: &Call,
+    args: &RestoreArgs,
+    name: &str,
+    path: &Path,
+    parts: &(Vec<String>, Vec<String>),
+) -> Result<NewRestore> {
+    if archive_kind(path)? == ArchiveKind::Plain {
+        let dump = check_plain(call, args, path, Approvals::DroppedLater).await?;
+        return Ok(NewRestore {
+            creates_public_schema: dump.creates_public_schema,
+            program: "psql",
+            arguments: psql_restore_arguments(name, path),
+            list_file: None,
+            expected_tables: Vec::new(),
+            left_out: Vec::new(),
+        });
+    }
+    let (schemas, tables) = parts;
+    let listing = archive_listing(call, path).await?;
+    let (listing, has_approvals) = listing_without_approvals(&listing);
+    let mut left_out = Vec::new();
+    if has_approvals {
+        left_out.push(approvals_left_out_note());
+    }
+    if lists_kind(&listing, "SUBSCRIPTION") {
+        left_out.push(
+            "left out the subscriptions, because a copy would share the slot of the original; make one with pg_subscription when this database takes its place".to_owned(),
+        );
+    }
+    if !schemas.is_empty() && lists_kind(&listing, "PUBLICATION") {
+        left_out.push(
+            "left out the publications, because they belong to the whole database".to_owned(),
+        );
+    }
+    let mut expected_tables = listed_tables(&listing);
+    expected_tables.retain(|(schema, table)| {
+        !args.data_only
+            && (schemas.is_empty() || schemas.contains(schema))
+            && (tables.is_empty() || tables.contains(table))
+    });
+    let list_file = private_file(call, leftover_files::RESTORE_PREFIX, &listing)?;
+    let arguments = archive_arguments(args, name, list_file.path(), parts, path)?;
+    Ok(NewRestore {
+        creates_public_schema: creates_public_schema(&listing),
+        program: "pg_restore",
+        arguments,
+        list_file: Some(list_file),
+        expected_tables,
+        left_out,
+    })
+}
+
+async fn create_restore_target(
+    call: &Call,
+    name: &str,
+    create_sql: &str,
+    schemas: &[String],
+    creates_public_schema: bool,
+) -> std::result::Result<(), ToolFailure> {
+    super::new_database::create(call, create_sql).await?;
+    if creates_public_schema
+        && schemas.is_empty()
+        && let Err(error) = super::new_database::drop_public(call, name).await
+    {
+        return Err(super::new_database::drop_after_failure(call, name, error.into()).await);
+    }
+    for schema in schemas {
+        let made = match super::new_database::call_in_database(call, name).await {
+            Ok(target_call) => {
+                super::new_database::create_missing_schema(&target_call, schema).await
+            }
+            Err(error) => Err(error.into()),
+        };
+        if let Err(failure) = made {
+            return Err(super::new_database::drop_after_failure(call, name, failure).await);
+        }
+    }
+    call.context.databases.release(name).await;
+    Ok(())
+}
+
+async fn restore_into_new(call: &Call, args: &RestoreArgs, path: PathBuf) -> Outcome {
+    let name = args.new_database.trim();
+    crate::render::validate_identifier("new_database", name)?;
+    if args.clean {
+        return Err(Error::ArgumentInvalid {
+            argument: "clean".to_owned(),
+            detail: "a new database is empty, so there is nothing to clean".to_owned(),
+        }
+        .into());
+    }
+    if super::new_database::exists(call, name).await? {
+        return Err(Error::ArgumentInvalid {
+            argument: "new_database".to_owned(),
+            detail: format!(
+                "the database `{name}` exists already; choose a new name, or restore into it with database: `{name}`"
+            ),
+        }
+        .into());
+    }
+    let parts = parts_to_restore(call, args)?;
+    let source = call.settings().database.value.clone();
+    let create_sql = super::new_database::create_like_sql(call, &source, name).await?;
+    let restore_plan = new_restore(call, args, name, &path, &parts).await?;
+    program_in(call.settings(), None, restore_plan.program)?;
+    let mut notes = vec![format!(
+        "the new database has the encoding and the locale of `{source}`"
+    )];
+    notes.extend(restore_plan.left_out.iter().cloned());
+    if !args.dry_run {
+        create_restore_target(
+            call,
+            name,
+            &create_sql,
+            &parts.0,
+            restore_plan.creates_public_schema,
+        )
+        .await?;
+    }
+    let outcome = run_program(
+        call,
+        Job {
+            notes,
+            tool: "pg_restore",
+            program: restore_plan.program,
+            arguments: restore_plan.arguments,
+            output: None,
+            staging: None,
+            is_output_directory: false,
+            cwd: None,
+            bindir: None,
+            dry_run: args.dry_run,
+            confirm: true,
+            destructive_reason: None,
+            timeout_seconds: args.timeout_seconds,
+            effect: DatabaseEffect::NewDatabase,
+        },
+    )
+    .await;
+    drop(restore_plan.list_file);
+    if args.dry_run {
+        return outcome;
+    }
+    match outcome {
+        Ok(done) => {
+            let has_dropped = match drop_restored_approvals(call, name).await {
+                Ok(has_dropped) => has_dropped,
+                Err(error) => {
+                    return Err(
+                        super::new_database::drop_after_failure(call, name, error.into()).await,
+                    );
+                }
+            };
+            let mut added_report = restore_report(call, name, &restore_plan.expected_tables, true)
+                .await
+                .ran(&create_sql);
+            if has_dropped {
+                added_report.notes.push(approvals_left_out_note());
+            }
+            change::add_report(call, Ok(done), "", added_report).await
+        }
+        Err(failure) => Err(super::new_database::drop_after_failure(call, name, failure).await),
+    }
 }
 
 pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
@@ -1480,31 +2429,94 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
         let if_exists = args.clean && args.if_exists.as_bool().unwrap_or(true);
         let should_exit_on_error =
             !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
-        let directory = output_dir(&call)?;
-        let name = output_name("file", &args.file)?;
-        let existing = existing_input(&directory, &name)?;
+        let existing = archive_path(&call, &args)?;
+        if !args.new_database.trim().is_empty() {
+            return restore_into_new(&call, &args, existing).await;
+        }
+        if !args.schemas.is_empty() {
+            return Err(Error::ArgumentInvalid {
+                argument: "schemas".to_owned(),
+                detail: "it goes with new_database; a restore into an existing database works in one schema, named in `schema`".to_owned(),
+            }
+            .into());
+        }
         let settings = call.settings();
+        if archive_kind(&existing)? == ArchiveKind::Plain {
+            check_plain(&call, &args, &existing, Approvals::Refused).await?;
+            let database = settings.database.value.clone();
+            let outcome = run_program(
+                &call,
+                Job {
+                    notes: Vec::new(),
+                    tool: "pg_restore",
+                    program: "psql",
+                    arguments: psql_restore_arguments(&database, &existing),
+                    output: None,
+                    staging: None,
+                    is_output_directory: false,
+                    cwd: None,
+                    bindir: None,
+                    dry_run: args.dry_run,
+                    confirm: args.confirm,
+                    destructive_reason: Some(format!(
+                        "a plain SQL dump runs as it is in the database {database}, and only its text says what it changes"
+                    )),
+                    timeout_seconds: args.timeout_seconds,
+                    effect: DatabaseEffect::OneTransaction,
+                },
+            )
+            .await;
+            if !change::is_done(&outcome) {
+                return outcome;
+            }
+            let added_report = restore_report(&call, &database, &[], false).await;
+            return change::add_report(&call, outcome, "", added_report).await;
+        }
         let mut arguments = vec![
-            format!("--dbname={}", settings.database.value),
+            connect_to(&settings.database.value),
             format!("--schema={}", settings.schema.value),
             "--no-password".to_owned(),
         ];
+        let has_publications = change::fetch_text(
+            &call,
+            "SELECT (EXISTS (SELECT 1 FROM pg_catalog.pg_publication))::text",
+            "",
+        )
+        .await?;
+        if has_publications.as_deref() == Some("false") {
+            arguments.push("--no-publications".to_owned());
+        }
         let mut tables = Vec::new();
         for table in &args.tables {
             tables.push(scoped_name(&call, "tables", table)?.name);
         }
         arguments.extend(tables.iter().map(|table| format!("--table={table}")));
-        let listing = if args.dry_run || !tables.is_empty() {
-            String::new()
-        } else {
+        refuse_approvals_restore(&tables, settings.mode.value)?;
+        let listing = if tables.is_empty() {
             archive_listing(&call, &existing).await?
+        } else {
+            String::new()
         };
-        refuse_approvals_restore(
-            &settings.schema.value,
-            &tables,
-            &listing,
-            settings.mode.value,
-        )?;
+        let (listing, has_approvals) = listing_without_approvals(&listing);
+        let mut notes = Vec::new();
+        let mut list_file = None;
+        if has_approvals {
+            let file = private_file(&call, leftover_files::RESTORE_PREFIX, &listing)?;
+            arguments.push(format!("--use-list={}", file.path().display()));
+            notes.push(approvals_left_out_note());
+            list_file = Some(file);
+        }
+        let mut expected_tables = if args.data_only {
+            Vec::new()
+        } else if tables.is_empty() {
+            listed_tables(&listing)
+        } else {
+            tables
+                .iter()
+                .map(|table| (settings.schema.value.clone(), table.clone()))
+                .collect()
+        };
+        expected_tables.retain(|(schema, _)| *schema == settings.schema.value);
         for (flag_name, is_set) in [
             ("--data-only", args.data_only),
             ("--schema-only", args.schema_only),
@@ -1530,9 +2542,10 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
         }
         arguments.push("--".to_owned());
         arguments.push(existing.display().to_string());
-        run_program(
+        let outcome = run_program(
             &call,
             Job {
+                notes,
                 tool: "pg_restore",
                 program: "pg_restore",
                 arguments,
@@ -1540,6 +2553,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
                 staging: None,
                 is_output_directory: false,
                 cwd: None,
+                bindir: None,
                 dry_run: args.dry_run,
                 confirm: args.confirm,
                 destructive_reason: args.clean.then(|| {
@@ -1556,7 +2570,14 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
                 },
             },
         )
-        .await
+        .await;
+        drop(list_file);
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let database = settings.database.value.clone();
+        let added_report = restore_report(&call, &database, &expected_tables, false).await;
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
@@ -1613,7 +2634,7 @@ pub struct BasebackupArgs {
 
 pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        super::masking::refuse_when_rules_exist(&call, "pg_basebackup")?;
+        let notes = super::masking::file_notes(&call);
         let directory = output_dir(&call)?;
         let name = output_name("directory", &args.directory)?;
         let mut arguments = vec![
@@ -1651,19 +2672,20 @@ pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcom
             arguments.push("--progress".to_owned());
             arguments.push("--verbose".to_owned());
         }
-        let (output, staging) = if args.dry_run {
-            (directory.join(&name), None)
+        let prepared = if args.dry_run {
+            None
         } else {
-            let (output, staging) = prepared_directory(&directory, &name)?;
-            (output, Some(staging))
+            Some(prepared_directory(&directory, &name)?)
         };
+        let (output, staging, in_use) = split_prepared(prepared, &directory, &name);
         arguments.push(format!(
             "--pgdata={}",
             staging.as_deref().unwrap_or(&output).display()
         ));
-        run_program(
+        let outcome = run_program(
             &call,
             Job {
+                notes,
                 tool: "pg_basebackup",
                 program: "pg_basebackup",
                 arguments,
@@ -1671,6 +2693,7 @@ pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcom
                 staging,
                 is_output_directory: true,
                 cwd: None,
+                bindir: None,
                 dry_run: args.dry_run,
                 confirm: true,
                 destructive_reason: None,
@@ -1678,7 +2701,10 @@ pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcom
                 effect: DatabaseEffect::None,
             },
         )
-        .await
+        .await;
+        drop(in_use);
+        let added_report = file_report(&call, &outcome, "base backup", &name).await;
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
@@ -1689,6 +2715,20 @@ pub enum TransferMethod {
     Copy,
     Link,
     Clone,
+    CopyFileRange,
+    Swap,
+}
+
+impl TransferMethod {
+    pub(super) const fn flag_name(self) -> Option<&'static str> {
+        match self {
+            Self::Copy => None,
+            Self::Link => Some("--link"),
+            Self::Clone => Some("--clone"),
+            Self::CopyFileRange => Some("--copy-file-range"),
+            Self::Swap => Some("--swap"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -1723,65 +2763,93 @@ pub struct UpgradeCheckArgs {
     pub dry_run: bool,
 }
 
+pub(super) fn upgrade_arguments(
+    settings: &Settings,
+    args: &UpgradeCheckArgs,
+    user: &str,
+) -> Result<Vec<String>> {
+    let old_bindir = private_bindir(
+        "old_bindir",
+        absolute_directory("old_bindir", &args.old_bindir)?,
+    )?;
+    let old_datadir = absolute_directory("old_datadir", &args.old_datadir)?;
+    let new_datadir = absolute_directory("new_datadir", &args.new_datadir)?;
+    let new_bindir = if args.new_bindir.trim().is_empty() {
+        find_program(settings, "pg_upgrade")
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .ok_or_else(|| Error::HostBinaryMissing {
+                name: "pg_upgrade".to_owned(),
+            })?
+    } else {
+        private_bindir(
+            "new_bindir",
+            absolute_directory("new_bindir", &args.new_bindir)?,
+        )?
+    };
+    let mut arguments = vec![
+        format!("--old-bindir={}", old_bindir.display()),
+        format!("--new-bindir={}", new_bindir.display()),
+        format!("--old-datadir={}", old_datadir.display()),
+        format!("--new-datadir={}", new_datadir.display()),
+        format!("--username={user}"),
+    ];
+    for (flag_name, flag_value) in [
+        ("--old-port", &args.old_port),
+        ("--new-port", &args.new_port),
+    ] {
+        if let Some(port) = parse_integer(flag_name.trim_start_matches("--"), flag_value)? {
+            if !(1..=65_535).contains(&port) {
+                return Err(Error::ArgumentInvalid {
+                    argument: flag_name.trim_start_matches("--").to_owned(),
+                    detail: "a port between 1 and 65535 is required".to_owned(),
+                });
+            }
+            arguments.push(format!("{flag_name}={port}"));
+        }
+    }
+    arguments.extend(args.method.flag_name().map(str::to_owned));
+    if let Some(jobs) = parse_integer("jobs", &args.jobs)? {
+        arguments.push(format!("--jobs={}", jobs.clamp(1, 64)));
+    }
+    Ok(arguments)
+}
+
+pub(super) fn short_socket_folder() -> Result<tempfile::TempDir> {
+    let system_temp_folder = std::env::temp_dir();
+    tempfile::Builder::new()
+        .prefix("ownpg-")
+        .tempdir_in(&system_temp_folder)
+        .map_err(|source| Error::ConfigUnwritable {
+            path: system_temp_folder,
+            source,
+        })
+}
+
 pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = output_dir(&call)?;
-        let old_bindir = private_bindir(
-            "old_bindir",
-            absolute_directory("old_bindir", &args.old_bindir)?,
-        )?;
-        let old_datadir = absolute_directory("old_datadir", &args.old_datadir)?;
-        let new_datadir = absolute_directory("new_datadir", &args.new_datadir)?;
-        let new_bindir = if args.new_bindir.trim().is_empty() {
-            find_program(call.settings(), "pg_upgrade")
-                .and_then(|path| path.parent().map(Path::to_path_buf))
-                .ok_or_else(|| Error::HostBinaryMissing {
-                    name: "pg_upgrade".to_owned(),
-                })?
+        let user = call.engine().details().user;
+        let bindir = Some(PathBuf::from(args.new_bindir.trim()))
+            .filter(|folder| !folder.as_os_str().is_empty());
+        let mut arguments = vec!["--check".to_owned()];
+        arguments.extend(upgrade_arguments(call.settings(), &args, &user)?);
+        let sockets = if args.dry_run || cfg!(windows) {
+            None
         } else {
-            private_bindir(
-                "new_bindir",
-                absolute_directory("new_bindir", &args.new_bindir)?,
-            )?
+            Some(short_socket_folder()?)
         };
-        let details = call.engine().details().await;
-        let mut arguments = vec![
-            "--check".to_owned(),
-            format!("--old-bindir={}", old_bindir.display()),
-            format!("--new-bindir={}", new_bindir.display()),
-            format!("--old-datadir={}", old_datadir.display()),
-            format!("--new-datadir={}", new_datadir.display()),
-            format!("--username={}", details.user),
-        ];
-        for (flag_name, flag_value) in [
-            ("--old-port", &args.old_port),
-            ("--new-port", &args.new_port),
-        ] {
-            if let Some(port) = parse_integer(flag_name.trim_start_matches("--"), flag_value)? {
-                if !(1..=65_535).contains(&port) {
-                    return Err(Error::ArgumentInvalid {
-                        argument: flag_name.trim_start_matches("--").to_owned(),
-                        detail: "a port between 1 and 65535 is required".to_owned(),
-                    }
-                    .into());
-                }
-                arguments.push(format!("{flag_name}={port}"));
-            }
-        }
-        match args.method {
-            TransferMethod::Copy => {}
-            TransferMethod::Link => arguments.push("--link".to_owned()),
-            TransferMethod::Clone => arguments.push("--clone".to_owned()),
-        }
-        if let Some(jobs) = parse_integer("jobs", &args.jobs)? {
-            arguments.push(format!("--jobs={}", jobs.clamp(1, 64)));
-        }
+        arguments.extend(
+            sockets
+                .iter()
+                .map(|folder| format!("--socketdir={}", folder.path().display())),
+        );
         if call.progress.is_some() {
             arguments.push("--verbose".to_owned());
         }
-        run_program(
+        let outcome = run_program(
             &call,
             Job {
+                notes: Vec::new(),
                 tool: "pg_upgrade_check",
                 program: "pg_upgrade",
                 arguments,
@@ -1789,6 +2857,7 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
                 staging: None,
                 is_output_directory: false,
                 cwd: Some(directory),
+                bindir,
                 dry_run: args.dry_run,
                 confirm: true,
                 destructive_reason: None,
@@ -1796,25 +2865,42 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
                 effect: DatabaseEffect::None,
             },
         )
-        .await
+        .await;
+        drop(sockets);
+        let added_report = AddedReport::new(
+            "checked the two clusters; nothing was changed",
+            change::known_check(true, "pg_upgrade --check ended without an error"),
+            change::no_undo("a check changes nothing, so there is nothing to undo"),
+        )
+        .next(next_call(
+            &call,
+            tool_specs::PG_UPGRADE.name,
+            json!({"operation": "plan", "old_bindir": args.old_bindir, "new_bindir": args.new_bindir, "new_datadir": args.new_datadir}),
+            "see the whole way to the new version, step by step",
+        ));
+        change::add_report(&call, outcome, "", added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<DumpArgs, HostRun, _>(&tool_specs::PG_DUMP, DUMP_DESCRIPTION, dump)?,
-        route::<DumpallArgs, HostRun, _>(
+        route::<DumpArgs, WithChange<HostRun>, _>(&tool_specs::PG_DUMP, DUMP_DESCRIPTION, dump)?,
+        route::<DumpallArgs, WithChange<HostRun>, _>(
             &tool_specs::PG_DUMPALL_GLOBALS,
             DUMPALL_DESCRIPTION,
             dumpall_globals,
         )?,
-        route::<RestoreArgs, HostRun, _>(&tool_specs::PG_RESTORE, RESTORE_DESCRIPTION, restore)?,
-        route::<BasebackupArgs, HostRun, _>(
+        route::<RestoreArgs, WithChange<HostRun>, _>(
+            &tool_specs::PG_RESTORE,
+            RESTORE_DESCRIPTION,
+            restore,
+        )?,
+        route::<BasebackupArgs, WithChange<HostRun>, _>(
             &tool_specs::PG_BASEBACKUP,
             BASEBACKUP_DESCRIPTION,
             basebackup,
         )?,
-        route::<UpgradeCheckArgs, HostRun, _>(
+        route::<UpgradeCheckArgs, WithChange<HostRun>, _>(
             &tool_specs::PG_UPGRADE_CHECK,
             UPGRADE_CHECK_DESCRIPTION,
             upgrade_check,
@@ -1829,48 +2915,40 @@ mod tests {
     #[test]
     fn a_staging_file_is_removed_when_the_run_stops_early() {
         let directory = tempfile::tempdir().unwrap();
-        let (output, staging) = prepared_file(directory.path(), "app.dump").unwrap();
-        assert!(staging.exists());
+        let first = prepared_file(directory.path(), "app.dump").unwrap();
+        assert!(first.staging.exists() && !first.path.exists());
         drop(StagingGuard {
-            path: Some(staging.clone()),
+            path: Some(first.staging.clone()),
             is_directory: false,
         });
-        assert!(!staging.exists());
-        let (_, again) = prepared_file(directory.path(), "app.dump").unwrap();
-        assert_eq!(again, staging);
-        assert!(!output.exists());
+        assert!(!first.staging.exists());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn only_old_partial_outputs_are_swept() {
+    fn a_dump_that_was_killed_does_not_block_its_name_and_a_running_one_does() {
         let directory = tempfile::tempdir().unwrap();
-        let old_file = directory.path().join(format!("old.dump{PARTIAL_SUFFIX}"));
-        let old_directory = directory.path().join(format!("base{PARTIAL_SUFFIX}"));
-        let fresh = directory.path().join(format!("fresh.dump{PARTIAL_SUFFIX}"));
-        let finished = directory.path().join("done.dump");
-        std::fs::write(&old_file, "x").unwrap();
-        std::fs::create_dir(&old_directory).unwrap();
-        std::fs::write(old_directory.join("part"), "x").unwrap();
-        std::fs::write(&fresh, "x").unwrap();
-        std::fs::write(&finished, "x").unwrap();
-        let long_ago = std::time::SystemTime::now() - STALE_PARTIAL_AGE - Duration::from_secs(60);
-        for path in [&old_file, &finished] {
-            std::fs::File::options()
-                .write(true)
-                .open(path)
+        let running = prepared_file(directory.path(), "app.dump").unwrap();
+        let refused = prepared_file(directory.path(), "app.dump").unwrap_err();
+        assert!(refused.to_string().contains("right now"), "{refused}");
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(30);
+        let age = |path: &Path| {
+            std::fs::File::open(path)
                 .unwrap()
                 .set_modified(long_ago)
                 .unwrap();
-        }
-        std::fs::File::open(&old_directory)
-            .unwrap()
-            .set_modified(long_ago)
-            .unwrap();
-        sweep_stale_partials(directory.path());
-        assert!(!old_file.exists());
-        assert!(!old_directory.exists());
-        assert!(fresh.exists());
-        assert!(finished.exists());
+        };
+        age(&running.staging);
+        assert!(prepared_file(directory.path(), "app.dump").is_err());
+        drop(running);
+        assert!(prepared_file(directory.path(), "app.dump").is_ok());
+        let killed = prepared_directory(directory.path(), "base").unwrap();
+        std::fs::write(killed.staging.join("toc.dat"), "x").unwrap();
+        age(&killed.staging.join("toc.dat"));
+        age(&killed.staging);
+        drop(killed);
+        let again = prepared_directory(directory.path(), "base").unwrap();
+        assert!(!again.staging.join("toc.dat").exists());
     }
 
     #[test]
@@ -1920,11 +2998,21 @@ mod tests {
             (DatabaseEffect::None, None, true),
         ] {
             assert_eq!(
-                effect.is_settled(status),
+                effect.is_settled(status, false),
                 is_settled,
                 "{effect:?} {status:?}"
             );
         }
+        assert!(!atomic.is_settled(Some(&failed), true));
+        for line in [
+            "psql:a.sql:9: server closed the connection unexpectedly",
+            "pg_restore: error: could not execute query: FATAL:  terminating connection due to administrator command",
+        ] {
+            assert!(reports_lost_connection(line), "{line}");
+        }
+        assert!(!reports_lost_connection(
+            "ERROR:  relation \"t\" already exists"
+        ));
         let unknown = unknown_outcome(&Error::SubprocessFailed {
             program: "pg_restore".to_owned(),
             status: "killed after 1 seconds".to_owned(),
@@ -1938,28 +3026,98 @@ mod tests {
 
     #[test]
     fn a_restore_never_brings_back_the_approvals_table() {
-        let listing = ";\n; Archive created at 2026-12-22\n;  app ownpg_approvals \n\
-             215; 1259 16385 TABLE app orders owner\n\
-             216; 1259 16386 TABLE app ownpg_approvals owner\n";
-        let without = "215; 1259 16385 TABLE app orders owner\n; app ownpg_approvals x\n";
-        let check = |tables: &[&str], listing: &str| {
+        let check = |tables: &[&str]| {
             let tables: Vec<String> = tables.iter().map(|name| (*name).to_owned()).collect();
-            refuse_approvals_restore("app", &tables, listing, Mode::ReadWrite)
+            refuse_approvals_restore(&tables, Mode::ReadWrite)
         };
-        for (tables, listing) in [(&["orders", "ownpg_approvals"][..], ""), (&[][..], listing)] {
-            let refused = check(tables, listing).unwrap_err();
+        let refused = check(&["orders", "ownpg_approvals"]).unwrap_err();
+        assert_eq!(refused.id().as_str(), "statement.refused");
+        assert!(refused.to_string().contains("`tables`"), "{refused}");
+        check(&["orders"]).unwrap();
+        check(&[]).unwrap();
+    }
+
+    #[test]
+    fn a_name_is_never_read_as_a_connection_string() {
+        assert_eq!(connect_to("a=b"), "--dbname=dbname='a=b'");
+        assert_eq!(connect_to("it's \\"), "--dbname=dbname='it\\'s \\\\'");
+    }
+
+    #[test]
+    fn the_password_line_names_the_place_it_is_for() {
+        let vars = [("PGHOST", "db:1"), ("PGPORT", "5433")]
+            .map(|(name, given)| (name.to_owned(), given.to_owned()));
+        let lines = |changed: &[(&str, String)]| {
+            password_lines(&sign_in_addresses(&vars, SignIn::At(changed)), "ann", "p:w")
+        };
+        assert_eq!(lines(&[]), "db\\:1:5433:*:ann:p\\:w\n");
+        assert_eq!(
+            lines(&[("PGHOST", "/run/pg".to_owned())]),
+            "/run/pg:5433:*:ann:p\\:w\nlocalhost:5433:*:ann:p\\:w\n"
+        );
+        assert_eq!(
+            password_lines(&sign_in_addresses(&vars, SignIn::Anywhere), "ann", "x"),
+            "*:*:*:ann:x\n"
+        );
+    }
+
+    #[test]
+    fn a_plain_dump_is_read_before_psql_runs_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.sql");
+        let check = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            check_plain_file(&file, Approvals::Refused, Mode::ReadWrite)
+        };
+        check("\\restrict k\nCOPY app.t (a) FROM stdin;\n\\N\tx \\! id\n\\.\nSELECT 'a \\! b';\n\\unrestrict k\n")
+            .unwrap();
+        for (text, part) in [
+            ("\\! id\n", "psql command"),
+            ("SELECT 1 \\g |sh\n", "psql command"),
+            (
+                "SELECT 1\nCOPY a FROM stdin;\n\\! id\n\\.\n",
+                "psql command",
+            ),
+            ("COPY a FROM stdin;\n\\. \n'\n\\.\n\\! id\n", "psql command"),
+            (
+                "\u{feff}COPY a FROM stdin;\n'\n\\.\n\\! id\n",
+                "psql command",
+            ),
+            (
+                "CREATE TABLE app.ownpg_approvals (id text);\n",
+                "new_database",
+            ),
+        ] {
+            let refused = check(text).unwrap_err();
             assert_eq!(refused.id().as_str(), "statement.refused");
-            assert!(refused.to_string().contains("`tables`"), "{refused}");
+            assert!(refused.to_string().contains(part), "{refused}");
         }
-        check(&["orders"], listing).unwrap();
-        check(&[], without).unwrap();
+        check_plain_file(&file, Approvals::DroppedLater, Mode::ReadWrite).unwrap();
+        assert_eq!(archive_kind(&file).unwrap(), ArchiveKind::Plain);
+        std::fs::write(&file, b"PGDMP\x01").unwrap();
+        assert_eq!(archive_kind(&file).unwrap(), ArchiveKind::Listed);
+    }
+
+    #[test]
+    fn a_listing_loses_the_approvals_and_names_the_tables_that_must_come_back() {
+        let listing = ";\n; Archive created\n215; 1259 16385 TABLE app orders owner\n216; 1259 16386 TABLE app ownpg_approvals owner\n\
+             3400; 0 16386 TABLE DATA app ownpg_approvals owner\n3401; 0 16385 TABLE DATA app orders owner\n";
+        let (kept, has_left_out) = listing_without_approvals(listing);
+        assert!(has_left_out);
+        assert_eq!(
+            listed_tables(&kept),
+            [("app".to_owned(), "orders".to_owned())]
+        );
+        assert!(kept.contains(";3400;"), "{kept}");
+        assert!(!listing_without_approvals("1; 1259 1 TABLE app a o\n").1);
     }
 
     #[test]
     fn a_line_of_a_restore_is_withheld_while_rules_exist() {
         let line = "CONTEXT: COPY users, line 1: \"1 alice@example.com\"";
-        assert!(!shown_line(line.to_owned(), true).contains("alice"));
-        assert_eq!(shown_line(line.to_owned(), false), line);
+        assert!(!shown_line(line.as_bytes(), true).contains("alice"));
+        assert_eq!(shown_line(line.as_bytes(), false), line);
+        assert_eq!(shown_line(b"a \xff b\r", false), "a \u{fffd} b");
     }
 
     #[test]
@@ -2006,10 +3164,5 @@ mod tests {
         )
         .unwrap();
         assert!(find_program(&settings, "pg_dump").is_none());
-        assert!(is_output_dir_missing(&settings));
-    }
-
-    fn is_output_dir_missing(settings: &Settings) -> bool {
-        settings.output_dir.is_none()
     }
 }

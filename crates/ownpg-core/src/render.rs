@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use crate::classify::{self, Classification};
+use crate::config::Reach;
 use crate::error::{Error, Result};
 
 pub const IDENT_MAX_BYTES: usize = 63;
@@ -121,15 +122,16 @@ pub struct QualifiedName {
 }
 
 impl QualifiedName {
-    pub fn parse(argument: &str, sql: &str, scoped_schema: &str) -> Result<Self> {
-        let (schema, name) = split_name(sql, scoped_schema);
+    pub fn parse(argument: &str, sql: &str, reach: Reach<'_>) -> Result<Self> {
+        let (schema, name) = split_name(sql, reach.schema);
         validate_identifier(argument, &name)?;
         validate_identifier("schema", &schema)?;
-        if schema != scoped_schema && !classify::CATALOG_SCHEMAS.contains(&schema.as_str()) {
+        if !reach.admits(&schema) {
             return Err(Error::StatementRefused {
                 file: None,
                 rule: format!(
-                    "object outside scoped schema: `{schema}.{name}` (this server serves `{scoped_schema}`)"
+                    "object outside scoped schema: `{schema}.{name}` (this server serves `{}`)",
+                    reach.schema
                 ),
                 mode: "any".to_owned(),
             });
@@ -425,13 +427,16 @@ mod tests {
 
     #[test]
     fn qualified_names_stay_inside_the_scoped_schema() {
-        let name = QualifiedName::parse("table", "orders", "app").unwrap();
+        let name = QualifiedName::parse("table", "orders", Reach::limited_to("app")).unwrap();
         assert_eq!(name.sql(), "\"app\".\"orders\"");
-        let explicit = QualifiedName::parse("table", "app.\"Orders\"", "app").unwrap();
+        let explicit =
+            QualifiedName::parse("table", "app.\"Orders\"", Reach::limited_to("app")).unwrap();
         assert_eq!(explicit.name, "Orders");
-        let outside = QualifiedName::parse("table", "other.orders", "app").unwrap_err();
+        let outside =
+            QualifiedName::parse("table", "other.orders", Reach::limited_to("app")).unwrap_err();
         assert!(outside.to_string().contains("outside scoped schema"));
-        let catalog = QualifiedName::parse("table", "pg_catalog.pg_class", "app").unwrap();
+        let catalog =
+            QualifiedName::parse("table", "pg_catalog.pg_class", Reach::limited_to("app")).unwrap();
         assert_eq!(catalog.schema, "pg_catalog");
     }
 

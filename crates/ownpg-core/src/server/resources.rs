@@ -12,6 +12,8 @@ use crate::tools::{Call, Reply, ToolFailure};
 
 pub const SCHEMA_TEMPLATE: &str = "postgres://{database}/{schema}";
 pub const TABLE_TEMPLATE: &str = "postgres://{database}/{schema}/{table}";
+pub const TOOL_TEMPLATE: &str = "ownpg://tools/{name}";
+const TOOL_PREFIX: &str = "ownpg://tools/";
 pub const MIME_TYPE: &str = "application/json";
 pub const LIST_CAP: usize = 1_000;
 pub const COMMENT_CAP: usize = 200;
@@ -120,18 +122,30 @@ pub fn parse_uri(uri: &str, database: &str, schema: &str) -> Result<ResourceTarg
 }
 
 #[must_use]
+pub fn guided_tool(uri: &str) -> Option<&str> {
+    uri.strip_prefix(TOOL_PREFIX)
+        .filter(|name| !name.is_empty())
+}
+
+#[must_use]
 pub fn templates() -> Vec<ResourceTemplate> {
     vec![
         ResourceTemplate::new(SCHEMA_TEMPLATE, "schema")
             .with_title("Schema listing")
             .with_description(
-                "Every object in the scoped schema with its kind, owner, comment, size, and row estimate; the same JSON pg_list_objects returns.",
+                "Every object in the schema of the call with its kind, owner, comment, size, and row estimate; the same JSON pg_list_objects returns.",
             )
             .with_mime_type(MIME_TYPE),
         ResourceTemplate::new(TABLE_TEMPLATE, "table")
             .with_title("Table description")
             .with_description(
-                "Columns, constraints, indexes, triggers, and policies of one table, view, or materialized view in the scoped schema; the same JSON pg_describe returns.",
+                "Columns, constraints, indexes, triggers, and policies of one table, view, or materialized view in the schema of the call; the same JSON pg_describe returns.",
+            )
+            .with_mime_type(MIME_TYPE),
+        ResourceTemplate::new(TOOL_TEMPLATE, "tool")
+            .with_title("Guide of one tool")
+            .with_description(
+                "The full description of one tool, every argument, and the schema of its answer. The tool list holds the short form.",
             )
             .with_mime_type(MIME_TYPE),
     ]
@@ -151,12 +165,10 @@ impl ResourceTarget {
 pub fn list_templates(may_call: impl Fn(&str) -> bool) -> ListResourceTemplatesResult {
     let allowed = templates()
         .into_iter()
-        .filter(|template| {
-            may_call(if template.uri_template == SCHEMA_TEMPLATE {
-                LISTING_TOOL
-            } else {
-                DESCRIBING_TOOL
-            })
+        .filter(|template| match template.uri_template.as_str() {
+            SCHEMA_TEMPLATE => may_call(LISTING_TOOL),
+            TABLE_TEMPLATE => may_call(DESCRIBING_TOOL),
+            _ => true,
         })
         .collect();
     ListResourceTemplatesResult::with_all_items(allowed)
@@ -221,7 +233,7 @@ impl Server {
             listed_resources.push(
                 Resource::new(self.schema_resource_uri(), schema.clone())
                     .with_title(format!("Schema {schema}"))
-                    .with_description("Every object in the scoped schema.")
+                    .with_description("Every object in the schema of the call.")
                     .with_mime_type(MIME_TYPE),
             );
         }
@@ -268,6 +280,23 @@ impl Server {
         Ok(list_result)
     }
 
+    fn tool_guide(&self, uri: &str, name: &str) -> Result<ReadResourceResult, ErrorData> {
+        let route = self.route(name).ok_or_else(|| {
+            ErrorData::resource_not_found(
+                format!("no tool of this server is named {name}"),
+                Some(serde_json::json!({"uri": uri})),
+            )
+        })?;
+        let text = serde_json::to_string(&route.tool).map_err(|error| {
+            ErrorData::internal_error(format!("the guide could not be written: {error}"), None)
+        })?;
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(text, uri.to_owned()).with_mime_type(MIME_TYPE),
+        ])
+        .with_ttl_ms(LIST_TTL_MS)
+        .with_cache_scope(CacheScope::Private))
+    }
+
     pub async fn read_resource_item(
         &self,
         uri: &str,
@@ -276,6 +305,9 @@ impl Server {
         let settings = self.context.settings();
         if uri == crate::skill::SKILL_URI {
             return crate::skill::read(uri);
+        }
+        if let Some(name) = guided_tool(uri) {
+            return self.tool_guide(uri, name);
         }
         let target = parse_uri(uri, &settings.database.value, &settings.schema.value)?;
         let call = self.resource_call(principal);
@@ -433,6 +465,9 @@ mod tests {
         let templates = templates();
         assert_eq!(templates[0].uri_template, SCHEMA_TEMPLATE);
         assert_eq!(templates[1].uri_template, TABLE_TEMPLATE);
+        assert_eq!(templates[2].uri_template, TOOL_TEMPLATE);
+        assert_eq!(guided_tool("ownpg://tools/pg_dump"), Some("pg_dump"));
+        assert_eq!(guided_tool("ownpg://tools/"), None);
         let listed = list_templates(|_| true);
         assert_eq!(listed.ttl_ms, Some(LIST_TTL_MS));
         assert_eq!(listed.cache_scope, Some(CacheScope::Private));
@@ -448,9 +483,11 @@ mod tests {
         }
         let shown = |allowed: &str| list_templates(|tool| tool == allowed).resource_templates;
         let listing = shown(LISTING_TOOL);
-        assert_eq!(listing.len(), 1);
+        assert_eq!(listing.len(), 2);
         assert_eq!(listing[0].uri_template, SCHEMA_TEMPLATE);
-        assert_eq!(shown("pg_run_query").len(), 0);
+        let guides_only = shown("pg_run_query");
+        assert_eq!(guides_only.len(), 1);
+        assert_eq!(guides_only[0].uri_template, TOOL_TEMPLATE);
         let skill_only = list_skill_only();
         assert_eq!(skill_only.resources.len(), 1);
         assert_eq!(skill_only.resources[0].uri, crate::skill::SKILL_URI);

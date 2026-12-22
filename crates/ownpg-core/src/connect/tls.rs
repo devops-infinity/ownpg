@@ -389,6 +389,7 @@ mod tests {
             user: Resolved::preset("u".to_owned()),
             password: None,
             fallback_password: None,
+            password_file: None,
             sslmode: Resolved::new(mode, Origin::Flag),
             sslrootcert: rootcert.map(|path| Resolved::new(path.into(), Origin::Flag)),
             sslcert: None,

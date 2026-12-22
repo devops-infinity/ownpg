@@ -398,6 +398,11 @@ fn resolve_http_bindings(
     })
 }
 
+pub(crate) fn otel_endpoint(env: &Environment) -> Option<String> {
+    env.var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .map(|text| text.trim().to_owned())
+}
+
 fn resolve_http_caps(env: &Environment, http_entry: &HttpEntry) -> Result<HttpCapValues> {
     let body_cap = pick(
         None,
@@ -525,11 +530,11 @@ fn resolve_oauth(
             &format!("not a URL: {error}"),
         )
     })?;
-    if issuer_url.scheme() != "https" {
+    if !is_https_or_local(&issuer_url) {
         return Err(invalid(
             "http.oauth_issuer",
             &issuer.value,
-            "the issuer must use https",
+            "the issuer must use https, unless it is on a local address",
         ));
     }
     let jwks_url = pick(
@@ -550,18 +555,11 @@ fn resolve_oauth(
             &format!("not a URL: {error}"),
         )
     })?;
-    let jwks_loopback = jwks_parsed.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    if jwks_parsed.scheme() != "https" && !(jwks_parsed.scheme() == "http" && jwks_loopback) {
+    if !is_https_or_local(&jwks_parsed) {
         return Err(invalid(
             "http.oauth_jwks_url",
             &jwks_url.value,
-            "the JWKS URL must use https unless it points at the loopback interface",
+            "the JWKS URL must use https, unless it is on a local address",
         ));
     }
     let audience = pick(
@@ -575,6 +573,16 @@ fn resolve_oauth(
         jwks_url,
         audience,
     })
+}
+
+fn is_https_or_local(url: &url::Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => url
+            .host_str()
+            .is_some_and(crate::local_network::is_local_name),
+        _ => false,
+    }
 }
 
 pub fn resolve_http(
@@ -604,14 +612,7 @@ pub fn resolve_http(
         env.var("OWNPG_STATE_KEY_FILE").map(PathBuf::from),
         http_entry.state_key_file.clone(),
     );
-    let otel_endpoint = pick(
-        None,
-        env.var("OTEL_EXPORTER_OTLP_ENDPOINT")
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned),
-        http_entry.otel_endpoint.clone(),
-    );
+    let otel_endpoint = pick(None, otel_endpoint(env), http_entry.otel_endpoint.clone());
     let trusted_proxies = pick(
         None,
         env.var("OWNPG_TRUSTED_PROXIES").map(parse_list),
@@ -846,6 +847,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("proxy"), "{error}");
+    }
+
+    #[test]
+    fn a_sign_in_server_on_a_local_address_may_use_plain_http() {
+        let url = |text: &str| url::Url::parse(text).unwrap();
+        for local in [
+            "http://127.0.0.1:8080/realms/a",
+            "http://192.168.1.5/jwks",
+            "http://[fd00::1]/jwks",
+            "http://keycloak:8080/realms/a",
+            "http://auth.internal/jwks",
+            "https://auth.example.com/jwks",
+        ] {
+            assert!(is_https_or_local(&url(local)), "{local}");
+        }
+        for public in [
+            "http://auth.example.com/jwks",
+            "http://203.0.113.9/jwks",
+            "ftp://127.0.0.1/jwks",
+        ] {
+            assert!(!is_https_or_local(&url(public)), "{public}");
+        }
     }
 
     #[test]

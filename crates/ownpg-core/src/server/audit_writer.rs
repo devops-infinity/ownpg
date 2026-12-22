@@ -93,7 +93,7 @@ impl AuditWriter {
                 transport: self.transport,
                 principal: handle.principal,
                 principal_kind: kind,
-                database: self.settings.database.value.clone(),
+                database: handle.database,
                 schema: self.settings.schema.value.clone(),
                 statement_class: None,
                 statement_hash: None,

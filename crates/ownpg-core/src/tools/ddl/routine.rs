@@ -9,30 +9,19 @@ use crate::render::{
     validate_identifier,
 };
 use crate::tool_specs;
+use crate::tools::added_reports;
+use crate::tools::change;
 use crate::tools::{Call, Outcome, Route, route};
 
-const ROUTINE_DESCRIPTION: &str = "Create, replace, alter, rename, or drop a function or procedure in the scoped schema. create takes typed arguments, the return type, the language (sql or plpgsql, the only two allowed), the body, volatility, strictness, parallel safety, and security. A security definer routine gets search_path pinned to the scoped schema and pg_temp. drop is destructive and needs confirm: true or the confirmation prompt.";
+const ROUTINE_DESCRIPTION: &str = "Create, replace, alter, rename, or drop a function or procedure in the schema of the call. create takes typed arguments, the return type, the language (any that the database has and the role may use), the body, volatility, strictness, parallel safety, and security. A security definer routine gets search_path pinned to the schema of the call and pg_temp. drop is destructive and needs confirm: true or the confirmation prompt.";
 
-const ALLOWED_LANGUAGES: [&str; 2] = ["sql", "plpgsql"];
-
-fn safe_language(argument: &str, text: &str) -> Result<String> {
+fn language_name(argument: &str, text: &str) -> Result<String> {
     let trimmed = text.trim();
     validate_identifier(argument, trimmed)?;
-    let lowered = trimmed.to_ascii_lowercase();
-    if !ALLOWED_LANGUAGES.contains(&lowered.as_str()) {
-        return Err(Error::ArgumentInvalid {
-            argument: argument.to_owned(),
-            detail: format!(
-                "`{trimmed}` is not an allowed language; only sql and plpgsql are permitted, \
-                 since any other procedural language runs with the interpreter's own \
-                 capabilities, not the classifier's"
-            ),
-        });
-    }
-    Ok(lowered)
+    Ok(trimmed.to_ascii_lowercase())
 }
 
-const TRIGGER_DESCRIPTION: &str = "Create, drop, rename, enable, or disable a trigger on a table in the scoped schema, or create and drop an event trigger. create takes the timing, the events, the row or statement level, an optional WHEN condition, transition table names, and the trigger function with its arguments. drop is destructive and needs confirm: true or the confirmation prompt.";
+const TRIGGER_DESCRIPTION: &str = "Create, drop, rename, enable, or disable a trigger on a table in the schema of the call, or create and drop an event trigger. create takes the timing, the events, the row or statement level, an optional WHEN condition, transition table names, and the trigger function with its arguments. drop is destructive and needs confirm: true or the confirmation prompt.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -61,7 +50,7 @@ pub enum ArgumentMode {
     Variadic,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Argument {
     #[serde(default)]
@@ -282,7 +271,7 @@ fn routine_create(
             args.kind == RoutineKind::Procedure || !args.returns.trim().is_empty(),
         );
     missing.finish("create")?;
-    let language = safe_language("language", &args.language)?;
+    let language = language_name("language", &args.language)?;
     let mut sql = format!(
         "CREATE{} {word} {name}({})",
         if args.or_replace { " OR REPLACE" } else { "" },
@@ -443,7 +432,8 @@ fn routine_drop(
 
 pub fn routine(call: Call, args: RoutineArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let name = scoped_name(&call, "name", &args.name)?.sql();
+        let qualified = scoped_name(&call, "name", &args.name)?;
+        let name = qualified.sql();
         let word = match args.kind {
             RoutineKind::Function => "FUNCTION",
             RoutineKind::Procedure => "PROCEDURE",
@@ -455,16 +445,26 @@ pub fn routine(call: Call, args: RoutineArgs) -> BoxFuture<'static, Outcome> {
             RoutineOperation::Rename => routine_rename(&args, word, &signature)?,
             RoutineOperation::Drop => routine_drop(&args, word, &signature)?,
         };
-        run_ddl(
+        let before = added_reports::routine::routine_before(&call, &signature, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_routine",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::routine::routine(&call, &qualified, &signature, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -515,7 +515,9 @@ pub struct TriggerArgs {
     #[schemars(description = "Trigger name.")]
     pub name: String,
     #[serde(default)]
-    #[schemars(description = "The table, optionally schema-qualified (not for event triggers).")]
+    #[schemars(
+        description = "The table. enable and disable without one work on an event trigger."
+    )]
     pub table: String,
     #[serde(default)]
     #[schemars(description = "create: before, after, or instead_of.")]
@@ -700,17 +702,27 @@ fn trigger_rename(
     ))
 }
 
+fn event_trigger_state(trigger_name: &str, state: &str) -> (String, &'static [&'static str]) {
+    (
+        format!("ALTER EVENT TRIGGER {trigger_name} {state}"),
+        &["AlterEventTrigStmt"],
+    )
+}
+
 fn trigger_enable(
     call: &Call,
     args: &TriggerArgs,
     trigger_name: &str,
 ) -> Result<(String, &'static [&'static str])> {
-    let table = trigger_table(call, args, "enable")?;
     let mode = match args.enable_mode {
         EnableMode::Origin => "ENABLE",
         EnableMode::Replica => "ENABLE REPLICA",
         EnableMode::Always => "ENABLE ALWAYS",
     };
+    if args.table.trim().is_empty() {
+        return Ok(event_trigger_state(trigger_name, mode));
+    }
+    let table = trigger_table(call, args, "enable")?;
     Ok((
         format!("ALTER TABLE {table} {mode} TRIGGER {trigger_name}"),
         &["AlterTableStmt"],
@@ -722,6 +734,9 @@ fn trigger_disable(
     args: &TriggerArgs,
     trigger_name: &str,
 ) -> Result<(String, &'static [&'static str])> {
+    if args.table.trim().is_empty() {
+        return Ok(event_trigger_state(trigger_name, "DISABLE"));
+    }
     let table = trigger_table(call, args, "disable")?;
     Ok((
         format!("ALTER TABLE {table} DISABLE TRIGGER {trigger_name}"),
@@ -791,31 +806,45 @@ pub fn trigger(call: Call, args: TriggerArgs) -> BoxFuture<'static, Outcome> {
             TriggerOperation::CreateEvent => trigger_create_event(&call, &args, &trigger_name)?,
             TriggerOperation::DropEvent => trigger_drop_event(&args, &trigger_name)?,
         };
-        run_ddl(
+        let table = Some(args.table.trim())
+            .filter(|table| !table.is_empty())
+            .map(|table| scoped_name(&call, "table", table))
+            .transpose()?;
+        let before = added_reports::routine::trigger_before(&call, table.as_ref(), &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_trigger",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::routine::trigger(&call, table.as_ref(), &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<RoutineArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_ROUTINE,
-            ROUTINE_DESCRIPTION,
-            routine,
-        )?,
-        route::<TriggerArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_TRIGGER,
-            TRIGGER_DESCRIPTION,
-            trigger,
-        )?,
+        route::<
+            RoutineArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_ROUTINE, ROUTINE_DESCRIPTION, routine)?,
+        route::<
+            TriggerArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_TRIGGER, TRIGGER_DESCRIPTION, trigger)?,
     ])
 }
 
@@ -888,14 +917,12 @@ mod tests {
     }
 
     #[test]
-    fn only_sql_and_plpgsql_are_allowed_languages() {
-        assert_eq!(safe_language("language", "sql").unwrap(), "sql");
-        assert_eq!(safe_language("language", "PlPgSQL").unwrap(), "plpgsql");
-        for unsafe_language in ["plpythonu", "plperlu", "c", "plv8", "sh"] {
-            assert!(
-                safe_language("language", unsafe_language).is_err(),
-                "{unsafe_language} should not be an allowed language"
-            );
-        }
+    fn postgresql_decides_about_the_language() {
+        assert_eq!(language_name("language", "PlPgSQL").unwrap(), "plpgsql");
+        assert_eq!(
+            language_name("language", " plpython3u ").unwrap(),
+            "plpython3u"
+        );
+        assert!(language_name("language", "").is_err());
     }
 }

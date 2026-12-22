@@ -591,16 +591,9 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
         .await;
     assert_eq!(two_tables["rows"][0][0], 2);
 
-    let drop_tables_needs_confirm = rig
-        .failed(
-            "pg_publication",
-            json!({"operation": "drop_tables", "name": "orders_pub", "tables": ["customers"]}),
-        )
-        .await;
-    assert_eq!(drop_tables_needs_confirm["code"], "confirmation.required");
     rig.ok(
         "pg_publication",
-        json!({"operation": "drop_tables", "name": "orders_pub", "tables": ["customers"], "confirm": true}),
+        json!({"operation": "drop_tables", "name": "orders_pub", "tables": ["customers"]}),
     )
     .await;
     let back_to_one = rig
@@ -616,16 +609,9 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
         json!({"operation": "add_tables", "name": "orders_pub", "tables": ["customers"]}),
     )
     .await;
-    let set_tables_needs_confirm = rig
-        .failed(
-            "pg_publication",
-            json!({"operation": "set_tables", "name": "orders_pub", "tables": ["orders"]}),
-        )
-        .await;
-    assert_eq!(set_tables_needs_confirm["code"], "confirmation.required");
     rig.ok(
         "pg_publication",
-        json!({"operation": "set_tables", "name": "orders_pub", "tables": ["orders"], "confirm": true}),
+        json!({"operation": "set_tables", "name": "orders_pub", "tables": ["orders"]}),
     )
     .await;
     let replaced = rig
@@ -647,20 +633,13 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
         json!({"operation": "set_owner", "name": "orders_pub_v2", "owner": scratch.user.clone()}),
     )
     .await;
-    let unconfirmed = rig
+    let all_tables = rig
         .failed(
             "pg_publication",
             json!({"operation": "create", "name": "everything_pub", "for_all_tables": true}),
         )
         .await;
-    assert_eq!(unconfirmed["code"], "confirmation.required");
-    let all_tables = rig
-        .failed(
-            "pg_publication",
-            json!({"operation": "create", "name": "everything_pub", "for_all_tables": true, "confirm": true}),
-        )
-        .await;
-    assert_eq!(all_tables["code"], "sql.failed");
+    assert_eq!(all_tables["code"], "privilege.missing");
     assert_eq!(all_tables["sqlstate"], "42501");
     let drop_needs_confirm_pub = rig
         .failed(

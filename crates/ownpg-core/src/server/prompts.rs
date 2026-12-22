@@ -5,7 +5,7 @@ use rmcp::model::{
 };
 
 use super::resources::TABLE_TEMPLATE;
-use super::{LIST_TTL_MS, Server};
+use super::{LIST_TTL_MS, Server, jobs};
 use crate::error::Error;
 
 pub const DIAGNOSE_SLOW_QUERY: &str = "diagnose_slow_query";
@@ -25,10 +25,10 @@ const COLUMNS_SQL: &str = "SELECT DISTINCT a.attname::text FROM pg_catalog.pg_at
 
 #[must_use]
 pub fn prompts() -> Vec<Prompt> {
-    vec![
+    let mut prompts = vec![
         Prompt::new(
             DIAGNOSE_SLOW_QUERY,
-            Some("Find out why one SQL statement is slow and what would make it faster, using the plan, the table descriptions, and the index health of the scoped schema."),
+            Some("Find out why one SQL statement is slow and what would make it faster, using the plan, the table descriptions, and the index health of the schema of the call."),
             Some(vec![
                 PromptArgument::new("sql")
                     .with_description("The slow statement, exactly as the application runs it.")
@@ -44,7 +44,7 @@ pub fn prompts() -> Vec<Prompt> {
             Some("Review the indexes of one table: which ones are unused, duplicated, invalid, or missing for the workload, and which changes are safe."),
             Some(vec![
                 PromptArgument::new("table")
-                    .with_description("A table in the scoped schema.")
+                    .with_description("A table in the schema of the call.")
                     .with_required(true),
             ]),
         )
@@ -65,7 +65,9 @@ pub fn prompts() -> Vec<Prompt> {
             ]),
         )
         .with_title("Plan a safe column change"),
-    ]
+    ];
+    prompts.extend(jobs::prompts());
+    prompts
 }
 
 #[must_use]
@@ -74,7 +76,7 @@ pub fn required_tools(prompt: &str) -> &'static [&'static str] {
         DIAGNOSE_SLOW_QUERY => &["pg_explain", "pg_describe"],
         REVIEW_INDEXES => &["pg_describe"],
         PLAN_COLUMN_CHANGE => &["pg_describe", "pg_doctor"],
-        _ => &[],
+        job => jobs::required_tools(job),
     }
 }
 
@@ -205,17 +207,47 @@ impl Server {
                     ),
                 )
             }
-            other => {
-                return Err(ErrorData::invalid_params(
-                    format!("prompt not found: {other}"),
-                    None,
-                ));
-            }
+            other => self.job_plan(other, request)?,
         };
         Ok(
             GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
                 .with_description(description),
         )
+    }
+
+    fn job_plan(
+        &self,
+        name: &str,
+        request: &GetPromptRequestParams,
+    ) -> Result<(String, String), ErrorData> {
+        let Some(prompt) = jobs::prompts()
+            .into_iter()
+            .find(|prompt| prompt.name == name)
+        else {
+            return Err(ErrorData::invalid_params(
+                format!("prompt not found: {name}"),
+                None,
+            ));
+        };
+        for wanted in prompt.arguments.iter().flatten() {
+            if wanted.required == Some(true) {
+                required(request, &wanted.name)?;
+            }
+        }
+        let settings = self.context.settings();
+        let job_context = jobs::JobContext {
+            database: settings.database.value.clone(),
+            schema: settings.schema.value.clone(),
+            is_limited: settings.reach().is_limit,
+            has_backup_policy: crate::tools::backup_lifecycle::has_policy(&settings.paths.data_dir),
+        };
+        let given = |argument_name: &str| argument(request, argument_name);
+        let loaded = self.loaded_names();
+        let steps = jobs::steps(name, &job_context, given).unwrap_or_default();
+        let text = jobs::text(&jobs::goal(name, &job_context, given), &steps, |tool| {
+            loaded.contains(&tool)
+        });
+        Ok((prompt.description.unwrap_or_default(), text))
     }
 
     pub async fn completion(
@@ -329,12 +361,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_three_prompts_declare_their_required_arguments() {
+    fn the_prompts_declare_their_required_arguments() {
         let prompts = prompts();
         let names: Vec<&str> = prompts.iter().map(|prompt| prompt.name.as_str()).collect();
         assert_eq!(
             names,
-            [DIAGNOSE_SLOW_QUERY, REVIEW_INDEXES, PLAN_COLUMN_CHANGE]
+            [
+                &[DIAGNOSE_SLOW_QUERY, REVIEW_INDEXES, PLAN_COLUMN_CHANGE][..],
+                &jobs::ALL[..]
+            ]
+            .concat()
         );
         let required_prompts: Vec<Vec<&str>> = prompts
             .iter()
@@ -354,7 +390,13 @@ mod tests {
             [
                 vec!["sql"],
                 vec!["table"],
-                vec!["table", "column", "change"]
+                vec!["table", "column", "change"],
+                vec!["name"],
+                vec!["change"],
+                vec!["loss"],
+                vec![],
+                vec![],
+                vec!["name"],
             ]
         );
         let listed = list_prompts(|_| true);

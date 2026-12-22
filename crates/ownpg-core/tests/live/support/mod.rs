@@ -35,6 +35,7 @@ pub(crate) struct Scratch {
     pub(crate) user: String,
     _dir: tempfile::TempDir,
     pub(crate) paths: AppPaths,
+    clean_up: std::sync::Mutex<Vec<String>>,
 }
 
 pub(crate) fn maintenance_dsn() -> Option<String> {
@@ -89,10 +90,34 @@ pub(crate) async fn scratch() -> Option<Scratch> {
         user,
         _dir: directory,
         paths,
+        clean_up: std::sync::Mutex::new(Vec::new()),
     })
 }
 
 impl Scratch {
+    pub(crate) fn other_database(&self, ending: &str) -> String {
+        let name = format!("{}_{ending}", self.database);
+        self.at_the_end(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+        name
+    }
+
+    pub(crate) fn at_the_end(&self, statement: String) {
+        self.clean_up.lock().unwrap().push(statement);
+    }
+
+    pub(crate) async fn client_of(&self, database: &str) -> tokio_postgres::Client {
+        let mut config: tokio_postgres::Config = self
+            .maintenance_dsn
+            .parse()
+            .expect("OWNPG_TEST_DSN is a libpq connection string");
+        config.dbname(database);
+        let (client, connection) = config.connect(NoTls).await.expect("the database answers");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+    }
+
     pub(crate) fn environment(&self) -> Environment {
         let mut vars = BTreeMap::new();
         vars.insert("OWNPG_DATABASE".to_owned(), self.database.clone());
@@ -158,6 +183,11 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let dsn = self.maintenance_dsn.clone();
         let database = self.database.clone();
+        let mut databases = std::mem::take(&mut *self.clean_up.lock().unwrap());
+        databases.reverse();
+        let (databases, rest): (Vec<String>, Vec<String>) = databases
+            .into_iter()
+            .partition(|statement| statement.starts_with("DROP DATABASE"));
         let cleanup = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -173,22 +203,31 @@ impl Drop for Scratch {
                 tokio::spawn(async move {
                     let _ = connection.await;
                 });
-                let statement = format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)");
-                let mut dropped = client.batch_execute(&statement).await;
-                for _ in 0..AUTOVACUUM_RETRIES {
-                    if dropped.is_ok() {
-                        break;
+                let own = format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)");
+                let mut failed_statements = Vec::new();
+                for statement in databases.into_iter().chain([own]).chain(rest) {
+                    let mut done = client.batch_execute(&statement).await;
+                    for _ in 0..AUTOVACUUM_RETRIES {
+                        if done.is_ok() || !statement.starts_with("DROP DATABASE") {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        done = client.batch_execute(&statement).await;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    dropped = client.batch_execute(&statement).await;
+                    if let Err(error) = done {
+                        failed_statements.push(format!("`{statement}`: {error:?}"));
+                    }
                 }
-                dropped.unwrap_or_else(|error| panic!("{database} is left behind: {error:?}"));
+                assert!(
+                    failed_statements.is_empty(),
+                    "left behind: {failed_statements:#?}"
+                );
             });
         });
         let cleaned = cleanup.join();
         assert!(
             cleaned.is_ok() || std::thread::panicking(),
-            "the scratch database was not dropped"
+            "the test left something behind on the server"
         );
     }
 }

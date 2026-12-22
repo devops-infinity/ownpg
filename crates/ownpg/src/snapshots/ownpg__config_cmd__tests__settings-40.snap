@@ -3,9 +3,9 @@ source: crates/ownpg/src/config_cmd.rs
 expression: shown
 ---
 General:
-  mode: read-only
+  mode: read-write
       source: built-in default
-  allow_masking_changes: false
+  allow_masking_changes: true
       source: built-in default
 
 Connection:

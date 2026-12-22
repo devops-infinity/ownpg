@@ -1,7 +1,7 @@
 use serde::Serialize;
 use tokio_postgres::Row;
 
-use crate::classify::CATALOG_SCHEMAS;
+use crate::config::Reach;
 use crate::engine::Engine;
 use crate::error::{Error, Result};
 
@@ -80,14 +80,15 @@ pub struct ResolvedRelation {
     pub oid: u32,
 }
 
-pub fn check_scope(schema: &str, scoped: &str) -> Result<()> {
-    if schema == scoped || CATALOG_SCHEMAS.contains(&schema) {
+pub fn check_scope(schema: &str, reach: Reach<'_>) -> Result<()> {
+    if reach.admits(schema) {
         return Ok(());
     }
     Err(Error::StatementRefused {
         file: None,
         rule: format!(
-            "object outside scoped schema: schema `{schema}` (this server serves `{scoped}`)"
+            "object outside scoped schema: schema `{schema}` (this server serves `{}`)",
+            reach.schema
         ),
         mode: "any".to_owned(),
     })
@@ -114,7 +115,7 @@ pub async fn resolve_relation(
     let relname: String = read_column(row, 1)?;
     let relkind: String = read_column(row, 2)?;
     let oid: i64 = read_column(row, 3)?;
-    check_scope(&schema, &engine.settings().schema.value)?;
+    check_scope(&schema, engine.settings().reach())?;
     let kind = ObjectType::from_relkind(&relkind)
         .ok_or_else(|| relation_kind(argument, name, &relkind))?;
     Ok(ResolvedRelation {
@@ -138,7 +139,7 @@ pub fn read_column<'a, T: tokio_postgres::types::FromSql<'a>>(
 fn relation_missing(argument: &str, name: &str) -> Error {
     Error::ArgumentInvalid {
         argument: argument.to_owned(),
-        detail: format!("`{name}` names no relation in the scoped schema"),
+        detail: format!("`{name}` names no relation in the schema of the call"),
     }
 }
 
@@ -519,7 +520,7 @@ pub struct RoutineDescription {
 pub async fn describe_routines(engine: &Engine, name: &str) -> Result<Vec<RoutineDescription>> {
     let scoped = engine.settings().schema.value.clone();
     let (schema, bare) = crate::render::split_name(name, &scoped);
-    check_scope(&schema, &scoped)?;
+    check_scope(&schema, engine.settings().reach())?;
     let mut buffer = Vec::new();
     for row in engine
         .catalog_rows(
@@ -584,7 +585,7 @@ pub struct TypeDescription {
 pub async fn describe_type(engine: &Engine, name: &str) -> Result<TypeDescription> {
     let scoped = engine.settings().schema.value.clone();
     let (schema, bare) = crate::render::split_name(name, &scoped);
-    check_scope(&schema, &scoped)?;
+    check_scope(&schema, engine.settings().reach())?;
     let rows = engine
         .catalog_rows(
             "SELECT t.oid::int8, t.typtype::text, pg_catalog.obj_description(t.oid, 'pg_type'), \
@@ -893,10 +894,10 @@ mod tests {
 
     #[test]
     fn the_scope_check_admits_the_catalogs_and_the_scoped_schema_only() {
-        check_scope("app", "app").unwrap();
-        check_scope("pg_catalog", "app").unwrap();
-        check_scope("information_schema", "app").unwrap();
-        let error = check_scope("other", "app").unwrap_err();
+        check_scope("app", Reach::limited_to("app")).unwrap();
+        check_scope("pg_catalog", Reach::limited_to("app")).unwrap();
+        check_scope("information_schema", Reach::limited_to("app")).unwrap();
+        let error = check_scope("other", Reach::limited_to("app")).unwrap_err();
         assert!(error.to_string().contains("outside scoped schema"));
     }
 
@@ -905,7 +906,7 @@ mod tests {
         let error = relation_missing("table", "missing");
         assert_eq!(
             error.to_string(),
-            "the argument `table` is not usable: `missing` names no relation in the scoped schema"
+            "the argument `table` is not usable: `missing` names no relation in the schema of the call"
         );
         let kind = relation_kind("name", "events", "c");
         assert!(kind.to_string().contains("the argument `name`"));

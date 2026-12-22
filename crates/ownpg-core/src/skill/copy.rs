@@ -1,5 +1,5 @@
 use std::io::{ErrorKind, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{SKILL_DOCUMENT, SKILL_FILE_NAME, SKILL_NAME};
 use crate::error::{Error, Result};
@@ -9,6 +9,7 @@ use crate::tool_specs::version_triple;
 pub const SKILL_BUILD_RECORD: &str = ".ownpg-skill-build";
 const RECORD_CAP_BYTES: u64 = 256;
 const COPY_CAP_BYTES: u64 = 1_048_576;
+const LINK_CAP: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillClient {
@@ -57,7 +58,6 @@ pub enum SkillCopy {
     Current,
     Differs,
     Newer { build: String },
-    Link { path: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +95,22 @@ impl SkillPlace {
     }
 
     pub(super) fn file(&self) -> PathBuf {
-        self.skills_folder.join(SKILL_NAME).join(SKILL_FILE_NAME)
+        let file = self.skills_folder.join(SKILL_NAME).join(SKILL_FILE_NAME);
+        let has_link = self
+            .client_folder
+            .iter()
+            .cloned()
+            .chain([
+                self.skills_folder.clone(),
+                self.skills_folder.join(SKILL_NAME),
+                file.clone(),
+            ])
+            .any(|path| path.is_symlink());
+        if has_link {
+            behind_links(&file, LINK_CAP).unwrap_or(file)
+        } else {
+            file
+        }
     }
 
     pub(super) fn record_file(&self) -> Option<PathBuf> {
@@ -103,61 +118,66 @@ impl SkillPlace {
             .then(|| self.skills_folder.join(SKILL_BUILD_RECORD))
     }
 
-    pub(super) fn recorded_build(&self, content: &[u8]) -> Option<String> {
+    fn build_record(&self) -> Option<(String, String)> {
         let file = self.record_file()?;
         if !std::fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
             return None;
         }
-        let record_bytes = read_capped(&file, RECORD_CAP_BYTES).ok()??;
-        let record = String::from_utf8(record_bytes).ok()?;
-        record
-            .lines()
-            .next()
-            .filter(|build| record == record_text(build, content))
-            .map(str::to_owned)
+        let build_record = String::from_utf8(read_capped(&file, RECORD_CAP_BYTES).ok()??).ok()?;
+        let (build, digest) = build_record.strip_suffix('\n')?.split_once("\nsha256:")?;
+        let is_whole = version_triple(build).is_some() && !digest.contains('\n');
+        is_whole.then(|| (build.to_owned(), digest.to_owned()))
+    }
+
+    pub(super) fn recorded_build(&self, skill_bytes: &[u8]) -> Option<String> {
+        self.build_record()
+            .filter(|(_, digest)| *digest == sha256_hex(skill_bytes))
+            .map(|(build, _)| build)
     }
 
     pub(super) fn inspect(&self) -> Result<SkillCopy> {
         let file = self.file();
-        let unreadable = |path: &Path, source: std::io::Error| Error::ConfigUnreadable {
-            path: path.to_path_buf(),
+        let unreadable = |source: std::io::Error| Error::ConfigUnreadable {
+            path: file.clone(),
             source,
         };
-        let guarded_paths = self.client_folder.iter().cloned().chain([
-            self.skills_folder.clone(),
-            self.skills_folder.join(SKILL_NAME),
-            file.clone(),
-        ]);
-        let mut is_regular_file = false;
-        for path in guarded_paths {
-            match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Ok(SkillCopy::Link { path });
-                }
-                Ok(metadata) => is_regular_file = metadata.is_file(),
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return Ok(SkillCopy::Missing);
-                }
-                Err(error) => return Err(unreadable(&path, error)),
+        match std::fs::metadata(&file) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(unreadable(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "it is not a regular file",
+                )));
             }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(SkillCopy::Missing),
+            Err(error) => return Err(unreadable(error)),
         }
-        if !is_regular_file {
-            return Err(unreadable(
-                &file,
-                std::io::Error::new(ErrorKind::InvalidInput, "it is not a regular file"),
-            ));
+        let present = read_capped(&file, COPY_CAP_BYTES).map_err(unreadable)?;
+        if present.as_deref() == Some(SKILL_DOCUMENT.as_bytes()) {
+            return Ok(SkillCopy::Current);
         }
-        let present =
-            read_capped(&file, COPY_CAP_BYTES).map_err(|error| unreadable(&file, error))?;
-        Ok(match present {
-            Some(present) if present == SKILL_DOCUMENT.as_bytes() => SkillCopy::Current,
-            Some(present) => self
-                .recorded_build(&present)
-                .filter(|build| is_newer_build(build))
-                .map_or(SkillCopy::Differs, |build| SkillCopy::Newer { build }),
-            None => SkillCopy::Differs,
+        Ok(match self.build_record() {
+            Some((build, _)) if is_newer_build(&build) => SkillCopy::Newer { build },
+            _ => SkillCopy::Differs,
         })
     }
+}
+
+fn behind_links(path: &Path, links_left: usize) -> Option<PathBuf> {
+    let mut real_path = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            real_path.pop();
+            continue;
+        }
+        let folder = real_path.clone();
+        real_path.push(part);
+        if real_path.is_symlink() {
+            let target = std::fs::read_link(&real_path).ok()?;
+            real_path = behind_links(&folder.join(target), links_left.checked_sub(1)?)?;
+        }
+    }
+    Some(real_path)
 }
 
 pub(super) fn record_text(build: &str, content: &[u8]) -> String {
@@ -294,7 +314,12 @@ mod tests {
             }
         );
         std::fs::write(&file, "edited after the newer build\n").expect("the edit");
-        assert_eq!(inspect(home.path()).expect("edited"), SkillCopy::Differs);
+        assert_eq!(
+            inspect(home.path()).expect("edited"),
+            SkillCopy::Newer {
+                build: NEWER_BUILD.to_owned()
+            }
+        );
     }
 
     #[test]
@@ -330,7 +355,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_anywhere_between_the_home_and_the_skill_file_is_named() {
+    fn a_link_anywhere_between_the_home_and_the_skill_file_leads_to_the_real_place() {
         for linked in [
             ".claude",
             ".claude/skills",
@@ -338,15 +363,37 @@ mod tests {
             ".claude/skills/ownpg/SKILL.md",
         ] {
             let home = tempfile::tempdir().expect("a temporary home");
-            let link = home.path().join(linked);
+            let root = home.path().canonicalize().expect("the real home");
+            let link = root.join(linked);
             std::fs::create_dir_all(link.parent().expect("a parent")).expect("the parent");
-            std::os::unix::fs::symlink(home.path().join("absent"), &link).expect("the link");
+            std::os::unix::fs::symlink(root.join("real"), &link).expect("the link");
+            let rest = Path::new(".claude/skills/ownpg/SKILL.md")
+                .strip_prefix(linked)
+                .expect("the rest of the path");
+            let expected: PathBuf = root
+                .join("real")
+                .components()
+                .chain(rest.components())
+                .collect();
+            let place = SkillPlace::of_client(SkillClient::Claude, &root);
+            assert_eq!(place.file(), expected, "{linked}");
             assert_eq!(
-                inspect(home.path()).expect("a link"),
-                SkillCopy::Link { path: link },
+                inspect(&root).expect("a link"),
+                SkillCopy::Missing,
                 "{linked}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_point_at_each_other_end_in_an_error() {
+        let home = tempfile::tempdir().expect("a temporary home");
+        let skills = home.path().join(".claude/skills");
+        std::fs::create_dir_all(&skills).expect("the skills folder");
+        std::os::unix::fs::symlink("other", skills.join("ownpg")).expect("one link");
+        std::os::unix::fs::symlink("ownpg", skills.join("other")).expect("its partner");
+        assert!(inspect(home.path()).is_err());
     }
 
     #[cfg(unix)]

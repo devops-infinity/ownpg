@@ -3,8 +3,8 @@ source: crates/ownpg/src/cli.rs
 expression: "page_text(&pages(80, true))"
 ---
 ===== ownpg =====
-OwnPG serves one PostgreSQL database and one schema to an AI client over the
-Model Context Protocol, in read-only, write-only, or read-write mode.
+OwnPG serves a PostgreSQL server to an AI client over the Model Context
+Protocol, in read-write (the default), read-only, or write-only mode.
 
 With no command, ownpg serves over stdio with the default settings.
 
@@ -92,8 +92,8 @@ Usage: ownpg serve [OPTIONS]
 
 Examples:
   ownpg serve -d app
-  ownpg serve -d app -m read-write --tools write,transactions
-  ownpg serve -d app -m read-only --ssh deploy@bastion.example
+  ownpg serve -d app -m read-only
+  ownpg serve -d app --ssh deploy@bastion.example
   ownpg serve -d app --http --auth bearer --bind 127.0.0.1:8765
 
 Connection:
@@ -102,7 +102,9 @@ Connection:
           Variable: OWNPG_DATABASE.
 
   -s, --schema <NAME>
-          Schema that every call is held to. The default is public.
+          Default schema of a call. When you set it, every call is held to it.
+          Without it, public is the default and every schema the role can reach
+          is open.
           Variable: OWNPG_SCHEMA.
 
   -p, --profile <NAME>
@@ -132,12 +134,13 @@ Connection:
 
 Access:
   -m, --mode <MODE>
-          Access mode for this run. The default is read-only.
+          Access mode for this run. The default is read-write; read-only holds
+          every statement to reading.
           Values: read-only, write-only, read-write. Variable: OWNPG_MODE.
 
       --tools <GROUPS>
-          Extra tool groups to load, separated by commas: write, transactions,
-          ddl, roles, maintenance, monitoring, host.
+          Load fewer tool groups than the mode allows, separated by commas:
+          write, transactions, ddl, roles, maintenance, monitoring, host.
           Variable: OWNPG_TOOLS.
 
       --strict-role
@@ -186,7 +189,8 @@ Audit and files:
 
       --output-dir <DIR>
           Directory that the tools which run a PostgreSQL program write their
-          files into.
+          files into. The default is a folder per database in the data
+          directory.
           Variable: OWNPG_OUTPUT_DIR.
 
 Global options:
@@ -257,7 +261,9 @@ Connection:
           Variable: OWNPG_DATABASE.
 
   -s, --schema <NAME>
-          Schema that every call is held to. The default is public.
+          Default schema of a call. When you set it, every call is held to it.
+          Without it, public is the default and every schema the role can reach
+          is open.
           Variable: OWNPG_SCHEMA.
 
   -p, --profile <NAME>
@@ -287,12 +293,13 @@ Connection:
 
 Access:
   -m, --mode <MODE>
-          Access mode for this run. The default is read-only.
+          Access mode for this run. The default is read-write; read-only holds
+          every statement to reading.
           Values: read-only, write-only, read-write. Variable: OWNPG_MODE.
 
       --tools <GROUPS>
-          Extra tool groups to load, separated by commas: write, transactions,
-          ddl, roles, maintenance, monitoring, host.
+          Load fewer tool groups than the mode allows, separated by commas:
+          write, transactions, ddl, roles, maintenance, monitoring, host.
           Variable: OWNPG_TOOLS.
 
       --strict-role
@@ -515,7 +522,9 @@ Connection:
           Variable: OWNPG_DATABASE.
 
   -s, --schema <NAME>
-          Schema that every call is held to. The default is public.
+          Default schema of a call. When you set it, every call is held to it.
+          Without it, public is the default and every schema the role can reach
+          is open.
           Variable: OWNPG_SCHEMA.
 
   -p, --profile <NAME>
@@ -545,12 +554,13 @@ Connection:
 
 Access:
   -m, --mode <MODE>
-          Access mode for this run. The default is read-only.
+          Access mode for this run. The default is read-write; read-only holds
+          every statement to reading.
           Values: read-only, write-only, read-write. Variable: OWNPG_MODE.
 
       --tools <GROUPS>
-          Extra tool groups to load, separated by commas: write, transactions,
-          ddl, roles, maintenance, monitoring, host.
+          Load fewer tool groups than the mode allows, separated by commas:
+          write, transactions, ddl, roles, maintenance, monitoring, host.
           Variable: OWNPG_TOOLS.
 
       --strict-role
@@ -1303,7 +1313,6 @@ Usage: ownpg skill install [OPTIONS]
 Examples:
   ownpg skill install --to auto
   ownpg skill install --to claude --dry-run
-  ownpg skill install --to claude --force
 
 Options:
       --to <TARGET>
@@ -1311,10 +1320,6 @@ Options:
           (~/.agents/skills), commandcode (~/.commandcode/skills), auto (every
           tool whose folder exists), or the absolute path of a skills folder.
           Default: auto.
-
-      --force
-          Replace a copy whose content differs, also one that a newer build
-          wrote. It needs one named target.
 
       --dry-run
           Say what would change and write nothing.

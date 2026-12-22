@@ -55,13 +55,13 @@ Usage: ownpg serve [OPTIONS]
 
 Examples:
   ownpg serve -d app
-  ownpg serve -d app -m read-write --tools write,transactions
-  ownpg serve -d app -m read-only --ssh deploy@bastion.example
+  ownpg serve -d app -m read-only
+  ownpg serve -d app --ssh deploy@bastion.example
   ownpg serve -d app --http --auth bearer --bind 127.0.0.1:8765
 
 Connection:
   -d, --database <NAME>     Database to use
-  -s, --schema <NAME>       Schema for every call (default: public)
+  -s, --schema <NAME>       Default schema, and the only one if set
   -p, --profile <NAME>      Profile to read from the profile file
       --host <HOST>         Host name, address, or socket directory
       --port <PORT>         TCP port, or the socket file suffix
@@ -70,8 +70,8 @@ Connection:
       --sslrootcert <FILE>  Root certificate file, or system
 
 Access:
-  -m, --mode <MODE>     read-only, write-only, or read-write
-      --tools <GROUPS>  Extra tool groups to load, such as write,ddl
+  -m, --mode <MODE>     read-write (default), read-only, or write-only
+      --tools <GROUPS>  Load only these tool groups (default: all)
       --strict-role     Refuse to start on a superuser role
 
 SSH tunnel:
@@ -119,7 +119,7 @@ Options:
 
 Connection:
   -d, --database <NAME>     Database to use
-  -s, --schema <NAME>       Schema for every call (default: public)
+  -s, --schema <NAME>       Default schema, and the only one if set
   -p, --profile <NAME>      Profile to read from the profile file
       --host <HOST>         Host name, address, or socket directory
       --port <PORT>         TCP port, or the socket file suffix
@@ -128,8 +128,8 @@ Connection:
       --sslrootcert <FILE>  Root certificate file, or system
 
 Access:
-  -m, --mode <MODE>     read-only, write-only, or read-write
-      --tools <GROUPS>  Extra tool groups to load, such as write,ddl
+  -m, --mode <MODE>     read-write (default), read-only, or write-only
+      --tools <GROUPS>  Load only these tool groups (default: all)
       --strict-role     Refuse to start on a superuser role
 
 SSH tunnel:
@@ -226,7 +226,7 @@ Options:
 
 Connection:
   -d, --database <NAME>     Database to use
-  -s, --schema <NAME>       Schema for every call (default: public)
+  -s, --schema <NAME>       Default schema, and the only one if set
   -p, --profile <NAME>      Profile to read from the profile file
       --host <HOST>         Host name, address, or socket directory
       --port <PORT>         TCP port, or the socket file suffix
@@ -235,8 +235,8 @@ Connection:
       --sslrootcert <FILE>  Root certificate file, or system
 
 Access:
-  -m, --mode <MODE>     read-only, write-only, or read-write
-      --tools <GROUPS>  Extra tool groups to load, such as write,ddl
+  -m, --mode <MODE>     read-write (default), read-only, or write-only
+      --tools <GROUPS>  Load only these tool groups (default: all)
       --strict-role     Refuse to start on a superuser role
 
 SSH tunnel:
@@ -561,11 +561,9 @@ Usage: ownpg skill install [OPTIONS]
 Examples:
   ownpg skill install --to auto
   ownpg skill install --to claude --dry-run
-  ownpg skill install --to claude --force
 
 Options:
       --to <TARGET>  claude, agents, commandcode, auto, or a folder
-      --force        Replace a copy whose content differs
       --dry-run      Say what would change and write nothing
 
 Global options:

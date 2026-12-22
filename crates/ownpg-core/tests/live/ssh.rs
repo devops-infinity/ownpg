@@ -217,7 +217,7 @@ async fn a_tunnel_through_an_in_process_bastion_reaches_postgresql() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
+async fn a_local_host_key_is_recorded_on_first_use_and_a_changed_one_is_refused() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -237,20 +237,11 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
         known_hosts: Some(known_hosts.clone()),
         ..SshEntry::default()
     };
-    let strict = Connector::new(Arc::new(tunnel_settings(&scratch, ssh_entry.clone(), None)));
-    let error = strict
+    let first = Connector::new(Arc::new(tunnel_settings(&scratch, ssh_entry, None)));
+    let session = first
         .connect()
         .await
-        .expect_err("an unknown key is refused");
-    assert_eq!(error.id(), ErrorId::SshHostKeyUnknown);
-    assert!(error.to_string().contains("SHA256:"), "{error}");
-    assert!(!known_hosts.exists());
-
-    let trusting = Connector::new(Arc::new(tunnel_settings(&scratch, ssh_entry, Some(true))));
-    let session = trusting
-        .connect()
-        .await
-        .expect("trust-on-first-use connects");
+        .expect("a local host is recorded on first use");
     assert_eq!(session.details.via, Via::Ssh);
     let recorded = std::fs::read_to_string(&known_hosts).unwrap();
     assert!(
@@ -265,14 +256,23 @@ async fn an_unknown_host_key_is_refused_with_its_fingerprint_unless_trusted() {
             host: "127.0.0.1".to_owned(),
             port: Some(bastion.port),
             user: Some("deploy".to_owned()),
-            key_file: Some(client_key.path),
+            key_file: Some(client_key.path.clone()),
             agent: Some(false),
-            known_hosts: Some(known_hosts),
+            known_hosts: Some(known_hosts.clone()),
             ..SshEntry::default()
         },
         None,
     )));
     again.connect().await.expect("the learned key is now known");
+
+    std::fs::remove_file(&known_hosts).unwrap();
+    learn_known_hosts_path("127.0.0.1", bastion.port, &client_key.public, &known_hosts).unwrap();
+    let error = again
+        .connect()
+        .await
+        .expect_err("a key that differs from the recorded one is refused");
+    assert_eq!(error.id(), ErrorId::SshFailed);
+    assert!(error.to_string().contains("does not match"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

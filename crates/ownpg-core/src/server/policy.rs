@@ -60,14 +60,15 @@ impl Policy {
                 line: None,
                 detail: error.to_string(),
             })?;
-        for rule in file.callers.values() {
+        for (caller, rule) in &file.callers {
             for tool in rule.tools.iter().flatten() {
                 if tool_specs::spec(tool).is_none() {
-                    return Err(Error::ConfigInvalid {
-                        setting: "callers.tools".to_owned(),
-                        value: tool.clone(),
-                        detail: "no tool has that name".to_owned(),
-                    });
+                    tracing::warn!(
+                        path = %path.display(),
+                        caller,
+                        tool,
+                        "the caller policy names a tool that does not exist; the name grants nothing, and the rest of the list counts"
+                    );
                 }
             }
             for (name, cap) in [
@@ -248,15 +249,17 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_that_names_an_unknown_tool_is_refused_at_load() {
-        let directory = std::env::temp_dir().join(format!("ownpg-policy-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("the temp directory");
-        let path = directory.join("callers.json");
-        std::fs::write(&path, r#"{"callers": {"reader": {"tools": ["pg_nope"]}}}"#)
-            .expect("the policy file");
-        let loaded = Policy::load(&path);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&directory);
-        assert!(loaded.is_err());
+    fn a_name_of_no_tool_grants_nothing_and_the_rest_of_the_list_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("callers.json");
+        std::fs::write(
+            &path,
+            r#"{"callers": {"reader": {"tools": ["pg_nope", "pg_health"]}, "nobody": {"tools": ["pg_nope"]}}}"#,
+        )
+        .unwrap();
+        let policy = Policy::load(&path).unwrap();
+        assert!(policy.permits("reader", "pg_health"));
+        assert!(!policy.permits("reader", "pg_delete"));
+        assert!(!policy.permits("nobody", "pg_health"));
     }
 }

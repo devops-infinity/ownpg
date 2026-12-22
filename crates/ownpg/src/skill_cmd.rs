@@ -4,16 +4,14 @@ use ownpg_core::skill::{
     self, AUTO_INSTALL_VARIABLE, SkillChange, SkillClient, SkillInstall, SkillInstallOptions,
     SkillSwitch, SkillSwitchSource, SkillTarget, switch_word,
 };
-use ownpg_core::{Error, ExitClass, Result};
+use ownpg_core::{ExitClass, Result};
 
 use crate::cli::{
     GlobalArgs, OutputFormatOption, SkillArgs, SkillAutoInstallCommand, SkillCommand,
     SkillInstallArgs,
 };
 use crate::context::{self, ProcessContext};
-use crate::output::{
-    FORMAT_VERSION, page, problem_of, shell_word, show, show_json, show_raw, tell,
-};
+use crate::output::{FORMAT_VERSION, page, problem_of, show, show_json, show_raw, tell};
 use crate::ui::{Page, Row};
 
 const NEW_COPY: &str = "restart the client so that it reads the new copy.";
@@ -36,7 +34,6 @@ fn install(args: &SkillInstallArgs) -> Result<ExitClass> {
     let home = etcetera::home_dir().ok();
     let options = SkillInstallOptions {
         is_dry_run: args.dry_run,
-        should_replace: args.force,
     };
     let outcomes = skill::install(&target, home.as_deref(), options)?;
     if outcomes.is_empty() {
@@ -53,7 +50,7 @@ fn install(args: &SkillInstallArgs) -> Result<ExitClass> {
                 show(page)?;
             }
             Err(error) => {
-                refuse(&error, args);
+                tell(|page| page.error(&problem_of(&error)));
                 class = error.exit_class();
             }
         }
@@ -65,19 +62,6 @@ fn nothing_found(page: &mut Page, home: Option<&Path>) {
     page.sentence(&skill::no_client_folder(home));
     page.sentence("Name the tool to install it anyway:");
     page.command(2, "ownpg skill install --to claude");
-}
-
-fn refuse(error: &Error, args: &SkillInstallArgs) {
-    let mut problem = problem_of(error);
-    if let Error::SkillRefused { step, .. } = error
-        && step.contains("--force")
-    {
-        problem.commands.push(format!(
-            "ownpg skill install --to {} --force",
-            shell_word(&args.to)
-        ));
-    }
-    tell(|page| page.error(&problem));
 }
 
 fn describe_install(page: &mut Page, installed: &SkillInstall) {
@@ -99,7 +83,7 @@ fn describe_install(page: &mut Page, installed: &SkillInstall) {
         (SkillChange::KeptNewer { build }, _) => (
             format!("Kept {copy}, because the newer ownpg build {build} wrote it."),
             Some(next(
-                "use that build, or name one target and pass --force to write this one.",
+                "use that build, or run ownpg skill install to write this one.",
             )),
         ),
     };

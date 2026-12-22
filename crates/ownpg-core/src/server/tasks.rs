@@ -8,12 +8,14 @@ use rmcp::task_manager::{TaskContext, TaskFuture, TaskManager, TaskOptions};
 const TTL_MS: u64 = 3_600_000;
 const POLL_MS: u64 = 2_000;
 const MAX_OWNED_TASKS: usize = 1024;
-const TASK_TOOLS: [&str; 6] = [
+const TASK_TOOLS: [&str; 8] = [
     "pg_dump",
     "pg_dumpall_globals",
     "pg_restore",
     "pg_basebackup",
     "pg_upgrade_check",
+    "pg_upgrade",
+    "pg_copy_objects",
     "pg_vacuum",
 ];
 
@@ -134,6 +136,8 @@ mod tests {
     fn only_the_long_tools_run_as_tasks() {
         assert!(is_task_tool("pg_vacuum"));
         assert!(is_task_tool("pg_dump"));
+        assert!(is_task_tool("pg_upgrade"));
+        assert!(is_task_tool("pg_copy_objects"));
         assert!(!is_task_tool("pg_run_query"));
     }
 }

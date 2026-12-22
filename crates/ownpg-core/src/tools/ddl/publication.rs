@@ -6,9 +6,11 @@ use super::{Toggle, if_exists_clause, run_ddl, scoped_name};
 use crate::error::{Error, Result};
 use crate::render::{quote_identifier, quote_literal, validate_identifier};
 use crate::tool_specs;
+use crate::tools::added_reports;
+use crate::tools::change;
 use crate::tools::{Call, Outcome, Route, route};
 
-const PUBLICATION_DESCRIPTION: &str = "Create, alter, rename, or drop a logical replication publication, which belongs to the whole database, not to the scoped schema. create takes for_all_tables or a list of tables in the scoped schema, plus the optional publish list (insert, update, delete, truncate) and publish_via_partition_root. for_all_tables is the one argument on this tool that reaches outside the scoped schema: it publishes every table in every schema of the database, present and future, and needs a superuser connection to do it; a least-privilege connection, the kind this server recommends, gets PostgreSQL's own permission error back instead. add_tables appends to the table list and never needs confirm; set_tables replaces the whole table list, so any table left out stops replicating, and drop_tables removes named tables from the list, so both need confirm: true or the confirmation prompt, the same as drop. The table list a create or add_tables call names is fixed at that moment; it does not track tables created later, and this tool cannot express PostgreSQL's per-schema or row-filtered publication forms. Publications only ship changes to a subscriber that connects on its own; this server never creates a subscription, since a subscription would make the database host open an outbound connection to an address this server does not control. drop is destructive and needs confirm: true or the confirmation prompt.";
+const PUBLICATION_DESCRIPTION: &str = "Create, alter, rename, or drop a logical replication publication, which belongs to the whole database, not to the schema of the call. create takes for_all_tables or a list of tables in the schema of the call, plus the optional publish list (insert, update, delete, truncate) and publish_via_partition_root. for_all_tables is the one argument on this tool that reaches outside the schema of the call: it publishes every table in every schema of the database, present and future, and needs a superuser connection to do it; a least-privilege connection, the kind this server recommends, gets PostgreSQL's own permission error back instead. add_tables appends to the table list; set_tables replaces the whole table list, so any table left out stops replicating, and drop_tables removes named tables from the list. The table list a create or add_tables call names is fixed at that moment; it does not track tables created later, and this tool cannot express PostgreSQL's per-schema or row-filtered publication forms. pg_subscription is the receiving side, in another database or on another server. drop is destructive and needs confirm: true or the confirmation prompt.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -27,17 +29,17 @@ pub enum PublicationOperation {
 pub struct PublicationArgs {
     pub operation: PublicationOperation,
     #[schemars(
-        description = "Publication name. A publication belongs to the whole database, not to the scoped schema."
+        description = "Publication name. A publication belongs to the whole database, not to the schema of the call."
     )]
     pub name: String,
     #[serde(default)]
     #[schemars(
-        description = "create: publish every table in every schema of the database, present and future. The one argument on this tool that reaches outside the scoped schema; needs a superuser connection."
+        description = "create: publish every table in every schema of the database, present and future. The one argument on this tool that reaches outside the schema of the call; needs a superuser connection."
     )]
     pub for_all_tables: bool,
     #[serde(default)]
     #[schemars(
-        description = "Tables in the scoped schema. Required for create unless for_all_tables is true, and for add_tables, set_tables, and drop_tables."
+        description = "Tables in the schema of the call. Required for create unless for_all_tables is true, and for add_tables, set_tables, and drop_tables."
     )]
     pub tables: Vec<String>,
     #[serde(default)]
@@ -198,23 +200,33 @@ pub fn publication(call: Call, args: PublicationArgs) -> BoxFuture<'static, Outc
                 &["DropStmt"],
             ),
         };
-        run_ddl(
+        let before = added_reports::types::publication_before(&call, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_publication",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::types::publication(&call, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![route::<
         PublicationArgs,
-        crate::tools::write::StatementOutput,
+        crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
         _,
     >(
         &tool_specs::PG_PUBLICATION,

@@ -13,13 +13,13 @@ const ACTIVITY_DESCRIPTION: &str = "List client backends from pg_stat_activity: 
 
 const LOCKS_DESCRIPTION: &str = "List lock waits and the blocking chain behind them: for every backend waiting on a lock, the pids blocking it (pg_blocking_pids), the lock type, the relation, the mode, how long it has waited, and the statements on both sides. Sorted by wait duration, longest first, then pid.";
 
-const REPLICATION_DESCRIPTION: &str = "Report replication: whether this server is in recovery, the connected standbys from pg_stat_replication with their state, sync state, and lag in bytes, the replication slots with their type, activity, and the WAL each one holds, and this database's publications with the actions they publish (state) and what they cover (detail): all tables, whole schemas, and the tables in the scoped schema with their column lists and row filters. Rows are sorted by kind, then name.";
+const REPLICATION_DESCRIPTION: &str = "Report replication: whether this server is in recovery, the connected standbys from pg_stat_replication with their state, sync state, and lag in bytes, the replication slots with their type, activity, and the WAL each one holds, and this database's publications with the actions they publish (state) and what they cover (detail): all tables, whole schemas, and the tables in the schema of the call with their column lists and row filters. Rows are sorted by kind, then name.";
 
 const WAL_DESCRIPTION: &str = "Report WAL and checkpoint activity: the current WAL position, wal records, full page images, and bytes from pg_stat_wal, checkpoint counts and timing from pg_stat_checkpointer (PostgreSQL 17 and later) or pg_stat_bgwriter, and I/O totals from pg_stat_io (PostgreSQL 16 and later). One row per source, sorted by source.";
 
-const INDEXES_HEALTH_DESCRIPTION: &str = "Find indexes in the scoped schema that need attention: invalid ones left by a failed concurrent build, duplicates that cover the same columns as another index on the same table, and unused ones with zero scans since the statistics reset that are neither unique nor a primary key. Each row names the problem, the table, the index, and its size. Sorted by problem, then size largest first, then index name.";
+const INDEXES_HEALTH_DESCRIPTION: &str = "Find indexes in the schema of the call that need attention: invalid ones left by a failed concurrent build, duplicates that cover the same columns as another index on the same table, and unused ones with zero scans since the statistics reset that are neither unique nor a primary key. Each row names the problem, the table, the index, and its size. Sorted by problem, then size largest first, then index name.";
 
-const BLOAT_DESCRIPTION: &str = "Estimate table and B-tree index bloat in the scoped schema from pg_class and pg_stats without scanning the data. is_na marks rows the estimator cannot judge (no statistics or unsupported types). Name exact_table to scan one table and its B-tree indexes with pgstattuple for exact numbers; that needs the extension installed and fails with extension.missing otherwise. Sorted by wasted bytes, largest first, then name.";
+const BLOAT_DESCRIPTION: &str = "Estimate table and B-tree index bloat in the schema of the call from pg_class and pg_stats without scanning the data. is_na marks rows the estimator cannot judge (no statistics or unsupported types). Name exact_table to scan one table and its B-tree indexes with pgstattuple for exact numbers; that needs the extension installed and fails with extension.missing otherwise. Sorted by wasted bytes, largest first, then name.";
 
 const SETTINGS_DESCRIPTION: &str = "List server settings from pg_settings with value, unit, source, and whether a restart is pending. pattern filters names with LIKE; changed_only keeps settings that differ from their default. Sorted by name.";
 
@@ -187,7 +187,7 @@ fn publications_sql(features: crate::engine::Features, scoped: &str) -> String {
          (SELECT pg_catalog.string_agg(pg_catalog.format('%I.%I', n.nspname, c.relname) || {columns} || {filter}, '; ' ORDER BY n.nspname, c.relname) \
           FROM pg_catalog.pg_publication_rel pr JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid \
           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE pr.prpubid = p.oid AND n.nspname = {scoped}), \
-         (SELECT count(*) || CASE WHEN count(*) = 1 THEN ' more table' ELSE ' more tables' END || ' outside the scoped schema' \
+         (SELECT count(*) || CASE WHEN count(*) = 1 THEN ' more table' ELSE ' more tables' END || ' outside the schema of the call' \
           FROM pg_catalog.pg_publication_rel pr \
           JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
           WHERE pr.prpubid = p.oid AND n.nspname <> {scoped} HAVING count(*) > 0), \
@@ -301,7 +301,7 @@ pub fn indexes_health(call: Call, _args: super::health::NoArgs) -> BoxFuture<'st
 pub struct BloatArgs {
     #[serde(default)]
     #[schemars(
-        description = "A table in the scoped schema to measure exactly with pgstattuple, which scans the table and its B-tree indexes; empty runs the estimator over the whole schema."
+        description = "A table in the schema of the call to measure exactly with pgstattuple, which scans the table and its B-tree indexes; empty runs the estimator over the whole schema."
     )]
     pub exact_table: String,
     #[serde(default)]

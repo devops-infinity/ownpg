@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -8,17 +10,21 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::render::{
-    expression, identifier_list, quote_identifier, type_name, validate_identifier,
+    QualifiedName, expression, identifier_list, quote_identifier, type_name, validate_identifier,
+    verify,
 };
 use crate::tool_specs;
+use crate::tools::added_reports;
+use crate::tools::change;
 use crate::tools::read::classify_checked;
+use crate::tools::write::execute_within;
 use crate::tools::{Call, Outcome, Route, route};
 
-const INDEX_DESCRIPTION: &str = "Create, drop, rename, or rebuild an index on a table in the scoped schema. create takes columns or expressions (with an optional DESC or NULLS FIRST suffix), a method (btree, hash, gist, spgist, gin, brin), unique, include columns, a WHERE predicate, and concurrently, which builds without blocking writes and runs outside any transaction handle. An index left INVALID by a failed concurrent build shows in pg_describe; reindex it or drop it and build again. drop is destructive and needs confirm: true or the confirmation prompt.";
+const INDEX_DESCRIPTION: &str = "Create, drop, rename, or rebuild an index on a table in the schema of the call. create takes columns or expressions (with an optional DESC or NULLS FIRST suffix), a method (btree, hash, gist, spgist, gin, brin), unique, include columns, a WHERE predicate, and concurrently, which builds without blocking writes and runs outside any transaction handle. timeout_seconds gives a large index the time it needs. A concurrent build that stops leaves an INVALID index behind: the answer names it with the calls that build it again or drop it. drop is destructive and needs confirm: true or the confirmation prompt.";
 
-const VIEW_DESCRIPTION: &str = "Create, replace, drop, rename, or refresh a view or materialized view in the scoped schema. create takes a SELECT, which is classified as a read first. Views can carry a check option and security_invoker; materialized views can be created without data and refreshed later, concurrently when a unique index exists. drop is destructive and needs confirm: true or the confirmation prompt.";
+const VIEW_DESCRIPTION: &str = "Create, replace, drop, rename, or refresh a view or materialized view in the schema of the call. create takes a SELECT, which is classified as a read first. Views can carry a check option and security_invoker; materialized views can be created without data and refreshed later, concurrently when a unique index exists. drop is destructive and needs confirm: true or the confirmation prompt.";
 
-const SEQUENCE_DESCRIPTION: &str = "Create, alter, rename, or drop a sequence in the scoped schema, with type, increment, minimum, maximum, start, cache, cycle, restart, and the owning column. drop is destructive and needs confirm: true or the confirmation prompt.";
+const SEQUENCE_DESCRIPTION: &str = "Create, alter, rename, or drop a sequence in the schema of the call, with type, increment, minimum, maximum, start, cache, cycle, restart, and the owning column. drop is destructive and needs confirm: true or the confirmation prompt.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -91,12 +97,19 @@ pub struct IndexArgs {
     #[serde(default)]
     #[schemars(description = "reindex: index (default) or table.")]
     pub target: ReindexTarget,
+    #[serde(default = "default_build_timeout")]
+    #[schemars(description = "Statement timeout in seconds for this call (default 600).")]
+    pub timeout_seconds: u64,
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
     pub confirm: bool,
     #[serde(default)]
     pub transaction: String,
+}
+
+const fn default_build_timeout() -> u64 {
+    600
 }
 
 pub(crate) fn index_expression(term: &str) -> Result<String> {
@@ -263,16 +276,56 @@ pub fn index(call: Call, args: IndexArgs) -> BoxFuture<'static, Outcome> {
             IndexOperation::Rename => index_rename(&call, &args),
             IndexOperation::Reindex => index_reindex(&call, &args),
         }?;
-        run_ddl(
+        let table = Some(args.table.trim())
+            .filter(|table| !table.is_empty())
+            .map(|table| scoped_name(&call, "table", table))
+            .transpose()?;
+        let name = match (args.name.trim(), &table) {
+            ("", _) => None,
+            (name, Some(table)) if args.operation == IndexOperation::Create => {
+                Some(QualifiedName {
+                    schema: table.schema.clone(),
+                    name: name.to_owned(),
+                })
+            }
+            (name, _) => Some(scoped_name(&call, "name", name)?),
+        };
+        let before = added_reports::index::index_before(&call, name.as_ref(), &args).await;
+        let known_indexes =
+            added_reports::index::invalid_indexes(&call, name.as_ref(), table.as_ref(), &args)
+                .await;
+        let classification = verify(&sql, kinds)?;
+        let outcome = execute_within(
             &call,
             "pg_index",
-            sql,
-            kinds,
+            &sql,
+            &classification,
             args.dry_run,
             args.confirm,
             &args.transaction,
+            Some(Duration::from_secs(args.timeout_seconds.clamp(1, 86_400))),
         )
-        .await
+        .await;
+        if let Err(failure) = outcome {
+            return Err(added_reports::index::with_invalid_index_calls(
+                &call,
+                failure,
+                name.as_ref(),
+                table.as_ref(),
+                &args,
+                &known_indexes,
+            )
+            .await);
+        }
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::index::index(&call, name.as_ref(), table.as_ref(), &args, &before).await,
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -470,16 +523,26 @@ pub fn view(call: Call, args: ViewArgs) -> BoxFuture<'static, Outcome> {
                 )
             }
         };
-        run_ddl(
+        let before = added_reports::index::view_before(&call, &name, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_view",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::index::view(&call, &name, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
@@ -642,36 +705,46 @@ pub fn sequence(call: Call, args: SequenceArgs) -> BoxFuture<'static, Outcome> {
                 )
             }
         };
-        run_ddl(
+        let before = added_reports::index::sequence_before(&call, &name, &args).await;
+        let outcome = run_ddl(
             &call,
             "pg_sequence",
-            sql,
+            sql.clone(),
             kinds,
             args.dry_run,
             args.confirm,
             &args.transaction,
         )
-        .await
+        .await;
+        if !change::is_done(&outcome) {
+            return outcome;
+        }
+        let added_report = added_reports::unless_unread(
+            added_reports::index::sequence(&call, &name, &args, &before),
+            &before,
+        )
+        .ran(&sql);
+        change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<IndexArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_INDEX,
-            INDEX_DESCRIPTION,
-            index,
-        )?,
-        route::<ViewArgs, crate::tools::write::StatementOutput, _>(
+        route::<
+            IndexArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_INDEX, INDEX_DESCRIPTION, index)?,
+        route::<ViewArgs, crate::tools::change::WithChange<crate::tools::write::StatementOutput>, _>(
             &tool_specs::PG_VIEW,
             VIEW_DESCRIPTION,
             view,
         )?,
-        route::<SequenceArgs, crate::tools::write::StatementOutput, _>(
-            &tool_specs::PG_SEQUENCE,
-            SEQUENCE_DESCRIPTION,
-            sequence,
-        )?,
+        route::<
+            SequenceArgs,
+            crate::tools::change::WithChange<crate::tools::write::StatementOutput>,
+            _,
+        >(&tool_specs::PG_SEQUENCE, SEQUENCE_DESCRIPTION, sequence)?,
     ])
 }
 

@@ -168,7 +168,7 @@ fn faithful_json(text: &str) -> bool {
     true
 }
 
-fn json_cell(text: &str) -> Option<serde_json::Value> {
+pub(crate) fn json_cell(text: &str) -> Option<serde_json::Value> {
     if !faithful_json(text) {
         return None;
     }
@@ -220,6 +220,11 @@ pub struct ResultSet {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows_affected: Option<u64>,
     pub cells_cut: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "What a masking rule changed in this answer, and what a write copied out of a masked column."
+    )]
+    pub notes: Vec<String>,
     pub notice: &'static str,
 }
 
@@ -236,6 +241,7 @@ impl ResultSet {
             estimate: None,
             rows_affected: None,
             cells_cut: 0,
+            notes: Vec::new(),
             notice: UNTRUSTED_NOTICE,
         }
     }
@@ -274,6 +280,9 @@ impl ResultSet {
                 .collect();
             out.push_str(&cells.join("\t"));
             out.push('\n');
+        }
+        for note in &self.notes {
+            out.push_str(&format!("note: {note}\n"));
         }
         let mut footer = format!("rows: {}", self.row_count);
         if let Some(estimate) = self.estimate {
@@ -423,6 +432,7 @@ impl Collector {
             estimate,
             rows_affected: None,
             cells_cut: self.cells_cut,
+            notes: Vec::new(),
             notice: UNTRUSTED_NOTICE,
         }
     }

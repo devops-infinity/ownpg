@@ -6,9 +6,145 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+An entry without `--mode` can now change data: a plain `ownpg serve --database NAME` runs read-write with every tool. Add `--mode read-only` to each entry that must only read. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) has the rest of the way from 4.0.0.
+
+### Added
+
+- `pg_database`: list, create, copy, rename, change, and drop the databases of the server. The sessions that block a copy, a rename, or a drop are named, with the call that ends each one.
+- `pg_schema`: list, create, rename, give to another owner, and drop schemas, also inside a transaction.
+- `pg_configure`: set or reset a parameter for the server (ALTER SYSTEM with a reload), a database, a role, or an open transaction. The answer shows the old value, the new one, and whether a restart is needed.
+- `pg_migration_create` starts the next migration file, with an undo file when you want one, and `pg_migration_undo` undoes the last migration or goes back to a version.
+- `pg_subscription` and `pg_replication_slot`: follow the publications of another server, see the state of each table, and manage the slots and the WAL they hold back.
+- `pg_foreign_server`, `pg_user_mapping`, and `pg_foreign_table`: read and write the tables of another server, also with IMPORT FOREIGN SCHEMA.
+- `pg_tablespace` and `pg_statistics`: tablespaces and extended statistics, from list to drop.
+- `pg_copy_objects`: copy tables or a schema into another database of the server and compare the row counts.
+- `pg_recovery`: see the WAL archive and the base backups, name a restore point, and prepare a new data folder that recovers to a time, a name, or a position.
+- `pg_upgrade`: move the server to a new major version, by `pg_upgrade` or by dump and restore, with checks before and after.
+- `pg_dump` takes `whole_database`, and `pg_restore` takes `new_database`, `schemas`, `from_database`, and plain SQL dumps.
+- Six prompts that hold a whole job with its typed calls: `start_project_database`, `change_schema_safely`, `restore_after_loss`, `tune_slow_database`, `move_to_new_version`, and `retire_database`.
+- `pg_triage` with `focus: lifecycle`: support of the major version, migration history, settings that do not fit, extensions behind the host, and, only with a stored policy, a backup that is due.
+- The resource `ownpg://tools/{name}`: the full guide of one tool.
+- `pg_trigger` enables and disables an event trigger.
+- The arguments `database` and `schema` on most tools: a call works in another database or schema of the same server. Connections to another database are opened on demand, shared, capped at eight databases, and closed after two minutes without work.
+- Every tool that changes something answers with `check`, `undo`, and `nextCalls`: a check of their own that it happened, the call that takes it back, and useful next calls.
+- The error codes `privilege.missing`, with the exact privilege and the statement an administrator runs, and `object.busy`, with the sessions that block a call.
+- `SET LOCAL` inside a transaction handle, with `pg_run_write` or `pg_configure`, and in a migration file.
+- `notes` in the answer of a read, a write, and `pg_copy` out: which columns a masking rule changed and why, and which column now holds a copy of a masked value.
+- `ownpg serve --database NAME` starts for a database that does not exist yet. A call answers `database.not_created` with the `pg_database` call that makes it, and the next call works without a restart.
+- `run_once_key` values count after a restart and for a second server on the same data directory. The data directory keeps the caller, the tool, the key, a keyed fingerprint, the state, and the time, never an argument or an answer. The error code `run_once.answered` says that the call ran before.
+- `pg_index` takes `timeout_seconds`, 600 by default, and a concurrent build that stops names the invalid index with the calls that rebuild or drop it. `pg_backup_run` and `pg_restore_rehearsal` take `timeout_seconds` in place of a fixed hour.
+- `pg_run_write` runs `COMMIT PREPARED` and `ROLLBACK PREPARED`. `pg_database` with `operation: alter` and only a name records a changed collation version.
+- `pg_triage` names unused replication slots that hold WAL back, and databases that a cut-off restore rehearsal left.
+- `pg_recovery` writes the matching restore command for an archive of `.gz`, `.lz4`, or `.zst` files.
+- `pg_upgrade` names the subscriptions in `plan`, and in `verify` each one that is switched off, with the call that enables it.
+- The answers of `pg_migration_status` and `pg_migration_drift` carry `nextCalls` for changed, missing, and drifted schemas, and `pg_migration_plan` shows the `problem` of a file that cannot run.
+
+### Changed
+
+- **Breaking:** the default mode is `read-write`, and every tool group that the mode allows loads on its own. An entry without `--mode` can now change data; add `--mode read-only` to keep it reading. `--tools` names the groups to load when you want fewer.
+- A tool asks for a confirmation only when it drops or destroys something, when nobody can see before what it does, when it switches row level security off or no longer forces it on the owner, or when it changes the masking rules. These run at once now, and a note in the answer says what they mean: making a function, `pg_privileges` with `apply_template`, `pg_vacuum` with `full`, a publication for all tables or with other tables, detaching a partition, `set_unlogged`, and `pg_restore_rehearsal`. A tool that never asks accepts `confirm: true` and ignores it.
+- `pg_migration_apply` and `pg_migration_undo` ask only when a file drops or destroys something, or holds a DO block or a CALL, and the dry run says which. `pg_backup_run` asks only when the policy makes it delete older backups, and names them.
+- A DO block or a CALL inside an open transaction handle runs without a confirmation, because it can be rolled back.
+- `NOTIFY`, `LISTEN`, `UNLISTEN`, and `pg_notify` run through `pg_run_write`, and `pg_sleep` runs in every statement. No tool hands out what arrives on a channel, and the statement time limit holds.
+- **Breaking:** `tools/list` and `GET /v1/tools` hold a short text per tool, every argument, and no output schema. In read-write mode the list went from 303 KB to 96 KB. The full guide of a tool, with its output schema, is `GET /v1/tools/{name}` or the resource `ownpg://tools/{name}`.
+- **Breaking:** the follow-up calls of `pg_triage` are under `nextCalls`, as in every other answer, and no longer under `next_calls`.
+- **Breaking:** the server instructions no longer list the tools and the features of the server version. `pg_doctor` reports the features.
+- `pg_extension` refuses no extension by name, and `pg_routine` takes every language the database has. PostgreSQL decides what the role may use, and the answer says what an extension that reaches outside the database can do.
+- The remedy of `sql.failed` names the next step for common errors, and an object that cannot be dropped lists what depends on it. The remedy of `argument.invalid` says what the argument is for.
+- **Breaking:** without `--schema`, every schema the database role can reach is open, and `public` is only the default. With `--schema` set, that schema stays the limit, now in every database.
+- **Breaking:** the dump and backup tools have an output folder without `--output-dir`: one per server and database under `output` in the data directory, with owner-only access.
+- A host tool whose PostgreSQL program is missing loads, and its call says what is missing and what works in its place.
+- **Breaking:** `pg_dump`, `pg_dumpall_globals`, `pg_basebackup`, and `pg_backup_run` run while masking rules exist. The file holds the real values, and `notes` in the answer says so.
+- **Breaking:** a DO block runs through `pg_run_write`. A setting it changes does not stay on the connection, and its error text is withheld while masking rules exist.
+- A migration file may hold every statement the access mode and the token allow, such as INSERT, UPDATE, DELETE, DROP, and DO. Statements that cannot run in a transaction run from a file of their own, and `ownpg_migrations` records it in the new column `in_transaction`, which OwnPG adds on its next apply.
+- **Breaking:** a file named `VERSION.down.sql` in a migration directory is the way back of `VERSION` and no version of its own.
+- `pg_migration_apply` and `pg_migration_undo` give a statement up to an hour, or `timeout_seconds`, in place of the 30 seconds of a normal call.
+- The key of an unknown SSH host on a local address is recorded on first use. A changed key is refused as before, and a public host still needs `--ssh-trust-new-host`.
+- An OAuth issuer and a key server on a local address may use plain HTTP.
+- `pg_backup_list` speaks about an old backup only when a backup policy is stored. OwnPG takes no backup by itself, and no tool asks for one first.
+- The `ownpg_approvals` table is protected by name in every schema.
+- **Breaking:** statements that use a masked column run again: filters, joins, sorting, grouping, DISTINCT, aliases, expressions, CTEs, sub-selects, views, routines, writes, and definitions. The value is followed instead, and each output that holds it, or is computed from it, comes back masked under any name. A column whose source cannot be found is masked, and `notes` says so. A client that matched on `statement.refused` for such a statement gets an answer now.
+- **Breaking:** a write may copy a masked value into another column. `notes` names the column, and later reads show it until a rule covers it.
+- A masked read can be paged with its cursor, `pg_copy` out masks inside the COPY, and `returning_old_new` masks the covered fields of the row images.
+- `pg_stat_activity`, `pg_stat_statements`, `pg_prepared_statements`, `pg_cursors`, and the `pg_stats` family can be read while masking rules exist. Their statement text shows each value as `?`, and their sample values are masked.
+- **Breaking:** `allow_masking_changes` is on by default, so `pg_masking_rules_set` loads in the write modes. Set it to off to lock the rules. The audit log records the columns and the strategies of each change.
+- **Breaking:** `query_to_xml` and its family, `ts_stat`, `ts_rewrite`, `crosstab`, `connectby`, `xpath_table`, and the peek functions of a logical replication slot run in every mode that reads. The `dblink` functions and `pg_logical_slot_get_changes` run in the write modes. SQL given to them as a literal is held to the served schema and the refused functions, as a direct statement is.
+- A migration file may name another schema in `GRANT`, `COMMENT`, `CREATE TYPE`, `CREATE TRIGGER`, and `CREATE EXTENSION`, and a write mode may write to a system catalog and to `pg_settings`. The privileges of the database role decide.
+- **Breaking:** `pg_explain` with `analyze: true` measures a statement that writes and rolls it back, where the mode and the token allow the write. It asks for no confirmation. Options of EXPLAIN inside `sql` are read and used.
+- **Breaking:** `/v1` and `/metrics` accept any `Host` and `Origin` unless `OWNPG_ALLOWED_HOSTS` or `OWNPG_ALLOWED_ORIGINS` is set.
+- `/mcp` accepts a local address or a local name in `Host` and `Origin` with nothing set, and the CORS answer covers local origins. A public host name still needs the public URL or the list.
+- A `DELETE` or `UPDATE` whose filter names no column runs without a confirmation. One without a filter, or with a constant one, still asks.
+- **Breaking:** `ownpg skill install` always replaces the copy that is there, also an edited one and one of a newer build, and keeps no copy of the old text. The startup install of an older build still keeps a newer copy, also an edited one.
+- A linked skill folder or file is written through, the link stays, and the output names the real path.
+- **Breaking:** the `ownpg-core` API changed. `SkillInstallOptions` has no `should_replace`, and `SkillCopy::Link` is gone. `ResultSet` and `CopyOutResult` have `notes`. `Classification` has no `named_schemas`. `Gatekeeper` holds the resolved host and origin lists, and `allowlist::refusal` takes them. `Engine::cursor_statement` is new. `Engine` is a view with shared connections, `Context` holds `databases`, `Route` has `brief`, `FailureParts` has `guide`, `Server::tools` returns the short list, `ToolSpec` has `place`, `SchemaScope` and `QualifiedName::parse` take a `Reach`, and `ConnectionSettings` has `password_file`. `ToolSpec` has no `deprecated` and no `description`, `Deprecation` and `ProfileFile::example` are gone, `Settings::profile` names its source, and `Settings` has `patroni`.
+- `ownpg config show` prints `keychain_scope`, `patroni.url`, and `patroni.token` (only as `set`), and says that `strict_role` is on with `--http`. `ownpg man` lists `OWNPG_PATRONI_URL` and `OWNPG_PATRONI_TOKEN`.
+- **Breaking:** `docker-compose.yml` connects as `app_owner` and runs read-write; it was `app_reader`, read-only. `OWNPG_PUBLIC_URL` defaults to `http://127.0.0.1:8765/mcp`, and the lists of hosts and origins are empty, so nothing has to be set for a client on the same machine.
+- The dependencies moved to their newest releases, among them rmcp 3.17.0, tokio 1.55.0, russh 0.66.2, and ssh-key 0.7.1, which was a release candidate before.
+- **Breaking:** the fingerprint of a schema is built from names, types, and definitions, and starts with its form and the major version of PostgreSQL. `pg_migration_drift` cannot compare one that 4.0.0 recorded; it says so in `note`, and the next migration records the new form.
+- **Breaking:** `Error::HandleState` in `ownpg-core` has the field `trouble`, `Engine::details` and the counting functions of `Engine` are no longer async, and `Engine::cancel_running_statements` is `Engine::stop_every_call`.
+- The `ownpg_approvals` table no longer stops a restore: an archive comes back without it, and a new database made from a plain SQL dump loses it before the answer.
+- **Breaking:** a refusal under `/v1` and `/metrics` is an RFC 9457 problem body also for a missing or wrong token, a missing scope, and the rate limit, with the codes `token.missing`, `token.invalid`, `token.unchecked`, and `rate.limited`. A body that is too large answers 413, and one that is not `application/json` answers 415.
+- **Breaking:** `GET /v1/openapi.json` describes what the server sends: the answer with `content`, `structuredContent`, and `isError`, every status, and only the tools the caller may call.
+- **Breaking:** a `run_once_key` that is not text is refused with `argument.invalid`; it was ignored before.
+- A bad line in a bearer token file, a name taken twice, and an open file mode no longer stop the server. The log names the line and never the token. A name of no tool in `callers.json` grants nothing and is named in the log.
+- `/healthz/ready` stays 200 while every pooled connection is busy, and the text says so.
+- An approval that is not used yet can be taken back with `decision: denied`, also by the one who asked.
+- **Breaking:** in `ownpg-core`, `Engine::copy_in` takes a timeout, `Engine::is_alive` is `Engine::readiness`, `RunOnce` claims with a time in seconds and keeps a journal, `stdio::LineCapReader` is gone, `Context` has `policy`, `Statement` has `is_within`, and `recovery::suggestions` takes what the caller may call.
+
+### Removed
+
+- **Breaking:** the tool `pg_explain_write`. Use `pg_explain` with `analyze: true`. Write-only mode has no explain tool, as in 3.0.0.
+- **Breaking:** the flag `--force` of `ownpg skill install`. The install replaces the copy without it.
+- **Breaking:** the error code `skill.refused`.
+
 ### Fixed
 
+- The guide of `pg_list_objects` names the value `summary` of `detail_level`; it called it `wants_summary` before, which no call accepts.
+- The entry in the MCP Registry starts the server. Its command lacked `serve` and stopped with a usage error.
+- The README gives every step to start `docker-compose.yml` from nothing: the secret files with their owner and mode, the role, and its rights. It says that the image holds no PostgreSQL client programs.
+- `otel_endpoint` in the `http` table of a profile also receives the tracing spans; only the metrics went there before.
+- `ownpg config show` names `OWNPG_PROFILE` as the source of a profile that it picked; it always said flag before.
+- The prompt `start_project_database` gives the role of the application its rights on the tables of the first migration.
+- Over stdio, a long statement no longer holds up the other calls. A read, a write, or a transaction that finds the connection busy works on another one, and `pg_locks`, `pg_activity`, and `pg_backend` answer while the statement runs. A long statement or a slow connection in another database holds up only the calls that go there.
+- Over HTTP, a read of one caller no longer makes the cursor of another caller unknown, and a slow page no longer blocks the pool.
+- A cancelled call cleans up after itself: its transaction is rolled back, and a database, a slot, or an approval it had taken is given back. A cancel also stops the programs behind `pg_backup_run`, `pg_backup_check`, `pg_restore_rehearsal`, and the copy steps.
+- The transaction a tool opens for its own change is no longer offered to other calls, and each state of a handle has its own remedy and its own next calls.
+- A database whose name holds `=` is no longer read as a connection string by `pg_dump`, `pg_restore`, `psql`, and `pg_dumpall`. The password file for these programs names the host and the port it is for.
+- A line that is not UTF-8 no longer ends a dump.
+- A dump of the schema `public` alone goes into a new database; it stopped with "schema public already exists" before.
+- Hashing, counting, and removing large backup files no longer holds up other calls.
+- A migration directory with more than 500 files lost the newest ones. Every file is read now, and only the list of `pg_migration_status` is cut, old applied versions first.
+- `pg_migration_drift` no longer reports a drift after an index was built again or the approvals table was made.
+- `pg_migration_apply` of a version that is applied already with the same checksum runs nothing and says so. A file that stopped outside a transaction gets the calls that lead on.
+- `pg_database` with `operation: drop` names the subscriptions and the active slots that block it, and the `retire_database` prompt drops them while the database still accepts connections.
+- The `table` argument of `pg_triage` runs the check of that table; it did nothing before. Its next calls start with the worst check and stay in the database of the call.
+- `pg_role` with `set_config` takes a value with a unit, such as `8MB`, and a list for `search_path`.
+- `pg_vacuum` and `pg_analyze` no longer count a table that PostgreSQL skipped because the role may not maintain it.
+- `pg_restore_rehearsal` works for a dump of a whole database, also with publications and extensions.
+- `pg_upgrade_check` shows the last lines of `pg_upgrade` when it fails, and works from a data directory with a long path.
 - The tests of the release scripts no longer read the release settings of the caller, so the tag push of a release with `OWNPG_ALLOW_PARTIAL=1` passes the gate.
+- The check of a plain SQL dump follows the text as `psql` reads it, so no line can hide a `psql` command: a `COPY` counts only as a statement of its own, and text over two lines, dollar quotes after a number, and what stands behind `\unrestrict` are read the same way.
+- A password in an address or under the name of a secret parameter no longer shows in `pg_configure`, and passwords with quotes, backslashes, question marks, or dollar quotes are hidden in every answer, also in a migration file that makes a role.
+- `pg_configure` says that a setting is written when only its reload fails, names both missing privileges at once, and names the line to delete when PostgreSQL does not start with the new value.
+- Temporary files with passwords or dumps are removed after a crash, and a killed dump no longer blocks its file name for a day.
+- A second signal also ends the last teardown.
+- `timeout_seconds` holds for the `COPY` rows of a migration file, and a migration that stopped halfway keeps its `run_once_key`.
+- The audit log names every statement and relation of a change, and the version and checksum of a migration that failed.
+- `nextCalls` names no tool that the caller policy or the mode keeps from the caller, stays in the database and schema of the call, and fits the error: a type mismatch or a syntax error no longer points at the object list. A lost commit offers the query for the state of its transaction.
+- Printed shell commands quote folders with spaces.
+- `pg_upgrade transfer` can be sent again after a failure, also for the database `postgres`.
+- The owner of a foreign server can change the login of another role.
+- A drop of a subscription with `keep_slot: true` happens as a whole or not at all, and its undo call uses the slot that still stands. The slot of a subscription with an unknown outcome is removed only when the subscription is not there.
+- `pg_recovery` checks `target_timeline` before it copies anything, and names the folder of the tablespaces it made.
+- A function in a plain `SELECT` no longer leaves a setting or a session lock on the connection.
+- One request over 16 MB on stdin fails alone and no longer ends the server.
+- The features of the server version follow a major upgrade in place, without a restart of OwnPG.
+- `pg_approval` alters its table only when a column is missing, `list` creates no table, and the text for the second person fits stdio.
+- A backup reminder counts only dumps and base backups, and a damaged policy file is named. A damaged `masking.json` names the tool that writes it anew, and dumps run with a note.
+- `pg_migration_undo` finds the undo file of a version whose own file is gone, and a file over 10 MiB is named with its size.
+- A restore whose connection broke in the last moment reports `commit.outcome_unknown`, and a `pg_upgrade` that was stopped at its limit names the server that still runs.
+- A dry run no longer uses up its `run_once_key`, and a dry run of `pg_cluster_action` needs no `confirm`.
+- A panic is written to the log, and the task that ends expired handles starts again after one.
 
 ## [4.0.0] - 2026-12-22
 

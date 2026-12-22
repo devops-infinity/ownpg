@@ -2,6 +2,7 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::change::{self, AddedReport, TypedCall, WithChange, next_call};
 use super::ddl::run_ddl;
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::classify::{Classification, StatementClass};
@@ -11,7 +12,7 @@ use crate::render::{quote_identifier, quote_literal, verify};
 use crate::shape::{Cell, ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
-const DESCRIPTION: &str = "Request, decide, or list an approval in the schema's ownpg_approvals table. operation=request inserts a pending approval for subject and returns its id and timestamps; for a migration, pass the checksum of the file from pg_migration_plan, because pg_migration_apply accepts an approval only for the content it names; operation=decide sets an existing pending approval that id names to approved or denied, and refuses when no pending row matches; operation=list returns up to 200 approvals, newest first. The table is created when it is absent, with text columns only.";
+const DESCRIPTION: &str = "Request, decide, or list an approval in the schema's ownpg_approvals table. operation=request inserts a pending approval for subject and returns its id and timestamps; for a migration, pass the checksum of the file from pg_migration_plan, because pg_migration_apply accepts an approval only for the content it names; operation=decide sets the pending approval that id names to approved or denied, and can still deny an approved one until an apply has used it; approving takes another principal than the one who asked; operation=list returns up to 200 approvals, newest first. The first request creates the table, with text columns only.";
 
 pub(super) const APPROVALS_TABLE: &str = "ownpg_approvals";
 const ROW_COLUMNS: &str = "id::text, subject::text, state::text, note::text, requested_by::text, decided_by::text, requested_at::text, decided_at::text, checksum::text";
@@ -132,7 +133,34 @@ fn upgrade_table_sql(schema: &str) -> String {
     )
 }
 
-pub(super) async fn upgrade_table(call: &Call) -> std::result::Result<(), ToolFailure> {
+const NEWER_COLUMN_COUNT: i64 = 3;
+
+async fn newer_column_count(call: &Call, qualified: &str) -> Result<Option<i64>> {
+    let rows = call
+        .engine()
+        .catalog_rows(
+            "SELECT count(a.attname)::int8, to_regclass($1) IS NOT NULL FROM pg_catalog.pg_attribute a \
+             WHERE a.attrelid = to_regclass($1) AND NOT a.attisdropped AND a.attname IN ('requested_by', 'decided_by', 'checksum')",
+            &[&qualified],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let is_there = super::catalog::read_column::<bool>(row, 1)?;
+    let column_count = super::catalog::read_column::<i64>(row, 0)?;
+    Ok(is_there.then_some(column_count))
+}
+
+pub(super) async fn upgrade_table(
+    call: &Call,
+    qualified: &str,
+) -> std::result::Result<bool, ToolFailure> {
+    match newer_column_count(call, qualified).await? {
+        None => return Ok(false),
+        Some(NEWER_COLUMN_COUNT) => return Ok(true),
+        Some(_) => {}
+    }
     run_ddl(
         call,
         tool_specs::PG_APPROVAL.name,
@@ -143,7 +171,7 @@ pub(super) async fn upgrade_table(call: &Call) -> std::result::Result<(), ToolFa
         "",
     )
     .await
-    .map(|_| ())
+    .map(|_| true)
 }
 
 fn checked_checksum(text: &str) -> Result<String> {
@@ -219,6 +247,43 @@ fn row_answer(operation: &str, row: ApprovalRow) -> Outcome {
         .into())
 }
 
+fn approval_report(
+    call: &Call,
+    qualified: &str,
+    row: &ApprovalRow,
+    verb: &str,
+    next: Option<TypedCall>,
+) -> AddedReport {
+    let is_open = matches!(row.state.as_str(), "pending" | "approved");
+    let undo_call = next_call(
+        call,
+        tool_specs::PG_APPROVAL.name,
+        serde_json::json!({"operation": "decide", "id": row.id, "decision": "denied"}),
+        "takes it back, as long as no apply has used it",
+    )
+    .filter(|_| is_open);
+    AddedReport::new(
+        format!("{verb} `{}`", row.subject),
+        change::probe(
+            format!(
+                "SELECT state::text FROM {qualified} WHERE id = {}",
+                quote_literal(&row.id)
+            ),
+            Some(&row.state),
+            "the approvals table holds the new state",
+        ),
+        change::undo_with(
+            undo_call,
+            if is_open {
+                "deny it; a denied approval counts for nothing"
+            } else {
+                "a denied approval stays denied; ask for a new one with operation request"
+            },
+        ),
+    )
+    .next(next)
+}
+
 fn request_sql(qualified: &str, args: &ApprovalArgs, checksum: &str, principal: &str) -> String {
     format!(
         "INSERT INTO {qualified} (id, subject, checksum, note, requested_by) VALUES (md5(random()::text || clock_timestamp()::text), {}, {}, {}, {}) RETURNING {ROW_COLUMNS}",
@@ -227,6 +292,18 @@ fn request_sql(qualified: &str, args: &ApprovalArgs, checksum: &str, principal: 
         quote_literal(&args.note),
         quote_literal(principal)
     )
+}
+
+fn other_principal_rule(transport: crate::audit::Transport, principal: &str) -> String {
+    let why = "an approval must be decided by a different principal than the one that requested it, because one principal deciding its own request is no second check";
+    match transport {
+        crate::audit::Transport::Http => {
+            format!("{why}; the one who decides sends this call with a token of their own")
+        }
+        _ => format!(
+            "{why}. Over stdio every call counts as the system user `{principal}`, so another system user starts OwnPG for this database and sends the same call, or both work over HTTP, each with a token of their own"
+        ),
+    }
 }
 
 fn decide_sql(qualified: &str, args: &ApprovalArgs, principal: &str) -> String {
@@ -239,8 +316,13 @@ fn decide_sql(qualified: &str, args: &ApprovalArgs, principal: &str) -> String {
         sql.push_str(&format!(", note = {}", quote_literal(args.note.trim())));
     }
     sql.push_str(&format!(
-        " WHERE id = {} AND state = 'pending' RETURNING {ROW_COLUMNS}",
-        quote_literal(args.id.trim())
+        " WHERE id = {} AND state {} RETURNING {ROW_COLUMNS}",
+        quote_literal(args.id.trim()),
+        if args.decision.trim() == "denied" {
+            "IN ('pending', 'approved')"
+        } else {
+            "= 'pending'"
+        }
     ));
     sql
 }
@@ -278,7 +360,35 @@ async fn request(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         }
         .into());
     };
-    row_answer("request", row)
+    let next = next_call(
+        call,
+        tool_specs::PG_APPROVAL.name,
+        serde_json::json!({"operation": "decide", "id": row.id, "decision": "approved"}),
+        "for another principal: decide this request",
+    );
+    let added_report = approval_report(call, qualified, &row, "asked for an approval of", next);
+    change::add_report(call, row_answer("request", row), "", added_report).await
+}
+
+fn approved_call(call: &Call, row: &ApprovalRow) -> Option<TypedCall> {
+    const DIRECTORY: &str = "/absolute/path/of/the/migrations";
+    if row.checksum.is_empty() {
+        return None;
+    }
+    if row.subject.starts_with("undo ") {
+        return next_call(
+            call,
+            tool_specs::PG_MIGRATION_UNDO.name,
+            serde_json::json!({"directory": DIRECTORY, "approval_id": row.id}),
+            "for the one who asked: undo what was approved",
+        );
+    }
+    next_call(
+        call,
+        tool_specs::PG_MIGRATION_APPLY.name,
+        serde_json::json!({"directory": DIRECTORY, "version": row.subject, "approval_id": row.id}),
+        "for the one who asked: apply what was approved",
+    )
 }
 
 async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
@@ -305,19 +415,27 @@ async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         }
         .into());
     };
-    if pending.state != "pending" {
+    let is_denied = decision == "denied";
+    if pending.state != "pending" && !(is_denied && pending.state == "approved") {
         return Err(Error::ArgumentInvalid {
             argument: "id".to_owned(),
-            detail: format!(
-                "approval `{id}` is already {}, so there is nothing to decide",
-                pending.state
-            ),
+            detail: match pending.state.as_str() {
+                "approved" => format!("approval `{id}` is approved already and not used yet"),
+                "consumed" => format!(
+                    "approval `{id}` was used by an apply, so it cannot be decided any more; pg_migration_undo takes the migration back"
+                ),
+                state => format!(
+                    "approval `{id}` is {state}, and that stands; ask for a new one with operation request"
+                ),
+            },
         }
         .into());
     }
-    if !pending.requested_by.is_empty() && pending.requested_by == call.principal {
-        return Err(Error::StatementRefused { file: None,
-            rule: "an approval must be decided by a different principal than the one that requested it, because one principal deciding its own request is no second check; request it with a token that differs from the one that decides".to_owned(),
+    let is_own = !pending.requested_by.is_empty() && pending.requested_by == call.principal;
+    if is_own && !is_denied {
+        return Err(Error::StatementRefused {
+            file: None,
+            rule: other_principal_rule(call.context.transport, &call.principal),
             mode: call.settings().mode.value.to_string(),
         }
         .into());
@@ -335,16 +453,36 @@ async fn decide(call: &Call, qualified: &str, args: &ApprovalArgs) -> Outcome {
         }
         .into());
     };
-    row_answer("decide", row)
+    let is_approved = decision == "approved";
+    let next = if is_approved {
+        approved_call(call, &row)
+    } else {
+        next_call(
+            call,
+            tool_specs::PG_APPROVAL.name,
+            serde_json::json!({"operation": "request", "subject": row.subject, "checksum": row.checksum}),
+            "for the one who asked: ask again when the reason is gone",
+        )
+    };
+    let added_report = approval_report(
+        call,
+        qualified,
+        &row,
+        if is_approved { "approved" } else { "denied" },
+        next,
+    );
+    change::add_report(call, row_answer("decide", row), "", added_report).await
 }
 
-async fn list_approvals(call: &Call, qualified: &str) -> Outcome {
-    let sql = format!(
-        "SELECT {ROW_COLUMNS} FROM {qualified} ORDER BY requested_at DESC LIMIT {LIST_LIMIT}"
-    );
+async fn list_approvals(call: &Call, qualified: Option<&str>) -> Outcome {
     let mut approvals = Vec::new();
-    for row in call.engine().catalog_rows(&sql, &[]).await? {
-        approvals.push(read_row(&row)?);
+    if let Some(qualified) = qualified {
+        let sql = format!(
+            "SELECT {ROW_COLUMNS} FROM {qualified} ORDER BY requested_at DESC LIMIT {LIST_LIMIT}"
+        );
+        for row in call.engine().catalog_rows(&sql, &[]).await? {
+            approvals.push(read_row(&row)?);
+        }
     }
     let answer = ApprovalResult {
         id: String::new(),
@@ -359,18 +497,11 @@ async fn list_approvals(call: &Call, qualified: &str) -> Outcome {
     Ok(ToolOutput::structured(&answer, text)?.into())
 }
 
-pub(super) fn refuse_direct_change(
-    classification: &Classification,
-    served_schema: &str,
-    mode: Mode,
-) -> Result<()> {
-    let names_the_table = classification.relations.iter().any(|relation| {
-        relation.name == APPROVALS_TABLE
-            && relation
-                .schema
-                .as_deref()
-                .is_none_or(|schema| schema == served_schema)
-    });
+pub(super) fn refuse_direct_change(classification: &Classification, mode: Mode) -> Result<()> {
+    let names_the_table = classification
+        .relations
+        .iter()
+        .any(|relation| relation.name == APPROVALS_TABLE);
     let has_routine_for_it = classification
         .routine_bodies
         .iter()
@@ -394,26 +525,38 @@ pub(super) fn refused_change(mode: Mode) -> Error {
 pub fn approval(call: Call, args: ApprovalArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let schema = call.settings().schema.value.clone();
-        run_ddl(
-            &call,
-            "pg_approval",
-            create_table_sql(&schema),
-            &["CreateStmt"],
-            false,
-            true,
-            "",
-        )
-        .await?;
-        upgrade_table(&call).await?;
         let qualified = format!(
             "{}.{}",
             quote_identifier(&schema),
             quote_identifier(APPROVALS_TABLE)
         );
+        let is_there = upgrade_table(&call, &qualified).await?;
         match args.operation.trim() {
-            "request" => request(&call, &qualified, &args).await,
-            "decide" => decide(&call, &qualified, &args).await,
-            "list" => list_approvals(&call, &qualified).await,
+            "request" => {
+                if !is_there {
+                    run_ddl(
+                        &call,
+                        "pg_approval",
+                        create_table_sql(&schema),
+                        &["CreateStmt"],
+                        false,
+                        true,
+                        "",
+                    )
+                    .await?;
+                }
+                request(&call, &qualified, &args).await
+            }
+            "decide" if is_there => decide(&call, &qualified, &args).await,
+            "decide" => Err(Error::ArgumentInvalid {
+                argument: "id".to_owned(),
+                detail: format!(
+                    "approval `{}` does not exist; nobody has asked for an approval in this schema yet",
+                    args.id.trim()
+                ),
+            }
+            .into()),
+            "list" => list_approvals(&call, is_there.then_some(qualified.as_str())).await,
             other => Err(Error::ArgumentInvalid {
                 argument: "operation".to_owned(),
                 detail: format!("`{other}` is not request, decide, or list"),
@@ -424,7 +567,7 @@ pub fn approval(call: Call, args: ApprovalArgs) -> BoxFuture<'static, Outcome> {
 }
 
 pub fn routes() -> Result<Vec<Route>> {
-    Ok(vec![route::<ApprovalArgs, ApprovalResult, _>(
+    Ok(vec![route::<ApprovalArgs, WithChange<ApprovalResult>, _>(
         &tool_specs::PG_APPROVAL,
         DESCRIPTION,
         approval,
@@ -454,7 +597,7 @@ mod tests {
     fn only_the_approval_tool_writes_the_approvals_table() {
         let check = |sql: &str| {
             let classification = crate::classify::classify(sql).unwrap();
-            refuse_direct_change(&classification, "app", Mode::ReadWrite)
+            refuse_direct_change(&classification, Mode::ReadWrite)
         };
         for sql in [
             "UPDATE app.ownpg_approvals SET state = 'approved' WHERE id = '1'",
@@ -468,6 +611,9 @@ mod tests {
             "CREATE FUNCTION app.f() RETURNS int LANGUAGE sql BEGIN ATOMIC UPDATE app.ownpg_approvals SET state = 'approved'; SELECT 1; END",
             "ALTER TABLE app.x RENAME TO ownpg_approvals",
             "ALTER VIEW x RENAME TO ownpg_approvals",
+            "SELECT dblink_exec('dbname=app', 'DELETE FROM app.ownpg_approvals')",
+            "SELECT query_to_xml('DELETE FROM app.ownpg_approvals RETURNING 1', true, false, '')",
+            "GRANT UPDATE ON app.ownpg_approvals TO reader",
         ] {
             let refused = check(sql).unwrap_err();
             assert_eq!(refused.id().as_str(), "statement.refused", "{sql}");
@@ -547,6 +693,7 @@ mod tests {
             estimate: None,
             rows_affected: None,
             cells_cut: 0,
+            notes: Vec::new(),
             notice: UNTRUSTED_NOTICE,
         };
         assert_eq!(first_text(&rows), Some("abc".to_owned()));
@@ -560,6 +707,7 @@ mod tests {
             estimate: None,
             rows_affected: None,
             cells_cut: 0,
+            notes: Vec::new(),
             notice: UNTRUSTED_NOTICE,
         };
         assert_eq!(first_text(&empty), None);

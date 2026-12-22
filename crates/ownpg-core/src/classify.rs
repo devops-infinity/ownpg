@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::config::Mode;
+use crate::config::{Mode, Reach};
 use crate::error::{Error, Result};
 
 pub const CATALOG_SCHEMAS: [&str; 3] = ["pg_catalog", "information_schema", "pg_temp"];
@@ -24,7 +24,6 @@ pub const BYPASS_CORPUS: &[&str] = &[
     "SELECT lo_import('/etc/passwd')",
     "SELECT lo_export(1, '/tmp/x')",
     "SELECT * FROM dblink('host=x', 'select 1') AS t(a int)",
-    "SELECT pg_sleep(10)",
     "SELECT pg_terminate_backend(1)",
     "SELECT pg_cancel_backend(1)",
     "SELECT set_config('search_path', 'other', false)",
@@ -96,18 +95,16 @@ pub const BYPASS_CORPUS: &[&str] = &[
     "UPDATE pg_settings SET setting = 'other' WHERE name = 'search_path'",
     "SELECT x.pg_terminate_backend FROM unnest(ARRAY[4242]) AS x",
     "SELECT x.pg_cancel_backend FROM unnest(ARRAY[4242]) AS x",
-    "SELECT x.pg_sleep FROM unnest(ARRAY[10.0::float8]) AS x",
     "SELECT x.pg_ls_dir FROM unnest(ARRAY['/']) AS x",
     "SELECT x.pg_read_file FROM unnest(ARRAY['/etc/passwd']) AS x",
     "SELECT (x).pg_read_file FROM unnest(ARRAY['/etc/passwd']) AS x",
     "SELECT x.lo_import FROM unnest(ARRAY['/etc/passwd']) AS x",
     "SELECT x.dblink_connect FROM unnest(ARRAY['host=x']) AS x",
-    "SELECT x.ts_stat FROM unnest(ARRAY['SELECT v FROM other.t']) AS x",
     "SELECT x.nextval FROM unnest(ARRAY['s'::regclass]) AS x",
     "EXPLAIN (ANALYZE) SELECT x.pg_terminate_backend FROM unnest(ARRAY[4242]) AS x",
 ];
 
-const DENIED_FUNCTIONS: [&str; 34] = [
+const DENIED_FUNCTIONS: [&str; 25] = [
     "pg_read_file",
     "pg_read_binary_file",
     "pg_ls_dir",
@@ -121,17 +118,8 @@ const DENIED_FUNCTIONS: [&str; 34] = [
     "pg_stat_file",
     "lo_import",
     "lo_export",
-    "dblink",
-    "dblink_connect",
-    "dblink_connect_u",
-    "dblink_exec",
-    "dblink_send_query",
-    "pg_sleep",
-    "pg_sleep_for",
-    "pg_sleep_until",
     "pg_terminate_backend",
     "pg_cancel_backend",
-    "set_config",
     "pg_reload_conf",
     "pg_rotate_logfile",
     "pg_file_write",
@@ -144,34 +132,31 @@ const DENIED_FUNCTIONS: [&str; 34] = [
     "pg_file_sync",
 ];
 
-const TEXT_RUNNING_FUNCTIONS: [&str; 20] = [
-    "query_to_xml",
-    "query_to_xmlschema",
-    "query_to_xml_and_xmlschema",
-    "table_to_xml",
-    "table_to_xmlschema",
-    "table_to_xml_and_xmlschema",
-    "schema_to_xml",
-    "schema_to_xmlschema",
-    "schema_to_xml_and_xmlschema",
-    "database_to_xml",
-    "database_to_xmlschema",
-    "database_to_xml_and_xmlschema",
-    "cursor_to_xml",
-    "cursor_to_xmlschema",
-    "ts_stat",
-    "ts_rewrite",
-    "crosstab",
-    "crosstab_hash",
-    "connectby",
-    "xpath_table",
+const SET_CONFIG: &str = "set_config";
+const HIDDEN_SETTING: &str = "?";
+
+const DBLINK_FUNCTIONS_WITHOUT_A_CONNECTION: [&str; 6] = [
+    "dblink_build_sql_insert",
+    "dblink_build_sql_update",
+    "dblink_build_sql_delete",
+    "dblink_get_pkey",
+    "dblink_get_connections",
+    "dblink_current_query",
 ];
 
-const CHANGE_STREAM_FUNCTIONS: [&str; 4] = [
+const SLOT_MOVING_FUNCTIONS: [&str; 2] = [
     "pg_logical_slot_get_changes",
     "pg_logical_slot_get_binary_changes",
-    "pg_logical_slot_peek_changes",
-    "pg_logical_slot_peek_binary_changes",
+];
+
+const KINDS_THAT_NAME_ANY_SCHEMA: [&str; 7] = [
+    "GrantStmt",
+    "CommentStmt",
+    "CreateEnumStmt",
+    "CreateRangeStmt",
+    "CompositeTypeStmt",
+    "CreateTrigStmt",
+    "CreateExtensionStmt",
 ];
 
 const SERVER_STATE_FUNCTIONS: [&str; 42] = [
@@ -219,7 +204,7 @@ const SERVER_STATE_FUNCTIONS: [&str; 42] = [
     "pg_qualstats_reset",
 ];
 
-const WRITE_FUNCTIONS: [&str; 13] = [
+const WRITE_FUNCTIONS: [&str; 14] = [
     "lo_create",
     "lo_unlink",
     "lo_put",
@@ -233,10 +218,10 @@ const WRITE_FUNCTIONS: [&str; 13] = [
     "pg_replication_origin_create",
     "pg_import_system_collations",
     "pg_stat_force_next_flush",
+    "pg_notify",
 ];
 
-const NOTIFY_AND_LOCK_FUNCTIONS: [&str; 8] = [
-    "pg_notify",
+const SESSION_LOCK_FUNCTIONS: [&str; 7] = [
     "pg_advisory_lock",
     "pg_advisory_lock_shared",
     "pg_try_advisory_lock",
@@ -321,8 +306,9 @@ pub struct Classification {
     pub returning: bool,
     pub returns_rows: bool,
     pub cascade_targets: Vec<CascadeTarget>,
-    pub named_schemas: Vec<String>,
     pub routine_bodies: Vec<String>,
+    pub local_setting: Option<String>,
+    pub has_dotted_name: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,7 +327,7 @@ pub struct RelationName {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaScope<'a> {
-    pub schema: &'a str,
+    pub reach: Reach<'a>,
     pub require_qualified_names: bool,
 }
 
@@ -438,15 +424,20 @@ pub fn classify(sql: &str) -> Result<Classification> {
         functions: found.functions.clone(),
         fingerprint,
         sql_sha256,
-        normalized,
+        normalized: crate::secrets::sql_without_secrets(&kind, &normalized),
         runs_outside_transaction: false,
         explain_analyze: false,
         returning: false,
         returns_rows: false,
         cascade_targets: Vec::new(),
-        named_schemas: found.schemas.clone(),
         routine_bodies: found.routine_bodies.clone(),
+        local_setting: (kind == "VariableSetStmt")
+            .then(|| body.get("name").and_then(Value::as_str))
+            .flatten()
+            .map(str::to_ascii_lowercase),
+        has_dotted_name: found.has_dotted_name,
     };
+    note_settings(&found, &mut classification);
 
     let strongest = assess_statement(&found, &kind, &body, &mut classification);
     let strongest = note_side_effects(&found, &kind, &body, &mut classification, strongest);
@@ -466,6 +457,15 @@ fn assess_statement(
 ) -> StatementClass {
     let mut strongest = StatementClass::Read;
     for statement_kind in &found.statement_kinds {
+        if kind == "VariableSetStmt" && body.get("is_local").and_then(Value::as_bool) == Some(true)
+        {
+            strongest = strongest.max(StatementClass::Write);
+            continue;
+        }
+        if statement_kind == "TransactionStmt" && ends_a_prepared_transaction(body) {
+            strongest = strongest.max(StatementClass::Write);
+            continue;
+        }
         match class_of(statement_kind) {
             Verdict::Class(class) => strongest = strongest.max(class),
             Verdict::Refuse(rule) => classification.refusals.push(rule.to_owned()),
@@ -481,6 +481,19 @@ fn assess_statement(
     }
     classification.returns_rows = kind == "SelectStmt";
     strongest
+}
+
+fn ends_a_prepared_transaction(body: &Value) -> bool {
+    use pg_query::protobuf::TransactionStmtKind::{
+        TransStmtCommitPrepared, TransStmtRollbackPrepared,
+    };
+    body.get("kind")
+        .and_then(Value::as_i64)
+        .is_some_and(|kind| {
+            [TransStmtCommitPrepared, TransStmtRollbackPrepared]
+                .into_iter()
+                .any(|ending| i64::from(ending as i32) == kind)
+        })
 }
 
 fn assess_explain(
@@ -513,30 +526,58 @@ fn assess_explain(
     strongest
 }
 
+fn note_settings(found: &Findings, classification: &mut Classification) {
+    let calls = found
+        .functions
+        .iter()
+        .filter(|function| {
+            function
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(SET_CONFIG))
+        })
+        .count();
+    if calls == 0 {
+        return;
+    }
+    let are_all_local = found.settings.iter().all(|setting| setting.is_local);
+    if calls != found.settings.len() || !are_all_local {
+        classification.refusals.push(
+            "set_config without `true` as its third argument would change the session for every later call, as SET does; pass true for the open transaction, or use pg_configure for a lasting change"
+                .to_owned(),
+        );
+    }
+    let is_path = |setting: &&Setting| {
+        matches!(setting.name.as_str(), "search_path" | HIDDEN_SETTING) && !setting.is_empty_path
+    };
+    classification.local_setting = found
+        .settings
+        .iter()
+        .find(is_path)
+        .or_else(|| found.settings.first())
+        .filter(|setting| setting.name != "search_path" || !setting.is_empty_path)
+        .map(|setting| setting.name.clone());
+}
+
 enum FunctionEffect {
     Refused(&'static str),
     Writes,
 }
 
 fn effect_of(name: &str) -> Option<FunctionEffect> {
-    if DENIED_FUNCTIONS.contains(&name) || name.starts_with("dblink") {
+    if DENIED_FUNCTIONS.contains(&name) {
         Some(FunctionEffect::Refused("reaches outside the database"))
-    } else if TEXT_RUNNING_FUNCTIONS.contains(&name) {
+    } else if SESSION_LOCK_FUNCTIONS.contains(&name) {
         Some(FunctionEffect::Refused(
-            "runs a query or reads a table it is given as text, which cannot be checked against the served schema",
-        ))
-    } else if CHANGE_STREAM_FUNCTIONS.contains(&name) {
-        Some(FunctionEffect::Refused(
-            "returns the row changes of every table in the database, which reaches outside the served schema",
-        ))
-    } else if NOTIFY_AND_LOCK_FUNCTIONS.contains(&name) {
-        Some(FunctionEffect::Refused(
-            "sends a notification or takes an advisory lock that outlives the transaction, which this server does not run",
+            "takes or gives back an advisory lock that outlives the transaction, which this server does not run; pg_advisory_xact_lock inside a pg_transaction handle does the same job",
         ))
     } else if STATISTICS_RESET_FUNCTIONS.contains(&name)
         || TRANSACTION_LOCK_FUNCTIONS.contains(&name)
         || WRITE_FUNCTIONS.contains(&name)
         || SERVER_STATE_FUNCTIONS.contains(&name)
+        || SLOT_MOVING_FUNCTIONS.contains(&name)
+        || uses_a_dblink_connection(name)
+        || name == SET_CONFIG
     {
         Some(FunctionEffect::Writes)
     } else {
@@ -544,11 +585,89 @@ fn effect_of(name: &str) -> Option<FunctionEffect> {
     }
 }
 
-pub(crate) fn hides_what_it_reads(name: &str) -> bool {
-    name.starts_with("dblink")
-        || ["pg_read_file", "pg_read_binary_file", "pg_file_read"].contains(&name)
-        || TEXT_RUNNING_FUNCTIONS.contains(&name)
-        || CHANGE_STREAM_FUNCTIONS.contains(&name)
+fn uses_a_dblink_connection(name: &str) -> bool {
+    name.starts_with("dblink") && !DBLINK_FUNCTIONS_WITHOUT_A_CONNECTION.contains(&name)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GivenText {
+    Statement(Value),
+    Schema(String),
+    Hidden,
+}
+
+fn constant_text(node: &Value) -> Option<String> {
+    let (kind, body) = node.pointer("/node")?.as_object()?.iter().next()?;
+    match kind.as_str() {
+        "AConst" => body
+            .pointer("/val/Sval/sval")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        "TypeCast" | "NamedArgExpr" => constant_text(body.get("arg")?),
+        "AExpr" if strings(body.get("name")) == ["||"] => {
+            let left = constant_text(body.get("lexpr")?)?;
+            Some(left + &constant_text(body.get("rexpr")?)?)
+        }
+        _ => None,
+    }
+}
+
+fn is_constant_true(node: &Value) -> bool {
+    if let Some(inner) = node.pointer("/node/TypeCast/arg") {
+        return is_constant_true(inner);
+    }
+    node.pointer("/node/AConst/val/Boolval/boolval") == Some(&Value::Bool(true))
+        || node
+            .pointer("/node/AConst/val/Sval/sval")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "t" | "true" | "on" | "yes" | "1"
+                )
+            })
+}
+
+fn single_statement(sql: &str) -> Option<Value> {
+    let parsed = pg_query::parse(sql, 0).ok()?;
+    let tree = serde_json::to_value(&parsed.protobuf).ok()?;
+    (tree.get("stmts").and_then(Value::as_array)?.len() == 1).then_some(tree)
+}
+
+pub(crate) fn given_texts(name: &str, args: &[Value]) -> Option<Vec<GivenText>> {
+    let text = |position: usize| args.get(position).and_then(constant_text);
+    let parsed = |sql: Option<String>| {
+        sql.and_then(|sql| single_statement(&sql))
+            .map_or(GivenText::Hidden, GivenText::Statement)
+    };
+    let table = |position: usize| parsed(text(position).map(|name| format!("TABLE {name}")));
+    let is_number = |position: usize| {
+        args.get(position)
+            .is_some_and(|node| node.pointer("/node/AConst/val/Ival").is_some())
+    };
+    Some(match name {
+        "query_to_xml" | "query_to_xmlschema" | "query_to_xml_and_xmlschema" | "ts_stat" => {
+            vec![parsed(text(0))]
+        }
+        "ts_rewrite" if args.len() == 2 => vec![parsed(text(1))],
+        "table_to_xml" | "table_to_xmlschema" | "table_to_xml_and_xmlschema" | "connectby" => {
+            vec![table(0)]
+        }
+        "xpath_table" => vec![table(2)],
+        "schema_to_xml" | "schema_to_xmlschema" | "schema_to_xml_and_xmlschema" => {
+            vec![text(0).map_or(GivenText::Hidden, GivenText::Schema)]
+        }
+        "database_to_xml"
+        | "database_to_xmlschema"
+        | "database_to_xml_and_xmlschema"
+        | "cursor_to_xml"
+        | "cursor_to_xmlschema" => vec![GivenText::Hidden],
+        name if name.starts_with("crosstab") => (0..args.len().min(2))
+            .filter(|position| !is_number(*position))
+            .map(|position| parsed(text(position)))
+            .collect(),
+        _ => return None,
+    })
 }
 
 fn apply_function_classes(
@@ -598,15 +717,6 @@ fn note_side_effects(
                 .push("COPY to or from a file touches the database host's filesystem".to_owned());
         }
     }
-    if found.has_dotted_name {
-        classification.refusals.push(DOTTED_NAME_REFUSAL.to_owned());
-    }
-    if let Some(catalog) = found.write_targets.iter().find(|target| is_catalog(target)) {
-        classification.refusals.push(format!(
-            "`{}` is a system catalog or a name that resolves to one, and a write there changes the server or the session; name a table of the served schema with its schema",
-            catalog.name
-        ));
-    }
     strongest
 }
 
@@ -615,21 +725,16 @@ fn finish_destructive_reason(classification: &mut Classification, found: &Findin
         classification.destructive_reason = found.destructive_reason.clone();
     }
     if classification.destructive_reason.is_none()
-        && matches!(
-            classification.kind.as_str(),
-            "DoStmt" | "CallStmt" | "CreateFunctionStmt"
-        )
+        && matches!(classification.kind.as_str(), "DoStmt" | "CallStmt")
     {
-        classification.destructive_reason = Some(
-            "the body is a procedural language block the classifier cannot see inside".to_owned(),
-        );
+        classification.destructive_reason = Some(UNSEEN_BODY.to_owned());
     }
 }
 
-fn is_catalog(relation: &RelationName) -> bool {
-    match &relation.schema {
-        Some(schema) => matches!(schema.as_str(), "pg_catalog" | "information_schema"),
-        None => relation.name.starts_with("pg_"),
+impl Classification {
+    #[must_use]
+    pub fn asks_only_for_its_unseen_body(&self) -> bool {
+        self.destructive_reason.as_deref() == Some(UNSEEN_BODY)
     }
 }
 
@@ -646,6 +751,20 @@ pub fn authorize(
     if let Some(rule) = classification.refusals.first() {
         return Err(refuse(rule.clone()));
     }
+    if scope.reach.is_limit && classification.has_dotted_name {
+        return Err(refuse(DOTTED_NAME_REFUSAL.to_owned()));
+    }
+    if scope.reach.is_limit
+        && matches!(
+            classification.local_setting.as_deref(),
+            Some("search_path" | HIDDEN_SETTING)
+        )
+    {
+        return Err(refuse(format!(
+            "a local search_path would leave the schema the operator limited this server to (`{}`)",
+            scope.reach.schema
+        )));
+    }
     for relation in &classification.relations {
         match &relation.schema {
             Some(schema) => {
@@ -655,10 +774,12 @@ pub fn authorize(
                             .to_owned(),
                     ));
                 }
-                if schema != scope.schema && !CATALOG_SCHEMAS.contains(&schema.as_str()) {
+                if !scope.reach.admits(schema)
+                    && !KINDS_THAT_NAME_ANY_SCHEMA.contains(&classification.kind.as_str())
+                {
                     return Err(refuse(format!(
                         "object outside scoped schema: `{}.{}` (this server serves `{}`)",
-                        schema, relation.name, scope.schema
+                        schema, relation.name, scope.reach.schema
                     )));
                 }
             }
@@ -677,24 +798,13 @@ pub fn authorize(
             continue;
         };
         if let Some(schema) = &qualified.schema
-            && schema != scope.schema
-            && !CATALOG_SCHEMAS.contains(&schema.as_str())
+            && !scope.reach.admits(schema)
         {
             return Err(refuse(format!(
                 "function outside scoped schema: `{}.{}` (this server serves `{}`)",
-                schema, qualified.name, scope.schema
+                schema, qualified.name, scope.reach.schema
             )));
         }
-    }
-    if let Some(schema) = classification
-        .named_schemas
-        .iter()
-        .find(|schema| schema.as_str() != scope.schema)
-    {
-        return Err(refuse(format!(
-            "object outside scoped schema: the statement names schema `{schema}` (this server serves `{}`)",
-            scope.schema
-        )));
     }
     if !classification.class.allowed_in(mode) {
         return Err(refuse(format!(
@@ -711,15 +821,9 @@ pub fn authorize(
     Ok(())
 }
 
-pub(crate) fn explained_kind(sql: &str) -> Option<String> {
+pub(crate) fn explain_body(sql: &str) -> Option<Value> {
     let parsed = parse_sql(sql).ok()?;
-    let (kind, _) = parsed
-        .body
-        .pointer("/query/node")?
-        .as_object()?
-        .iter()
-        .next()?;
-    Some(kind.clone())
+    (parsed.kind == "ExplainStmt").then_some(parsed.body)
 }
 
 pub(crate) fn select_shape(sql: &str) -> Option<(usize, Value)> {
@@ -756,21 +860,13 @@ fn strip_locations(node: &mut Value) {
 }
 
 const DROP_CASCADE: i64 = pg_query::protobuf::DropBehavior::DropCascade as i64;
-const PUBLICATION_DROP_OBJECTS: i64 =
-    pg_query::protobuf::AlterPublicationAction::ApDropObjects as i64;
-const PUBLICATION_SET_OBJECTS: i64 =
-    pg_query::protobuf::AlterPublicationAction::ApSetObjects as i64;
 const ALTER_DROP_COLUMN: i64 = pg_query::protobuf::AlterTableType::AtDropColumn as i64;
 const ALTER_DROP_CONSTRAINT: i64 = pg_query::protobuf::AlterTableType::AtDropConstraint as i64;
 const ALTER_COLUMN_TYPE: i64 = pg_query::protobuf::AlterTableType::AtAlterColumnType as i64;
-const ALTER_SET_UNLOGGED: i64 = pg_query::protobuf::AlterTableType::AtSetUnLogged as i64;
 const ALTER_DISABLE_ROW_SECURITY: i64 =
     pg_query::protobuf::AlterTableType::AtDisableRowSecurity as i64;
 const ALTER_NO_FORCE_ROW_SECURITY: i64 =
     pg_query::protobuf::AlterTableType::AtNoForceRowSecurity as i64;
-const ALTER_DETACH_PARTITION: i64 = pg_query::protobuf::AlterTableType::AtDetachPartition as i64;
-const ALTER_DETACH_PARTITION_FINALIZE: i64 =
-    pg_query::protobuf::AlterTableType::AtDetachPartitionFinalize as i64;
 
 fn object_address_type(remove_type: i64) -> Option<&'static str> {
     Some(match remove_type {
@@ -778,12 +874,15 @@ fn object_address_type(remove_type: i64) -> Option<&'static str> {
         8 => "collation",
         13 => "domain",
         16 => "extension",
+        17 => "foreign-data wrapper",
+        18 => "server",
         19 => "foreign table",
         20 => "function",
         21 => "index",
         24 => "materialized view",
         29 => "policy",
         30 => "procedure",
+        31 => "publication",
         35 => "routine",
         36 => "rule",
         37 => "schema",
@@ -933,8 +1032,6 @@ struct Findings {
     statement_kinds: Vec<String>,
     functions: Vec<String>,
     relations: Vec<RelationName>,
-    write_targets: Vec<RelationName>,
-    schemas: Vec<String>,
     routine_bodies: Vec<String>,
     cte_names: Vec<String>,
     copies: Vec<CopyDetails>,
@@ -942,6 +1039,14 @@ struct Findings {
     is_returning: bool,
     is_outside_transaction: bool,
     has_dotted_name: bool,
+    settings: Vec<Setting>,
+}
+
+#[derive(Debug)]
+struct Setting {
+    name: String,
+    is_local: bool,
+    is_empty_path: bool,
 }
 
 #[derive(Debug)]
@@ -960,11 +1065,11 @@ fn class_of(kind: &str) -> Verdict {
     use StatementClass::{Ddl, Maintenance, Procedure, Read, Roles, Write};
     match kind {
         "SelectStmt" | "VariableShowStmt" | "ExplainStmt" | "CopyStmt" => Verdict::Class(Read),
-        "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt" => Verdict::Class(Write),
+        "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt" | "NotifyStmt" | "ListenStmt"
+        | "UnlistenStmt" => Verdict::Class(Write),
         "DoStmt" | "CallStmt" => Verdict::Class(Procedure),
-        "VacuumStmt" | "ReindexStmt" | "ClusterStmt" | "CheckPointStmt" | "RefreshMatViewStmt" => {
-            Verdict::Class(Maintenance)
-        }
+        "VacuumStmt" | "ReindexStmt" | "ClusterStmt" | "CheckPointStmt" | "RefreshMatViewStmt"
+        | "AlterSystemStmt" => Verdict::Class(Maintenance),
         "CreateStmt"
         | "AlterTableStmt"
         | "DropStmt"
@@ -1022,7 +1127,19 @@ fn class_of(kind: &str) -> Verdict {
         | "AlterOperatorStmt"
         | "CreatePlangStmt"
         | "CreateTableSpaceStmt"
-        | "DropTableSpaceStmt" => Verdict::Class(Ddl),
+        | "DropTableSpaceStmt"
+        | "CreateSubscriptionStmt"
+        | "AlterSubscriptionStmt"
+        | "DropSubscriptionStmt"
+        | "CreateForeignServerStmt"
+        | "AlterForeignServerStmt"
+        | "CreateFdwStmt"
+        | "AlterFdwStmt"
+        | "CreateUserMappingStmt"
+        | "AlterUserMappingStmt"
+        | "DropUserMappingStmt"
+        | "ImportForeignSchemaStmt"
+        | "CreateForeignTableStmt" => Verdict::Class(Ddl),
         "CreateRoleStmt"
         | "AlterRoleStmt"
         | "AlterRoleSetStmt"
@@ -1032,38 +1149,22 @@ fn class_of(kind: &str) -> Verdict {
         | "AlterDefaultPrivilegesStmt"
         | "DropOwnedStmt"
         | "ReassignOwnedStmt" => Verdict::Class(Roles),
-        "VariableSetStmt" => Verdict::Refuse("session settings are managed by the server"),
+        "VariableSetStmt" => Verdict::Refuse(
+            "SET would change the session for every later call; use SET LOCAL inside a transaction, or pg_configure for a lasting change",
+        ),
         "DiscardStmt" => Verdict::Refuse("DISCARD resets session state the server relies on"),
         "LoadStmt" => Verdict::Refuse("LOAD loads code into the database server"),
-        "TransactionStmt" => {
-            Verdict::Refuse("transactions are managed through the pg_transaction tool")
-        }
+        "TransactionStmt" => Verdict::Refuse(
+            "transactions are managed through the pg_transaction tool; COMMIT PREPARED and ROLLBACK PREPARED run with pg_run_write",
+        ),
         "DeclareCursorStmt" | "FetchStmt" | "ClosePortalStmt" => {
             Verdict::Refuse("cursors are managed by the server through paging")
         }
         "PrepareStmt" | "ExecuteStmt" | "DeallocateStmt" => {
             Verdict::Refuse("prepared statements are managed by the server")
         }
-        "ListenStmt" | "UnlistenStmt" | "NotifyStmt" => {
-            Verdict::Refuse("LISTEN and NOTIFY are not available through this server")
-        }
         "LockStmt" => {
             Verdict::Refuse("LOCK is not available; a transaction handle holds its own locks")
-        }
-        "AlterSystemStmt" => Verdict::Refuse("ALTER SYSTEM changes the server configuration"),
-        "CreateSubscriptionStmt" | "AlterSubscriptionStmt" | "DropSubscriptionStmt" => {
-            Verdict::Refuse("subscriptions open a connection from the database host")
-        }
-        "CreateForeignServerStmt"
-        | "AlterForeignServerStmt"
-        | "CreateFdwStmt"
-        | "AlterFdwStmt"
-        | "CreateUserMappingStmt"
-        | "AlterUserMappingStmt"
-        | "DropUserMappingStmt"
-        | "ImportForeignSchemaStmt"
-        | "CreateForeignTableStmt" => {
-            Verdict::Refuse("foreign data access reaches outside the database")
         }
         "RawStmt" => Verdict::Class(Read),
         _ => Verdict::Refuse("a statement kind this server does not run"),
@@ -1161,7 +1262,9 @@ fn walk(node: &Value, found: &mut Findings) {
                 {
                     found.is_returning = true;
                 }
-                walk(child, found);
+                if key != "ImportForeignSchemaStmt" {
+                    walk(child, found);
+                }
             }
         }
         Value::Array(nodes) => {
@@ -1175,7 +1278,10 @@ fn walk(node: &Value, found: &mut Findings) {
 
 fn record_key(key: &str, child: &Value, found: &mut Findings) {
     match key {
-        "FuncCall" => push_function(found, child.get("funcname")),
+        "FuncCall" => {
+            push_function(found, child.get("funcname"));
+            record_given_texts(child, found);
+        }
         "ColumnRef" => {
             let names = strings(child.get("fields"));
             if names.len() > 1 {
@@ -1199,42 +1305,19 @@ fn record_key(key: &str, child: &Value, found: &mut Findings) {
                 found.cte_names.push(name.to_owned());
             }
         }
-        "CopyStmt" => {
-            let details = copy_details(child);
-            if details.is_from {
-                push_write_target(child, found);
-            }
-            found.copies.push(details);
-        }
-        "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt" => {
-            push_write_target(child, found);
-            record_statement_key(key, child, found);
-        }
-        "CreateTrigStmt" => push_function(found, child.get("funcname")),
-        "CreateEnumStmt" => push_schema_of(found, strings(child.get("type_name"))),
-        "CommentStmt" => {
-            let object_type = child.get("objtype").and_then(Value::as_i64);
-            push_object_schema(found, object_type, child.get("object"));
-        }
-        "GrantStmt" => record_grant(child, found),
-        "CreateExtensionStmt" => {
-            for option in child
-                .get("options")
+        "CopyStmt" => found.copies.push(copy_details(child)),
+        "DoStmt" => {
+            let bodies = child
+                .get("args")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-            {
-                if option
-                    .pointer("/node/DefElem/defname")
-                    .and_then(Value::as_str)
-                    == Some("schema")
-                    && let Some(schema) = option
-                        .pointer("/node/DefElem/arg/node/String/sval")
-                        .and_then(Value::as_str)
-                {
-                    found.schemas.push(schema.to_owned());
-                }
-            }
+                .filter_map(|option| option.pointer("/node/DefElem"))
+                .filter(|option| option.get("defname").and_then(Value::as_str) == Some("as"))
+                .filter_map(|option| option.pointer("/arg/node/String/sval"))
+                .filter_map(Value::as_str)
+                .map(str::to_owned);
+            found.routine_bodies.extend(bodies);
         }
         "CreateFunctionStmt" | "AlterFunctionStmt" => {
             record_function_name(child, found);
@@ -1248,6 +1331,21 @@ fn record_key(key: &str, child: &Value, found: &mut Findings) {
                 .flat_map(|option| strings(option.pointer("/arg/node/List/items")));
             found.routine_bodies.extend(bodies);
         }
+        "CreateSchemaStmt" => {
+            let named = child.get("schemaname").and_then(Value::as_str);
+            let owner = child.pointer("/authrole/rolename").and_then(Value::as_str);
+            if let Some(name) = named.filter(|name| !name.is_empty()).or(owner) {
+                found.relations.push(whole_schema(name));
+            }
+        }
+        "AlterOwnerStmt" if child.get("object_type").and_then(Value::as_i64) == Some(SCHEMA) => {
+            if let Some(name) = child
+                .pointer("/object/node/String/sval")
+                .and_then(Value::as_str)
+            {
+                found.relations.push(whole_schema(name));
+            }
+        }
         "RenameStmt" => {
             let text = |path: &str| {
                 child
@@ -1255,6 +1353,11 @@ fn record_key(key: &str, child: &Value, found: &mut Findings) {
                     .and_then(Value::as_str)
                     .filter(|text| !text.is_empty())
             };
+            if child.get("rename_type").and_then(Value::as_i64) == Some(SCHEMA) {
+                for name in ["/subname", "/newname"].into_iter().filter_map(text) {
+                    found.relations.push(whole_schema(name));
+                }
+            }
             if text("/relation/relname").is_some()
                 && text("/subname").is_none()
                 && let Some(name) = text("/newname")
@@ -1269,23 +1372,64 @@ fn record_key(key: &str, child: &Value, found: &mut Findings) {
     }
 }
 
-fn push_write_target(statement: &Value, found: &mut Findings) {
-    let text = |key: &str| {
-        statement
-            .get("relation")
-            .and_then(|relation| relation.get(key))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    found.write_targets.push(RelationName {
-        schema: Some(text("schemaname")).filter(|schema| !schema.is_empty()),
-        name: text("relname"),
-    });
+const SCHEMA: i64 = pg_query::protobuf::ObjectType::ObjectSchema as i64;
+
+fn whole_schema(name: &str) -> RelationName {
+    RelationName {
+        schema: Some(name.to_owned()),
+        name: "*".to_owned(),
+    }
 }
 
-const OBJECT_SCHEMA: i64 = pg_query::protobuf::ObjectType::ObjectSchema as i64;
-const GRANT_ALL_IN_SCHEMA: i64 = pg_query::protobuf::GrantTargetType::AclTargetAllInSchema as i64;
+fn record_given_texts(call: &Value, found: &mut Findings) {
+    let names = strings(call.get("funcname"));
+    let args = call
+        .get("args")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if names.last().is_some_and(|name| name == SET_CONFIG) {
+        found.settings.push(Setting {
+            name: args.first().and_then(constant_text).map_or_else(
+                || HIDDEN_SETTING.to_owned(),
+                |name| name.to_ascii_lowercase(),
+            ),
+            is_local: args.get(2).is_some_and(is_constant_true),
+            is_empty_path: args.get(1).and_then(constant_text).as_deref() == Some(""),
+        });
+        return;
+    }
+    if names.last().is_some_and(|name| name.starts_with("dblink")) {
+        found
+            .routine_bodies
+            .extend(args.iter().filter_map(constant_text));
+        return;
+    }
+    let Some(texts) = names.last().and_then(|name| given_texts(name, args)) else {
+        return;
+    };
+    for text in texts {
+        match text {
+            GivenText::Statement(tree) => walk(&tree, found),
+            GivenText::Schema(schema) => found.relations.push(RelationName {
+                schema: Some(schema),
+                name: "*".to_owned(),
+            }),
+            GivenText::Hidden => {}
+        }
+    }
+}
+
+const OBJECTS_OF_THE_DATABASE: [i64; 7] = [
+    pg_query::protobuf::ObjectType::ObjectAccessMethod as i64,
+    pg_query::protobuf::ObjectType::ObjectEventTrigger as i64,
+    pg_query::protobuf::ObjectType::ObjectExtension as i64,
+    pg_query::protobuf::ObjectType::ObjectFdw as i64,
+    pg_query::protobuf::ObjectType::ObjectForeignServer as i64,
+    pg_query::protobuf::ObjectType::ObjectLanguage as i64,
+    pg_query::protobuf::ObjectType::ObjectPublication as i64,
+];
+
 const OBJECTS_NAMED_UNDER_A_TABLE: [i64; 5] = [
     pg_query::protobuf::ObjectType::ObjectColumn as i64,
     pg_query::protobuf::ObjectType::ObjectTabconstraint as i64,
@@ -1293,53 +1437,6 @@ const OBJECTS_NAMED_UNDER_A_TABLE: [i64; 5] = [
     pg_query::protobuf::ObjectType::ObjectPolicy as i64,
     pg_query::protobuf::ObjectType::ObjectRule as i64,
 ];
-
-fn push_schema_of(found: &mut Findings, mut parts: Vec<String>) {
-    parts.pop();
-    found.schemas.extend(parts.pop());
-}
-
-fn push_object_schema(found: &mut Findings, object_type: Option<i64>, object: Option<&Value>) {
-    let Some(object) = object else {
-        return;
-    };
-    if object_type == Some(OBJECT_SCHEMA) {
-        found.schemas.extend(
-            object
-                .pointer("/node/String/sval")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        );
-        return;
-    }
-    let mut parts = strings(
-        object
-            .pointer("/node/List/items")
-            .or_else(|| object.pointer("/node/ObjectWithArgs/objname"))
-            .or_else(|| object.pointer("/node/TypeName/names")),
-    );
-    if object_type.is_some_and(|kind| OBJECTS_NAMED_UNDER_A_TABLE.contains(&kind)) {
-        parts.pop();
-    }
-    push_schema_of(found, parts);
-}
-
-fn record_grant(child: &Value, found: &mut Findings) {
-    let covers_schemas = child.get("targtype").and_then(Value::as_i64) == Some(GRANT_ALL_IN_SCHEMA);
-    let object_type = if covers_schemas {
-        Some(OBJECT_SCHEMA)
-    } else {
-        child.get("objtype").and_then(Value::as_i64)
-    };
-    for object in child
-        .get("objects")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        push_object_schema(found, object_type, Some(object));
-    }
-}
 
 fn record_function_name(child: &Value, found: &mut Findings) {
     let names = child
@@ -1362,25 +1459,134 @@ fn record_statement_key(key: &str, child: &Value, found: &mut Findings) {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
                 || child.pointer("/params").is_some()
+                || (key == "ReindexStmt" && is_whole_reindex(child))
             {
                 found.is_outside_transaction = true;
             }
+        }
+        "PartitionCmd" if child.get("concurrent").and_then(Value::as_bool) == Some(true) => {
+            found.is_outside_transaction = true;
+        }
+        "AlterDatabaseStmt" => {
+            if child
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|option| {
+                    option
+                        .pointer("/node/DefElem/defname")
+                        .and_then(Value::as_str)
+                        == Some("tablespace")
+                })
+            {
+                found.is_outside_transaction = true;
+            }
+        }
+        "TransactionStmt" if ends_a_prepared_transaction(child) => {
+            found.is_outside_transaction = true;
         }
         "VacuumStmt"
         | "CreatedbStmt"
         | "CreateTableSpaceStmt"
         | "DropTableSpaceStmt"
-        | "AlterSystemStmt"
-        | "CreateSubscriptionStmt" => {
+        | "AlterSystemStmt" => {
             found.is_outside_transaction = true;
+            if key == "DropTableSpaceStmt" {
+                note_destructive(found, "DROP TABLESPACE removes a tablespace");
+            }
+        }
+        "CreateSubscriptionStmt" => {
+            let is_off =
+                |name| option_value(child, name).is_some_and(|option_node| is_off(&option_node));
+            found.is_outside_transaction |= !is_off("connect") && !is_off("create_slot");
+        }
+        "AlterSubscriptionStmt" => {
+            found.is_outside_transaction |= alters_the_publisher(child);
+        }
+        "DropSubscriptionStmt" => {
+            found.is_outside_transaction = true;
+            note_destructive(
+                found,
+                "DROP SUBSCRIPTION ends the replication and drops its slot on the publisher",
+            );
+        }
+        "DropUserMappingStmt" => {
+            note_destructive(
+                found,
+                "DROP USER MAPPING removes a login for a foreign server",
+            );
+        }
+        "ImportForeignSchemaStmt" => {
+            if let Some(schema) = child.get("local_schema").and_then(Value::as_str) {
+                found.relations.push(whole_schema(schema));
+            }
         }
         _ => record_destructive_key(key, child, found),
     }
 }
 
+fn option_value(statement: &Value, name: &str) -> Option<Value> {
+    statement
+        .get("options")?
+        .as_array()?
+        .iter()
+        .filter_map(|option| option.pointer("/node/DefElem"))
+        .find(|option| {
+            option
+                .get("defname")
+                .and_then(Value::as_str)
+                .is_some_and(|given| given.eq_ignore_ascii_case(name))
+        })
+        .map(|option| option.get("arg").cloned().unwrap_or(Value::Null))
+}
+
+fn is_off(argument: &Value) -> bool {
+    argument_is_false(Some(argument))
+}
+
+fn alters_the_publisher(statement: &Value) -> bool {
+    use pg_query::protobuf::AlterSubscriptionType as Kind;
+    let kind = statement
+        .get("kind")
+        .and_then(Value::as_i64)
+        .and_then(|kind| i32::try_from(kind).ok())
+        .and_then(|kind| Kind::try_from(kind).ok());
+    match kind {
+        Some(Kind::AlterSubscriptionRefresh) => true,
+        Some(
+            Kind::AlterSubscriptionSetPublication
+            | Kind::AlterSubscriptionAddPublication
+            | Kind::AlterSubscriptionDropPublication,
+        ) => !option_value(statement, "refresh").is_some_and(|option_node| is_off(&option_node)),
+        Some(Kind::AlterSubscriptionOptions) => {
+            option_value(statement, "failover").is_some()
+                || option_value(statement, "two_phase").is_some()
+        }
+        _ => false,
+    }
+}
+
+fn is_whole_reindex(statement: &Value) -> bool {
+    use pg_query::protobuf::ReindexObjectType::{
+        ReindexObjectDatabase, ReindexObjectSchema, ReindexObjectSystem,
+    };
+    let kind = statement.get("kind").and_then(Value::as_i64);
+    [
+        ReindexObjectSchema,
+        ReindexObjectSystem,
+        ReindexObjectDatabase,
+    ]
+    .into_iter()
+    .any(|whole| kind == Some(whole as i64))
+}
+
 fn record_destructive_key(key: &str, child: &Value, found: &mut Findings) {
     match key {
         "DropStmt" => {
+            if child.get("concurrent").and_then(Value::as_bool) == Some(true) {
+                found.is_outside_transaction = true;
+            }
             note_destructive(found, "DROP removes an object");
             for object_name in child
                 .get("objects")
@@ -1406,12 +1612,6 @@ fn record_destructive_key(key: &str, child: &Value, found: &mut Findings) {
         "DropRoleStmt" => note_destructive(found, "DROP ROLE removes a role"),
         "DropOwnedStmt" => {
             note_destructive(found, "DROP OWNED removes everything a role owns");
-        }
-        "ReassignOwnedStmt" => {
-            note_destructive(
-                found,
-                "REASSIGN OWNED changes the owner of everything a role owns",
-            );
         }
         "DeleteStmt" => {
             if where_is_absent_or_constant(child) {
@@ -1442,25 +1642,6 @@ fn record_destructive_key(key: &str, child: &Value, found: &mut Findings) {
                 note_destructive(found, reason);
             }
         }
-        "CreatePublicationStmt" => {
-            if child.get("for_all_tables").and_then(Value::as_bool) == Some(true) {
-                note_destructive(
-                    found,
-                    "CREATE PUBLICATION FOR ALL TABLES publishes every table in every schema, including tables created later, and UPDATE and DELETE then fail on any published table without a replica identity",
-                );
-            }
-        }
-        "AlterPublicationStmt" => match child.get("action").and_then(Value::as_i64) {
-            Some(PUBLICATION_DROP_OBJECTS) => note_destructive(
-                found,
-                "ALTER PUBLICATION DROP TABLE stops replicating the named tables",
-            ),
-            Some(PUBLICATION_SET_OBJECTS) => note_destructive(
-                found,
-                "ALTER PUBLICATION SET TABLE replaces the whole table list; any table left out stops replicating",
-            ),
-            _ => {}
-        },
         _ => {}
     }
 }
@@ -1471,7 +1652,9 @@ fn note_destructive(found: &mut Findings, reason: &str) {
     }
 }
 
-const DOTTED_NAME_REFUSAL: &str = "a quoted identifier that contains a dot cannot be checked against the served schema, so it is refused";
+const UNSEEN_BODY: &str = "nobody can see before the run what its body changes";
+
+const DOTTED_NAME_REFUSAL: &str = "a quoted identifier that contains a dot cannot be checked against the schema the operator limited this server to, so it is refused";
 
 fn push_function(found: &mut Findings, names: Option<&Value>) {
     if name_contains_dot(names) {
@@ -1513,6 +1696,19 @@ fn dropped_name(statement: &Value, object: &Value) -> Option<RelationName> {
         .get("remove_type")
         .and_then(Value::as_i64)
         .is_some_and(|kind| OBJECTS_NAMED_UNDER_A_TABLE.contains(&kind));
+    if statement.get("remove_type").and_then(Value::as_i64) == Some(SCHEMA) {
+        return object
+            .pointer("/node/String/sval")
+            .and_then(Value::as_str)
+            .map(whole_schema);
+    }
+    let is_of_the_database = statement
+        .get("remove_type")
+        .and_then(Value::as_i64)
+        .is_some_and(|kind| OBJECTS_OF_THE_DATABASE.contains(&kind));
+    if is_of_the_database {
+        return None;
+    }
     if !is_under_a_table {
         return qualified_name(object);
     }
@@ -1570,7 +1766,7 @@ const EXPRESSION_OPERATOR: i64 = 1;
 const EXPRESSION_NOT_DISTINCT: i64 = 5;
 
 fn matches_every_row(node: &Value) -> bool {
-    if names_no_column(node) {
+    if is_constant_expression(node) {
         return true;
     }
     if let Some(expr) = node.pointer("/node/BoolExpr") {
@@ -1619,8 +1815,25 @@ fn merge_has_mutating_clause(statement: &Value) -> bool {
         })
 }
 
-fn names_no_column(node: &Value) -> bool {
-    !contains_key(node, "ColumnRef") && !contains_key(node, "CurrentOfExpr")
+fn is_constant_expression(node: &Value) -> bool {
+    if node.pointer("/node/AConst").is_some() {
+        return true;
+    }
+    if let Some(cast) = node.pointer("/node/TypeCast") {
+        return cast.get("arg").is_some_and(is_constant_expression);
+    }
+    if let Some(expr) = node.pointer("/node/AExpr") {
+        let left = expr.get("lexpr");
+        let right = expr.get("rexpr");
+        return left.is_none_or(is_constant_expression) && right.is_none_or(is_constant_expression);
+    }
+    if let Some(expr) = node.pointer("/node/BoolExpr") {
+        return expr
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|args| args.iter().all(is_constant_expression));
+    }
+    false
 }
 
 fn destructive_alter(command: &Value) -> Option<&'static str> {
@@ -1632,16 +1845,12 @@ fn destructive_alter(command: &Value) -> Option<&'static str> {
             .pointer("/def/node/ColumnDef/raw_default")
             .filter(|using| !using.is_null())
             .map(|_| "ALTER TABLE ... TYPE ... USING rewrites a column's data"),
-        ALTER_SET_UNLOGGED => Some("ALTER TABLE ... SET UNLOGGED drops crash safety for the table"),
         ALTER_DISABLE_ROW_SECURITY => {
             Some("ALTER TABLE ... DISABLE ROW LEVEL SECURITY removes a row access boundary")
         }
         ALTER_NO_FORCE_ROW_SECURITY => Some(
-            "ALTER TABLE ... NO FORCE ROW LEVEL SECURITY stops applying the policy to the owner",
+            "ALTER TABLE ... NO FORCE ROW LEVEL SECURITY removes the row access boundary of the owner",
         ),
-        ALTER_DETACH_PARTITION | ALTER_DETACH_PARTITION_FINALIZE => {
-            Some("ALTER TABLE ... DETACH PARTITION removes a partition from the table")
-        }
         _ => None,
     }
 }
@@ -1652,7 +1861,7 @@ mod tests {
     use crate::error::ErrorId;
 
     const SCOPE: SchemaScope<'static> = SchemaScope {
-        schema: "app",
+        reach: Reach::limited_to("app"),
         require_qualified_names: false,
     };
 
@@ -1798,9 +2007,24 @@ mod tests {
     }
 
     #[test]
-    fn notify_and_advisory_lock_functions_are_refused_in_every_mode() {
+    fn notifications_are_writes_and_a_sleep_is_a_read() {
         for sql in [
             "SELECT pg_notify('chan', 'x')",
+            "NOTIFY chan, 'x'",
+            "LISTEN chan",
+            "UNLISTEN *",
+        ] {
+            refused(sql, Mode::ReadOnly);
+            assert_eq!(allowed(sql, Mode::ReadWrite).class, StatementClass::Write);
+        }
+        for sql in ["SELECT pg_sleep(1)", "SELECT pg_sleep_for('1 second')"] {
+            assert_eq!(allowed(sql, Mode::ReadOnly).class, StatementClass::Read);
+        }
+    }
+
+    #[test]
+    fn session_lock_functions_are_refused_in_every_mode() {
+        for sql in [
             "SELECT pg_advisory_lock(1)",
             "SELECT PG_CATALOG.PG_TRY_ADVISORY_LOCK(1, 2)",
             "SELECT pg_advisory_unlock_all()",
@@ -1864,14 +2088,63 @@ mod tests {
             "BEGIN",
             "COPY orders TO PROGRAM 'id'",
             "SELECT pg_read_file('x')",
-            "ALTER SYSTEM SET work_mem = '1GB'",
             "SELECT * FROM other.customers",
-            "LISTEN chan",
             "LOCK TABLE orders",
             "PREPARE p AS SELECT 1",
         ] {
             refused(sql, Mode::ReadWrite);
         }
+    }
+
+    #[test]
+    fn a_server_setting_and_a_local_one_run_where_writing_is_allowed_and_a_session_one_never() {
+        let system = allowed("ALTER SYSTEM SET work_mem = '1GB'", Mode::ReadWrite);
+        assert_eq!(system.class, StatementClass::Maintenance);
+        assert!(system.runs_outside_transaction);
+        let local = allowed("SET LOCAL work_mem = '1GB'", Mode::ReadWrite);
+        assert_eq!(local.class, StatementClass::Write);
+        assert_eq!(local.local_setting.as_deref(), Some("work_mem"));
+        for sql in [
+            "ALTER SYSTEM SET work_mem = '1GB'",
+            "SET LOCAL work_mem = '1GB'",
+        ] {
+            refused(sql, Mode::ReadOnly);
+        }
+        refused("SET work_mem = '1GB'", Mode::ReadWrite);
+        refused("SET LOCAL search_path = other", Mode::ReadWrite);
+        let open = SchemaScope {
+            reach: Reach {
+                schema: "app",
+                is_limit: false,
+            },
+            require_qualified_names: false,
+        };
+        for sql in [
+            "SET LOCAL search_path = other",
+            "SELECT * FROM other.t",
+            "DROP SCHEMA other",
+        ] {
+            authorize(&classify_ok(sql), Mode::ReadWrite, &open).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_schema_statement_is_held_to_the_limit_of_the_operator() {
+        for sql in [
+            "CREATE SCHEMA other",
+            "CREATE SCHEMA AUTHORIZATION other",
+            "DROP SCHEMA app, other",
+            "ALTER SCHEMA app RENAME TO other",
+            "ALTER SCHEMA other OWNER TO app",
+        ] {
+            let message = refused(sql, Mode::ReadWrite);
+            assert!(
+                message.contains("outside scoped schema"),
+                "{sql}: {message}"
+            );
+        }
+        allowed("CREATE SCHEMA app", Mode::ReadWrite);
+        allowed("DROP SCHEMA app CASCADE", Mode::ReadWrite);
     }
 
     #[test]
@@ -1949,7 +2222,6 @@ mod tests {
             ("DELETE FROM orders WHERE 1 = 1", "DELETE without"),
             ("UPDATE orders SET a = 1", "UPDATE without"),
             ("UPDATE orders SET a = 1 WHERE 'x' = 'x'", "UPDATE without"),
-            ("CREATE PUBLICATION p FOR ALL TABLES", "FOR ALL TABLES"),
             ("DELETE FROM orders WHERE true OR id = 1", "DELETE without"),
             ("DELETE FROM orders WHERE id = id", "DELETE without"),
             (
@@ -1963,18 +2235,18 @@ mod tests {
             ("DELETE FROM orders WHERE '1'::int = 1", "DELETE without"),
             ("ALTER TABLE orders DROP COLUMN a", "DROP COLUMN"),
             ("ALTER TABLE orders DROP CONSTRAINT c", "DROP CONSTRAINT"),
-            ("ALTER TABLE orders DETACH PARTITION p", "DETACH PARTITION"),
             (
                 "ALTER TABLE orders ALTER COLUMN a TYPE int USING a::int",
                 "USING",
             ),
-            ("ALTER TABLE orders SET UNLOGGED", "UNLOGGED"),
-            ("DELETE FROM orders WHERE length('a') = 1", "DELETE without"),
             (
-                "UPDATE orders SET a = 1 WHERE EXISTS (SELECT 1)",
-                "UPDATE without",
+                "ALTER TABLE orders DISABLE ROW LEVEL SECURITY",
+                "removes a row access boundary",
             ),
-            ("DELETE FROM orders WHERE random() < 2", "DELETE without"),
+            (
+                "ALTER TABLE orders NO FORCE ROW LEVEL SECURITY",
+                "row access boundary of the owner",
+            ),
             ("DROP DATABASE d", "DROP DATABASE"),
             ("DROP ROLE r", "DROP ROLE"),
             ("DROP OWNED BY r", "DROP OWNED"),
@@ -1998,6 +2270,15 @@ mod tests {
             "UPDATE orders SET a = 1 WHERE id > 5",
             "ALTER TABLE orders ADD COLUMN b int",
             "ALTER TABLE orders ALTER COLUMN a TYPE bigint",
+            "ALTER TABLE orders SET UNLOGGED",
+            "ALTER TABLE orders DETACH PARTITION p",
+            "ALTER TABLE orders ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE orders FORCE ROW LEVEL SECURITY",
+            "CREATE PUBLICATION p FOR ALL TABLES",
+            "ALTER PUBLICATION p SET TABLE orders",
+            "ALTER PUBLICATION p DROP TABLE orders",
+            "REASSIGN OWNED BY a TO b",
+            "CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$",
             "INSERT INTO orders VALUES (1)",
             "CREATE TABLE t (a int)",
             "MERGE INTO orders o USING src s ON o.id = s.id WHEN MATCHED THEN DELETE",
@@ -2038,9 +2319,59 @@ mod tests {
     }
 
     #[test]
-    fn a_quoted_name_with_a_dot_is_refused_because_the_schema_cannot_be_checked() {
-        let message = refused("SELECT other.\"app.f\"()", Mode::ReadOnly);
-        assert!(message.contains("contains a dot"), "{message}");
+    fn a_quoted_name_with_a_dot_is_refused_only_under_a_limit() {
+        for sql in [
+            "SELECT other.\"app.f\"()",
+            "CREATE FUNCTION app.\"a.b\"() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        ] {
+            let message = refused(sql, Mode::ReadWrite);
+            assert!(message.contains("contains a dot"), "{message}");
+            authorize(&classify_ok(sql), Mode::ReadWrite, &NO_LIMIT).unwrap();
+        }
+    }
+
+    const NO_LIMIT: SchemaScope<'static> = SchemaScope {
+        reach: Reach {
+            schema: "app",
+            is_limit: false,
+        },
+        require_qualified_names: false,
+    };
+
+    #[test]
+    fn set_config_runs_like_set_local_when_the_call_says_so() {
+        let local = allowed(
+            "SELECT set_config('app.user_id', '42', true)",
+            Mode::ReadWrite,
+        );
+        assert_eq!(local.class, StatementClass::Write);
+        assert_eq!(local.local_setting.as_deref(), Some("app.user_id"));
+        refused(
+            "SELECT set_config('app.user_id', '42', true)",
+            Mode::ReadOnly,
+        );
+        for sql in [
+            "SELECT set_config('app.user_id', '42', false)",
+            "SELECT set_config('app.user_id', '42', a) FROM app.t",
+            "SELECT set_config('a.b', '1', true), pg_catalog.set_config('a.b', '1', false)",
+            "SELECT (x).set_config FROM app.t x",
+        ] {
+            let message = refused(sql, Mode::ReadWrite);
+            assert!(message.contains("third argument"), "{sql}: {message}");
+        }
+        for sql in [
+            "SELECT set_config('search_path', 'other', true)",
+            "SELECT set_config('search' || '_path', 'other', true)",
+            "SELECT set_config(a, 'other', true) FROM app.t",
+        ] {
+            let message = refused(sql, Mode::ReadWrite);
+            assert!(message.contains("search_path"), "{sql}: {message}");
+            authorize(&classify_ok(sql), Mode::ReadWrite, &NO_LIMIT).unwrap();
+        }
+        allowed(
+            "SELECT pg_catalog.set_config('search_path', '', true)",
+            Mode::ReadWrite,
+        );
     }
 
     #[test]
@@ -2056,11 +2387,9 @@ mod tests {
         for sql in [
             "DO $$ BEGIN DELETE FROM other_schema.customers; END $$",
             "CALL app.some_procedure()",
-            "CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$",
         ] {
-            let classification = classify_ok(sql);
             assert!(
-                classification.destructive_reason.is_some(),
+                classify_ok(sql).asks_only_for_its_unseen_body(),
                 "{sql} was not flagged even though the classifier cannot see inside its body"
             );
         }
@@ -2071,6 +2400,14 @@ mod tests {
         assert!(classify_ok("CREATE INDEX CONCURRENTLY i ON orders (a)").runs_outside_transaction);
         assert!(classify_ok("REINDEX TABLE CONCURRENTLY orders").runs_outside_transaction);
         assert!(classify_ok("VACUUM orders").runs_outside_transaction);
+        for sql in ["COMMIT PREPARED 'a'", "ROLLBACK PREPARED 'a'"] {
+            let ending = classify_ok(sql);
+            assert_eq!(ending.class, StatementClass::Write, "{sql}");
+            assert!(ending.refusals.is_empty() && ending.runs_outside_transaction);
+        }
+        for sql in ["COMMIT", "PREPARE TRANSACTION 'a'", "BEGIN"] {
+            assert!(!classify_ok(sql).refusals.is_empty(), "{sql}");
+        }
         assert!(classify_ok("CREATE DATABASE d").runs_outside_transaction);
         assert!(!classify_ok("CREATE INDEX i ON orders (a)").runs_outside_transaction);
         assert!(!classify_ok("SELECT 1").runs_outside_transaction);
@@ -2093,7 +2430,7 @@ mod tests {
     #[test]
     fn a_pooled_scope_requires_qualified_names() {
         let scope = SchemaScope {
-            schema: "app",
+            reach: Reach::limited_to("app"),
             require_qualified_names: true,
         };
         let bare = classify_ok("SELECT * FROM orders");
@@ -2130,40 +2467,49 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_a_comment_or_a_type_in_another_schema_is_refused() {
+    fn a_filter_that_names_no_column_asks_for_nothing_and_a_constant_one_still_does() {
+        for sql in [
+            "DELETE FROM orders WHERE length('a') = 1",
+            "DELETE FROM orders WHERE random() < 0.5",
+            "UPDATE orders SET a = 1 WHERE EXISTS (SELECT 1)",
+            "DELETE FROM orders WHERE now() > '2020-01-01'",
+        ] {
+            assert_eq!(classify_ok(sql).destructive_reason, None, "{sql}");
+        }
+        for sql in [
+            "DELETE FROM orders",
+            "DELETE FROM orders WHERE true",
+            "DELETE FROM orders WHERE 1 = 1",
+            "UPDATE orders SET a = 1",
+        ] {
+            assert!(classify_ok(sql).destructive_reason.is_some(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_grant_a_comment_a_type_a_trigger_or_an_extension_may_name_another_schema() {
         for sql in [
             "GRANT SELECT ON ALL TABLES IN SCHEMA other TO r",
+            "GRANT SELECT ON other.t TO r",
             "GRANT USAGE ON SCHEMA other TO r",
             "GRANT EXECUTE ON FUNCTION other.f() TO r",
             "COMMENT ON TABLE other.t IS 'x'",
             "COMMENT ON COLUMN other.t.a IS 'x'",
             "COMMENT ON SCHEMA other IS 'x'",
             "CREATE TYPE other.mood AS ENUM ('a')",
+            "CREATE TYPE other.address AS (street text)",
             "CREATE EXTENSION hstore SCHEMA other",
             "CREATE TRIGGER t BEFORE INSERT ON app.orders FOR EACH ROW EXECUTE FUNCTION other.f()",
-        ] {
-            let message = refused(sql, Mode::ReadWrite);
-            assert!(message.contains("scoped schema"), "{sql}: {message}");
-        }
-        for sql in [
             "GRANT SELECT ON ALL TABLES IN SCHEMA app TO r",
-            "GRANT USAGE ON SCHEMA app TO r",
-            "GRANT EXECUTE ON FUNCTION app.f(int) TO r",
             "GRANT r TO s",
             "COMMENT ON TABLE app.t IS 'x'",
-            "COMMENT ON COLUMN app.t.a IS 'x'",
-            "COMMENT ON COLUMN t.a IS 'x'",
-            "COMMENT ON CONSTRAINT c ON app.t IS 'x'",
-            "COMMENT ON TRIGGER g ON app.t IS 'x'",
-            "COMMENT ON FUNCTION app.f(int) IS 'x'",
-            "COMMENT ON TYPE app.mood IS 'x'",
-            "COMMENT ON SCHEMA app IS 'x'",
-            "CREATE TYPE app.mood AS ENUM ('a')",
             "CREATE TYPE mood AS ENUM ('a')",
-            "CREATE EXTENSION hstore SCHEMA app",
         ] {
             allowed(sql, Mode::ReadWrite);
+            refused(sql, Mode::ReadOnly);
         }
+        let message = refused("CREATE TABLE other.t (id int)", Mode::ReadWrite);
+        assert!(message.contains("scoped schema"), "{message}");
     }
 
     #[test]
@@ -2178,25 +2524,16 @@ mod tests {
     }
 
     #[test]
-    fn a_write_to_a_system_catalog_or_a_settings_view_is_refused() {
+    fn a_write_to_a_system_catalog_or_a_settings_view_is_a_plain_write() {
         for sql in [
-            "UPDATE pg_settings SET setting = 'other' WHERE name = 'search_path'",
+            "UPDATE pg_settings SET setting = '64MB' WHERE name = 'work_mem'",
             "UPDATE pg_catalog.pg_settings SET setting = '0' WHERE name = 'statement_timeout'",
             "DELETE FROM pg_catalog.pg_class WHERE oid = 1",
-            "WITH u AS (UPDATE pg_settings SET setting = 'x' WHERE name = 'y' RETURNING 1) SELECT * FROM u",
             "COPY pg_catalog.pg_class FROM STDIN",
         ] {
-            let message = refused(sql, Mode::ReadWrite);
-            assert!(message.contains("system catalog"), "{sql}: {message}");
+            refused(sql, Mode::ReadOnly);
+            assert_eq!(allowed(sql, Mode::ReadWrite).class, StatementClass::Write);
         }
-        allowed(
-            "INSERT INTO app.t SELECT relname FROM pg_catalog.pg_class",
-            Mode::ReadWrite,
-        );
-        allowed(
-            "UPDATE app.pg_notes SET a = 1 WHERE id = 1",
-            Mode::ReadWrite,
-        );
     }
 
     #[test]
@@ -2212,20 +2549,74 @@ mod tests {
     }
 
     #[test]
-    fn a_function_that_runs_text_or_streams_changes_is_refused_in_every_mode() {
+    fn a_function_that_runs_text_is_a_read_and_its_literal_is_held_to_the_same_rules() {
         for sql in [
-            "SELECT query_to_xml('SELECT * FROM other.customers', true, false, '')",
-            "SELECT pg_catalog.table_to_xml('other.customers', true, false, '')",
-            "SELECT * FROM crosstab('SELECT a, b, c FROM other.t') AS t(a text, b text)",
-            "SELECT dblink_get_result('c')",
+            "SELECT query_to_xml('SELECT * FROM app.orders', true, false, '')",
+            "SELECT query_to_xml('SELECT * FROM ' || $1, true, false, '')",
+            "SELECT pg_catalog.table_to_xml('app.orders', true, false, '')",
+            "SELECT database_to_xml(true, false, '')",
+            "SELECT * FROM crosstab('SELECT a, b, c FROM app.t') AS t(a text, b text)",
+            "SELECT * FROM crosstab('SELECT a, b, c FROM app.t', 2) AS t(a text, b text)",
+            "SELECT * FROM connectby('app.tree', 'id', 'parent', '1', 0) AS t(id int, parent int, level int)",
+            "SELECT * FROM ts_stat('SELECT v FROM app.docs')",
+            "SELECT ts_rewrite('a & b'::tsquery, 'SELECT t, s FROM app.aliases')",
+            "SELECT * FROM xpath_table('id', 'doc', 'app.docs', '/a', 'true') AS t(id int, a text)",
             "SELECT * FROM pg_logical_slot_peek_changes('s', NULL, NULL)",
+            "SELECT dblink_get_connections()",
+        ] {
+            assert_eq!(
+                allowed(sql, Mode::ReadOnly).class,
+                StatementClass::Read,
+                "{sql}"
+            );
+            allowed(sql, Mode::ReadWrite);
+        }
+        for (sql, rule) in [
+            (
+                "SELECT query_to_xml('SELECT * FROM other.customers', true, false, '')",
+                "outside scoped schema",
+            ),
+            (
+                "SELECT query_to_xml('SELECT * FROM ' || 'other.customers', true, false, '')",
+                "outside scoped schema",
+            ),
+            (
+                "SELECT table_to_xml('other.customers', true, false, '')",
+                "outside scoped schema",
+            ),
+            (
+                "SELECT schema_to_xml('other', true, false, '')",
+                "outside scoped schema",
+            ),
+            (
+                "SELECT query_to_xml('SELECT pg_read_file(''/etc/passwd'')', true, false, '')",
+                "pg_read_file",
+            ),
+        ] {
+            let message = refused(sql, Mode::ReadWrite);
+            assert!(message.contains(rule), "{sql}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_function_that_writes_past_a_read_only_transaction_needs_a_write_mode() {
+        for sql in [
+            "SELECT * FROM dblink('host=x', 'select 1') AS t(a int)",
+            "SELECT dblink_connect('c', 'host=x')",
+            "SELECT dblink_exec('c', 'DELETE FROM t')",
+            "SELECT dblink_get_result('c')",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL)",
+            "SELECT query_to_xml('DELETE FROM app.t WHERE id = 1 RETURNING id', true, false, '')",
+            "SELECT pg_promote()",
+            "SELECT nextval('app.s')",
+            "SELECT setval('app.s', 1)",
         ] {
             refused(sql, Mode::ReadOnly);
-            refused(sql, Mode::ReadWrite);
-        }
-        for sql in ["SELECT pg_promote()", "SELECT nextval('app.s')"] {
-            refused(sql, Mode::ReadOnly);
-            assert_eq!(allowed(sql, Mode::ReadWrite).class, StatementClass::Write);
+            assert_eq!(
+                allowed(sql, Mode::ReadWrite).class,
+                StatementClass::Write,
+                "{sql}"
+            );
         }
     }
 

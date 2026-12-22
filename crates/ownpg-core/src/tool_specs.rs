@@ -23,16 +23,15 @@ pub struct ToolSpec {
     pub is_destructive: bool,
     pub is_repeat_safe: bool,
     pub program: Option<&'static str>,
-    pub deprecated: Option<Deprecation>,
+    pub target_level: TargetLevel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deprecation {
-    pub replacement: &'static str,
-    pub removed_in: &'static str,
+pub enum TargetLevel {
+    Server,
+    Database,
+    Schema,
 }
-
-pub const DEPRECATION_WINDOW_MINORS: u64 = 1;
 
 #[must_use]
 pub fn version_triple(text: &str) -> Option<(u64, u64, u64)> {
@@ -44,33 +43,13 @@ pub fn version_triple(text: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some((major, minor, patch))
 }
 
-impl Deprecation {
-    #[must_use]
-    pub fn within_window(&self, current: &str) -> bool {
-        let (Some((major, minor, _)), Some((removed_major, removed_minor, _))) =
-            (version_triple(current), version_triple(self.removed_in))
-        else {
-            return false;
-        };
-        removed_major > major
-            || (removed_major == major && removed_minor >= minor + DEPRECATION_WINDOW_MINORS)
-    }
-}
-
 impl ToolSpec {
     #[must_use]
-    pub fn description(&self, description: &'static str) -> std::borrow::Cow<'static, str> {
-        match self.deprecated {
-            Some(deprecation) => std::borrow::Cow::Owned(format!(
-                "Deprecated: use {} instead; this tool is removed in {}. {description}",
-                deprecation.replacement, deprecation.removed_in
-            )),
-            None => std::borrow::Cow::Borrowed(description),
-        }
+    pub const fn at_level(mut self, target_level: TargetLevel) -> Self {
+        self.target_level = target_level;
+        self
     }
-}
 
-impl ToolSpec {
     #[must_use]
     pub fn annotations(&self) -> ToolAnnotations {
         ToolAnnotations::with_title(self.title)
@@ -94,14 +73,10 @@ impl ToolSpec {
         if self.name == PG_MASKING_RULES_SET.name && !settings.allow_masking_changes.value {
             return false;
         }
-        let group_loaded = match self.group {
+        match self.group {
             None => true,
             Some(group) => settings.loaded_groups().contains(&group),
-        };
-        group_loaded
-            && self.program.is_none_or(|program| {
-                crate::config::programs::find_program(settings, program).is_some()
-            })
+        }
     }
 }
 
@@ -118,7 +93,7 @@ const fn read_tool(name: &'static str, title: &'static str, modes: &'static [Mod
         is_destructive: false,
         is_repeat_safe: true,
         program: None,
-        deprecated: None,
+        target_level: TargetLevel::Schema,
     }
 }
 
@@ -139,15 +114,12 @@ const fn write_tool(
         is_destructive,
         is_repeat_safe,
         program: None,
-        deprecated: None,
+        target_level: TargetLevel::Schema,
     }
 }
 
-pub const PG_LIST_OBJECTS: ToolSpec = read_tool(
-    "pg_list_objects",
-    "List objects in the scoped schema",
-    ALL_MODES,
-);
+pub const PG_LIST_OBJECTS: ToolSpec =
+    read_tool("pg_list_objects", "List the objects of a schema", ALL_MODES);
 pub const PG_DESCRIBE: ToolSpec =
     read_tool("pg_describe", "Describe one database object", ALL_MODES);
 pub const PG_RUN_QUERY: ToolSpec = read_tool("pg_run_query", "Run one read statement", READ_MODES);
@@ -163,7 +135,8 @@ pub const PG_MASKING_RULES: ToolSpec = read_tool(
     "pg_masking_rules",
     "Read the column masking rules",
     ALL_MODES,
-);
+)
+.at_level(TargetLevel::Server);
 pub const PG_TRIAGE: ToolSpec = read_tool(
     "pg_triage",
     "Diagnose the database with a bounded check plan",
@@ -179,13 +152,6 @@ pub const PG_DELETE: ToolSpec =
 pub const PG_MERGE: ToolSpec = write_tool(
     "pg_merge",
     "Upsert rows with MERGE",
-    ToolGroup::Write,
-    true,
-    false,
-);
-pub const PG_EXPLAIN_WRITE: ToolSpec = write_tool(
-    "pg_explain_write",
-    "Measure a data-changing statement and roll it back",
     ToolGroup::Write,
     true,
     false,
@@ -210,7 +176,8 @@ pub const PG_TRANSACTION: ToolSpec = write_tool(
     ToolGroup::Transactions,
     true,
     false,
-);
+)
+.at_level(TargetLevel::Database);
 
 const fn ddl_tool(name: &'static str, title: &'static str) -> ToolSpec {
     write_tool(name, title, ToolGroup::Ddl, true, false)
@@ -234,6 +201,57 @@ pub const PG_PUBLICATION: ToolSpec = ddl_tool(
     "pg_publication",
     "Create, alter, rename, or drop a publication",
 );
+pub const PG_DATABASE: ToolSpec = ddl_tool(
+    "pg_database",
+    "List, create, copy, rename, change, or drop a database",
+)
+.at_level(TargetLevel::Server);
+pub const PG_SCHEMA: ToolSpec = ddl_tool(
+    "pg_schema",
+    "List, create, rename, change, or drop a schema",
+)
+.at_level(TargetLevel::Database);
+pub const PG_SUBSCRIPTION: ToolSpec = ddl_tool(
+    "pg_subscription",
+    "List, create, change, or drop a subscription",
+)
+.at_level(TargetLevel::Database);
+pub const PG_REPLICATION_SLOT: ToolSpec = ddl_tool(
+    "pg_replication_slot",
+    "List, create, copy, advance, or drop a replication slot",
+)
+.at_level(TargetLevel::Database);
+pub const PG_FOREIGN_SERVER: ToolSpec = ddl_tool(
+    "pg_foreign_server",
+    "List, create, change, or drop a foreign server",
+)
+.at_level(TargetLevel::Database);
+pub const PG_USER_MAPPING: ToolSpec = ddl_tool(
+    "pg_user_mapping",
+    "List, create, change, or drop a login for a foreign server",
+)
+.at_level(TargetLevel::Database);
+pub const PG_FOREIGN_TABLE: ToolSpec = ddl_tool(
+    "pg_foreign_table",
+    "Import, create, change, or drop foreign tables",
+);
+pub const PG_TABLESPACE: ToolSpec = ddl_tool(
+    "pg_tablespace",
+    "List, create, change, empty, or drop a tablespace",
+)
+.at_level(TargetLevel::Database);
+pub const PG_STATISTICS: ToolSpec = ddl_tool(
+    "pg_statistics",
+    "List, create, change, or drop extended statistics",
+);
+pub const PG_CONFIGURE: ToolSpec = write_tool(
+    "pg_configure",
+    "Set or reset a setting for the server, a database, or a role",
+    ToolGroup::Maintenance,
+    false,
+    true,
+)
+.at_level(TargetLevel::Server);
 pub const PG_COMMENT: ToolSpec = write_tool(
     "pg_comment",
     "Set or remove a comment",
@@ -247,7 +265,8 @@ pub const PG_ROLE: ToolSpec = write_tool(
     ToolGroup::Roles,
     true,
     false,
-);
+)
+.at_level(TargetLevel::Server);
 pub const PG_GRANT: ToolSpec = write_tool(
     "pg_grant",
     "Grant or revoke privileges",
@@ -266,16 +285,12 @@ pub const PG_PRIVILEGES: ToolSpec = write_tool(
     "pg_privileges",
     "List privileges or apply a template",
     ToolGroup::Roles,
-    true,
+    false,
     true,
 );
 
-const fn maintenance_tool(
-    name: &'static str,
-    title: &'static str,
-    is_destructive: bool,
-) -> ToolSpec {
-    write_tool(name, title, ToolGroup::Maintenance, is_destructive, true)
+const fn maintenance_tool(name: &'static str, title: &'static str) -> ToolSpec {
+    write_tool(name, title, ToolGroup::Maintenance, false, true)
 }
 
 const fn monitoring_tool(name: &'static str, title: &'static str) -> ToolSpec {
@@ -289,15 +304,14 @@ const fn monitoring_tool(name: &'static str, title: &'static str) -> ToolSpec {
         is_destructive: false,
         is_repeat_safe: true,
         program: None,
-        deprecated: None,
+        target_level: TargetLevel::Schema,
     }
 }
 
-pub const PG_VACUUM: ToolSpec = maintenance_tool("pg_vacuum", "Run VACUUM or CHECKPOINT", true);
-pub const PG_ANALYZE: ToolSpec = maintenance_tool("pg_analyze", "Run ANALYZE", false);
-pub const PG_REINDEX: ToolSpec = maintenance_tool("pg_reindex", "Rebuild indexes", false);
-pub const PG_REFRESH: ToolSpec =
-    maintenance_tool("pg_refresh", "Refresh a materialized view", false);
+pub const PG_VACUUM: ToolSpec = maintenance_tool("pg_vacuum", "Run VACUUM or CHECKPOINT");
+pub const PG_ANALYZE: ToolSpec = maintenance_tool("pg_analyze", "Run ANALYZE");
+pub const PG_REINDEX: ToolSpec = maintenance_tool("pg_reindex", "Rebuild indexes");
+pub const PG_REFRESH: ToolSpec = maintenance_tool("pg_refresh", "Refresh a materialized view");
 pub const PG_VACUUM_NEEDS: ToolSpec =
     monitoring_tool("pg_vacuum_needs", "Report tables that need a vacuum");
 pub const PG_BACKEND: ToolSpec = write_tool(
@@ -306,21 +320,28 @@ pub const PG_BACKEND: ToolSpec = write_tool(
     ToolGroup::Maintenance,
     true,
     false,
-);
-pub const PG_ACTIVITY: ToolSpec = monitoring_tool("pg_activity", "List running sessions");
-pub const PG_LOCKS: ToolSpec = monitoring_tool("pg_locks", "List lock waits and blockers");
+)
+.at_level(TargetLevel::Database);
+pub const PG_ACTIVITY: ToolSpec =
+    monitoring_tool("pg_activity", "List running sessions").at_level(TargetLevel::Database);
+pub const PG_LOCKS: ToolSpec =
+    monitoring_tool("pg_locks", "List lock waits and blockers").at_level(TargetLevel::Database);
 pub const PG_REPLICATION: ToolSpec = monitoring_tool("pg_replication", "Report replication state");
-pub const PG_WAL: ToolSpec = monitoring_tool("pg_wal", "Report WAL and checkpoint activity");
+pub const PG_WAL: ToolSpec =
+    monitoring_tool("pg_wal", "Report WAL and checkpoint activity").at_level(TargetLevel::Database);
 pub const PG_INDEXES_HEALTH: ToolSpec = monitoring_tool(
     "pg_indexes_health",
     "Find invalid, duplicate, and unused indexes",
 );
 pub const PG_BLOAT: ToolSpec = monitoring_tool("pg_bloat", "Estimate table and index bloat");
-pub const PG_SETTINGS: ToolSpec = monitoring_tool("pg_settings", "List server settings");
+pub const PG_SETTINGS: ToolSpec =
+    monitoring_tool("pg_settings", "List server settings").at_level(TargetLevel::Database);
 pub const PG_TOP_QUERIES: ToolSpec =
-    monitoring_tool("pg_top_queries", "List the most expensive statements");
+    monitoring_tool("pg_top_queries", "List the most expensive statements")
+        .at_level(TargetLevel::Database);
 pub const PG_POOL_STATUS: ToolSpec =
-    monitoring_tool("pg_pool_status", "Report PgBouncer connection-pool status");
+    monitoring_tool("pg_pool_status", "Report PgBouncer connection-pool status")
+        .at_level(TargetLevel::Server);
 
 const fn host_tool(
     name: &'static str,
@@ -340,13 +361,13 @@ const fn host_tool(
         is_destructive,
         is_repeat_safe: !is_destructive,
         program: Some(program),
-        deprecated: None,
+        target_level: TargetLevel::Schema,
     }
 }
 
 pub const PG_DUMP: ToolSpec = host_tool(
     "pg_dump",
-    "Dump the scoped schema with pg_dump",
+    "Dump a schema, tables, or a database with pg_dump",
     "pg_dump",
     READ_MODES,
     false,
@@ -359,7 +380,8 @@ pub const PG_DUMPALL_GLOBALS: ToolSpec = host_tool(
     READ_MODES,
     false,
     false,
-);
+)
+.at_level(TargetLevel::Database);
 pub const PG_RESTORE: ToolSpec = host_tool(
     "pg_restore",
     "Restore an archive with pg_restore",
@@ -375,7 +397,8 @@ pub const PG_BASEBACKUP: ToolSpec = host_tool(
     READ_MODES,
     false,
     false,
-);
+)
+.at_level(TargetLevel::Server);
 pub const PG_UPGRADE_CHECK: ToolSpec = host_tool(
     "pg_upgrade_check",
     "Check an upgrade with pg_upgrade --check",
@@ -383,7 +406,38 @@ pub const PG_UPGRADE_CHECK: ToolSpec = host_tool(
     ALL_MODES,
     false,
     false,
+)
+.at_level(TargetLevel::Server);
+
+pub const PG_COPY_OBJECTS: ToolSpec = host_tool(
+    "pg_copy_objects",
+    "Copy tables or a schema into another database",
+    "pg_dump",
+    &[Mode::ReadWrite],
+    false,
+    true,
 );
+pub const PG_RECOVERY: ToolSpec = ToolSpec {
+    is_repeat_safe: false,
+    ..host_tool(
+        "pg_recovery",
+        "Prepare a recovery to a point in time",
+        "pg_ctl",
+        ALL_MODES,
+        false,
+        false,
+    )
+}
+.at_level(TargetLevel::Database);
+pub const PG_UPGRADE: ToolSpec = host_tool(
+    "pg_upgrade",
+    "Plan and run the move to a new major version",
+    "pg_upgrade",
+    ALL_MODES,
+    false,
+    true,
+)
+.at_level(TargetLevel::Database);
 
 pub const PG_BACKUP_LIST: ToolSpec = ToolSpec {
     name: "pg_backup_list",
@@ -395,7 +449,7 @@ pub const PG_BACKUP_LIST: ToolSpec = ToolSpec {
     is_destructive: false,
     is_repeat_safe: true,
     program: None,
-    deprecated: None,
+    target_level: TargetLevel::Database,
 };
 
 pub const PG_BACKUP_CHECK: ToolSpec = ToolSpec {
@@ -408,13 +462,14 @@ pub const PG_BACKUP_CHECK: ToolSpec = ToolSpec {
     is_destructive: false,
     is_repeat_safe: true,
     program: Some("pg_restore"),
-    deprecated: None,
+    target_level: TargetLevel::Database,
 };
 
 pub const PG_TOPOLOGY: ToolSpec = monitoring_tool(
     "pg_topology",
     "Report the cluster topology and failover readiness",
-);
+)
+.at_level(TargetLevel::Database);
 
 pub const PG_MIGRATION_STATUS: ToolSpec = ToolSpec {
     name: "pg_migration_status",
@@ -426,7 +481,7 @@ pub const PG_MIGRATION_STATUS: ToolSpec = ToolSpec {
     is_destructive: false,
     is_repeat_safe: true,
     program: None,
-    deprecated: None,
+    target_level: TargetLevel::Schema,
 };
 
 pub const PG_BACKUP_POLICY_SET: ToolSpec = ToolSpec {
@@ -439,7 +494,7 @@ pub const PG_BACKUP_POLICY_SET: ToolSpec = ToolSpec {
     is_destructive: false,
     is_repeat_safe: true,
     program: None,
-    deprecated: None,
+    target_level: TargetLevel::Server,
 };
 
 pub const PG_BACKUP_STATUS: ToolSpec = ToolSpec {
@@ -452,7 +507,7 @@ pub const PG_BACKUP_STATUS: ToolSpec = ToolSpec {
     is_destructive: false,
     is_repeat_safe: true,
     program: None,
-    deprecated: None,
+    target_level: TargetLevel::Database,
 };
 
 pub const PG_BACKUP_RUN: ToolSpec = ToolSpec {
@@ -465,7 +520,7 @@ pub const PG_BACKUP_RUN: ToolSpec = ToolSpec {
     is_destructive: true,
     is_repeat_safe: false,
     program: Some("pg_dump"),
-    deprecated: None,
+    target_level: TargetLevel::Schema,
 };
 
 pub const PG_RESTORE_REHEARSAL: ToolSpec = ToolSpec {
@@ -475,10 +530,10 @@ pub const PG_RESTORE_REHEARSAL: ToolSpec = ToolSpec {
     modes: WRITE_MODES,
     scope: SCOPE_HOST,
     is_read_only: false,
-    is_destructive: true,
+    is_destructive: false,
     is_repeat_safe: false,
     program: Some("pg_restore"),
-    deprecated: None,
+    target_level: TargetLevel::Schema,
 };
 
 pub const PG_MIGRATION_PLAN: ToolSpec = ToolSpec {
@@ -491,7 +546,7 @@ pub const PG_MIGRATION_PLAN: ToolSpec = ToolSpec {
     is_destructive: false,
     is_repeat_safe: true,
     program: None,
-    deprecated: None,
+    target_level: TargetLevel::Schema,
 };
 
 pub const PG_MIGRATION_APPLY: ToolSpec = ToolSpec {
@@ -504,8 +559,20 @@ pub const PG_MIGRATION_APPLY: ToolSpec = ToolSpec {
     is_destructive: true,
     is_repeat_safe: false,
     program: None,
-    deprecated: None,
+    target_level: TargetLevel::Schema,
 };
+
+pub const PG_MIGRATION_CREATE: ToolSpec = write_tool(
+    "pg_migration_create",
+    "Start a new migration file",
+    ToolGroup::Host,
+    false,
+    false,
+);
+pub const PG_MIGRATION_UNDO: ToolSpec = ddl_tool(
+    "pg_migration_undo",
+    "Undo applied migrations with their undo files",
+);
 
 pub const PG_MIGRATION_DRIFT: ToolSpec = ToolSpec {
     name: "pg_migration_drift",
@@ -517,7 +584,7 @@ pub const PG_MIGRATION_DRIFT: ToolSpec = ToolSpec {
     is_destructive: false,
     is_repeat_safe: true,
     program: None,
-    deprecated: None,
+    target_level: TargetLevel::Schema,
 };
 
 pub const PG_APPROVAL: ToolSpec = write_tool(
@@ -529,7 +596,8 @@ pub const PG_APPROVAL: ToolSpec = write_tool(
 );
 
 pub const PG_ALERTS: ToolSpec =
-    monitoring_tool("pg_alerts", "Evaluate the alert rules against the database");
+    monitoring_tool("pg_alerts", "Evaluate the alert rules against the database")
+        .at_level(TargetLevel::Database);
 
 pub const PG_MASKING_RULES_SET: ToolSpec = write_tool(
     "pg_masking_rules_set",
@@ -537,7 +605,8 @@ pub const PG_MASKING_RULES_SET: ToolSpec = write_tool(
     ToolGroup::Write,
     true,
     true,
-);
+)
+.at_level(TargetLevel::Server);
 
 pub const PG_SAMPLE: ToolSpec =
     monitoring_tool("pg_sample", "Sample rows from a table with masking applied");
@@ -558,7 +627,8 @@ pub const PG_CLUSTER_ACTION: ToolSpec = write_tool(
     ToolGroup::Maintenance,
     true,
     false,
-);
+)
+.at_level(TargetLevel::Server);
 
 pub const TOOLS: &[ToolSpec] = &[
     PG_LIST_OBJECTS,
@@ -575,7 +645,6 @@ pub const TOOLS: &[ToolSpec] = &[
     PG_DELETE,
     PG_MERGE,
     PG_RUN_WRITE,
-    PG_EXPLAIN_WRITE,
     PG_COPY,
     PG_TRANSACTION,
     PG_TABLE,
@@ -632,6 +701,21 @@ pub const TOOLS: &[ToolSpec] = &[
     PG_COMPLIANCE_REPORT,
     PG_CAPACITY,
     PG_CLUSTER_ACTION,
+    PG_DATABASE,
+    PG_SCHEMA,
+    PG_CONFIGURE,
+    PG_MIGRATION_CREATE,
+    PG_MIGRATION_UNDO,
+    PG_SUBSCRIPTION,
+    PG_REPLICATION_SLOT,
+    PG_FOREIGN_SERVER,
+    PG_USER_MAPPING,
+    PG_FOREIGN_TABLE,
+    PG_TABLESPACE,
+    PG_STATISTICS,
+    PG_COPY_OBJECTS,
+    PG_RECOVERY,
+    PG_UPGRADE,
 ];
 
 #[must_use]
@@ -666,63 +750,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_removed_tool_names_its_replacement_and_removal_version_first() {
-        let retired = ToolSpec {
-            deprecated: Some(Deprecation {
-                replacement: "pg_run_query",
-                removed_in: "2.0.0",
-            }),
-            ..PG_COUNT
-        };
-        let text = retired.description("Count rows in a table.");
-        assert!(
-            text.starts_with(
-                "Deprecated: use pg_run_query instead; this tool is removed in 2.0.0. "
-            )
-        );
-        assert!(text.ends_with("Count rows in a table."));
-        assert_eq!(
-            PG_COUNT.description("Count rows in a table."),
-            "Count rows in a table."
-        );
-        assert!(TOOLS.iter().all(|tool| tool.deprecated.is_none()));
-    }
-
-    #[test]
-    fn a_deprecation_removes_the_tool_no_sooner_than_the_window_allows() {
-        let soon = Deprecation {
-            replacement: "pg_run_query",
-            removed_in: "0.1.5",
-        };
-        assert!(!soon.within_window("0.1.0"));
-        let next_minor = Deprecation {
-            replacement: "pg_run_query",
-            removed_in: "0.2.0",
-        };
-        assert!(next_minor.within_window("0.1.7"));
-        let next_major = Deprecation {
-            replacement: "pg_run_query",
-            removed_in: "2.0.0",
-        };
-        assert!(next_major.within_window("1.9.0"));
-        assert!(!next_major.within_window("2.0.0"));
-        assert!(version_triple("1.2.3-rc.1").is_some());
+    fn a_version_reads_as_three_numbers_or_not_at_all() {
+        assert_eq!(version_triple("1.2.3-rc.1"), Some((1, 2, 3)));
         assert!(version_triple("1.2").is_none());
-        for tool in TOOLS.iter() {
-            if let Some(deprecation) = tool.deprecated {
-                assert!(
-                    deprecation.within_window(crate::VERSION),
-                    "{} is removed in {}, too soon after {}",
-                    tool.name,
-                    deprecation.removed_in,
-                    crate::VERSION
-                );
-            }
-        }
     }
 
     #[test]
-    fn the_mcpb_manifest_lists_the_default_tools_and_prompts_by_name() {
+    fn the_mcpb_manifest_lists_every_tool_and_prompt_by_name() {
         let manifest: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../mcpb/manifest.json"
@@ -741,7 +775,6 @@ mod tests {
             .collect();
         let expected_pairs: Vec<(String, String)> = TOOLS
             .iter()
-            .filter(|tool| tool.group.is_none())
             .map(|tool| (tool.name.to_owned(), tool.title.to_owned()))
             .collect();
         assert_eq!(listed_pairs, expected_pairs);
@@ -757,6 +790,12 @@ mod tests {
                 crate::server::prompts::DIAGNOSE_SLOW_QUERY,
                 crate::server::prompts::REVIEW_INDEXES,
                 crate::server::prompts::PLAN_COLUMN_CHANGE,
+                crate::server::jobs::START_PROJECT_DATABASE,
+                crate::server::jobs::CHANGE_SCHEMA_SAFELY,
+                crate::server::jobs::RESTORE_AFTER_LOSS,
+                crate::server::jobs::TUNE_SLOW_DATABASE,
+                crate::server::jobs::MOVE_TO_NEW_VERSION,
+                crate::server::jobs::RETIRE_DATABASE,
             ]
         );
         assert_eq!(manifest["version"], crate::VERSION);
@@ -811,8 +850,47 @@ mod tests {
                 "pg_upgrade_check",
                 "pg_backup_policy_set",
                 "pg_masking_rules_set",
+                "pg_configure",
             ]
         );
+    }
+
+    #[test]
+    fn every_lifecycle_tool_has_its_mode_scope_target_level_and_warning() {
+        use TargetLevel::{Database, Schema, Server};
+        for (name, scope, modes, target_level, is_destructive) in [
+            ("pg_database", SCOPE_DDL, WRITE_MODES, Server, true),
+            ("pg_schema", SCOPE_DDL, WRITE_MODES, Database, true),
+            ("pg_subscription", SCOPE_DDL, WRITE_MODES, Database, true),
+            (
+                "pg_replication_slot",
+                SCOPE_DDL,
+                WRITE_MODES,
+                Database,
+                true,
+            ),
+            ("pg_foreign_server", SCOPE_DDL, WRITE_MODES, Database, true),
+            ("pg_user_mapping", SCOPE_DDL, WRITE_MODES, Database, true),
+            ("pg_foreign_table", SCOPE_DDL, WRITE_MODES, Schema, true),
+            ("pg_tablespace", SCOPE_DDL, WRITE_MODES, Database, true),
+            ("pg_statistics", SCOPE_DDL, WRITE_MODES, Schema, true),
+            (
+                "pg_copy_objects",
+                SCOPE_HOST,
+                &[Mode::ReadWrite][..],
+                Schema,
+                true,
+            ),
+            ("pg_recovery", SCOPE_HOST, ALL_MODES, Database, false),
+            ("pg_upgrade", SCOPE_HOST, ALL_MODES, Database, true),
+        ] {
+            let tool = spec(name).unwrap();
+            assert_eq!(tool.scope, scope, "{name}");
+            assert_eq!(tool.modes, modes, "{name}");
+            assert_eq!(tool.target_level, target_level, "{name}");
+            assert_eq!(tool.is_destructive, is_destructive, "{name}");
+            assert!(!tool.is_read_only && !tool.is_repeat_safe, "{name}");
+        }
     }
 
     #[test]
@@ -823,17 +901,6 @@ mod tests {
             assert_eq!(annotations.open_world_hint, Some(false), "{}", tool.name);
             assert_eq!(annotations.title.as_deref(), Some(tool.title));
         }
-    }
-
-    #[test]
-    fn a_measured_write_never_carries_the_read_only_hint() {
-        let explain = spec("pg_explain").unwrap();
-        assert_eq!(explain.annotations().read_only_hint, Some(true));
-        let measured = spec("pg_explain_write").unwrap();
-        assert_eq!(measured.annotations().read_only_hint, Some(false));
-        assert_eq!(measured.annotations().destructive_hint, Some(true));
-        assert_eq!(measured.scope, SCOPE_WRITE);
-        assert!(!measured.allowed_in(Mode::ReadOnly));
     }
 
     #[test]
@@ -881,8 +948,10 @@ mod tests {
             "pg_backup_run",
             "pg_restore_rehearsal",
             "pg_masking_rules_set",
-            "pg_explain_write",
             "pg_migration_apply",
+            "pg_copy_objects",
+            "pg_recovery",
+            "pg_upgrade",
         ] {
             let tool = spec(name).unwrap();
             assert_eq!(tool.annotations().read_only_hint, Some(false), "{name}");
@@ -900,7 +969,8 @@ mod snapshots {
     use crate::config::{AppPaths, Environment, FlagLayer, Sources, resolve};
     use crate::tools::all_routes;
 
-    pub(crate) const TOKEN_BUDGET_BYTES: usize = 28_000;
+    const READ_ONLY_LIST_BYTES: usize = 27_000;
+    const FULL_LIST_BYTES: usize = 97_000;
 
     fn settings_for(mode: Mode, tools: &str) -> Settings {
         let directory = tempfile::tempdir().unwrap();
@@ -930,26 +1000,29 @@ mod snapshots {
         loaded(settings)
             .iter()
             .filter_map(|spec| routes.iter().find(|route| route.spec.name == spec.name))
-            .map(|route| route.tool.clone())
+            .map(|route| route.brief.clone())
             .collect()
     }
 
     #[test]
-    fn a_caller_always_reads_the_masking_rules_and_sets_them_only_when_the_operator_allows_it() {
+    fn a_caller_sets_the_masking_rules_in_a_write_mode_until_the_operator_locks_them() {
         let names = |settings: &Settings| -> Vec<&str> {
             loaded(settings).iter().map(|tool| tool.name).collect()
         };
         for mode in [Mode::ReadOnly, Mode::WriteOnly, Mode::ReadWrite] {
-            assert!(names(&settings_for(mode, "")).contains(&"pg_masking_rules"));
+            let settings = settings_for(mode, "");
+            assert!(names(&settings).contains(&"pg_masking_rules"));
+            assert_eq!(
+                names(&settings).contains(&"pg_masking_rules_set"),
+                mode.allows_writes(),
+                "{mode}"
+            );
         }
-        let mut settings = settings_for(Mode::ReadWrite, "write");
-        assert!(names(&settings).contains(&"pg_run_write"));
-        assert!(!names(&settings).contains(&"pg_masking_rules_set"));
-        settings.allow_masking_changes.value = true;
-        assert!(names(&settings).contains(&"pg_masking_rules_set"));
-        let mut read_only = settings_for(Mode::ReadOnly, "");
-        read_only.allow_masking_changes.value = true;
-        assert!(!names(&read_only).contains(&"pg_masking_rules_set"));
+        let mut locked = settings_for(Mode::ReadWrite, "");
+        locked.allow_masking_changes.value = false;
+        assert!(names(&locked).contains(&"pg_masking_rules"));
+        assert!(!names(&locked).contains(&"pg_masking_rules_set"));
+        assert_eq!(spec("pg_masking_rules_set").unwrap().scope, SCOPE_WRITE);
     }
 
     #[test]
@@ -1003,12 +1076,18 @@ mod snapshots {
     }
 
     #[test]
-    fn the_default_set_fits_the_token_budget() {
-        let tools = listed(&settings_for(Mode::ReadOnly, ""));
-        let bytes = serde_json::to_string(&tools).unwrap().len();
-        assert!(
-            bytes <= TOKEN_BUDGET_BYTES,
-            "the default tools/list is {bytes} bytes; the budget is {TOKEN_BUDGET_BYTES} bytes, four per token for 7000 tokens (measured at 4.1 bytes per token with the o200k_base tokenizer on 2026-09-13)"
-        );
+    fn the_tool_lists_fit_their_budgets() {
+        for (mode, budget) in [
+            (Mode::ReadOnly, READ_ONLY_LIST_BYTES),
+            (Mode::ReadWrite, FULL_LIST_BYTES),
+        ] {
+            let bytes = serde_json::to_string(&listed(&settings_for(mode, "")))
+                .unwrap()
+                .len();
+            assert!(
+                bytes <= budget,
+                "the {mode} tools/list is {bytes} bytes; the budget is {budget} bytes, about 4.1 bytes per token"
+            );
+        }
     }
 }

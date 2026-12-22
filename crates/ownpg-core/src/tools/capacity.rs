@@ -9,7 +9,7 @@ use crate::render::quote_literal;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const CAPACITY_DESCRIPTION: &str = "Report capacity for the connected database: its on-disk size, the ten largest tables and materialized views in the scoped schema by total relation size, client connections used against max_connections, the temporary bytes this database has written, WAL bytes on disk when the role may read them, and the age of the oldest open transaction. A failed optional read, such as the WAL directory a restricted role cannot list, reports zero instead of failing the call.";
+const CAPACITY_DESCRIPTION: &str = "Report capacity for the connected database: its on-disk size, the ten largest tables and materialized views in the schema of the call by total relation size, client connections used against max_connections, the temporary bytes this database has written, WAL bytes on disk when the role may read them, and the age of the oldest open transaction. A failed optional read, such as the WAL directory a restricted role cannot list, reports zero instead of failing the call.";
 
 const SUMMARY_SQL: &str = "SELECT \
      pg_catalog.current_database()::text, \

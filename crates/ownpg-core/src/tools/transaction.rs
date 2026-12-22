@@ -2,6 +2,7 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::change::{self, AddedReport, WithChange, next_call};
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::engine::HandleStatus;
 use crate::error::Error;
@@ -54,6 +55,58 @@ pub struct TransactionArgs {
 pub struct TransactionResult {
     pub operation: Operation,
     pub handle: HandleStatus,
+}
+
+fn transaction_report(
+    call: &Call,
+    operation: Operation,
+    handle: &str,
+    savepoint: &str,
+) -> Option<AddedReport> {
+    let tool_call = |operation: &str, reason: &str| {
+        let mut arguments = serde_json::json!({"operation": operation, "handle": handle});
+        if operation == "rollback_to"
+            && let Some(fields) = arguments.as_object_mut()
+        {
+            fields.insert("savepoint".to_owned(), serde_json::json!(savepoint));
+        }
+        next_call(call, tool_specs::PG_TRANSACTION.name, arguments, reason)
+    };
+    let done =
+        |state: &str| change::known_check(true, format!("PostgreSQL answered that it is {state}"));
+    Some(match operation {
+        Operation::Status => return None,
+        Operation::Begin => AddedReport::new(
+            "opened a transaction; send its handle as `transaction` with each call that belongs to it",
+            done("open"),
+            change::undo_with(tool_call("rollback", "gives it up"), "roll it back"),
+        )
+        .next(tool_call("commit", "makes its changes permanent")),
+        Operation::Commit => AddedReport::new(
+            "made every change of the transaction permanent",
+            done("committed"),
+            change::no_undo("a committed transaction does not come back; undo each change with the call its own answer named"),
+        ),
+        Operation::Rollback => AddedReport::new(
+            "gave up every change of the transaction",
+            done("rolled back"),
+            change::no_undo("nothing of it was kept, so there is nothing to undo"),
+        ),
+        Operation::Savepoint => AddedReport::new(
+            format!("set the savepoint `{savepoint}`"),
+            done("set"),
+            change::undo_with(
+                tool_call("rollback_to", "gives up what comes after the savepoint"),
+                "go back to it",
+            ),
+        ),
+        Operation::RollbackTo => AddedReport::new(
+            format!("went back to the savepoint `{savepoint}`"),
+            done("at the savepoint"),
+            change::no_undo("what came after the savepoint is gone"),
+        )
+        .next(tool_call("commit", "makes the rest permanent")),
+    })
 }
 
 pub fn transaction(call: Call, args: TransactionArgs) -> BoxFuture<'static, Outcome> {
@@ -119,14 +172,25 @@ pub fn transaction(call: Call, args: TransactionArgs) -> BoxFuture<'static, Outc
             operation: args.operation,
             handle,
         };
-        Ok(ToolOutput::structured(&transaction_result, text)?
+        let handle_id = transaction_result.handle.id.clone();
+        let outcome = Ok(ToolOutput::structured(&transaction_result, text)?
             .with_facts(facts)
-            .into())
+            .into());
+        let added_report =
+            transaction_report(&call, args.operation, &handle_id, args.savepoint.trim());
+        match added_report {
+            Some(added_report) => change::add_report(&call, outcome, "", added_report).await,
+            None => outcome,
+        }
     })
 }
 
 pub fn routes() -> Result<Vec<Route>, Error> {
-    Ok(vec![route::<TransactionArgs, TransactionResult, _>(
+    Ok(vec![route::<
+        TransactionArgs,
+        WithChange<TransactionResult>,
+        _,
+    >(
         &tool_specs::PG_TRANSACTION,
         DESCRIPTION,
         transaction,

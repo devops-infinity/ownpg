@@ -205,6 +205,7 @@ mod tests {
             estimate: None,
             rows_affected: None,
             cells_cut: 0,
+            notes: Vec::new(),
             notice: UNTRUSTED_NOTICE,
         };
         filter_to_database(&mut rows, PoolCommand::Clients, "app");
