@@ -525,6 +525,20 @@ STUB
 	[ -z "$output" ]
 }
 
+@test "the x86_64 Windows build gives pg_query a VA_ARGS_NARGS that clang can expand" {
+	eval "$(sed -n '/^c_flags_for() {$/,/^}$/p' "$REPO_ROOT/scripts/tasks/rehearse-artifacts.sh")"
+	REPO="$REPO_ROOT" run c_flags_for x86_64-pc-windows-msvc
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"'/clang:-iquote$REPO_ROOT/scripts/tasks/windows-include'"* ]]
+	command -v clang >/dev/null 2>&1 || skip "clang is not installed"
+	mkdir -p src include
+	printf '%s\n' '#define VA_ARGS_NARGS_(...) COUNT(__VA_ARGS__)' '#define VA_ARGS_NARGS(...) VA_ARGS_NARGS_ EXPAND((__VA_ARGS__))' >include/postgres.h
+	printf '%s\n' '#include "postgres.h"' 'VA_ARGS_NARGS(x, y)' >src/syscache.c
+	run clang --target=x86_64-pc-windows-msvc -E -P -iquote "$REPO_ROOT/scripts/tasks/windows-include" -I include src/syscache.c
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"COUNT(x, y, 63, 62,"*" 1, 0)"* ]]
+}
+
 @test "a failed log shows the compiler errors first, even when the tail has lost them" {
 	{
 		printf '   Compiling ownpg-core\n'

@@ -36,7 +36,7 @@ USAGE
 c_flags_for() {
 	case "$1" in
 	aarch64-pc-windows-msvc) printf -- '-Wno-error=incompatible-pointer-types -D_mm_pause=__builtin_arm_yield -U__ARM_NEON' ;;
-	*-pc-windows-msvc) printf -- '-Wno-error=incompatible-pointer-types' ;;
+	*-pc-windows-msvc) printf -- "-Wno-error=incompatible-pointer-types '/clang:-iquote%s'" "$REPO/scripts/tasks/windows-include" ;;
 	*) printf '' ;;
 	esac
 }
