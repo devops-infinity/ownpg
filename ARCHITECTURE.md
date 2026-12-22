@@ -15,7 +15,7 @@ OwnPG serves one PostgreSQL database and one schema to an AI client. The same to
 ## Repository layout
 
 - `crates/ownpg-core`: the library. It holds the classifier, the engine, the MCP server, the HTTP and REST surfaces, the tools, the audit log, and configuration resolution.
-- `crates/ownpg`: the binary. It parses the command line, prints the answer, and holds the runtime glue.
+- `crates/ownpg`: the binary. It parses the command line, prints the answer, and holds the runtime glue. `src/ui/` draws every text answer, `src/guide.rs` holds the examples and groups of each help page, and `src/output.rs` turns an `Error` into the shape a person reads.
 - `crates/ownpg-core/skill/SKILL.md`: the agent skill, built into the binary.
 - `docs/`: the operator and tool reference.
 - `scripts/`: the launchers, `devkit.py`, `devkit.toml`, the task files under `tasks/`, and the Bats tests.
@@ -25,7 +25,7 @@ OwnPG serves one PostgreSQL database and one schema to an AI client. The same to
 1. A surface receives the call: MCP over stdio, or MCP or REST over HTTP.
 2. `tool_specs::TOOLS` names the tool and its access rules.
 3. `tools::route` builds the MCP `Tool`, parses the arguments into the handler's type, and runs it.
-4. `Server::call` checks the caller's scope and the audit admission, then runs the handler under a request id.
+4. `Server::answer` claims the call's `run_once_key`, `Server::call` checks the caller's scope and the audit admission and runs the handler under a request id, and the key is then settled, freed, or held when the outcome is unknown. MCP calls, MCP tasks, and REST calls all go through `answer`; tasks and REST use `answer_to_the_end`, which finishes and audits a call whose caller hung up.
 5. The engine parses and classifies every SQL statement before it reaches PostgreSQL.
 6. `shape.rs` sanitizes every string, and the result is returned as `structuredContent` plus text.
 
@@ -37,9 +37,11 @@ Each fact lives in one place, and every surface reads it from there.
 - Tool schemas: `tools::route` builds the input schema from the handler's argument type and the output schema from its result type.
 - Error codes: `ErrorId` and `Error::remedy` in `crates/ownpg-core/src/error.rs`.
 - Settings: `config/resolve.rs` and `config/http.rs`. `ownpg man` lists every setting and its environment variable, and a test keeps that list complete.
-- Skill text: `crates/ownpg-core/skill/SKILL.md`, embedded with `include_str!` in `skill.rs`.
+- Skill text: `crates/ownpg-core/skill/SKILL.md`, embedded with `include_str!` in `skill/mod.rs`.
+- AI tool folders that receive the skill: `SkillClient` in `skill/copy.rs`, which the install, the startup install, and `ownpg doctor` read.
 - REST paths: `server/http/rest.rs` derives `/v1/tools/{name}` from the tool name.
 - Exit codes: `ExitClass` in `error.rs`, applied by the binary.
+- Text shapes: `crates/ownpg/src/ui/`. A report, a record, a list, a change, an error, and a help page each have one function there, and it knows nothing about PostgreSQL. A command never formats a line of its own.
 
 ## Surfaces
 
@@ -77,6 +79,10 @@ Each fact lives in one place, and every surface reads it from there.
 
 Flags beat environment variables, which beat the profile file, which beat the libpq environment and files, which beat defaults. Every resolved setting records its origin, and `config show` prints it with secrets masked.
 
+### Agent skill install
+
+`skill/copy.rs` finds each copy and compares it with the built-in text and with the build record beside it. `skill/install.rs` decides per folder and writes through a staging file that is flushed before the rename. `skill/switch.rs` reads the environment variable and the switch file. `serve` logs what `install_on_start` returns, and the binary's `skill_cmd.rs` prints what `install` returns. An older build never replaces a copy a newer build recorded, and no write goes through a symbolic link.
+
 ### Audit
 
 Each tool call writes one hash-chained line with the caller, the tool, the decision, the statement hash, the duration, and the outcome. `ownpg audit verify` checks the chain. A write is refused while the audit log cannot be written, unless `audit_on_failure` says otherwise.
@@ -96,6 +102,6 @@ Tracing goes to stderr and to an optional rotated file; with `OTEL_EXPORTER_OTLP
 
 1. Add a `ToolSpec` to `TOOLS` in `tool_specs.rs`.
 2. Add an argument type and a handler, and expose them from the group's `routes()` list.
-3. Name the tool in `skill/SKILL.md` and in `docs/tools.md`. A test fails when either misses one.
+3. Name the tool in `docs/tools.md`. A test fails when it is missing there. Add it to `skill/SKILL.md` only when it is the first choice for a common job: the skill stays under 5,000 characters, and a test fails when it names a tool that does not exist.
 4. Pin the schema snapshot with the snapshot test.
 5. Run `scripts/verify.sh`.

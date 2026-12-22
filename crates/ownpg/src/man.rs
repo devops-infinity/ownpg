@@ -3,6 +3,9 @@ use std::io::Write;
 use clap_mangen::Man;
 use clap_mangen::roff::{Roff, bold, roman};
 
+use crate::guide::HELP_PAGES;
+use crate::ui::Page;
+
 pub(crate) const EXIT_STATUS: &[(u8, &str)] = &[
     (0, "success"),
     (
@@ -88,6 +91,14 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ("OWNPG_STRICT_ROLE", "refuse elevated roles"),
     ("OWNPG_TOOLS", "the tool groups to load"),
     (
+        "OWNPG_ALLOW_MASKING_CHANGES",
+        "on loads the tool that replaces the column masking rules; off by default, and a caller can only read them",
+    ),
+    (
+        "OWNPG_REQUIRE_MIGRATION_APPROVAL",
+        "on makes pg_migration_apply refuse a file without an approved approval_id; off by default",
+    ),
+    (
         "OWNPG_RESULT_TEXT",
         "the text block sent beside each structured tool result: full (the default) repeats the rows as text for clients that read only text, and summary sends one line, for servers whose clients all read structuredContent",
     ),
@@ -102,7 +113,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_SKILL_AUTO_INSTALL",
-        "off stops serve from writing the agent skill into ~/.claude/skills and ~/.agents/skills at startup; any other value or unset keeps the install on, and a skill-auto-install file holding off in the data directory turns it off too",
+        "on or off: whether serve writes the agent skill at startup into the skills folder of each AI tool found (~/.claude, ~/.agents, ~/.commandcode). It wins over the switch file that `ownpg skill auto-install on` and `off` write; with neither set, the install is on",
     ),
     (
         "OWNPG_AUDIT_ON_FAILURE",
@@ -110,7 +121,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_PG_BINDIR, OWNPG_OUTPUT_DIR",
-        "where the PostgreSQL host programs live and where their writer goes",
+        "where the PostgreSQL host programs live and where their output goes",
     ),
     (
         "OWNPG_SSH, OWNPG_SSH_TRANSPORT, OWNPG_SSH_TRUST_NEW_HOST",
@@ -137,10 +148,32 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
         "extra log directives that compose with -v and -q",
     ),
     ("RUST_BACKTRACE", "whether a Rust panic prints a backtrace"),
-    ("NO_COLOR", "honored; OwnPG never colors its writer"),
+    (
+        "NO_COLOR, CLICOLOR_FORCE, TERM",
+        "color: --color wins, then a NO_COLOR that is not empty turns it off, then a CLICOLOR_FORCE that is neither empty nor 0 turns it on, then a terminal gets color unless TERM is dumb",
+    ),
+    (
+        "COLUMNS",
+        "the width to wrap to on a terminal that reports no size; without a terminal, nothing is wrapped",
+    ),
 ];
 
-pub(crate) fn render(command: &clap::Command, writer: &mut dyn Write) -> std::io::Result<()> {
+pub(crate) fn exit_code_help() -> String {
+    let mut page = Page::new(None);
+    page.sentence("Exit codes:");
+    let rows: Vec<Vec<String>> = EXIT_STATUS
+        .iter()
+        .map(|(code, meaning)| vec![code.to_string(), (*meaning).to_owned()])
+        .collect();
+    page.table(2, &[], &rows);
+    page.finish().trim_end().to_owned()
+}
+
+pub(crate) fn render(
+    command: &clap::Command,
+    path: &str,
+    writer: &mut dyn Write,
+) -> std::io::Result<()> {
     let page = Man::new(command.clone());
     page.render_title(writer)?;
     page.render_name_section(writer)?;
@@ -155,11 +188,29 @@ pub(crate) fn render(command: &clap::Command, writer: &mut dyn Write) -> std::io
     if command.has_subcommands() {
         page.render_subcommands_section(writer)?;
     }
+    render_examples(path, writer)?;
     render_exit_status(writer)?;
     render_environment(writer)?;
     render_profile_file(writer)?;
     page.render_version_section(writer)?;
     render_bug_reporting(writer)
+}
+
+fn render_examples(path: &str, writer: &mut dyn Write) -> std::io::Result<()> {
+    let examples = HELP_PAGES
+        .iter()
+        .find(|page| page.path == path)
+        .map_or(&[] as &[&str], |page| page.examples);
+    if examples.is_empty() {
+        return Ok(());
+    }
+    let mut roff = Roff::default();
+    roff.control("SH", ["EXAMPLES"]);
+    for example in examples {
+        roff.control("PP", []);
+        roff.text([roman(*example)]);
+    }
+    roff.to_writer(writer)
 }
 
 fn render_exit_status(writer: &mut dyn Write) -> std::io::Result<()> {
@@ -218,18 +269,14 @@ mod tests {
     #[test]
     fn the_root_page_carries_the_exit_status_and_environment_sections() {
         let mut rendered_pages = Vec::new();
-        render(
-            &<crate::cli::Cli as clap::CommandFactory>::command(),
-            &mut rendered_pages,
-        )
-        .unwrap();
+        render(&crate::cli::command(None), "", &mut rendered_pages).unwrap();
         let text = String::from_utf8(rendered_pages).unwrap();
         for heading in [
             "\"EXIT STATUS\"",
             "ENVIRONMENT",
             "\"PROFILE FILE\"",
             "\"REPORTING BUGS\"",
-            "OPTIONS",
+            "\"GLOBAL OPTIONS\"",
             "SUBCOMMANDS",
         ] {
             assert!(
@@ -242,6 +289,10 @@ mod tests {
         assert!(text.contains("OWNPG_SKILL_AUTO_INSTALL"));
         assert!(text.contains("audit_keep_file_count"));
         assert!(text.contains("[profiles.<name>.ssh]"));
+        assert!(text.contains("where their output goes"));
+        assert!(text.contains("CLICOLOR_FORCE"));
+        assert!(text.contains(".SH EXAMPLES"));
+        assert!(!text.contains("writer"));
     }
 
     #[test]
@@ -269,6 +320,7 @@ mod tests {
             include_str!("../../ownpg-core/src/config/resolve.rs"),
             include_str!("../../ownpg-core/src/config/http.rs"),
             include_str!("../../ownpg-core/src/config/libpq.rs"),
+            include_str!("../../ownpg-core/src/skill/switch.rs"),
             include_str!("logging.rs"),
             include_str!("main.rs"),
             include_str!("cli.rs"),

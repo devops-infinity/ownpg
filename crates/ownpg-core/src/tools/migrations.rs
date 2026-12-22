@@ -1,13 +1,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::approvals::APPROVALS_TABLE;
 use super::ddl::run_ddl;
-use super::{Call, Outcome, Route, ToolOutput, route};
+use super::masking;
+use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
+use crate::audit::Decision;
 use crate::classify::{self, Classification, SchemaScope};
+use crate::config::Mode;
 use crate::error::{Error, Result, StatementFile};
 use crate::hash::sha256_hex;
 use crate::render::{quote_identifier, quote_literal, verify};
@@ -16,10 +21,11 @@ use crate::tool_specs;
 
 const STATUS_DESCRIPTION: &str = "Compare a directory of versioned SQL migration files with the applied history recorded in the schema's ownpg_migrations table. Each row names one version and its state: applied when the recorded checksum matches the file, changed when the file was edited after it ran, pending when the file exists and was never recorded, missing when the history names a version whose file is gone. The registry is created by the apply step; until then every file is pending. It reads files and history only and changes nothing. Use it before a deploy, after a failed migration, or when the live schema may have drifted from the files.";
 
+type ToolResult<T> = std::result::Result<T, ToolFailure>;
+
 const MAX_FILES: usize = 500;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const REGISTRY_TABLE: &str = "ownpg_migrations";
-const APPROVALS_TABLE: &str = "ownpg_approvals";
 const PLAN_SUMMARY_CHARS: usize = 200;
 
 const ALLOWED_KINDS: &[&str] = &[
@@ -39,7 +45,7 @@ const ALLOWED_KINDS: &[&str] = &[
 
 const PLAN_DESCRIPTION: &str = "List the migration files that are not recorded in the schema's ownpg_migrations table, in version order. For each pending file it reads the SQL, names every statement kind, and shows the first non-empty line cut to 200 characters. The registry is created by the apply step; until then every file is pending and the text says so. It reads files and history only and changes nothing.";
 
-const APPLY_DESCRIPTION: &str = "Apply one migration file and record it in the schema's ownpg_migrations table. dry_run returns the plan for that version without changing anything; a real apply needs confirm. The file may hold more than one allowed DDL statement: every statement is classified first, and a statement that is not allowed or cannot run inside a transaction refuses the whole file before anything runs. The registry table is created when it is absent, and the whole file runs inside one transaction with its registry row, rolled back on any error. When approval_id is set, the recorded approval must be approved for this version.";
+const APPLY_DESCRIPTION: &str = "Apply one migration file and record it in the schema's ownpg_migrations table. dry_run returns the plan for that version without changing anything; a real apply needs confirm. The file may hold more than one allowed DDL statement: every statement is classified first, and a statement that is not allowed or cannot run inside a transaction refuses the whole file before anything runs. The registry table is created when it is absent, and the whole file runs inside one transaction with its registry row, rolled back on any error. When approval_id is set, the recorded approval must be approved for this version and for the checksum the file has now, and the operator can make it a condition with require_migration_approval.";
 
 const DRIFT_DESCRIPTION: &str = "Compare the live schema fingerprint with the fingerprint recorded by the most recent pg_migration_apply. The fingerprint hashes the schema's tables, columns, indexes, and constraints in order. A schema with no applied migration reports drifted false and says so. It reads the catalog and files only.";
 
@@ -393,7 +399,7 @@ pub struct ApplyArgs {
     pub version: String,
     #[serde(default)]
     #[schemars(
-        description = "An approval id from pg_approval that must be approved for this version. Empty skips the check."
+        description = "An approval id from pg_approval, approved for this version and the checksum of its file. Empty is refused when the operator requires an approval."
     )]
     pub approval_id: String,
     #[serde(default)]
@@ -439,37 +445,6 @@ pub struct DriftArgs {
         description = "Absolute path to the directory that holds the .sql migration files."
     )]
     pub directory: String,
-}
-
-fn migration_text(directory: &Path, version: &str) -> Result<String> {
-    let direct = directory.join(format!("{version}.sql"));
-    if direct.is_file() {
-        return std::fs::read_to_string(&direct).map_err(|source| Error::ConfigUnreadable {
-            path: direct,
-            source,
-        });
-    }
-    let directory_entries =
-        std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
-            path: directory.to_path_buf(),
-            source,
-        })?;
-    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
-        let path = directory_entry.path();
-        let stem = path.file_stem().and_then(|stem| stem.to_str());
-        let is_sql = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("sql"));
-        if stem == Some(version) && is_sql {
-            return std::fs::read_to_string(&path)
-                .map_err(|source| Error::ConfigUnreadable { path, source });
-        }
-    }
-    Err(Error::ArgumentInvalid {
-        argument: "version".to_owned(),
-        detail: format!("no .sql file named `{version}.sql` exists in the directory"),
-    })
 }
 
 fn plan_summary(sql: &str) -> String {
@@ -531,12 +506,76 @@ async fn registry_exists(call: &Call, schema: &str) -> Result<bool> {
     })
 }
 
-async fn check_approval(call: &Call, schema: &str, approval_id: &str, version: &str) -> Result<()> {
-    let qualified = format!(
+fn require_approval(
+    is_required: bool,
+    approval_id: &str,
+    version: &str,
+    checksum: &str,
+) -> Result<()> {
+    if !is_required || !approval_id.is_empty() {
+        return Ok(());
+    }
+    Err(Error::PolicyRefused {
+        reason: format!(
+            "the operator set require_migration_approval, so pg_migration_apply needs approval_id; request one with pg_approval, subject `{version}` and checksum `{checksum}`, and let another principal decide it"
+        ),
+    })
+}
+
+struct RecordedApproval {
+    state: String,
+    subject: String,
+    checksum: String,
+}
+
+fn check_approval(
+    approval_id: &str,
+    recorded: &RecordedApproval,
+    version: &str,
+    checksum: &str,
+) -> Result<()> {
+    let refused = |detail: String| {
+        Err(Error::ArgumentInvalid {
+            argument: "approval_id".to_owned(),
+            detail,
+        })
+    };
+    if recorded.state != "approved" || recorded.subject != version {
+        return refused(format!(
+            "approval `{approval_id}` is {} for `{}`, and this apply needs an approved approval for `{version}`",
+            recorded.state, recorded.subject
+        ));
+    }
+    if recorded.checksum.is_empty() {
+        return refused(format!(
+            "approval `{approval_id}` names no checksum, so it does not say which content was approved; request a new one for `{version}` with checksum `{checksum}`"
+        ));
+    }
+    if recorded.checksum != checksum {
+        return refused(format!(
+            "approval `{approval_id}` is for the content with checksum `{}`, and the file `{version}.sql` now has checksum `{checksum}`; request a new approval for the file as it is",
+            recorded.checksum
+        ));
+    }
+    Ok(())
+}
+
+fn approvals_table(schema: &str) -> String {
+    format!(
         "{}.{}",
         quote_identifier(schema),
         quote_identifier(APPROVALS_TABLE)
-    );
+    )
+}
+
+async fn verify_approval(
+    call: &Call,
+    schema: &str,
+    approval_id: &str,
+    version: &str,
+    checksum: &str,
+) -> ToolResult<()> {
+    let qualified = approvals_table(schema);
     let probe_rows = call
         .engine()
         .catalog_rows("SELECT to_regclass($1)::text", &[&qualified])
@@ -551,10 +590,12 @@ async fn check_approval(call: &Call, schema: &str, approval_id: &str, version: &
             detail: format!(
                 "no {APPROVALS_TABLE} table exists in the {schema} schema; request an approval with pg_approval first"
             ),
-        });
+        }
+        .into());
     }
+    super::approvals::upgrade_table(call).await?;
     let sql = format!(
-        "SELECT state::text, subject::text FROM {qualified} WHERE id = {}",
+        "SELECT state::text, subject::text, checksum::text FROM {qualified} WHERE id = {}",
         quote_literal(approval_id)
     );
     let rows = call.engine().catalog_rows(&sql, &[]).await?;
@@ -562,36 +603,38 @@ async fn check_approval(call: &Call, schema: &str, approval_id: &str, version: &
         return Err(Error::ArgumentInvalid {
             argument: "approval_id".to_owned(),
             detail: format!("no approval `{approval_id}` exists"),
-        });
+        }
+        .into());
     };
-    let state = super::catalog::read_column::<String>(row, 0)?;
-    let subject = super::catalog::read_column::<String>(row, 1)?;
-    if state != "approved" || subject != version {
-        return Err(Error::ArgumentInvalid {
-            argument: "approval_id".to_owned(),
-            detail: format!(
-                "approval `{approval_id}` is {state} for `{subject}`, and this apply needs an approved approval for `{version}`"
-            ),
-        });
-    }
-    let claim = format!(
-        "UPDATE {qualified} SET state = 'consumed' WHERE id = {} AND state = 'approved'",
-        quote_literal(approval_id)
-    );
-    let _ = verify(&claim, &["UpdateStmt"])?;
-    let outcome = call
-        .engine()
-        .run_write(&claim, call.caps(0), call.principal.as_str(), None, false)
-        .await?;
-    if matches!(outcome.rows_affected, Some(0)) {
-        return Err(Error::ArgumentInvalid {
-            argument: "approval_id".to_owned(),
-            detail: format!(
-                "approval `{approval_id}` was used by an earlier apply, and one approval authorizes one apply; request a new approval for `{version}`"
-            ),
-        });
-    }
+    let recorded = RecordedApproval {
+        state: super::catalog::read_column::<String>(row, 0)?,
+        subject: super::catalog::read_column::<String>(row, 1)?,
+        checksum: super::catalog::read_column::<String>(row, 2)?,
+    };
+    check_approval(approval_id, &recorded, version, checksum)?;
     Ok(())
+}
+
+fn claim_sql(schema: &str, approval_id: &str, version: &str, checksum: &str) -> String {
+    format!(
+        "UPDATE {} SET state = 'consumed' WHERE id = {} AND state = 'approved' AND subject = {} AND checksum = {}",
+        approvals_table(schema),
+        quote_literal(approval_id),
+        quote_literal(version),
+        quote_literal(checksum)
+    )
+}
+
+fn check_claimed(rows_affected: Option<u64>, approval_id: &str, version: &str) -> Result<()> {
+    if rows_affected == Some(1) {
+        return Ok(());
+    }
+    Err(Error::ArgumentInvalid {
+        argument: "approval_id".to_owned(),
+        detail: format!(
+            "approval `{approval_id}` was used by an earlier apply, and one approval authorizes one apply; request a new approval for `{version}`"
+        ),
+    })
 }
 
 fn check_migration_statements(file: &str, text: &str) -> Result<Vec<Classification>> {
@@ -645,6 +688,20 @@ fn check_migration_statements(file: &str, text: &str) -> Result<Vec<Classificati
     Ok(checked)
 }
 
+pub(super) fn in_file(error: Error, file: &str, index: usize) -> Error {
+    match error {
+        Error::StatementRefused { rule, mode, .. } => Error::StatementRefused {
+            rule,
+            mode,
+            file: Some(StatementFile {
+                file: file.to_owned(),
+                statement: index.saturating_add(1),
+            }),
+        },
+        other => other,
+    }
+}
+
 fn statement_kinds(statements: &[Classification]) -> Vec<String> {
     statements
         .iter()
@@ -677,33 +734,55 @@ async fn authorize_statements(
     statements: &[Classification],
 ) -> Result<()> {
     let settings = call.settings();
-    let pooled = call.engine().details().await.pooled;
     let scope = SchemaScope {
         schema: &settings.schema.value,
-        require_qualified_names: pooled,
+        require_qualified_names: call.engine().details().await.pooled,
     };
+    check_authorized(
+        file,
+        statements,
+        call.scopes.as_deref(),
+        settings.mode.value,
+        &scope,
+    )
+}
+
+fn check_authorized(
+    file: &str,
+    statements: &[Classification],
+    scopes: Option<&[String]>,
+    mode: Mode,
+    scope: &SchemaScope<'_>,
+) -> Result<()> {
     for (index, classification) in statements.iter().enumerate() {
-        classify::authorize(classification, settings.mode.value, &scope).map_err(|error| {
-            match error {
-                Error::StatementRefused { rule, mode, .. } => Error::StatementRefused {
-                    rule,
-                    mode,
-                    file: Some(StatementFile {
-                        file: file.to_owned(),
-                        statement: index.saturating_add(1),
-                    }),
-                },
-                other => other,
-            }
-        })?;
+        super::read::require_scope(scopes, super::read::scope_for_class(classification.class))?;
+        classify::authorize(classification, mode, scope)
+            .and_then(|()| {
+                super::approvals::refuse_direct_change(classification, scope.schema, mode)
+            })
+            .map_err(|error| in_file(error, file, index))?;
     }
     Ok(())
+}
+
+fn plan_entry(row: &MigrationRow, text: &str) -> Result<PlanEntry> {
+    let statements = check_migration_statements(&format!("{}.sql", row.version), text)?;
+    Ok(PlanEntry {
+        version: row.version.clone(),
+        checksum: row.checksum.clone().unwrap_or_default(),
+        statement_kinds: statement_kinds(&statements),
+        summary: plan_summary(text),
+    })
 }
 
 pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = migration_directory(&args.directory)?;
         let (files, _, _) = sql_files(&directory)?;
+        let texts: BTreeMap<String, String> = files
+            .iter()
+            .map(|file| (file.version.clone(), file.text.clone()))
+            .collect();
         let schema = call.settings().schema.value.clone();
         let registry = registry_exists(&call, &schema).await?;
         let mut registry_records: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
@@ -725,21 +804,12 @@ pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome>
         }
         let rows = merge(files, registry_records);
         let (applied_count, _, changed_count, _) = counted(&rows);
-        let mut pending_entries = Vec::new();
-        for row in &rows {
-            if row.state != "pending" {
-                continue;
-            }
-            let text = migration_text(&directory, &row.version)?;
-            let file_name = format!("{}.sql", row.version);
-            let statements = check_migration_statements(&file_name, &text)?;
-            pending_entries.push(PlanEntry {
-                version: row.version.clone(),
-                checksum: row.checksum.clone().unwrap_or_default(),
-                statement_kinds: statement_kinds(&statements),
-                summary: plan_summary(&text),
-            });
-        }
+        let pending_entries = rows
+            .iter()
+            .filter(|row| row.state == "pending")
+            .filter_map(|row| Some((row, texts.get(&row.version)?)))
+            .map(|(row, text)| plan_entry(row, text))
+            .collect::<Result<Vec<PlanEntry>>>()?;
         let plan = MigrationPlan {
             directory: directory.display().to_string(),
             has_registry: registry,
@@ -750,6 +820,40 @@ pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome>
         let text = plan.render();
         Ok(ToolOutput::structured(&plan, text)?.into())
     })
+}
+
+fn registry_insert(
+    qualified: &str,
+    version: &str,
+    checksum: &str,
+    fingerprint: &str,
+    approval_id: &str,
+) -> String {
+    format!(
+        "INSERT INTO {qualified} (version, checksum, fingerprint, approval_id) VALUES ({}, {}, {}, {})",
+        quote_literal(version),
+        quote_literal(checksum),
+        quote_literal(fingerprint),
+        quote_literal(approval_id)
+    )
+}
+
+fn apply_facts(applied: &ApplyResult) -> AuditFacts {
+    AuditFacts {
+        operation: Some("apply".to_owned()),
+        statement_class: Some("ddl".to_owned()),
+        statement_hash: Some(applied.checksum.clone()),
+        statement: Some(crate::shape::cut_graphemes(
+            &format!("migration {}", applied.version),
+            crate::audit::SHORT_STATEMENT_CAP,
+        )),
+        decision: Some(if applied.dry_run {
+            Decision::DryRun
+        } else {
+            Decision::ConfirmedArgument
+        }),
+        ..AuditFacts::default()
+    }
 }
 
 pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcome> {
@@ -776,6 +880,8 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
         let file_name = format!("{version}.sql");
         let statements = check_migration_statements(&file_name, &text)?;
         authorize_statements(&call, &file_name, &statements).await?;
+        let settings = Arc::clone(call.settings());
+        let guard = masking::guard_file(&call, &file_name, &text).await?;
         refuse_statements_outside_transaction(&file_name, &statements)?;
         let kinds = statement_kinds(&statements);
         let schema = call.settings().schema.value.clone();
@@ -790,8 +896,17 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
                 approval: None,
             };
             let rendered = plan.render();
-            return Ok(ToolOutput::structured(&plan, rendered)?.into());
+            return Ok(ToolOutput::structured(&plan, rendered)?
+                .with_facts(apply_facts(&plan))
+                .into());
         }
+        let approval_id = args.approval_id.trim();
+        require_approval(
+            settings.require_migration_approval.value,
+            approval_id,
+            version,
+            &checksum,
+        )?;
         if !args.confirm {
             return Err(Error::ConfirmationRequired {
                 operation: "pg_migration_apply".to_owned(),
@@ -820,83 +935,61 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
             "",
         )
         .await?;
-        let approval_id = args.approval_id.trim();
         if !approval_id.is_empty() {
-            check_approval(&call, &schema, approval_id, version).await?;
+            verify_approval(&call, &schema, approval_id, version, &checksum).await?;
         }
         let handle = call
             .engine()
             .begin_transaction(call.principal.as_str())
             .await?;
-        if let Err(error) = call
-            .engine()
-            .run_write(
-                &text,
-                call.caps(0),
-                call.principal.as_str(),
-                Some(&handle.id),
-                false,
-            )
-            .await
-        {
-            let _ = call
-                .engine()
-                .rollback(&handle.id, call.principal.as_str())
-                .await;
-            return Err(error.into());
+        let recorded = async {
+            let engine = call.engine();
+            let principal = call.principal.as_str();
+            let inside = Some(handle.id.as_str());
+            if !approval_id.is_empty() {
+                let claim = claim_sql(&schema, approval_id, version, &checksum);
+                verify(&claim, &["UpdateStmt"])?;
+                let claimed = engine
+                    .run_write(&claim, call.caps(0), principal, inside, false)
+                    .await?;
+                check_claimed(claimed.rows_affected, approval_id, version)?;
+            }
+            engine
+                .run_write(&text, call.caps(0), principal, inside, false)
+                .await
+                .map_err(|error| guard.shown(error))?;
+            let measured = engine
+                .run_write(
+                    &fingerprint_sql(&schema),
+                    call.caps(1),
+                    principal,
+                    inside,
+                    false,
+                )
+                .await?;
+            let fingerprint =
+                super::approvals::first_text(&measured).ok_or_else(|| Error::ProtocolFailed {
+                    detail: "the schema fingerprint could not be read".to_owned(),
+                })?;
+            let insert = registry_insert(&qualified, version, &checksum, &fingerprint, approval_id);
+            verify(&insert, &["InsertStmt"])?;
+            engine
+                .run_write(&insert, call.caps(0), principal, inside, false)
+                .await?;
+            engine.commit(&handle.id, principal).await?;
+            Ok::<String, Error>(fingerprint)
         }
-        let insert = format!(
-            "INSERT INTO {qualified} (version, checksum, fingerprint, approval_id) VALUES ({}, {}, {}, {})",
-            quote_literal(version),
-            quote_literal(&checksum),
-            quote_literal(""),
-            quote_literal(approval_id)
-        );
-        if let Err(error) = verify(&insert, &["InsertStmt"]) {
-            let _ = call
-                .engine()
-                .rollback(&handle.id, call.principal.as_str())
-                .await;
-            return Err(error.into());
-        }
-        if let Err(error) = call
-            .engine()
-            .run_write(
-                &insert,
-                call.caps(0),
-                call.principal.as_str(),
-                Some(&handle.id),
-                false,
-            )
-            .await
-        {
-            let _ = call
-                .engine()
-                .rollback(&handle.id, call.principal.as_str())
-                .await;
-            return Err(error.into());
-        }
-        if let Err(error) = call
-            .engine()
-            .commit(&handle.id, call.principal.as_str())
-            .await
-        {
-            let _ = call
-                .engine()
-                .rollback(&handle.id, call.principal.as_str())
-                .await;
-            return Err(error.into());
-        }
-        let fingerprint = schema_fingerprint(&call, &schema).await?;
-        let update = format!(
-            "UPDATE {qualified} SET fingerprint = {} WHERE version = {}",
-            quote_literal(&fingerprint),
-            quote_literal(version)
-        );
-        verify(&update, &["UpdateStmt"])?;
-        call.engine()
-            .run_write(&update, call.caps(0), call.principal.as_str(), None, false)
-            .await?;
+        .await;
+        let fingerprint = match recorded {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                let _ = call
+                    .engine()
+                    .rollback(&handle.id, call.principal.as_str())
+                    .await;
+                return Err(error.into());
+            }
+        };
         let answer = ApplyResult {
             version: version.to_owned(),
             checksum,
@@ -911,7 +1004,9 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
             },
         };
         let rendered = answer.render();
-        Ok(ToolOutput::structured(&answer, rendered)?.into())
+        Ok(ToolOutput::structured(&answer, rendered)?
+            .with_facts(apply_facts(&answer))
+            .into())
     })
 }
 
@@ -982,6 +1077,111 @@ pub fn routes() -> Result<Vec<Route>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_held_to_the_callers_scopes_the_served_schema_and_the_approvals_rule() {
+        let check = |sql: &str, scopes: Option<&[String]>| {
+            let statements = check_migration_statements("0001.sql", sql).unwrap();
+            let scope = SchemaScope {
+                schema: "app",
+                require_qualified_names: false,
+            };
+            check_authorized("0001.sql", &statements, scopes, Mode::ReadWrite, &scope)
+        };
+        let ddl_only = [tool_specs::SCOPE_DDL.to_owned()];
+        let grant = "CREATE TABLE app.t (id int); GRANT SELECT ON app.t TO reader";
+        let refused = check(grant, Some(&ddl_only)).unwrap_err();
+        assert_eq!(refused.id().as_str(), "scope.insufficient");
+        assert!(refused.to_string().contains("ownpg:roles"), "{refused}");
+        check(grant, None).unwrap();
+        check("CREATE TABLE app.t (id int)", Some(&ddl_only)).unwrap();
+        for sql in [
+            "GRANT SELECT ON ALL TABLES IN SCHEMA other TO reader",
+            "ALTER TABLE app.ownpg_approvals ADD COLUMN a int",
+        ] {
+            let refused = check(sql, None).unwrap_err();
+            assert_eq!(refused.id().as_str(), "statement.refused", "{sql}");
+            assert!(refused.to_string().contains("0001.sql"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_approval_counts_only_for_the_content_it_names() {
+        let recorded = |state: &str, subject: &str, checksum: &str| RecordedApproval {
+            state: state.to_owned(),
+            subject: subject.to_owned(),
+            checksum: checksum.to_owned(),
+        };
+        let check = |approval: &RecordedApproval| check_approval("a1", approval, "0001", "new");
+        check(&recorded("approved", "0001", "new")).unwrap();
+        for (approval, words) in [
+            (
+                recorded("approved", "0001", "old"),
+                "now has checksum `new`",
+            ),
+            (recorded("approved", "0001", ""), "names no checksum"),
+            (recorded("approved", "0002", "new"), "for `0002`"),
+            (recorded("pending", "0001", "new"), "is pending"),
+            (recorded("consumed", "0001", "new"), "is consumed"),
+        ] {
+            let refused = check(&approval).unwrap_err();
+            assert_eq!(refused.id().as_str(), "argument.invalid");
+            assert!(refused.to_string().contains(words), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_operator_can_make_an_approval_a_condition_for_an_apply() {
+        require_approval(false, "", "0001", "sum").unwrap();
+        require_approval(true, "a1", "0001", "sum").unwrap();
+        let refused = require_approval(true, "", "0001", "sum").unwrap_err();
+        assert_eq!(refused.id().as_str(), "policy.refused");
+        let text = refused.to_string();
+        assert!(text.contains("subject `0001` and checksum `sum`"), "{text}");
+    }
+
+    #[test]
+    fn an_approval_is_claimed_once_for_its_version_and_content() {
+        let sql = claim_sql("app", "a1", "0001", "sum");
+        verify(&sql, &["UpdateStmt"]).unwrap();
+        for part in ["state = 'approved'", "subject = '0001'", "checksum = 'sum'"] {
+            assert!(sql.contains(part), "{sql}");
+        }
+        check_claimed(Some(1), "a1", "0001").unwrap();
+        for affected in [Some(0), None] {
+            let refused = check_claimed(affected, "a1", "0001").unwrap_err();
+            assert!(
+                refused.to_string().contains("an earlier apply"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_describes_the_text_its_checksum_was_taken_from() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("0001_add.sql");
+        std::fs::write(&path, "CREATE TABLE app.added (id int)").unwrap();
+        let (files, _, _) = sql_files(directory.path()).unwrap();
+        std::fs::write(&path, "CREATE VIEW app.v AS SELECT 1 AS a").unwrap();
+        let text = files[0].text.clone();
+        let rows = merge(files, BTreeMap::new());
+        let entry = plan_entry(&rows[0], &text).unwrap();
+        assert_eq!(entry.statement_kinds, ["CreateStmt"]);
+        assert_eq!(entry.checksum, sha256_hex(text.as_bytes()));
+        assert_eq!(entry.summary, "CREATE TABLE app.added (id int)");
+    }
+
+    #[test]
+    fn the_registry_row_carries_its_fingerprint_from_the_start() {
+        let sql = registry_insert("\"app\".\"ownpg_migrations\"", "0001", "sum", "print", "");
+        assert!(
+            sql.ends_with("VALUES ('0001', 'sum', 'print', '')"),
+            "{sql}"
+        );
+        verify(&sql, &["InsertStmt"]).unwrap();
+        verify(&fingerprint_sql("app"), &["SelectStmt"]).unwrap();
+    }
 
     #[test]
     fn the_merge_names_every_state() {

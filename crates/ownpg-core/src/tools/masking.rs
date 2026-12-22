@@ -4,12 +4,19 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Call, Outcome, Route, ToolFailure, ToolOutput, route, write_private_json};
+use super::health::NoArgs;
+use super::mask_guard::{self, Catalog, Found, Names};
+use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route, write_private_json};
+use crate::audit::{Decision, Transport};
+use crate::config::Mode;
 use crate::error::{Error, Result};
-use crate::shape::{Cell, ResultSet};
+use crate::render::quote_literal;
+use crate::shape::{Caps, Cell, ResultSet};
 use crate::tool_specs;
 
-const RULES_DESCRIPTION: &str = "Read or set the column masking rules stored in masking.json in the data directory. operation is get to return the stored rules, or set to replace them with columns. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. The rules mask every column of that name in pg_run_query results, pg_sample, and RETURNING results from the write tools; a masked column in a pg_copy out or an expression is refused, and dumps refuse while rules exist. A null value is left alone. set is destructive: it needs dry_run: true first and then confirm: true, and an empty columns list clears the rules. The file is written with mode 0600 and a missing file means no masking.";
+const RULES_DESCRIPTION: &str = "Read the column masking rules the operator stored in masking.json in the data directory. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. The rules mask every column of that name in results. A masked column may only be a plain output column under its own name; anywhere else a statement that uses it is refused with statement.refused.";
+
+const RULES_SET_DESCRIPTION: &str = "Replace the column masking rules in masking.json in the data directory with columns; an empty list clears them. Each rule names a column and a strategy, redact, email, or last4, and masks every column of that name in pg_run_query results, pg_sample, and RETURNING results from the write tools. A masked column may only be a plain output column under its own name; a condition, an expression, a join, a sort, a copy, or a definition that uses one is refused, and dumps refuse while rules exist. It needs dry_run: true first and then confirm: true, because it changes what every caller can read. The operator loads this tool with allow_masking_changes. The file is written with mode 0600.";
 
 const RULES_FILE: &str = "masking.json";
 const REDACTED: &str = "***";
@@ -22,21 +29,16 @@ pub struct MaskRule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct MaskingArgs {
-    #[schemars(description = "get to read the stored rules, or set to replace them.")]
-    pub operation: String,
-    #[serde(default)]
+pub struct MaskingSetArgs {
     #[schemars(
-        description = "Rules for set: each column name and its strategy, redact, email, or last4."
+        description = "The full set of rules: each column name and its strategy, redact, email, or last4. An empty list clears masking."
     )]
     pub columns: Vec<MaskRule>,
     #[serde(default)]
-    #[schemars(
-        description = "For set, show the rules that would be written without changing the file."
-    )]
+    #[schemars(description = "Show the rules that would be written without changing the file.")]
     pub dry_run: bool,
     #[serde(default)]
-    #[schemars(description = "For set, write the rules; an empty list clears masking.")]
+    #[schemars(description = "Write the rules.")]
     pub confirm: bool,
 }
 
@@ -167,70 +169,210 @@ fn write_rules(path: &Path, columns: &[MaskRule]) -> Result<()> {
     write_private_json(path, &file, "masking rules")
 }
 
-#[cfg(test)]
-pub(crate) fn mask_result(rows: &mut ResultSet, rules: &[MaskRule]) {
-    let pairs: Vec<(String, String)> = rules
-        .iter()
-        .map(|rule| (rule.column.clone(), rule.strategy.clone()))
-        .collect();
-    apply_pairs(rows, &pairs);
+const WITHHELD: &str = "the server's message is withheld, because the statement touches a table with a masked column and the message can hold its value";
+
+#[derive(Debug, Default)]
+pub(crate) struct Guard {
+    rules: Vec<MaskRule>,
+    touches_masked: bool,
 }
 
-pub(crate) fn mask_result_for_sql(
-    rows: &mut ResultSet,
-    rules: &[MaskRule],
-    sql: &str,
-) -> Result<()> {
-    let pairs = masked_names(sql, rules)?;
-    apply_pairs(rows, &pairs);
-    Ok(())
-}
-
-pub(crate) fn mask_pairs_for_write_sql(
-    sql: &str,
-    rules: &[MaskRule],
-) -> Result<Vec<(String, String)>> {
-    let mut pairs: Vec<(String, String)> = rules
-        .iter()
-        .map(|rule| (rule.column.clone(), rule.strategy.clone()))
-        .collect();
-    if rules.is_empty() {
-        return Ok(pairs);
-    }
-    let Ok(parsed) = pg_query::parse(sql, 0) else {
-        return Ok(pairs);
-    };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else {
-        return Ok(pairs);
-    };
-    if tree
-        .pointer("/stmts/0/stmt/node")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|node| node.contains_key("SelectStmt"))
-    {
-        return masked_names(sql, rules);
-    }
-    let masked_columns: Vec<&str> = rules.iter().map(|rule| rule.column.as_str()).collect();
-    returning_pairs(&tree, rules, &masked_columns, &mut pairs)?;
-    Ok(pairs)
-}
-
-pub(crate) fn apply_pairs(rows: &mut ResultSet, pairs: &[(String, String)]) {
-    for (name, strategy_text) in pairs {
-        let Some(strategy) = Strategy::parse(strategy_text) else {
-            continue;
-        };
-        for (index, column) in rows.columns.iter().enumerate() {
-            if &column.name != name {
+impl Guard {
+    pub(crate) fn mask(&self, rows: &mut ResultSet) {
+        for rule in &self.rules {
+            let Some(strategy) = Strategy::parse(&rule.strategy) else {
                 continue;
-            }
-            for row in &mut rows.rows {
-                if let Some(Some(cell)) = row.get_mut(index) {
-                    *cell = Cell::Text(strategy.apply(&cell.text()));
+            };
+            for (index, column) in rows.columns.iter().enumerate() {
+                if column.name != rule.column {
+                    continue;
+                }
+                for row in &mut rows.rows {
+                    if let Some(Some(cell)) = row.get_mut(index) {
+                        *cell = Cell::Text(strategy.apply(&cell.text()));
+                    }
                 }
             }
         }
     }
+
+    pub(crate) fn shown(&self, error: Error) -> Error {
+        match error {
+            Error::SqlFailed { sqlstate, .. } if self.touches_masked => Error::SqlFailed {
+                sqlstate,
+                message: WITHHELD.to_owned(),
+            },
+            other => other,
+        }
+    }
+}
+
+const CATALOG_COLUMNS: &str = "SELECT pg_catalog.jsonb_build_object('relations', (\
+     SELECT coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(\
+       'schema', CASE WHEN n.oid = pg_catalog.pg_my_temp_schema() THEN 'pg_temp' ELSE n.nspname::text END, \
+       'name', c.relname::text, \
+       'columns', (SELECT coalesce(pg_catalog.jsonb_agg(a.attname::text ORDER BY a.attnum), '[]'::jsonb) \
+         FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), \
+       'definition', CASE WHEN c.relkind IN ('v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+         THEN pg_catalog.pg_get_viewdef(c.oid) END)), '[]'::jsonb) \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relname::text = ANY(";
+const CATALOG_ROUTINES: &str = ")), 'routines', (\
+     SELECT coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(\
+       'schema', n.nspname::text, 'name', p.proname::text, 'language', l.lanname::text, \
+       'arguments', pg_catalog.to_jsonb(p.proargnames), \
+       'search_path', (SELECT pg_catalog.substr(setting, 13) FROM pg_catalog.unnest(p.proconfig) AS setting \
+         WHERE setting LIKE 'search_path=%' LIMIT 1), \
+       'source', coalesce(pg_catalog.pg_get_function_sqlbody(p.oid), p.prosrc))), '[]'::jsonb) \
+     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+     JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND p.proname::text = ANY(";
+
+fn name_array<'a>(names: impl Iterator<Item = &'a String>) -> String {
+    let names: Vec<String> = names.map(|name| quote_literal(name)).collect();
+    format!("ARRAY[{}]::text[]", names.join(", "))
+}
+
+fn catalog_sql(names: &Names, known: &Names) -> Option<String> {
+    let relations = names.relations.difference(&known.relations);
+    let routines = names.routines.difference(&known.routines);
+    if relations.clone().next().is_none() && routines.clone().next().is_none() {
+        return None;
+    }
+    Some(format!(
+        "{CATALOG_COLUMNS}{}{CATALOG_ROUTINES}{})))::text",
+        name_array(relations),
+        name_array(routines)
+    ))
+}
+
+async fn catalog_text(call: &Call, sql: &str, handle: Option<&str>) -> Result<String> {
+    let missing = || Error::ProtocolFailed {
+        detail: "the catalog answered with no row, so the masking rules could not be checked"
+            .to_owned(),
+    };
+    let Some(handle) = handle else {
+        let rows = call.engine().catalog_rows(sql, &[]).await?;
+        return super::catalog::read_column::<String>(rows.first().ok_or_else(missing)?, 0);
+    };
+    let caps = Caps {
+        row_cap: 1,
+        byte_cap: usize::MAX,
+        cell_cap: usize::MAX,
+    };
+    let rows = call
+        .engine()
+        .run_write(sql, caps, &call.principal, Some(handle), false)
+        .await?;
+    super::approvals::first_text(&rows).ok_or_else(missing)
+}
+
+async fn load_catalog(
+    call: &Call,
+    handle: Option<&str>,
+    masked: Vec<String>,
+    trees: &[serde_json::Value],
+) -> Result<Catalog> {
+    let mut catalog = Catalog::new(&call.settings().schema.value, masked);
+    let mut names = Names::default();
+    trees.iter().for_each(|tree| names.add_tree(tree));
+    let mut known = Names::default();
+    while let Some(sql) = catalog_sql(&names, &known) {
+        let answer = catalog_text(call, &sql, handle).await?;
+        let found: Found =
+            serde_json::from_str(&answer).map_err(|error| Error::ProtocolFailed {
+                detail: format!("the catalog could not be read for the masking rules: {error}"),
+            })?;
+        known = names.clone();
+        catalog.add(found, &mut names);
+    }
+    catalog.settle();
+    Ok(catalog)
+}
+
+fn refusal(masked: &[String], reason: &str, mode: Mode) -> Error {
+    Error::StatementRefused {
+        file: None,
+        rule: format!(
+            "masking rules cover {}, and {reason}",
+            masked
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<String>>()
+                .join(", ")
+        ),
+        mode: mode.to_string(),
+    }
+}
+
+const UNREADABLE: &str =
+    "the statement could not be read to check where a masked column stands in it";
+
+pub(crate) async fn guard(call: &Call, sql: &str, handle: Option<&str>) -> Result<Guard> {
+    guard_statements(call, &[sql], handle)
+        .await
+        .map_err(|(_, error)| error)
+}
+
+pub(super) async fn guard_file(call: &Call, file: &str, text: &str) -> Result<Guard> {
+    let statements = pg_query::split_with_parser(text).unwrap_or_else(|_| vec![text]);
+    guard_statements(call, &statements, None)
+        .await
+        .map_err(|(index, error)| super::migrations::in_file(error, file, index))
+}
+
+async fn guard_statements(
+    call: &Call,
+    statements: &[&str],
+    handle: Option<&str>,
+) -> std::result::Result<Guard, (usize, Error)> {
+    let rules = read_rules(&call.settings().paths.data_dir).map_err(|error| (0, error))?;
+    if rules.is_empty() {
+        return Ok(Guard::default());
+    }
+    let masked: Vec<String> = rules.iter().map(|rule| rule.column.clone()).collect();
+    let mode = call.settings().mode.value;
+    let trees = parsed(statements, &masked, mode)?;
+    let mut catalog = load_catalog(call, handle, masked.clone(), &trees)
+        .await
+        .map_err(|error| (0, error))?;
+    let touches_masked = check_all(&trees, &mut catalog, &masked, mode)?;
+    Ok(Guard {
+        rules,
+        touches_masked,
+    })
+}
+
+fn parsed(
+    statements: &[&str],
+    masked: &[String],
+    mode: Mode,
+) -> std::result::Result<Vec<serde_json::Value>, (usize, Error)> {
+    statements
+        .iter()
+        .enumerate()
+        .map(|(index, sql)| {
+            mask_guard::parse(sql).ok_or_else(|| (index, refusal(masked, UNREADABLE, mode)))
+        })
+        .collect()
+}
+
+fn check_all(
+    trees: &[serde_json::Value],
+    catalog: &mut Catalog,
+    masked: &[String],
+    mode: Mode,
+) -> std::result::Result<bool, (usize, Error)> {
+    let mut touches = false;
+    for (index, tree) in trees.iter().enumerate() {
+        touches |= catalog
+            .check(tree)
+            .map_err(|reason| (index, refusal(masked, &reason, mode)))?;
+        if trees.len() > 1 {
+            catalog.learn(tree);
+        }
+    }
+    Ok(touches)
 }
 
 pub(crate) fn refuse_when_rules_exist(call: &Call, tool: &str) -> Result<()> {
@@ -242,325 +384,99 @@ pub(crate) fn refuse_when_rules_exist(call: &Call, tool: &str) -> Result<()> {
     Err(Error::StatementRefused {
         file: None,
         rule: format!(
-            "masking rules cover column(s) {} and {tool} writes rows to a file that cannot be masked; clear the rules with pg_masking_rules set to an empty columns list first",
+            "masking rules cover column(s) {} and {tool} writes rows to a file that cannot be masked; ask the operator to run it, or to clear the rules first",
             columns.join(", ")
         ),
         mode: call.settings().mode.value.to_string(),
     })
 }
 
-pub(crate) fn masked_column_among(rules: &[MaskRule], columns: &[String]) -> Option<String> {
-    columns
+fn set_rules(data_dir: &Path, args: &MaskingSetArgs) -> Result<MaskingReport> {
+    let path = data_dir.join(RULES_FILE);
+    if let Some(rule) = args
+        .columns
         .iter()
-        .find(|name| rules.iter().any(|rule| rule.column == **name))
-        .cloned()
-}
-
-pub(crate) fn sql_may_return_masked_column(sql: &str, rules: &[MaskRule]) -> bool {
-    if rules.is_empty() {
-        return false;
-    }
-    let Ok(parsed) = pg_query::parse(sql, 0) else {
-        return true;
-    };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else {
-        return true;
-    };
-    if contains_star(&tree) {
-        return true;
-    }
-    let masked: Vec<&str> = rules.iter().map(|rule| rule.column.as_str()).collect();
-    let mut seen = Vec::new();
-    collect_masked_names(&tree, &masked, &mut seen);
-    !seen.is_empty()
-}
-
-fn contains_star(node: &serde_json::Value) -> bool {
-    match node {
-        serde_json::Value::Object(object) => {
-            object.contains_key("AStar") || object.values().any(contains_star)
-        }
-        serde_json::Value::Array(items) => items.iter().any(contains_star),
-        _ => false,
-    }
-}
-
-fn masked_names(sql: &str, rules: &[MaskRule]) -> Result<Vec<(String, String)>> {
-    let mut pairs: Vec<(String, String)> = rules
-        .iter()
-        .map(|rule| (rule.column.clone(), rule.strategy.clone()))
-        .collect();
-    if rules.is_empty() {
-        return Ok(pairs);
-    }
-    let Ok(parsed) = pg_query::parse(sql, 0) else {
-        return Ok(pairs);
-    };
-    let Ok(tree) = serde_json::to_value(&parsed.protobuf) else {
-        return Ok(pairs);
-    };
-    let masked_columns: Vec<&str> = rules.iter().map(|rule| rule.column.as_str()).collect();
-    let mut seen: Vec<(String, usize)> = Vec::new();
-    let mut projected: Vec<(String, usize)> = Vec::new();
-    if let Some(targets) = tree
-        .pointer("/stmts/0/stmt/node/SelectStmt/target_list")
-        .and_then(serde_json::Value::as_array)
+        .find(|rule| Strategy::parse(&rule.strategy).is_none())
     {
-        collect_masked_names(&tree, &masked_columns, &mut seen);
-        for target in targets {
-            let Some(res) = target.get("node").and_then(|node| node.get("ResTarget")) else {
-                continue;
-            };
-            let Some(target_value) = res.get("val") else {
-                continue;
-            };
-            let Some(column) = direct_column(target_value) else {
-                continue;
-            };
-            if !masked_columns.contains(&column) {
-                continue;
-            }
-            bump(&mut projected, column);
-            let Some(rule) = rules.iter().find(|rule| rule.column == column) else {
-                continue;
-            };
-            let output_name = res
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .filter(|name| !name.is_empty())
-                .unwrap_or(column);
-            if !pairs.iter().any(|(name, _)| name == output_name) {
-                pairs.push((output_name.to_owned(), rule.strategy.clone()));
-            }
-        }
-        for (column, count) in seen {
-            if count != count_of(&projected, &column) {
-                return Err(Error::ArgumentInvalid {
-                    argument: "sql".to_owned(),
-                    detail: format!(
-                        "the masked column `{column}` is used outside a plain projected column; select it directly or with an alias, and filter or sort on a column that is not masked"
-                    ),
-                });
-            }
-        }
-        return Ok(pairs);
+        return Err(invalid_strategy(rule));
     }
-    returning_pairs(&tree, rules, &masked_columns, &mut pairs)?;
-    if is_write_statement(&tree) {
-        return Ok(pairs);
+    let report = MaskingReport {
+        file: path.display().to_string(),
+        columns: args.columns.clone(),
+        is_applied: !args.dry_run,
+        dry_run: args.dry_run,
+    };
+    if args.dry_run {
+        return Ok(report);
     }
-    collect_masked_names(&tree, &masked_columns, &mut seen);
-    if let Some((column, _)) = seen.first() {
-        return Err(Error::ArgumentInvalid {
-            argument: "sql".to_owned(),
-            detail: format!(
-                "the masked column `{column}` is used outside a plain projected column; select it directly or with an alias, and filter or sort on a column that is not masked"
-            ),
+    if !args.confirm {
+        return Err(Error::ConfirmationRequired {
+            operation: tool_specs::PG_MASKING_RULES_SET.name.to_owned(),
+            reason: "replacing the column masking rules changes what every read returns".to_owned(),
+            accepts_dry_run: true,
         });
     }
-    Ok(pairs)
-}
-
-fn is_write_statement(tree: &serde_json::Value) -> bool {
-    tree.pointer("/stmts/0/stmt/node")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|node| {
-            ["InsertStmt", "UpdateStmt", "DeleteStmt", "MergeStmt"]
-                .iter()
-                .any(|kind| node.contains_key(*kind))
-        })
-}
-
-fn returning_pairs(
-    tree: &serde_json::Value,
-    rules: &[MaskRule],
-    masked_columns: &[&str],
-    pairs: &mut Vec<(String, String)>,
-) -> Result<()> {
-    let Some(node) = tree
-        .pointer("/stmts/0/stmt/node")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return Ok(());
-    };
-    for kind in ["InsertStmt", "UpdateStmt", "DeleteStmt", "MergeStmt"] {
-        let Some(statement) = node.get(kind) else {
-            continue;
-        };
-        let Some(returning) = statement.get("returning_clause") else {
-            return Ok(());
-        };
-        let has_options = returning
-            .get("options")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|options| !options.is_empty());
-        if has_options {
-            return Err(returning_refusal(
-                "this statement returns whole row images, which carry every column unmasked",
-            ));
+    crate::config::profile::create_private_directory(data_dir).map_err(|source| {
+        Error::ConfigUnwritable {
+            path: data_dir.to_path_buf(),
+            source,
         }
-        let Some(targets) = returning.get("exprs").and_then(serde_json::Value::as_array) else {
-            return Ok(());
-        };
-        for target in targets {
-            let Some(res) = target.get("node").and_then(|node| node.get("ResTarget")) else {
-                continue;
-            };
-            let Some(value) = res.get("val") else {
-                continue;
-            };
-            if is_star(value) {
-                continue;
-            }
-            let Some(column) = direct_column(value) else {
-                return Err(returning_refusal(
-                    "masking rules are set, so RETURNING accepts only plain columns or *; an expression cannot be checked for a masked column",
-                ));
-            };
-            if !masked_columns.contains(&column) {
-                continue;
-            }
-            let Some(rule) = rules.iter().find(|rule| rule.column == column) else {
-                continue;
-            };
-            let output_name = res
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .filter(|name| !name.is_empty())
-                .unwrap_or(column);
-            if !pairs.iter().any(|(name, _)| name == output_name) {
-                pairs.push((output_name.to_owned(), rule.strategy.clone()));
-            }
-        }
-        return Ok(());
-    }
-    Ok(())
+    })?;
+    write_rules(&path, &args.columns)?;
+    Ok(report)
 }
 
-fn returning_refusal(detail: &str) -> Error {
-    Error::ArgumentInvalid {
-        argument: "returning".to_owned(),
-        detail: detail.to_owned(),
-    }
-}
-
-fn is_star(node: &serde_json::Value) -> bool {
-    contains_star(node)
-}
-
-fn bump(counts: &mut Vec<(String, usize)>, name: &str) {
-    if let Some((_, count)) = counts.iter_mut().find(|(seen, _)| seen == name) {
-        *count += 1;
-        return;
-    }
-    counts.push((name.to_owned(), 1));
-}
-
-fn count_of(counts: &[(String, usize)], name: &str) -> usize {
-    counts
+fn rules_answer(report: &MaskingReport, operation: &str, decision: Decision) -> Outcome {
+    let masked: Vec<&str> = report
+        .columns
         .iter()
-        .find(|(seen, _)| seen == name)
-        .map_or(0, |(_, count)| *count)
+        .map(|rule| rule.column.as_str())
+        .collect();
+    let facts = AuditFacts {
+        operation: Some(operation.to_owned()),
+        statement: Some(crate::shape::cut_graphemes(
+            &format!("masked columns: {}", masked.join(", ")),
+            crate::audit::SHORT_STATEMENT_CAP,
+        )),
+        decision: Some(decision),
+        ..AuditFacts::default()
+    };
+    Ok(ToolOutput::structured(report, report.render())?
+        .with_facts(facts)
+        .into())
 }
 
-fn collect_masked_names(
-    node: &serde_json::Value,
-    masked: &[&str],
-    counts: &mut Vec<(String, usize)>,
-) {
-    match node {
-        serde_json::Value::String(text) => {
-            if masked.contains(&text.as_str()) {
-                bump(counts, text);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_masked_names(item, masked, counts);
-            }
-        }
-        serde_json::Value::Object(object) => {
-            let is_res_target = object.contains_key("val") && object.contains_key("name");
-            for (key, value) in object {
-                if is_res_target && key == "name" {
-                    continue;
-                }
-                collect_masked_names(value, masked, counts);
-            }
-        }
-        _ => {}
+fn shown_file(call: &Call) -> String {
+    if call.context.transport == Transport::Http {
+        return RULES_FILE.to_owned();
     }
+    let path = call.settings().paths.data_dir.join(RULES_FILE);
+    path.display().to_string()
 }
 
-fn direct_column(node: &serde_json::Value) -> Option<&str> {
-    node.get("node")?
-        .get("ColumnRef")?
-        .get("fields")?
-        .as_array()?
-        .last()?
-        .get("node")?
-        .get("String")?
-        .get("sval")?
-        .as_str()
-}
-
-fn apply_operation(data_dir: &Path, args: MaskingArgs) -> Result<MaskingReport> {
-    let path = data_dir.join(RULES_FILE);
-    match args.operation.trim() {
-        "get" => Ok(MaskingReport {
-            file: path.display().to_string(),
+pub fn rules(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        let data_dir = &call.settings().paths.data_dir;
+        let report = MaskingReport {
+            file: shown_file(&call),
             columns: read_rules(data_dir)?,
             is_applied: false,
             dry_run: false,
-        }),
-        "set" => {
-            for rule in &args.columns {
-                if Strategy::parse(&rule.strategy).is_none() {
-                    return Err(invalid_strategy(rule));
-                }
-            }
-            let report = MaskingReport {
-                file: path.display().to_string(),
-                columns: args.columns.clone(),
-                is_applied: false,
-                dry_run: args.dry_run,
-            };
-            if args.dry_run {
-                return Ok(report);
-            }
-            if !args.confirm {
-                return Err(Error::ConfirmationRequired {
-                    operation: "pg_masking_rules".to_owned(),
-                    reason: "replacing the column masking rules changes what every read returns"
-                        .to_owned(),
-                    accepts_dry_run: true,
-                });
-            }
-            crate::config::profile::create_private_directory(data_dir).map_err(|source| {
-                Error::ConfigUnwritable {
-                    path: data_dir.to_path_buf(),
-                    source,
-                }
-            })?;
-            write_rules(&path, &args.columns)?;
-            Ok(MaskingReport {
-                is_applied: true,
-                ..report
-            })
-        }
-        other => Err(Error::ArgumentInvalid {
-            argument: "operation".to_owned(),
-            detail: format!("`{other}` is not get or set"),
-        }),
-    }
+        };
+        rules_answer(&report, "get", Decision::Allowed)
+    })
 }
 
-pub fn rules(call: Call, args: MaskingArgs) -> BoxFuture<'static, Outcome> {
+pub fn rules_set(call: Call, args: MaskingSetArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let data_dir = call.settings().paths.data_dir.clone();
-        let payload = apply_operation(&data_dir, args)?;
-        let text = payload.render();
-        Ok(ToolOutput::structured(&payload, text)?.into())
+        let mut report = set_rules(&call.settings().paths.data_dir, &args)?;
+        report.file = shown_file(&call);
+        let decision = if report.dry_run {
+            Decision::DryRun
+        } else {
+            Decision::ConfirmedArgument
+        };
+        rules_answer(&report, "set", decision)
     })
 }
 
@@ -600,13 +516,15 @@ pub fn sample(call: Call, args: SampleArgs) -> BoxFuture<'static, Outcome> {
         } else {
             args.row_cap.min(limit)
         };
+        let guard = guard(&call, &sql, None)
+            .await
+            .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
         let mut rows = call
             .engine()
             .run_read(&sql, call.caps(page))
             .await
-            .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        let rules = read_rules(&call.settings().paths.data_dir)?;
-        mask_result_for_sql(&mut rows, &rules, &sql)?;
+            .map_err(|error| ToolFailure::from(guard.shown(error)).with_facts(facts.clone()))?;
+        guard.mask(&mut rows);
         let facts = facts.with_result(&rows);
         let text = rows.render_text();
         Ok(ToolOutput::structured(&rows, text)?
@@ -617,10 +535,11 @@ pub fn sample(call: Call, args: SampleArgs) -> BoxFuture<'static, Outcome> {
 
 pub fn routes() -> Result<Vec<Route>> {
     Ok(vec![
-        route::<MaskingArgs, MaskingReport, _>(
-            &tool_specs::PG_MASKING_RULES,
-            RULES_DESCRIPTION,
-            rules,
+        route::<NoArgs, MaskingReport, _>(&tool_specs::PG_MASKING_RULES, RULES_DESCRIPTION, rules)?,
+        route::<MaskingSetArgs, MaskingReport, _>(
+            &tool_specs::PG_MASKING_RULES_SET,
+            RULES_SET_DESCRIPTION,
+            rules_set,
         )?,
         route::<SampleArgs, ResultSet, _>(&tool_specs::PG_SAMPLE, SAMPLE_DESCRIPTION, sample)?,
     ])
@@ -681,6 +600,47 @@ mod tests {
         assert_eq!(Strategy::parse(" REDACT "), None);
     }
 
+    fn mask_result(rows: &mut ResultSet, rules: &[MaskRule]) {
+        let guard = Guard {
+            rules: rules.to_vec(),
+            touches_masked: true,
+        };
+        guard.mask(rows);
+    }
+
+    #[test]
+    fn a_server_message_about_a_masked_table_is_withheld() {
+        let failed = || Error::SqlFailed {
+            sqlstate: Some("22P02".to_owned()),
+            message: "invalid input syntax for type integer: \"alice@example.comx\"".to_owned(),
+        };
+        let guard = |touches_masked| Guard {
+            rules: vec![rule("redact")],
+            touches_masked,
+        };
+        let shown = guard(true).shown(failed()).to_string();
+        assert!(!shown.contains("alice"), "{shown}");
+        assert!(shown.contains("22P02"), "{shown}");
+        assert!(guard(false).shown(failed()).to_string().contains("alice"));
+        let lost = guard(true).shown(Error::CommitOutcomeUnknown {
+            operation: "COMMIT".to_owned(),
+        });
+        assert!(lost.leaves_outcome_unknown());
+    }
+
+    #[test]
+    fn the_catalog_query_reads_and_asks_only_for_new_names() {
+        let mut names = Names::default();
+        assert!(catalog_sql(&names, &Names::default()).is_none());
+        names.relations.insert("o'users".to_owned());
+        names.routines.insert("f".to_owned());
+        let sql = catalog_sql(&names, &Names::default()).unwrap();
+        let classification = crate::render::verify(&sql, &["SelectStmt"]).unwrap();
+        assert_eq!(classification.class, crate::classify::StatementClass::Read);
+        assert!(sql.contains("'o''users'"), "{sql}");
+        assert!(catalog_sql(&names, &names.clone()).is_none());
+    }
+
     #[test]
     fn a_matching_column_is_masked_and_a_null_is_left_alone() {
         let mut rows = result_set(vec![
@@ -711,37 +671,6 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_column_or_its_alias_carries_the_mask_rule() {
-        let rules = [rule("email")];
-        let plain = masked_names("SELECT email FROM users", &rules).unwrap();
-        assert!(plain.contains(&("email".to_owned(), "email".to_owned())));
-        let aliased = masked_names("SELECT email AS contact FROM users", &rules).unwrap();
-        assert!(aliased.contains(&("contact".to_owned(), "email".to_owned())));
-        let star = masked_names("SELECT * FROM users", &rules).unwrap();
-        assert!(star.contains(&("email".to_owned(), "email".to_owned())));
-    }
-
-    #[test]
-    fn a_masked_column_behind_a_subquery_alias_is_refused() {
-        let rules = [rule("email")];
-        let hidden = "SELECT * FROM (SELECT email AS contact FROM users) s";
-        assert!(masked_names(hidden, &rules).is_err());
-        let whole_row = "SELECT (users).email AS contact FROM users";
-        assert!(masked_names(whole_row, &rules).is_err());
-    }
-
-    #[test]
-    fn a_masked_column_outside_the_projection_is_refused() {
-        let rules = [rule("email")];
-        let predicate = "SELECT count(*) FROM users WHERE email::int = 1";
-        assert!(masked_names(predicate, &rules).is_err());
-        let ordered = "SELECT email FROM users ORDER BY email";
-        assert!(masked_names(ordered, &rules).is_err());
-        let unmasked = "SELECT count(*) FROM users WHERE id = 1";
-        assert!(masked_names(unmasked, &rules).is_ok());
-    }
-
-    #[test]
     fn the_rules_file_round_trips_with_owner_only_mode() {
         let directory = tempfile::tempdir().unwrap();
         assert!(read_rules(directory.path()).unwrap().is_empty());
@@ -763,10 +692,9 @@ mod tests {
     #[test]
     fn setting_rules_needs_a_dry_run_and_a_confirmation() {
         let directory = tempfile::tempdir().unwrap();
-        let refused = apply_operation(
+        let refused = set_rules(
             directory.path(),
-            MaskingArgs {
-                operation: "set".to_owned(),
+            &MaskingSetArgs {
                 columns: vec![rule("email")],
                 dry_run: false,
                 confirm: false,
@@ -776,10 +704,9 @@ mod tests {
         assert_eq!(refused.id(), crate::error::ErrorId::ConfirmationRequired);
         assert!(refused.to_string().contains("pg_masking_rules"));
         assert!(!directory.path().join(RULES_FILE).exists());
-        let dry = apply_operation(
+        let dry = set_rules(
             directory.path(),
-            MaskingArgs {
-                operation: "set".to_owned(),
+            &MaskingSetArgs {
                 columns: vec![rule("email")],
                 dry_run: true,
                 confirm: false,
@@ -790,10 +717,9 @@ mod tests {
         assert!(!dry.is_applied);
         assert_eq!(dry.columns, vec![rule("email")]);
         assert!(!directory.path().join(RULES_FILE).exists());
-        let applied = apply_operation(
+        let applied = set_rules(
             directory.path(),
-            MaskingArgs {
-                operation: "set".to_owned(),
+            &MaskingSetArgs {
                 columns: vec![rule("email")],
                 dry_run: false,
                 confirm: true,
@@ -809,10 +735,9 @@ mod tests {
     fn clearing_the_rules_still_needs_confirmation() {
         let directory = tempfile::tempdir().unwrap();
         write_rules(&directory.path().join(RULES_FILE), &[rule("email")]).unwrap();
-        let refused = apply_operation(
+        let refused = set_rules(
             directory.path(),
-            MaskingArgs {
-                operation: "set".to_owned(),
+            &MaskingSetArgs {
                 columns: Vec::new(),
                 dry_run: false,
                 confirm: false,
@@ -821,10 +746,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(refused.id(), crate::error::ErrorId::ConfirmationRequired);
         assert_eq!(read_rules(directory.path()).unwrap(), vec![rule("email")]);
-        let applied = apply_operation(
+        let applied = set_rules(
             directory.path(),
-            MaskingArgs {
-                operation: "set".to_owned(),
+            &MaskingSetArgs {
                 columns: Vec::new(),
                 dry_run: false,
                 confirm: true,
@@ -833,81 +757,6 @@ mod tests {
         .unwrap();
         assert!(applied.is_applied);
         assert!(read_rules(directory.path()).unwrap().is_empty());
-    }
-
-    #[test]
-    fn returning_masks_direct_columns_and_refuses_expressions_or_row_images() {
-        let rules = [rule("email")];
-        let pairs = masked_names(
-            "UPDATE users SET email = 'x' WHERE id = 1 RETURNING email",
-            &rules,
-        )
-        .unwrap();
-        assert!(pairs.contains(&("email".to_owned(), "email".to_owned())));
-        let aliased = masked_names(
-            "UPDATE users SET email = 'x' RETURNING email AS contact",
-            &rules,
-        )
-        .unwrap();
-        assert!(aliased.contains(&("contact".to_owned(), "email".to_owned())));
-        let star = masked_names("DELETE FROM users RETURNING *", &rules).unwrap();
-        assert!(star.contains(&("email".to_owned(), "email".to_owned())));
-        let mut rows = result_set(vec![Some("alice@example.com")]);
-        apply_pairs(&mut rows, &star);
-        assert_eq!(rows.rows[0][0], Some(Cell::Text("a***".to_owned())));
-        assert!(
-            masked_names(
-                "UPDATE users SET email = 'x' RETURNING upper(email)",
-                &rules
-            )
-            .is_err()
-        );
-        assert!(masked_names("UPDATE users SET email = 'x' RETURNING id + 1", &rules).is_err());
-        assert!(
-            masked_names(
-                "UPDATE users SET email = 'x' RETURNING to_jsonb(users)",
-                &rules
-            )
-            .is_err()
-        );
-        assert!(masked_names("INSERT INTO users (id) VALUES (1) RETURNING id", &rules).is_ok());
-        assert!(masked_names("UPDATE users SET email = 'x' WHERE email = 'y'", &rules).is_ok());
-    }
-
-    #[test]
-    fn a_copy_out_table_lists_the_masked_column_it_carries() {
-        let rules = [rule("email")];
-        assert_eq!(
-            masked_column_among(&rules, &["id".to_owned(), "email".to_owned()]),
-            Some("email".to_owned())
-        );
-        assert_eq!(
-            masked_column_among(&rules, &["id".to_owned(), "note".to_owned()]),
-            None
-        );
-        assert_eq!(masked_column_among(&[], &["email".to_owned()]), None);
-    }
-
-    #[test]
-    fn a_copy_out_query_is_checked_for_masked_columns_and_stars() {
-        let rules = [rule("email")];
-        assert!(sql_may_return_masked_column(
-            "SELECT email FROM users",
-            &rules
-        ));
-        assert!(sql_may_return_masked_column("SELECT * FROM users", &rules));
-        assert!(sql_may_return_masked_column(
-            "SELECT id FROM users WHERE email = 'x'",
-            &rules
-        ));
-        assert!(!sql_may_return_masked_column(
-            "SELECT id, note FROM users",
-            &rules
-        ));
-        assert!(!sql_may_return_masked_column(
-            "SELECT email FROM users",
-            &[]
-        ));
     }
 
     #[test]

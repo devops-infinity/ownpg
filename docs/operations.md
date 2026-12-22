@@ -16,9 +16,10 @@
 
 ## The agent skill
 
-- `ownpg skill` prints the built skill. `ownpg skill install` writes it into the skills folder of the AI tools on this machine: `--to claude` writes `~/.claude/skills/ownpg/SKILL.md`, `--to agents` writes `~/.agents/skills/ownpg/SKILL.md`, `--to auto` writes every tool folder that exists, and `--to FOLDER` writes an absolute skills folder. `--dry-run` reports the path and writes nothing.
-- `serve` and `ownpg` with no command install the skill at startup, so a client reads it on its next start without an MCP connection. `OWNPG_SKILL_AUTO_INSTALL=off`, or a `skill-auto-install` file containing `off` in the data directory, turns that off.
-- An identical copy is left alone. A copy that differs from the running build is replaced, and a symbolic link in the way is refused.
+- `ownpg skill` prints the built skill. `ownpg skill install` writes it into the skills folder of each AI tool on this machine: Claude Code, the tools that read `~/.agents/skills`, and Command Code. `--to` names one of them or an absolute skills folder.
+- `serve` and `ownpg` with no command install the skill at startup for each tool whose folder exists, so a client reads it on its next start without an MCP connection. `ownpg skill auto-install off` turns that off, and `OWNPG_SKILL_AUTO_INSTALL` wins over that switch.
+- After an upgrade the new build replaces the copy an older build wrote. An older build that still runs somewhere keeps the newer copy and logs a warning.
+- `ownpg doctor` shows the state of each copy. [Configuration](configuration.md) lists every target, the switch, and the build record.
 
 ## Authentication
 
@@ -31,14 +32,14 @@
 
 - The per-caller rate limit is 300 requests a minute by default. `OWNPG_RATE_LIMIT_PER_MINUTE=0` turns it off.
 - The request body cap is 1 MiB. `OWNPG_BODY_CAP_BYTES` sets another value.
-- `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS` admit only the named `Host` and `Origin` values, which blocks DNS-rebinding requests.
+- `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS` admit only the named `Host` and `Origin` values on `/mcp`, on every `/v1` route, and on `/metrics`, which blocks DNS-rebinding requests. The health routes answer any host. REST refuses with a 403 and the code `source.refused`; a scraper or a client that uses another host name needs that name in the list.
 - `OWNPG_TRUSTED_PROXIES` names the proxies whose forwarded client address is trusted.
 - `OWNPG_MAX_CONNECTIONS` caps concurrent connections.
 - Failed authentication is rate limited per address, so a token guess cannot run at full speed.
 
 ## Long-running tasks
 
-When a client declares the tasks extension (`io.modelcontextprotocol/tasks`), the five host tools and `pg_vacuum` run as MCP tasks. The call returns a task id with a one hour keep time and a two second poll interval, the client polls `tasks/get`, and `tasks/cancel` stops the work. Only the caller that started a task can read or cancel it. A client that does not declare the extension gets the same call as a normal, blocking tool result.
+When a client declares the tasks extension (`io.modelcontextprotocol/tasks`), five host tools (`pg_dump`, `pg_dumpall_globals`, `pg_restore`, `pg_basebackup`, and `pg_upgrade_check`) and `pg_vacuum` run as MCP tasks. The call returns a task id with a one hour keep time and a two second poll interval, the client polls `tasks/get`, and `tasks/cancel` stops the work. Only the caller that started a task can read or cancel it. A client that does not declare the extension gets the same call as a normal, blocking tool result.
 
 ## Health and readiness
 
@@ -80,7 +81,16 @@ The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, incl
 
 ## Automation files
 
-`backup-policy.json`, `alerts.json`, and `masking.json` live in the data directory that `ownpg config path` prints. `pg_backup_policy_set` and `pg_masking_rules` write the first and the last; `alerts.json` is written by the operator. Each is plain JSON and is read on the call that needs it. `pg_masking_rules` with `operation: set` is destructive: it takes `dry_run: true` first and then `confirm: true`, and an empty column list clears the rules only after the same confirmation.
+`backup-policy.json`, `alerts.json`, and `masking.json` live in the data directory that `ownpg config path` prints. `pg_backup_policy_set` writes the first. The operator writes the other two, and `pg_masking_rules_set` can replace the last one when the operator sets `allow_masking_changes`. Each is plain JSON and is read on the call that needs it. Every caller can read the rules with `pg_masking_rules`.
+
+Masking helps an honest client avoid seeing values. The only firm boundary is a database role without SELECT on the column. Take the table privilege away and grant the other columns:
+
+```sql
+REVOKE SELECT ON app.users FROM app_reader;
+GRANT SELECT (id, note) ON app.users TO app_reader;
+```
+
+`docs/tools.md` lists what a statement may do with a masked column, and what stays open.
 
 ## Checking for a release
 
@@ -92,4 +102,4 @@ The image serves Streamable HTTP by default on `0.0.0.0:8765`, runs as user 6553
 
 ## Releases and upgrades
 
-`RELEASING.md` holds the release checklist. `ownpg doctor` reports the version, the build commit, and every resolved setting, which is the first thing to read after an upgrade. A breaking change is recorded in `CHANGELOG.md`, with the names it replaces when a name changes.
+`RELEASING.md` holds the release checklist. `ownpg doctor` is the first thing to run after an upgrade: it reports the version, each check, and each problem with its fix, and `--format json` adds the build commit and every resolved setting. A breaking change is recorded in `CHANGELOG.md`, with the names it replaces when a name changes.

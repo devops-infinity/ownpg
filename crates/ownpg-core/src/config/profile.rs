@@ -90,6 +90,10 @@ pub struct ProfileEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolGroup>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_masking_changes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_migration_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_path: Option<PathBuf>,
@@ -348,7 +352,7 @@ fn write_private_file(path: &Path, bytes: &[u8], should_replace: bool) -> Result
         .parent()
         .ok_or_else(|| unwritable(std::io::Error::other("the path has no parent directory")))?;
     create_private_directory(directory).map_err(unwritable)?;
-    sweep_stale_temporaries(directory);
+    sweep_stale_temporaries(directory, TEMPORARY_PREFIX);
     let mut temporary = tempfile::Builder::new()
         .prefix(TEMPORARY_PREFIX)
         .tempfile_in(directory)
@@ -373,24 +377,29 @@ fn write_private_file(path: &Path, bytes: &[u8], should_replace: bool) -> Result
             }
         })?;
     }
-    #[cfg(unix)]
-    {
-        if let Ok(handle) = fs::File::open(directory)
-            && let Err(error) = handle.sync_all()
-        {
-            tracing::debug!(%error, directory = %directory.display(), "the directory entry could not be flushed");
-        }
-    }
+    sync_directory(directory);
     Ok(())
 }
 
-fn sweep_stale_temporaries(directory: &Path) {
+#[cfg(unix)]
+pub(crate) fn sync_directory(directory: &Path) {
+    if let Ok(handle) = fs::File::open(directory)
+        && let Err(error) = handle.sync_all()
+    {
+        tracing::debug!(%error, directory = %directory.display(), "the directory entry could not be flushed");
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_directory(_directory: &Path) {}
+
+pub(crate) fn sweep_stale_temporaries(directory: &Path, prefix: &str) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
     for directory_entry in entries.flatten() {
         let name = directory_entry.file_name();
-        if !name.to_string_lossy().starts_with(TEMPORARY_PREFIX) {
+        if !name.to_string_lossy().starts_with(prefix) {
             continue;
         }
         let Ok(metadata) = fs::symlink_metadata(directory_entry.path()) else {

@@ -2,7 +2,7 @@
 
 Every failure carries a stable code and a remedy, and sometimes `nextCalls`, typed follow-up calls with `tool`, `arguments`, `reason`, and an optional `afterSecs`. MCP puts all of it in `structuredContent`; REST returns an RFC 9457 problem body with `application/problem+json`; the command line prints the message and the remedy on stderr and exits with a class: 0 success, 1 runtime failure, 2 usage or configuration error, 4 refused by policy, 5 external failure, 130 interrupted, 101 a bug.
 
-Start with `ownpg doctor` when the fault is about the connection, the role, or a setting. It reports each check and the layer that set each value.
+Start with `ownpg doctor` when the fault is about the connection, the role, or a setting. It ends with the problems, the fix for each one, and one result line. `ownpg config show` names the source of each setting.
 
 ## Statements
 
@@ -43,7 +43,7 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 
 - `handle.state`: the transaction handle is unknown, closed, or expired. Begin another one. An idle handle expires after 60 seconds.
 - `confirmation.required`: a destructive call needs a confirmation. Show the user the effect, dry run first when the tool takes `dry_run: true`, then pass `confirm: true`. The remedy names `dry_run` only for a tool that accepts it.
-- `commit.outcome_unknown`: the connection dropped during COMMIT. Check the row state or the audit log before any retry.
+- `commit.outcome_unknown`: the connection dropped while a write was finishing, Patroni never answered a cluster action, or `pg_restore` started and ended without a clear answer. The change may have taken effect. Check the rows, or the cluster state, before any retry. A `run_once_key` stays held after this code, so a repeat with the same key returns it again instead of writing twice; once the check shows the change is missing, retry with a new key.
 - `call.cancelled`: the client cancelled the call. Nothing outside a transaction handle is left half applied.
 
 ## SQL and extensions
@@ -63,9 +63,12 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 
 ## Tools, arguments, and scopes
 
-- `argument.invalid`: a field is missing or has the wrong shape. The error names the field; the tool schema lists the bounds.
+- `argument.invalid`: a field is missing or has the wrong shape. The error names the field; the tool schema lists the bounds, and on the command line `--help` does.
+- `run_once.full`: the server holds 4,096 `run_once_key` values and the call did not run. Wait the seconds the remedy names, or send the call once without a key.
+- `source.refused` (REST only): the `Host` or `Origin` header is not on the accepted list. Call the server by an accepted name, or add the name to `OWNPG_ALLOWED_HOSTS` or `OWNPG_ALLOWED_ORIGINS`.
 - `scope.insufficient`: the caller's token does not grant the tool's scope. Ask the operator for the grant; a retry will fail the same way.
-- `policy.refused`: the caller policy for this token does not allow the tool, or its minute or day budget is spent. Ask the operator to widen `callers.json`, or wait for the window to reset.
+- `policy.refused`: the caller policy for this token does not allow the tool, the resource, or the prompt, its minute or day budget is spent, or the operator requires an approval for a migration. Ask the operator to widen `callers.json`, wait for the window to reset, or request the approval that the message names.
+- `sql.failed` with a withheld message: masking rules exist, and the statement touches a table with a masked column. The SQLSTATE names the failure class; ask the operator to look up the message in the PostgreSQL log.
 - `tool.not_found` (REST only): no tool has that name. `GET /v1/tools` lists the tools this server answers.
 - `protocol.failed`: the protocol layer failed. This is a server fault; report it with the log line.
 
@@ -74,3 +77,4 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 - `command.unknown`: the command name is not one OwnPG knows. `ownpg --help` lists them.
 - `input.unreadable`: an input file could not be read. Check the path.
 - `output.unwritable`: an output file could not be written. Check the path and the free space.
+- `skill.refused`: `ownpg skill install` left the agent skill as it is, because the copy differs, a newer build wrote it, or a symbolic link is in the way. Follow the remedy: use the newer build, pass `--force`, or replace the link.

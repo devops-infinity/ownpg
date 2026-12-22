@@ -19,6 +19,9 @@ pg_query = "18.1.0"
 clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6.12"
 clap_mangen = "0.3.4"
+anstream = "1.0.1"
+terminal_size = "0.4.4"
+unicode-width = "0.2.3"
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -69,8 +69,35 @@ pub fn prompts() -> Vec<Prompt> {
 }
 
 #[must_use]
-pub fn list_prompts() -> ListPromptsResult {
-    ListPromptsResult::with_all_items(prompts())
+pub fn required_tools(prompt: &str) -> &'static [&'static str] {
+    match prompt {
+        DIAGNOSE_SLOW_QUERY => &["pg_explain", "pg_describe"],
+        REVIEW_INDEXES => &["pg_describe"],
+        PLAN_COLUMN_CHANGE => &["pg_describe", "pg_doctor"],
+        _ => &[],
+    }
+}
+
+#[must_use]
+pub fn completed_with(request: &CompleteRequestParams) -> Option<&'static str> {
+    match (&request.r#ref, request.argument.name.as_str()) {
+        (Reference::Prompt(_) | Reference::Resource(_), "table") => Some("pg_list_objects"),
+        (Reference::Prompt(_), "column") => Some("pg_describe"),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn list_prompts(may_call: impl Fn(&str) -> bool) -> ListPromptsResult {
+    let allowed = prompts()
+        .into_iter()
+        .filter(|prompt| {
+            required_tools(&prompt.name)
+                .iter()
+                .all(|tool| may_call(tool))
+        })
+        .collect();
+    ListPromptsResult::with_all_items(allowed)
         .with_ttl_ms(LIST_TTL_MS)
         .with_cache_scope(CacheScope::Private)
 }
@@ -330,9 +357,30 @@ mod tests {
                 vec!["table", "column", "change"]
             ]
         );
-        let listed = list_prompts();
+        let listed = list_prompts(|_| true);
         assert_eq!(listed.ttl_ms, Some(LIST_TTL_MS));
         assert_eq!(listed.cache_scope, Some(CacheScope::Private));
+    }
+
+    #[test]
+    fn a_prompt_is_listed_only_to_a_caller_that_may_call_every_tool_it_needs() {
+        for prompt in prompts() {
+            let needed = required_tools(&prompt.name);
+            assert!(!needed.is_empty(), "{}", prompt.name);
+            for tool in needed {
+                assert!(crate::tool_specs::spec(tool).is_some(), "{tool}");
+            }
+        }
+        let names = |allowed: &[&str]| -> Vec<String> {
+            list_prompts(|tool| allowed.contains(&tool))
+                .prompts
+                .into_iter()
+                .map(|prompt| prompt.name)
+                .collect()
+        };
+        assert_eq!(names(&["pg_describe"]), [REVIEW_INDEXES]);
+        assert_eq!(names(&["pg_run_query"]), Vec::<String>::new());
+        assert_eq!(names(&["pg_describe", "pg_doctor", "pg_explain"]).len(), 3);
     }
 
     #[test]

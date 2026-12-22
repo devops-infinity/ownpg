@@ -2,9 +2,10 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::approvals::refuse_direct_change;
 use super::confirm::{Verdict, ask};
 use super::ddl::scoped_name;
-use super::read::{classify_checked, facts_for};
+use super::read::{classify_checked, facts_for, require_scope_for_rows};
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::classify::{self, Classification, SchemaScope, StatementClass};
@@ -450,9 +451,18 @@ pub async fn execute(
         require_qualified_names: pooled,
     };
     classify::authorize(classification, settings.mode.value, &scope)
+        .and_then(|()| require_scope_for_rows(call.scopes.as_deref(), classification))
+        .and_then(|()| {
+            if tool == tool_specs::PG_APPROVAL.name {
+                return Ok(());
+            }
+            refuse_direct_change(classification, &settings.schema.value, settings.mode.value)
+        })
         .map_err(|error| ToolFailure::from(error).with_facts(facts_for(classification)))?;
-    let rules = super::masking::read_rules(&settings.paths.data_dir)?;
-    let mask_pairs = super::masking::mask_pairs_for_write_sql(sql, &rules)?;
+    let handle_id = (!transaction.trim().is_empty()).then(|| transaction.trim());
+    let guard = super::masking::guard(call, sql, handle_id)
+        .await
+        .map_err(|error| ToolFailure::from(error).with_facts(facts_for(classification)))?;
     let cascade_targets = cascade_listing(call, classification)
         .await
         .map_err(|error| error.with_facts(facts_for(classification)))?;
@@ -477,7 +487,6 @@ pub async fn execute(
     };
     let mut facts = facts_for(classification);
     facts.decision = Some(decision);
-    let handle_id = (!transaction.trim().is_empty()).then(|| transaction.trim());
     facts.handle_id = handle_id.map(str::to_owned);
     let mut outcome = call
         .engine()
@@ -489,8 +498,8 @@ pub async fn execute(
             classification.runs_outside_transaction,
         )
         .await
-        .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    super::masking::apply_pairs(&mut outcome, &mask_pairs);
+        .map_err(|error| ToolFailure::from(guard.shown(error)).with_facts(facts.clone()))?;
+    guard.mask(&mut outcome);
     rows_reply(outcome, facts)
 }
 
@@ -759,6 +768,9 @@ pub fn merge(call: Call, args: MergeArgs) -> BoxFuture<'static, Outcome> {
                 .iter()
                 .map(|column| {
                     let quoted = quote_identifier(column);
+                    if args.rows.iter().all(|row| row.contains_key(column)) {
+                        return format!("{quoted} = source.{quoted}");
+                    }
                     format!(
                         "{quoted} = CASE WHEN source.{} ? {} THEN source.{quoted} ELSE target.{quoted} END",
                         quote_identifier(&given),
@@ -929,27 +941,11 @@ fn copy_options(args: &CopyArgs) -> Result<String, Error> {
     Ok(options.join(", "))
 }
 
-async fn table_columns(
+async fn checked_copy(
     call: &Call,
-    table: &crate::render::QualifiedName,
-) -> Result<Vec<String>, Error> {
-    let rows = call
-        .engine()
-        .catalog_rows(
-            "SELECT a.attname::text FROM pg_catalog.pg_attribute a \
-             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
-             ORDER BY a.attnum",
-            &[&table.schema, &table.name],
-        )
-        .await?;
-    rows.iter()
-        .map(|row| super::catalog::read_column::<String>(row, 0))
-        .collect()
-}
-
-async fn checked_copy(call: &Call, sql: &str) -> Result<Classification, ToolFailure> {
+    sql: &str,
+    handle: Option<&str>,
+) -> Result<(Classification, super::masking::Guard), ToolFailure> {
     let classification = classify_checked(call, sql).await?;
     if classification.kind != "CopyStmt" {
         return Err(Error::ProtocolFailed {
@@ -960,7 +956,16 @@ async fn checked_copy(call: &Call, sql: &str) -> Result<Classification, ToolFail
         }
         .into());
     }
-    Ok(classification)
+    let settings = call.settings();
+    require_scope_for_rows(call.scopes.as_deref(), &classification)
+        .and_then(|()| {
+            refuse_direct_change(&classification, &settings.schema.value, settings.mode.value)
+        })
+        .map_err(|error| ToolFailure::from(error).with_facts(facts_for(&classification)))?;
+    let guard = super::masking::guard(call, sql, handle)
+        .await
+        .map_err(|error| ToolFailure::from(error).with_facts(facts_for(&classification)))?;
+    Ok((classification, guard))
 }
 
 pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
@@ -985,7 +990,9 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     "COPY {}{column_sql} FROM STDIN WITH ({options})",
                     table.sql()
                 );
-                let classification = checked_copy(&call, &sql).await?;
+                let handle_id =
+                    (!args.transaction.trim().is_empty()).then(|| args.transaction.trim());
+                let (classification, guard) = checked_copy(&call, &sql, handle_id).await?;
                 if args.dry_run {
                     return dry_run_reply(&sql, &classification);
                 }
@@ -997,14 +1004,14 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     .into());
                 }
                 let mut facts = facts_for(&classification);
-                let handle_id =
-                    (!args.transaction.trim().is_empty()).then(|| args.transaction.trim());
                 facts.handle_id = handle_id.map(str::to_owned);
                 let loaded = call
                     .engine()
                     .copy_in(&sql, args.data.as_bytes(), &call.principal, handle_id)
                     .await
-                    .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+                    .map_err(|error| {
+                        ToolFailure::from(guard.shown(error)).with_facts(facts.clone())
+                    })?;
                 facts.row_count = Some(loaded);
                 let copy_in_result = CopyInResult {
                     rows_loaded: loaded,
@@ -1016,7 +1023,6 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                     .into())
             }
             CopyDirection::Out => {
-                let rules = super::masking::read_rules(&call.settings().paths.data_dir)?;
                 let source = if args.query.trim().is_empty() {
                     if args.table.trim().is_empty() {
                         return Err(Error::ArgumentInvalid {
@@ -1026,23 +1032,6 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                         .into());
                     }
                     let table = scoped_name(&call, "table", &args.table)?;
-                    if !rules.is_empty() {
-                        let columns = if args.columns.is_empty() {
-                            table_columns(&call, &table).await?
-                        } else {
-                            args.columns.clone()
-                        };
-                        if let Some(column) = super::masking::masked_column_among(&rules, &columns)
-                        {
-                            return Err(Error::StatementRefused { file: None,
-                                rule: format!(
-                                    "masking rules cover column `{column}`, and pg_copy out returns raw text that cannot be masked; read the table with pg_run_query or clear the rule first"
-                                ),
-                                mode: call.settings().mode.value.to_string(),
-                            }
-                            .into());
-                        }
-                    }
                     format!("{}{column_sql}", table.sql())
                 } else {
                     let query = args.query.trim();
@@ -1055,27 +1044,22 @@ pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
                         }
                         .into());
                     }
-                    if super::masking::sql_may_return_masked_column(query, &rules) {
-                        return Err(Error::StatementRefused { file: None,
-                            rule: "the COPY out query reads a masked column or a whole row, and pg_copy out returns raw text that cannot be masked; read it with pg_run_query or clear the rule first".to_owned(),
-                            mode: call.settings().mode.value.to_string(),
-                        }
-                        .into());
-                    }
                     format!("({query})")
                 };
                 let sql = format!("COPY {source} TO STDOUT WITH ({options})");
-                let classification = checked_copy(&call, &sql).await?;
+                let (classification, guard) = checked_copy(&call, &sql, None).await?;
                 if args.dry_run {
                     return dry_run_reply(&sql, &classification);
                 }
                 let facts = facts_for(&classification);
                 let byte_cap = call.caps(0).byte_cap;
-                let (bytes, truncated) = call
-                    .engine()
-                    .copy_out(&sql, byte_cap)
-                    .await
-                    .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+                let (bytes, truncated) =
+                    call.engine()
+                        .copy_out(&sql, byte_cap)
+                        .await
+                        .map_err(|error| {
+                            ToolFailure::from(guard.shown(error)).with_facts(facts.clone())
+                        })?;
                 let sanitized_text = crate::shape::sanitize(&String::from_utf8_lossy(&bytes));
                 let copy_out_result = CopyOutResult {
                     data_bytes: sanitized_text.len(),

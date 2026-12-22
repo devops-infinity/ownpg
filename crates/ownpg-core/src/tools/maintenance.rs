@@ -147,6 +147,9 @@ async fn run_maintenance(call: &Call, job: Job) -> Outcome {
     if destructive_reason.is_some() {
         classification.destructive_reason = destructive_reason;
     }
+    let guard = crate::tools::masking::guard(call, &sql, None)
+        .await
+        .map_err(|error| ToolFailure::from(error).with_facts(facts_for(&classification)))?;
     if dry_run {
         return dry_run_reply(&sql, &classification);
     }
@@ -218,8 +221,8 @@ async fn run_maintenance(call: &Call, job: Job) -> Outcome {
         }
         _ => work.await,
     };
-    let statement =
-        statement.map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+    let statement = statement
+        .map_err(|error| ToolFailure::from(guard.shown(error)).with_facts(facts.clone()))?;
     let facts = facts.with_result(&statement);
     let text = statement.render_text();
     Ok(ToolOutput::structured(&statement, text)?

@@ -31,11 +31,20 @@ async fn remote(
     auth: Option<AuthMode>,
     extra: &[(&str, &str)],
 ) -> HttpRig {
+    remote_with(scratch, auth, extra, vec![ToolGroup::Write]).await
+}
+
+async fn remote_with(
+    scratch: &support::Scratch,
+    auth: Option<AuthMode>,
+    extra: &[(&str, &str)],
+    tools: Vec<ToolGroup>,
+) -> HttpRig {
     let settings = Arc::new(scratch.settings_with(
         FlagLayer {
             schema: Some("app".to_owned()),
             mode: Some(Mode::ReadWrite),
-            tools: Some(vec![ToolGroup::Write]),
+            tools: Some(tools),
             http: HttpFlags {
                 enabled: true,
                 bind: Some("127.0.0.1:0".to_owned()),
@@ -59,6 +68,7 @@ async fn remote(
         .await
         .expect("the server builds"),
     );
+    server.bind_self();
     let environment_token_text = extra
         .iter()
         .find(|(name, _)| *name == "OWNPG_BEARER_TOKENS")
@@ -389,6 +399,20 @@ async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
     let answered: Value = answered.json().await.unwrap();
     assert_eq!(answered["structuredContent"]["rows"][0][0], 1);
 
+    for (header, value) in [("Host", "evil.example"), ("Origin", "http://evil.example")] {
+        let rebound = remote
+            .client
+            .post(format!("{base}/v1/tools/pg_run_query"))
+            .header(header, value)
+            .json(&json!({"sql": "SELECT 1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status(), 403, "{header}");
+        let rebound: Value = rebound.json().await.unwrap();
+        assert_eq!(rebound["code"], "source.refused", "{header}");
+    }
+
     let unknown = remote
         .client
         .post(format!("{base}/v1/tools/pg_nope"))
@@ -457,6 +481,124 @@ async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
         .unwrap();
     assert_eq!(capabilities["name"], "ownpg");
 
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_runs_as_a_task_honors_its_run_once_key() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    scratch
+        .client()
+        .await
+        .batch_execute("CREATE SCHEMA app; CREATE TABLE app.t (id int)")
+        .await
+        .unwrap();
+    let remote = remote_with(&scratch, None, &[], vec![ToolGroup::Maintenance]).await;
+    let mut answers = Vec::new();
+    for analyze in [false, true] {
+        let mut call = remote.call_body(
+            "pg_vacuum",
+            json!({"tables": ["t"], "analyze": analyze, "run_once_key": "vacuum-key-0001"}),
+        );
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL,
+            "io.modelcontextprotocol/clientCapabilities": {
+                "extensions": {"io.modelcontextprotocol/tasks": {}}
+            }
+        });
+        call["params"]["_meta"] = meta.clone();
+        let created: Value = remote
+            .post(&call)
+            .header("Mcp-Name", "pg_vacuum")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let task = created["result"]["taskId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no task was created: {created}"))
+            .to_owned();
+        let poll = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tasks/get",
+            "params": {"_meta": meta, "taskId": task}
+        });
+        let mut finished = Value::Null;
+        for _ in 0..100 {
+            finished = remote
+                .post(&poll)
+                .header("Mcp-Name", &task)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if finished["result"]["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(finished["result"]["status"], "completed", "{finished}");
+        answers.push(finished["result"]["result"].clone());
+    }
+    assert_ne!(answers[0]["isError"], true, "{answers:?}");
+    assert_eq!(answers[1]["isError"], true, "{answers:?}");
+    assert_eq!(
+        answers[1]["structuredContent"]["code"], "argument.invalid",
+        "{answers:?}"
+    );
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rest_caller_that_hangs_up_leaves_no_call_half_finished() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let locker = scratch.client().await;
+    locker
+        .batch_execute(
+            "CREATE SCHEMA app; CREATE TABLE app.t (id int, note text); INSERT INTO app.t VALUES (1, 'a')",
+        )
+        .await
+        .unwrap();
+    locker
+        .batch_execute("BEGIN; UPDATE app.t SET note = 'held' WHERE id = 1")
+        .await
+        .unwrap();
+    let remote = remote(&scratch, None, &[]).await;
+    let write = || {
+        remote
+            .client
+            .post(format!("{}/v1/tools/pg_update", remote.base_url))
+            .json(&json!({
+                "table": "t", "set": {"note": "b"}, "filter": "id = 1",
+                "run_once_key": "hang-up-key-0001"
+            }))
+    };
+    let hung_up = write().timeout(Duration::from_millis(500)).send().await;
+    if let Ok(answered) = hung_up {
+        panic!(
+            "the write did not wait for the lock: {}",
+            answered.text().await.unwrap()
+        );
+    }
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    let mut last = Value::Null;
+    for _ in 0..50 {
+        let answered = write().send().await.unwrap();
+        let status = answered.status();
+        last = answered.json().await.unwrap();
+        if status == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(last["structuredContent"]["rows_affected"], 1, "{last}");
     remote.finish().await;
 }
 
@@ -974,34 +1116,50 @@ async fn a_read_scoped_token_cannot_use_explain_analyze_to_run_a_write() {
     .await;
 
     let body = remote.call_body(
-        "pg_explain",
-        json!({"sql": "UPDATE app.t SET id = 0", "analyze": true}),
+        "pg_explain_write",
+        json!({"sql": "UPDATE app.t SET id = 0", "confirm": true}),
     );
     let http_response = remote
         .post(&body)
-        .header("Mcp-Name", "pg_explain")
+        .header("Mcp-Name", "pg_explain_write")
         .bearer_auth(TOKEN_READ)
         .send()
         .await
         .unwrap();
     let status = http_response.status();
     let text = http_response.text().await.unwrap();
-    assert_eq!(status, 200, "{text}");
-    let answer: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(result_of(&answer)["isError"], true, "{answer}");
-    assert_eq!(
-        result_of(&answer)["structuredContent"]["code"],
-        "scope.insufficient",
-        "{answer}"
-    );
+    assert_eq!(status, 403, "{text}");
+    let refused: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(refused["error"], "insufficient_scope", "{refused}");
 
     let body = remote.call_body(
         "pg_explain",
         json!({"sql": "UPDATE app.t SET id = 0", "analyze": true}),
     );
-    let http_response = remote
+    let answer: Value = remote
         .post(&body)
         .header("Mcp-Name", "pg_explain")
+        .bearer_auth(TOKEN_READ)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result_of(&answer)["isError"], true, "{answer}");
+    assert_eq!(
+        result_of(&answer)["structuredContent"]["code"],
+        "statement.refused",
+        "{answer}"
+    );
+
+    let body = remote.call_body(
+        "pg_explain_write",
+        json!({"sql": "UPDATE app.t SET id = 0", "confirm": true}),
+    );
+    let http_response = remote
+        .post(&body)
+        .header("Mcp-Name", "pg_explain_write")
         .bearer_auth(TOKEN_WRITE)
         .send()
         .await

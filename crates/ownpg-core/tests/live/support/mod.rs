@@ -9,6 +9,7 @@ use tokio_postgres::NoTls;
 
 pub(crate) const DSN_VARIABLE: &str = "OWNPG_TEST_DSN";
 pub(crate) const PGBOUNCER_DSN_VARIABLE: &str = "OWNPG_TEST_PGBOUNCER_DSN";
+const AUTOVACUUM_RETRIES: u32 = 50;
 
 pub(crate) fn requires_tcp_host(host: &str) -> bool {
     if host.starts_with('/') {
@@ -165,18 +166,30 @@ impl Drop for Scratch {
             runtime.block_on(async move {
                 let config: tokio_postgres::Config =
                     dsn.parse().expect("a libpq connection string");
-                let Ok((client, connection)) = config.connect(NoTls).await else {
-                    return;
-                };
+                let (client, connection) = config
+                    .connect(NoTls)
+                    .await
+                    .expect("the maintenance database answers the cleanup");
                 tokio::spawn(async move {
                     let _ = connection.await;
                 });
-                let _ = client
-                    .batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
-                    .await;
+                let statement = format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)");
+                let mut dropped = client.batch_execute(&statement).await;
+                for _ in 0..AUTOVACUUM_RETRIES {
+                    if dropped.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    dropped = client.batch_execute(&statement).await;
+                }
+                dropped.unwrap_or_else(|error| panic!("{database} is left behind: {error:?}"));
             });
         });
-        let _ = cleanup.join();
+        let cleaned = cleanup.join();
+        assert!(
+            cleaned.is_ok() || std::thread::panicking(),
+            "the scratch database was not dropped"
+        );
     }
 }
 

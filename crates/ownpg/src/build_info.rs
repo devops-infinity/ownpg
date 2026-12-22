@@ -2,14 +2,17 @@ use std::sync::OnceLock;
 
 pub(crate) const ISSUES_URL: &str = "https://github.com/devops-infinity/ownpg-releases/issues/new";
 
+pub(crate) const COMMIT: &str = env!("OWNPG_BUILD_COMMIT");
+pub(crate) const DATE: &str = env!("OWNPG_BUILD_DATE");
+
 pub(crate) fn version_line() -> &'static str {
     static LINE: OnceLock<String> = OnceLock::new();
     LINE.get_or_init(|| {
         format!(
             "{} (commit {}, built {})",
             env!("CARGO_PKG_VERSION"),
-            env!("OWNPG_BUILD_COMMIT"),
-            env!("OWNPG_BUILD_DATE")
+            COMMIT,
+            DATE
         )
     })
 }
@@ -28,7 +31,7 @@ mod tests {
 
     #[test]
     fn the_build_date_is_a_calendar_date() {
-        let date = env!("OWNPG_BUILD_DATE");
+        let date = DATE;
         let widths: Vec<usize> = date.split('-').map(str::len).collect();
         assert_eq!(widths, [4, 2, 2]);
         assert!(

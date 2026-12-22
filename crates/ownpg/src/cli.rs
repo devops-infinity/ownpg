@@ -1,27 +1,29 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
+use clap::error::ErrorKind;
+use clap::parser::ValueSource;
 use clap::{
     ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint,
 };
+use ownpg_core::error::ErrorId;
+
+use crate::guide::{HELP_PAGES, VARIABLES};
+use crate::ui::{self, ColorWhen, GLOBAL_OPTIONS, Stream};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ownpg",
     version,
     about = "PostgreSQL DBA tools for AI clients over the Model Context Protocol",
-    long_about = "OwnPG serves one PostgreSQL database and one schema to an AI client over\n\
-                  the Model Context Protocol, in read-only, write-only, or read-write mode.\n\n\
-                  With no command, `ownpg` serves over stdio with the default settings.",
-    after_help = "EXIT CODES:\n  \
-        0 success   1 runtime failure   2 usage or configuration error   4 refused by policy\n  \
-        5 external failure   130 interrupted   101 a bug\n\n\
-        Documentation: https://github.com/devops-infinity/ownpg-releases\n  \
-        Report a bug: https://github.com/devops-infinity/ownpg-releases/issues/new",
-    after_long_help = ROOT_EXAMPLES,
+    long_about = "OwnPG serves one PostgreSQL database and one schema to an AI client over the \
+                  Model Context Protocol, in read-only, write-only, or read-write mode.\n\n\
+                  With no command, ownpg serves over stdio with the default settings.",
     disable_help_subcommand = true,
+    disable_help_flag = true,
+    disable_version_flag = true,
     infer_subcommands = false,
-    propagate_version = true,
-    max_term_width = 100
+    propagate_version = true
 )]
 pub(crate) struct Cli {
     #[command(flatten)]
@@ -31,14 +33,16 @@ pub(crate) struct Cli {
     pub command: Option<Command>,
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
+#[command(next_help_heading = GLOBAL_OPTIONS)]
 pub(crate) struct GlobalArgs {
     #[arg(
         short = 'v',
         long,
         global = true,
         action = ArgAction::Count,
-        help = "More log detail on stderr; repeat for trace. Composes with RUST_LOG"
+        help = "More log detail; repeat for trace",
+        long_help = "Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to it."
     )]
     pub verbose: u8,
 
@@ -47,14 +51,15 @@ pub(crate) struct GlobalArgs {
         long,
         global = true,
         conflicts_with = "verbose",
-        help = "Only errors on stderr"
+        help = "Log errors only"
     )]
     pub quiet: bool,
 
     #[arg(
         long,
         global = true,
-        help = "Never prompt; fail instead. Implied by CI=true [env: OWNPG_NO_INPUT]"
+        help = "Never prompt; fail instead",
+        long_help = "Never prompt; fail instead. CI=true has the same effect."
     )]
     pub no_input: bool,
 
@@ -62,9 +67,21 @@ pub(crate) struct GlobalArgs {
         long,
         global = true,
         value_enum,
+        value_name = "WHEN",
+        default_value_t = ColorWhen::Auto,
+        help = "auto, always, or never (default: auto)",
+        long_help = "When to color the output, also this help. auto follows NO_COLOR, then CLICOLOR_FORCE, then the terminal."
+    )]
+    pub color: ColorWhen,
+
+    #[arg(
+        long,
+        global = true,
+        value_enum,
         value_name = "FORMAT",
         default_value_t = LogFormatOption::Text,
-        help = "Shape of the log lines on stderr"
+        help = "text or json (default: text)",
+        long_help = "Shape of the log lines on stderr."
     )]
     pub log_format: LogFormatOption,
 
@@ -73,7 +90,8 @@ pub(crate) struct GlobalArgs {
         global = true,
         value_name = "PATH",
         value_hint = ValueHint::FilePath,
-        help = "Also write logs to this file, rotated daily with the newest eight files kept. A bare name lands under the log directory (see `config path`)"
+        help = "Also write logs to this file",
+        long_help = "Also write logs to this file. It is rotated each day, and the newest eight files are kept. A bare name lands in the log directory that ownpg config path prints."
     )]
     pub log_file: Option<PathBuf>,
 
@@ -83,136 +101,107 @@ pub(crate) struct GlobalArgs {
         env = "OWNPG_CONFIG",
         value_name = "FILE",
         value_hint = ValueHint::FilePath,
-        help = "Profile file to read instead of the one in the config directory"
+        help = "Profile file to read",
+        long_help = "Profile file to read instead of the one in the config directory."
     )]
     pub config: Option<PathBuf>,
+
+    #[arg(skip)]
+    pub is_config_typed: bool,
+
+    #[arg(
+        short = 'h',
+        long,
+        global = true,
+        action = ArgAction::Help,
+        help = "Print this summary, or the full text with --help",
+        long_help = "Print the full text, or a summary with -h."
+    )]
+    pub help: Option<bool>,
+
+    #[arg(
+        short = 'V',
+        long,
+        global = true,
+        action = ArgAction::Version,
+        help = "Print the version line"
+    )]
+    pub version: Option<bool>,
 }
-
-pub(crate) const ROOT_EXAMPLES: &str = "EXAMPLES:\n  \
-    ownpg serve -d app                  serve app.public read-only over stdio\n  \
-    ownpg serve -d app -s billing -m rw --tools write,transactions\n  \
-    ownpg doctor -p staging --format json\n  \
-    ownpg serve --http --auth bearer --bind 127.0.0.1:8765 -d app\n  \
-    ownpg config init && ownpg config set-password local\n  \
-    ownpg completions zsh > ~/.zfunc/_ownpg\n\n\
-    EXIT CODES:\n  \
-    0 success   1 runtime failure   2 usage or configuration error   4 refused by policy\n  \
-    5 external failure   130 interrupted   101 a bug\n\n\
-    Documentation: https://github.com/devops-infinity/ownpg-releases\n  \
-    Report a bug: https://github.com/devops-infinity/ownpg-releases/issues/new";
-
-pub(crate) const SERVE_EXAMPLES: &str = "EXAMPLES:\n  \
-    ownpg serve -d app                  stdio, read-only, the public schema\n  \
-    ownpg serve -d app -m ro --ssh deploy@bastion.example\n  \
-    ownpg serve --http --auth none --bind 127.0.0.1:8765 -d app\n  \
-    ownpg serve --http --auth bearer --bind 0.0.0.0:8765 -d app --strict-role\n\n\
-    ENVIRONMENT:\n  \
-    OWNPG_SKILL_AUTO_INSTALL=off        skip writing the agent skill at startup (also the skill-auto-install file in the data directory)";
-
-pub(crate) const HEALTH_EXAMPLES: &str = "EXAMPLES:\n  \
-    ownpg health                        ask the server on OWNPG_BIND or 127.0.0.1:8765\n  \
-    ownpg health --bind :9000 --live    only check that the process answers";
-
-pub(crate) const DOCTOR_EXAMPLES: &str = "EXAMPLES:\n  \
-    ownpg doctor -d app\n  \
-    ownpg doctor -p staging --format json";
-
-pub(crate) const CONFIG_EXAMPLES: &str = "EXAMPLES:\n  \
-    ownpg config path\n  \
-    ownpg config init --dry-run         print the starter profile file\n  \
-    ownpg config show -p staging --format json\n  \
-    ownpg config set-password staging   read the password from the terminal or stdin";
-
-pub(crate) const SKILL_EXAMPLES: &str = "EXAMPLES:\n  \
-    ownpg skill                                  print the skill\n  \
-    ownpg skill install --to auto                write it for every AI tool found\n  \
-    ownpg skill install --to claude --dry-run    show the path without writing";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     #[command(
-        about = "Serve the database to an MCP client over stdio or Streamable HTTP (the default command)",
-        after_long_help = SERVE_EXAMPLES
+        about = "Serve the database to an MCP client over stdio or HTTP",
+        long_about = "Serve the database to an MCP client over stdio or Streamable HTTP. This is what ownpg does with no command."
     )]
     Serve(ServeArgs),
 
-    #[command(
-        about = "Check the connection and the settings, and report every attempt",
-        after_long_help = DOCTOR_EXAMPLES
-    )]
+    #[command(about = "Check the settings, the connection, and the agent skill")]
     Doctor(DoctorArgs),
 
     #[command(
-        about = "Ask a running HTTP server whether it is ready; exit 0 when it is and 1 when it is not",
-        after_long_help = HEALTH_EXAMPLES
+        about = "Ask a running HTTP server whether it is ready",
+        long_about = "Ask a running HTTP server whether it is ready. The exit code is 0 when it is and 1 when it is not."
     )]
     Health(HealthArgs),
 
-    #[command(
-        subcommand,
-        about = "Manage connection profiles and local state",
-        after_long_help = CONFIG_EXAMPLES
-    )]
+    #[command(subcommand, about = "Manage the profile file and stored passwords")]
     Config(ConfigCommand),
 
-    #[command(subcommand, about = "Work with the audit log")]
+    #[command(subcommand, about = "Check or export the audit log")]
     Audit(AuditCommand),
 
     #[command(about = "Write the manual page to stdout")]
     Man {
         #[arg(
             value_name = "COMMAND",
-            help = "Write the page for one command instead of the whole tool. A nested one is named in full, as in `config show`"
+            help = "Command to write the page for, such as config show",
+            long_help = "Write the page for one command instead of the whole tool. A nested command is named in full, as in config show."
         )]
         command_words: Vec<String>,
     },
 
-    #[command(
-        about = "Print the agent skill, or install it for your AI tools",
-        after_long_help = SKILL_EXAMPLES
-    )]
+    #[command(about = "Print the agent skill, or install it for your AI tools")]
     Skill(SkillArgs),
 
-    #[command(about = "Print a CycloneDX bill of materials for the locked dependencies")]
+    #[command(about = "Print a CycloneDX bill of materials as JSON")]
     Sbom,
 
-    #[command(about = "Check the latest release; it never upgrades itself")]
+    #[command(
+        about = "Check for a newer release",
+        long_about = "Check for a newer release. It never upgrades itself."
+    )]
     Update(UpdateArgs),
 
     #[command(about = "Write a shell completion script to stdout")]
     Completions {
-        #[arg(value_enum, help = "The shell to generate for")]
+        #[arg(
+            value_enum,
+            help = "bash, elvish, fish, powershell, or zsh",
+            long_help = "Shell to write the script for."
+        )]
         shell: ShellOption,
     },
 
-    #[command(about = "Print the version line, the same as --version")]
-    Version,
+    #[command(about = "Print the version, the commit, and the build date")]
+    Version(VersionArgs),
 }
+
+const CONNECTION: &str = "Connection";
+const ACCESS: &str = "Access";
+const SSH_TUNNEL: &str = "SSH tunnel";
+const HTTP_SERVER: &str = "HTTP server";
+const AUDIT_AND_FILES: &str = "Audit and files";
 
 #[derive(Debug, Clone, Default, Args)]
 pub(crate) struct ConnectionArgs {
     #[arg(
-        short = 'p',
-        long,
-        value_name = "NAME",
-        help = "Profile to read from the profile file [env: OWNPG_PROFILE]"
-    )]
-    pub profile: Option<String>,
-
-    #[arg(
-        short = 'm',
-        long,
-        value_enum,
-        value_name = "MODE",
-        help = "Access mode for this run [env: OWNPG_MODE]"
-    )]
-    pub mode: Option<ModeOption>,
-
-    #[arg(
         short = 'd',
         long,
         value_name = "NAME",
-        help = "Database to serve [env: OWNPG_DATABASE]"
+        help_heading = CONNECTION,
+        help = "Database to use"
     )]
     pub database: Option<String>,
 
@@ -220,15 +209,27 @@ pub(crate) struct ConnectionArgs {
         short = 's',
         long,
         value_name = "NAME",
-        help = "Schema every call is scoped to (default public) [env: OWNPG_SCHEMA]"
+        help_heading = CONNECTION,
+        help = "Schema for every call (default: public)",
+        long_help = "Schema that every call is held to. The default is public."
     )]
     pub schema: Option<String>,
+
+    #[arg(
+        short = 'p',
+        long,
+        value_name = "NAME",
+        help_heading = CONNECTION,
+        help = "Profile to read from the profile file"
+    )]
+    pub profile: Option<String>,
 
     #[arg(
         long,
         value_name = "HOST",
         value_hint = ValueHint::Hostname,
-        help = "Host name, address, or Unix socket directory [env: OWNPG_HOST]"
+        help_heading = CONNECTION,
+        help = "Host name, address, or socket directory"
     )]
     pub host: Option<String>,
 
@@ -236,7 +237,8 @@ pub(crate) struct ConnectionArgs {
         long,
         value_name = "PORT",
         value_parser = clap::value_parser!(u16).range(1..),
-        help = "TCP port, or the socket file suffix [env: OWNPG_PORT]"
+        help_heading = CONNECTION,
+        help = "TCP port, or the socket file suffix"
     )]
     pub port: Option<u16>,
 
@@ -244,7 +246,8 @@ pub(crate) struct ConnectionArgs {
         short = 'U',
         long,
         value_name = "ROLE",
-        help = "Role to connect as [env: OWNPG_USER]"
+        help_heading = CONNECTION,
+        help = "Role to connect as"
     )]
     pub user: Option<String>,
 
@@ -252,7 +255,9 @@ pub(crate) struct ConnectionArgs {
         long,
         value_enum,
         value_name = "MODE",
-        help = "TLS requirement, with the libpq meaning of each value [env: OWNPG_SSLMODE]"
+        help_heading = CONNECTION,
+        help = "TLS requirement, as in libpq",
+        long_help = "TLS requirement. Each value means what it means in libpq."
     )]
     pub sslmode: Option<SslModeOption>,
 
@@ -260,28 +265,46 @@ pub(crate) struct ConnectionArgs {
         long,
         value_name = "FILE",
         value_hint = ValueHint::FilePath,
-        help = "Root certificate file, or `system` for the platform trust store [env: OWNPG_SSLROOTCERT]"
+        help_heading = CONNECTION,
+        help = "Root certificate file, or system",
+        long_help = "Root certificate file, or system for the trust store of the platform."
     )]
     pub sslrootcert: Option<PathBuf>,
+
+    #[arg(
+        short = 'm',
+        long,
+        value_enum,
+        value_name = "MODE",
+        help_heading = ACCESS,
+        help = "read-only, write-only, or read-write",
+        long_help = "Access mode for this run. The default is read-only."
+    )]
+    pub mode: Option<ModeOption>,
 
     #[arg(
         long,
         value_name = "GROUPS",
         value_delimiter = ',',
-        help = "Extra tool groups to load: write, transactions, ddl, roles, maintenance, monitoring, host [env: OWNPG_TOOLS]"
+        help_heading = ACCESS,
+        help = "Extra tool groups to load, such as write,ddl",
+        long_help = "Extra tool groups to load, separated by commas: write, transactions, ddl, roles, maintenance, monitoring, host."
     )]
     pub tools: Vec<String>,
 
     #[arg(
         long,
-        help = "Refuse to start on a superuser, rds_superuser, or BYPASSRLS role; on by default with --http, off otherwise [env: OWNPG_STRICT_ROLE]"
+        help_heading = ACCESS,
+        help = "Refuse to start on a superuser role",
+        long_help = "Refuse to start on a superuser, rds_superuser, or BYPASSRLS role. It is on by default with --http and off otherwise."
     )]
     pub strict_role: bool,
 
     #[arg(
         long,
         value_name = "[USER@]HOST[:PORT]",
-        help = "Reach PostgreSQL through this SSH bastion [env: OWNPG_SSH]"
+        help_heading = SSH_TUNNEL,
+        help = "Connect through this bastion"
     )]
     pub ssh: Option<String>,
 
@@ -289,60 +312,40 @@ pub(crate) struct ConnectionArgs {
         long,
         value_enum,
         value_name = "TRANSPORT",
-        help = "SSH client: the built-in one, or the system ssh command [env: OWNPG_SSH_TRANSPORT]"
+        help_heading = SSH_TUNNEL,
+        help = "in-process or system",
+        long_help = "SSH client to use: the built-in one, or the ssh command of the system."
     )]
     pub ssh_transport: Option<SshTransportOption>,
 
     #[arg(
         long,
-        help = "Record an unknown bastion host key on first use [env: OWNPG_SSH_TRUST_NEW_HOST]"
+        help_heading = SSH_TUNNEL,
+        help = "Record an unknown host key",
+        long_help = "Record the host key of an unknown bastion on first use."
     )]
     pub ssh_trust_new_host: bool,
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub(crate) struct ServeArgs {
     #[command(flatten)]
     pub connection: ConnectionArgs,
 
     #[arg(
         long,
-        help = "Turn the audit log off for this run [env: OWNPG_AUDIT=false]"
+        help_heading = HTTP_SERVER,
+        help = "Serve Streamable HTTP instead of stdio"
     )]
-    pub no_audit: bool,
-
-    #[arg(
-        long,
-        value_name = "FILE",
-        value_hint = ValueHint::FilePath,
-        help = "Write the audit log here instead of the data directory [env: OWNPG_AUDIT_PATH]"
-    )]
-    pub audit_path: Option<PathBuf>,
-
-    #[arg(
-        long,
-        value_name = "DIR",
-        value_hint = ValueHint::DirPath,
-        help = "Directory holding pg_dump and the other PostgreSQL programs [env: OWNPG_PG_BINDIR]"
-    )]
-    pub pg_bindir: Option<PathBuf>,
-
-    #[arg(
-        long,
-        value_name = "DIR",
-        value_hint = ValueHint::DirPath,
-        help = "Directory the host-binary tools write files into [env: OWNPG_OUTPUT_DIR]"
-    )]
-    pub output_dir: Option<PathBuf>,
-
-    #[arg(long, help = "Serve Streamable HTTP instead of stdio")]
     pub http: bool,
 
     #[arg(
         long,
         requires = "http",
         value_name = "ADDR",
-        help = "Address to bind in HTTP mode: host:port, a bare address, or :port (default 127.0.0.1:8765) [env: OWNPG_BIND]"
+        help_heading = HTTP_SERVER,
+        help = "Address to bind (default: 127.0.0.1:8765)",
+        long_help = "Address to bind: host:port, a bare address, or :port. The default is 127.0.0.1:8765."
     )]
     pub bind: Option<String>,
 
@@ -351,21 +354,73 @@ pub(crate) struct ServeArgs {
         requires = "http",
         value_enum,
         value_name = "MODE",
-        help = "How HTTP clients prove who they are [env: OWNPG_AUTH]"
+        help_heading = HTTP_SERVER,
+        help = "none, bearer, or oauth",
+        long_help = "How HTTP clients prove who they are."
     )]
     pub auth: Option<AuthOption>,
+
+    #[arg(
+        long,
+        help_heading = AUDIT_AND_FILES,
+        help = "Turn the audit log off for this run"
+    )]
+    pub no_audit: bool,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        help_heading = AUDIT_AND_FILES,
+        help = "Write the audit log to this file",
+        long_help = "Write the audit log to this file instead of the data directory."
+    )]
+    pub audit_path: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        value_hint = ValueHint::DirPath,
+        help_heading = AUDIT_AND_FILES,
+        help = "Directory that holds pg_dump and the rest",
+        long_help = "Directory that holds pg_dump and the other PostgreSQL programs."
+    )]
+    pub pg_bindir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        value_hint = ValueHint::DirPath,
+        help_heading = AUDIT_AND_FILES,
+        help = "Directory the host tools write into",
+        long_help = "Directory that the tools which run a PostgreSQL program write their files into."
+    )]
+    pub output_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Args)]
-pub(crate) struct UpdateArgs {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
+pub(crate) struct FormatArgs {
     #[arg(
         long,
         value_enum,
         value_name = "FORMAT",
         default_value_t = OutputFormatOption::Text,
-        help = "Report shape"
+        help = "text or json (default: text)",
+        long_help = "Shape of the output: text for a person, json for a program."
     )]
     pub format: OutputFormatOption,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct VersionArgs {
+    #[command(flatten)]
+    pub output: FormatArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct UpdateArgs {
+    #[command(flatten)]
+    pub output: FormatArgs,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -373,13 +428,15 @@ pub(crate) struct HealthArgs {
     #[arg(
         long,
         value_name = "ADDR",
-        help = "Address the server binds: host:port, a bare address, or :port (default 127.0.0.1:8765) [env: OWNPG_BIND]"
+        help = "Server address (default: 127.0.0.1:8765)",
+        long_help = "Address the server binds: host:port, a bare address, or :port. The default is 127.0.0.1:8765."
     )]
     pub bind: Option<String>,
 
     #[arg(
         long,
-        help = "Only check that the process answers, not that PostgreSQL and the audit log are ready"
+        help = "Only check that the process answers",
+        long_help = "Only check that the process answers, not that PostgreSQL and the audit log are ready."
     )]
     pub live: bool,
 
@@ -388,7 +445,8 @@ pub(crate) struct HealthArgs {
         value_name = "SECONDS",
         default_value_t = 5,
         value_parser = clap::value_parser!(u64).range(1..=60),
-        help = "Give up after this many seconds"
+        help = "Give up after this long, 1 to 60 (default: 5)",
+        long_help = "Give up after this many seconds, from 1 to 60."
     )]
     pub timeout_seconds: u64,
 }
@@ -398,123 +456,95 @@ pub(crate) struct DoctorArgs {
     #[command(flatten)]
     pub connection: ConnectionArgs,
 
-    #[arg(
-        long,
-        value_enum,
-        value_name = "FORMAT",
-        default_value_t = OutputFormatOption::Text,
-        help = "Report shape"
-    )]
-    pub format: OutputFormatOption,
+    #[command(flatten)]
+    pub output: FormatArgs,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
-    #[command(about = "Print every setting with the layer it came from; secrets show as `set`")]
+    #[command(
+        about = "Print every setting and where it came from",
+        long_about = "Print every setting and where it came from. A secret is shown as the word set."
+    )]
     Show {
         #[command(flatten)]
         connection: ConnectionArgs,
 
-        #[arg(
-            long,
-            value_enum,
-            value_name = "FORMAT",
-            default_value_t = OutputFormatOption::Text,
-            help = "Report shape"
-        )]
-        format: OutputFormatOption,
+        #[command(flatten)]
+        output: FormatArgs,
     },
 
-    #[command(about = "Print the profile file path and the data and log directories")]
+    #[command(about = "Print where the profile file, the data, and the logs are")]
     Path {
-        #[arg(
-            long,
-            value_enum,
-            value_name = "FORMAT",
-            default_value_t = OutputFormatOption::Text,
-            help = "Report shape"
-        )]
-        format: OutputFormatOption,
+        #[command(flatten)]
+        output: FormatArgs,
     },
 
-    #[command(about = "Write an example profile file")]
+    #[command(about = "Write a starter profile file")]
     Init {
-        #[arg(long, help = "Replace a profile file that already exists")]
+        #[arg(
+            long,
+            help = "Replace a profile file that exists",
+            long_help = "Replace a profile file that exists. The old one is kept beside it with the ending .bak."
+        )]
         force: bool,
 
-        #[arg(long, help = "Print the file to stdout instead of writing it")]
+        #[arg(long, help = "Print the file instead of writing it")]
         dry_run: bool,
     },
 
     #[command(
         name = "set-password",
-        about = "Store a profile's password in the platform keychain, read without echo"
+        about = "Store a profile's password in the keychain",
+        long_about = "Store a profile's password in the platform keychain. It is read from the terminal without echo, or from stdin."
     )]
-    SetPassword {
-        #[arg(value_name = "PROFILE", help = "Profile the password belongs to")]
-        profile: String,
-        #[arg(
-            long,
-            help = "Say what would change without touching the keychain or the file"
-        )]
-        dry_run: bool,
-    },
+    SetPassword(SecretArgs),
 
     #[command(
         name = "unset-password",
-        about = "Remove a profile's password from the platform keychain"
+        about = "Remove a profile's password from the keychain"
     )]
-    UnsetPassword {
-        #[arg(value_name = "PROFILE", help = "Profile whose password is removed")]
-        profile: String,
-        #[arg(
-            long,
-            help = "Say what would change without touching the keychain or the file"
-        )]
-        dry_run: bool,
-    },
+    UnsetPassword(SecretArgs),
 
     #[command(
         name = "set-ssh-passphrase",
-        about = "Store a profile's SSH key passphrase in the platform keychain, read without echo"
+        about = "Store a profile's SSH key passphrase",
+        long_about = "Store the passphrase of a profile's SSH key in the platform keychain. It is read from the terminal without echo, or from stdin."
     )]
-    SetSshPassphrase {
-        #[arg(
-            value_name = "PROFILE",
-            help = "Profile whose ssh section uses the key"
-        )]
-        profile: String,
-        #[arg(
-            long,
-            help = "Say what would change without touching the keychain or the file"
-        )]
-        dry_run: bool,
-    },
+    SetSshPassphrase(SecretArgs),
 
     #[command(
         name = "unset-ssh-passphrase",
-        about = "Remove a profile's SSH key passphrase from the platform keychain"
+        about = "Remove a profile's SSH key passphrase"
     )]
-    UnsetSshPassphrase {
-        #[arg(value_name = "PROFILE", help = "Profile whose passphrase is removed")]
-        profile: String,
-        #[arg(
-            long,
-            help = "Say what would change without touching the keychain or the file"
-        )]
-        dry_run: bool,
-    },
+    UnsetSshPassphrase(SecretArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct SecretArgs {
+    #[arg(value_name = "PROFILE", help = "Profile the secret belongs to")]
+    pub profile: String,
+
+    #[arg(
+        long,
+        help = "Say what would change and change nothing",
+        long_help = "Say what would change, and touch neither the keychain nor the file."
+    )]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AuditCommand {
-    #[command(about = "Check that every line of an audit log chains to the one before it")]
+    #[command(
+        about = "Check that no line of an audit log was changed",
+        long_about = "Check that no line of an audit log was changed: every line must chain to the one before it."
+    )]
     Verify {
-        #[arg(value_name = "FILE", value_hint = ValueHint::FilePath, help = "The audit log to check")]
+        #[arg(value_name = "FILE", value_hint = ValueHint::FilePath, help = "Audit log to check")]
         path: PathBuf,
     },
 
-    #[command(about = "Keep the audit records inside a time range and write the matching lines")]
+    #[command(about = "Write the audit records of a time range")]
     Export(ExportArgs),
 }
 
@@ -524,23 +554,25 @@ pub(crate) struct ExportArgs {
         long,
         value_name = "FILE",
         value_hint = ValueHint::FilePath,
-        help = "The audit log to read"
+        help = "Audit log to read"
     )]
     pub file: PathBuf,
 
     #[arg(
         long,
-        value_name = "TIMESTAMP",
+        value_name = "TIME",
         default_value = "",
-        help = "Keep records at or after this RFC 3339 time; empty keeps every one"
+        help = "Keep records from this time on",
+        long_help = "Keep records at or after this RFC 3339 time, such as 2026-12-01T00:00:00Z. Without it, there is no lower limit."
     )]
     pub since: String,
 
     #[arg(
         long,
-        value_name = "TIMESTAMP",
+        value_name = "TIME",
         default_value = "",
-        help = "Keep records at or before this RFC 3339 time; empty keeps every one"
+        help = "Keep records up to this time",
+        long_help = "Keep records at or before this RFC 3339 time, such as 2026-12-31T23:59:59Z. Without it, there is no upper limit."
     )]
     pub until: String,
 
@@ -548,7 +580,7 @@ pub(crate) struct ExportArgs {
         long,
         value_name = "FILE",
         value_hint = ValueHint::FilePath,
-        help = "Write the kept lines here instead of stdout"
+        help = "Write the records here instead of stdout"
     )]
     pub out: Option<PathBuf>,
 }
@@ -561,8 +593,26 @@ pub(crate) struct SkillArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum SkillCommand {
-    #[command(about = "Install or update the agent skill in an AI tool's skills folder")]
+    #[command(about = "Install or update the skill for an AI tool")]
     Install(SkillInstallArgs),
+
+    #[command(subcommand, about = "Switch the install that serve runs at startup")]
+    AutoInstall(SkillAutoInstallCommand),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub(crate) enum SkillAutoInstallCommand {
+    #[command(about = "Let serve write the skill for each AI tool it finds")]
+    On,
+
+    #[command(about = "Stop serve from writing the skill")]
+    Off,
+
+    #[command(about = "Show whether the switch is on, and what decides it")]
+    Status {
+        #[command(flatten)]
+        output: FormatArgs,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -571,10 +621,19 @@ pub(crate) struct SkillInstallArgs {
         long,
         value_name = "TARGET",
         default_value = "auto",
-        help = "claude (~/.claude/skills), agents (~/.agents/skills), auto (every tool found), or an absolute skills folder"
+        help = "claude, agents, commandcode, auto, or a folder",
+        long_help = "Where to install: claude (~/.claude/skills), agents (~/.agents/skills), commandcode (~/.commandcode/skills), auto (every tool whose folder exists), or the absolute path of a skills folder."
     )]
     pub to: String,
-    #[arg(long, help = "Print what would change and write nothing")]
+
+    #[arg(
+        long,
+        help = "Replace a copy whose content differs",
+        long_help = "Replace a copy whose content differs, also one that a newer build wrote. It needs one named target."
+    )]
+    pub force: bool,
+
+    #[arg(long, help = "Say what would change and write nothing")]
     pub dry_run: bool,
 }
 
@@ -614,8 +673,9 @@ pub(crate) enum AuthOption {
     Oauth,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum LogFormatOption {
+    #[default]
     Text,
     Json,
 }
@@ -636,14 +696,59 @@ pub(crate) enum ShellOption {
     Zsh,
 }
 
+pub(crate) fn command(width: Option<usize>) -> clap::Command {
+    ui::lay_out_help(
+        Cli::command().version(crate::build_info::version_line()),
+        HELP_PAGES,
+        VARIABLES,
+        &crate::man::exit_code_help(),
+        width,
+    )
+}
+
+const fn usage_code(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::InvalidSubcommand | ErrorKind::MissingSubcommand => {
+            ErrorId::CommandUnknown.as_str()
+        }
+        _ => ErrorId::ArgumentInvalid.as_str(),
+    }
+}
+
+fn stop(error: &clap::Error) -> ! {
+    let is_help = matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if is_help {
+        let _ = ui::show_help(error);
+    } else {
+        let mut page = ui::Page::new(ui::width(Stream::Stderr));
+        page.error(&ui::usage_problem(error, usage_code(error.kind())));
+        ui::note(&page.finish());
+    }
+    std::process::exit(error.exit_code())
+}
+
 impl Cli {
     #[must_use]
-    pub(crate) fn parse_args(version_line: &'static str) -> Self {
-        let matches = Self::command().version(version_line).get_matches();
-        match Self::from_arg_matches(&matches) {
-            Ok(parsed) => parsed,
-            Err(error) => error.exit(),
-        }
+    pub(crate) fn parse_args() -> Self {
+        let arguments: Vec<OsString> = std::env::args_os().collect();
+        let requested = ui::requested_color(&arguments);
+        ui::choose_color(requested, |name| std::env::var(name).ok()).write_global();
+        command(ui::width(Stream::Stdout))
+            .try_get_matches_from(arguments)
+            .and_then(|matches| Self::from_typed(&matches))
+            .unwrap_or_else(|error| stop(&error))
+    }
+
+    fn from_typed(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut parsed = Self::from_arg_matches(matches)?;
+        parsed.global.is_config_typed =
+            matches.value_source("config") == Some(ValueSource::CommandLine);
+        Ok(parsed)
     }
 }
 
@@ -657,42 +762,69 @@ mod tests {
 
     #[test]
     fn the_command_tree_is_well_formed() {
-        Cli::command().debug_assert();
+        command(Some(80)).debug_assert();
     }
 
     #[test]
     fn every_example_line_parses_through_the_command_tree() {
         let mut checked = 0;
-        for block in [
-            ROOT_EXAMPLES,
-            SERVE_EXAMPLES,
-            DOCTOR_EXAMPLES,
-            CONFIG_EXAMPLES,
-        ] {
-            for line in block.lines() {
-                let trimmed = line.trim();
-                let Some(rest) = trimmed.strip_prefix("ownpg ") else {
-                    continue;
-                };
-                let command = rest
-                    .split("  ")
-                    .next()
-                    .unwrap_or_default()
-                    .split(" && ")
-                    .next()
-                    .unwrap_or_default()
-                    .split(" > ")
-                    .next()
-                    .unwrap_or_default();
-                let words: Vec<&str> = command.split_whitespace().collect();
-                assert!(
-                    parse(&words).is_ok(),
-                    "example does not parse: ownpg {command}"
-                );
+        for page in HELP_PAGES {
+            for example in page.examples {
+                let words: Vec<&str> = example.split_whitespace().skip(1).collect();
+                assert!(parse(&words).is_ok(), "example does not parse: {example}");
                 checked += 1;
             }
         }
-        assert!(checked >= 12, "{checked}");
+        assert!(checked >= 40, "{checked}");
+    }
+
+    #[test]
+    fn every_command_has_examples_and_every_nested_command_stands_in_a_group() {
+        fn walk(command: &clap::Command, path: &str) {
+            let page = HELP_PAGES
+                .iter()
+                .find(|page| page.path == path)
+                .unwrap_or_else(|| panic!("`{path}` has no help page"));
+            assert!(!page.examples.is_empty(), "`{path}` has no example");
+            let mut grouped: Vec<&str> = page
+                .groups
+                .iter()
+                .flat_map(|(_, names)| names.iter().copied())
+                .collect();
+            let mut nested: Vec<&str> = command
+                .get_subcommands()
+                .map(clap::Command::get_name)
+                .collect();
+            grouped.sort_unstable();
+            nested.sort_unstable();
+            assert_eq!(grouped, nested, "the groups of `{path}`");
+            for subcommand in command.get_subcommands() {
+                walk(
+                    subcommand,
+                    format!("{path} {}", subcommand.get_name()).trim(),
+                );
+            }
+        }
+        walk(&Cli::command(), "");
+    }
+
+    #[test]
+    fn every_variable_in_the_help_belongs_to_an_option() {
+        fn options(command: &clap::Command, found: &mut Vec<String>) {
+            found.extend(
+                command
+                    .get_arguments()
+                    .filter_map(|arg| arg.get_long().map(str::to_owned)),
+            );
+            for subcommand in command.get_subcommands() {
+                options(subcommand, found);
+            }
+        }
+        let mut found = Vec::new();
+        options(&Cli::command(), &mut found);
+        for (long, variable) in VARIABLES {
+            assert!(found.iter().any(|name| name == long), "{variable}");
+        }
     }
 
     #[test]
@@ -710,29 +842,103 @@ mod tests {
         check(&Cli::command());
     }
 
-    #[test]
-    fn serve_help_names_the_skill_auto_install_switch() {
-        let mut root = Cli::command();
+    fn pages(width: usize, is_long: bool) -> Vec<(String, String)> {
+        fn collect(
+            command: &mut clap::Command,
+            prefix: &str,
+            is_long: bool,
+            pages: &mut Vec<(String, String)>,
+        ) {
+            let name = format!("{prefix} {}", command.get_name()).trim().to_owned();
+            let help = if is_long {
+                command.render_long_help()
+            } else {
+                command.render_help()
+            };
+            pages.push((name.clone(), help.to_string()));
+            for subcommand in command.get_subcommands_mut() {
+                collect(subcommand, &name, is_long, pages);
+            }
+        }
+        let mut root = command(Some(width)).version("0.0.0");
         root.build();
-        let serve = root.find_subcommand_mut("serve").expect("serve exists");
-        let help = serve.render_long_help().to_string();
-        assert!(help.contains("OWNPG_SKILL_AUTO_INSTALL"), "{help}");
+        let mut pages = Vec::new();
+        collect(&mut root, "", is_long, &mut pages);
+        pages
+    }
+
+    fn page_text(pages: &[(String, String)]) -> String {
+        pages
+            .iter()
+            .map(|(name, help)| format!("===== {name} =====\n{help}"))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
-    fn the_help_footer_names_every_exit_code() {
-        let help = Cli::command().render_long_help().to_string();
-        for code in [
-            "0 success",
-            "1 runtime failure",
-            "2 usage",
-            "4 refused",
-            "5 external",
-            "130 interrupted",
-        ] {
-            assert!(help.contains(code), "help footer lacks {code:?}");
+    fn the_short_help_holds_one_line_per_option_at_80_columns() {
+        for (name, help) in pages(80, false) {
+            for line in help.lines() {
+                assert!(line.chars().count() <= 80, "{name}: {line}");
+                let is_option = line.trim_start().starts_with('-');
+                assert!(
+                    !is_option || line.trim_start().contains("  ") || line.contains("  -"),
+                    "{name}: {line}"
+                );
+            }
+            assert!(!help.contains("\n          "), "{name} wraps an option");
+            assert!(!help.contains("Exit codes:"), "{name}");
+            let global = help.find("Global options:").expect("the global options");
+            assert!(
+                help.rfind("options:\n") <= Some(global + 7),
+                "{name} has a section after the global options"
+            );
+            assert!(
+                help.find("Examples:") < Some(global) && help.contains("Examples:"),
+                "{name}"
+            );
         }
-        assert!(help.contains("https://github.com/devops-infinity/ownpg-releases/issues/new"));
+    }
+
+    #[test]
+    fn the_long_help_names_every_exit_code_on_its_own_line() {
+        for (name, help) in pages(80, true) {
+            for (code, _) in crate::man::EXIT_STATUS {
+                assert!(
+                    help.lines()
+                        .any(|line| line.trim_start().starts_with(&format!("{code} "))),
+                    "{name} lacks exit code {code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn serve_help_names_the_skill_auto_install_switch() {
+        let pages = pages(80, true);
+        let serve = pages.iter().find(|(name, _)| name == "ownpg serve");
+        assert!(serve.is_some_and(|(_, help)| help.contains("OWNPG_SKILL_AUTO_INSTALL")));
+    }
+
+    #[test]
+    fn a_command_line_mistake_becomes_the_shared_error_shape() {
+        let problem = |words: &[&str]| {
+            let error = command(None)
+                .try_get_matches_from(std::iter::once("ownpg").chain(words.iter().copied()))
+                .expect_err("the words are refused");
+            ui::usage_problem(&error, usage_code(error.kind()))
+        };
+        let unknown = problem(&["serve", "--databse", "app"]);
+        assert_eq!(unknown.what, "unexpected argument '--databse' found");
+        assert!(unknown.fix.contains("--database"), "{}", unknown.fix);
+        assert_eq!(unknown.commands, ["ownpg serve --help"]);
+        assert_eq!(unknown.code, "argument.invalid");
+        let value = problem(&["serve", "--mode", "nope"]);
+        assert!(value.fix.contains("read-only, write-only, read-write"));
+        let command = problem(&["srve"]);
+        assert_eq!(command.code, "command.unknown");
+        let missing = problem(&["completions"]);
+        assert!(missing.what.contains("<SHELL>"), "{}", missing.what);
     }
 
     #[test]
@@ -752,6 +958,42 @@ mod tests {
         };
         assert_eq!(options.to, "claude");
         assert!(!options.dry_run);
+        assert!(!options.force);
+    }
+
+    #[test]
+    fn the_auto_install_switch_takes_on_off_and_a_status_format() {
+        for (words, expected) in [
+            (vec!["on"], SkillAutoInstallCommand::On),
+            (vec!["off"], SkillAutoInstallCommand::Off),
+            (
+                vec!["status"],
+                SkillAutoInstallCommand::Status {
+                    output: FormatArgs {
+                        format: OutputFormatOption::Text,
+                    },
+                },
+            ),
+            (
+                vec!["status", "--format", "json"],
+                SkillAutoInstallCommand::Status {
+                    output: FormatArgs {
+                        format: OutputFormatOption::Json,
+                    },
+                },
+            ),
+        ] {
+            let args: Vec<&str> = ["skill", "auto-install"].into_iter().chain(words).collect();
+            let parsed = parse(&args).expect("the switch command parses");
+            let Some(Command::Skill(SkillArgs {
+                command: Some(SkillCommand::AutoInstall(command)),
+            })) = parsed.command
+            else {
+                panic!("auto-install was expected");
+            };
+            assert_eq!(command, expected);
+        }
+        assert!(parse(&["skill", "auto-install"]).is_err());
     }
 
     #[test]
@@ -809,7 +1051,7 @@ mod tests {
         let parsed = parse(&["config", "set-password", "prod"]).unwrap();
         assert!(matches!(
             parsed.command,
-            Some(Command::Config(ConfigCommand::SetPassword { profile, dry_run: false })) if profile == "prod"
+            Some(Command::Config(ConfigCommand::SetPassword(args))) if args.profile == "prod" && !args.dry_run
         ));
         assert!(parse(&["config", "cache-clear"]).is_err());
         let verify = parse(&["audit", "verify", "/tmp/audit.jsonl"]).unwrap();
@@ -821,48 +1063,21 @@ mod tests {
 
     #[test]
     fn the_rendered_help_of_every_command_is_pinned() {
-        fn collect_pages(
-            command: &mut clap::Command,
-            prefix: &str,
-            pages: &mut Vec<(String, String)>,
-        ) {
-            let name = if prefix.is_empty() {
-                command.get_name().to_owned()
-            } else {
-                format!("{prefix} {}", command.get_name())
-            };
-            let help = command.render_long_help().to_string();
-            pages.push((name.clone(), help));
-            for subcommand in command.get_subcommands_mut() {
-                collect_pages(subcommand, &name, pages);
-            }
-        }
-        let mut root = Cli::command();
-        root.build();
-        let mut pages = Vec::new();
-        collect_pages(&mut root, "", &mut pages);
-        assert!(pages.len() > 10, "{}", pages.len());
-        let rendered: String = pages
-            .iter()
-            .map(|(name, help)| format!("===== {name} =====\n{help}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut normalized = String::with_capacity(rendered.len());
-        let mut rest = rendered.as_str();
-        while let Some(start) = rest.find("[env: OWNPG_CONFIG=") {
-            normalized.push_str(&rest[..start]);
-            normalized.push_str("[env: OWNPG_CONFIG]");
-            let after = &rest[start..];
-            rest = after.find(']').map_or("", |end| &after[end + 1..]);
-        }
-        normalized.push_str(rest);
-        insta::assert_snapshot!("command-surface-help", normalized);
+        let short = pages(80, false);
+        assert!(short.len() > 20, "{}", short.len());
+        insta::assert_snapshot!("help-short-80", page_text(&short));
+        insta::assert_snapshot!("help-long-80", page_text(&pages(80, true)));
+        let narrow: Vec<(String, String)> = pages(40, false)
+            .into_iter()
+            .filter(|(name, _)| ["ownpg", "ownpg health"].contains(&name.as_str()))
+            .collect();
+        insta::assert_snapshot!("help-short-40", page_text(&narrow));
     }
 
     #[test]
     fn the_version_command_parses_alone_and_refuses_arguments() {
         let version = parse(&["version"]).expect("the version command parses");
-        assert!(matches!(version.command, Some(Command::Version)));
+        assert!(matches!(version.command, Some(Command::Version(_))));
         assert!(parse(&["version", "extra"]).is_err());
     }
 
@@ -872,12 +1087,12 @@ mod tests {
         let Some(Command::Update(args)) = json_update.command else {
             panic!("update was expected");
         };
-        assert_eq!(args.format, OutputFormatOption::Json);
+        assert_eq!(args.output.format, OutputFormatOption::Json);
         let text_update = parse(&["update"]).expect("update defaults to text");
         let Some(Command::Update(args)) = text_update.command else {
             panic!("update was expected");
         };
-        assert_eq!(args.format, OutputFormatOption::Text);
+        assert_eq!(args.output.format, OutputFormatOption::Text);
         assert!(parse(&["update", "--json"]).is_err());
     }
 
@@ -891,6 +1106,6 @@ mod tests {
         let Some(Command::Doctor(args)) = after.command else {
             panic!("doctor was expected");
         };
-        assert_eq!(args.format, OutputFormatOption::Json);
+        assert_eq!(args.output.format, OutputFormatOption::Json);
     }
 }

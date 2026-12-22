@@ -1,3 +1,4 @@
+pub mod allowlist;
 pub mod auth;
 pub mod jwks;
 pub mod limit;
@@ -91,6 +92,8 @@ pub struct Gatekeeper {
     pub authorization_server: Option<String>,
     pub cancel: CancellationToken,
     pub trusted_proxies: Vec<IpAddr>,
+    pub allowed_hosts: Vec<String>,
+    pub allowed_origins: Vec<String>,
     pub max_connections: usize,
     pub header_timeout: Duration,
     pub body_timeout: Duration,
@@ -252,6 +255,8 @@ impl Gatekeeper {
             authorization_server,
             cancel: CancellationToken::new(),
             trusted_proxies: http.trusted_proxies.value.clone(),
+            allowed_hosts: http.allowed_hosts.value.clone(),
+            allowed_origins: http.allowed_origins.value.clone(),
             max_connections: usize::try_from(http.max_connections.value).unwrap_or(usize::MAX),
             header_timeout: crate::config::http::DEFAULT_HEADER_TIMEOUT,
             body_timeout: crate::config::http::DEFAULT_BODY_TIMEOUT,
@@ -417,6 +422,18 @@ pub async fn guard(
         return method_not_allowed(gatekeeper.allow_older_client_sessions);
     }
     let client = client_address(peer, request.headers(), &gatekeeper.trusted_proxies);
+    if is_rest
+        && let Some(reason) = allowlist::refusal(
+            request.uri(),
+            request.headers(),
+            &gatekeeper.allowed_hosts,
+            &gatekeeper.allowed_origins,
+        )
+    {
+        tracing::warn!(%client, reason, "a REST request named a host or an origin outside the allowed list");
+        gatekeeper.server.note_http_rejection(reason);
+        return rest::source_refused(reason);
+    }
     let authorization = request
         .headers()
         .get(header::AUTHORIZATION)

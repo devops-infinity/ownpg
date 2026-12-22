@@ -26,11 +26,19 @@ fn test_pg_bindir() -> Option<PathBuf> {
 }
 
 async fn rig(scratch: &support::Scratch, output_directory: Option<PathBuf>) -> Rig {
+    rig_with(scratch, output_directory, test_pg_bindir()).await
+}
+
+async fn rig_with(
+    scratch: &support::Scratch,
+    output_directory: Option<PathBuf>,
+    pg_bindir: Option<PathBuf>,
+) -> Rig {
     let settings = Arc::new(scratch.settings(FlagLayer {
         schema: Some("app".to_owned()),
         mode: Some(Mode::ReadWrite),
         tools: Some(vec![ToolGroup::Host]),
-        pg_bindir: test_pg_bindir(),
+        pg_bindir,
         output_dir: output_directory.clone(),
         ..FlagLayer::default()
     }));
@@ -440,5 +448,51 @@ async fn host_tools_refuse_to_run_without_an_output_directory() {
         .failed("pg_restore_rehearsal", json!({"file": "missing.dump"}))
         .await;
     assert_eq!(rehearsal["code"], "config.invalid", "{rehearsal}");
+    rig.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_that_is_cut_off_keeps_its_key_and_never_runs_twice() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let client = scratch.client().await;
+    client.batch_execute("CREATE SCHEMA app").await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let bindir = directory.path().join("bin");
+    let output = directory.path().join("out");
+    let private = std::fs::Permissions::from_mode(0o700);
+    for folder in [&bindir, &output] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::set_permissions(folder, private.clone()).unwrap();
+    }
+    let runs = directory.path().join("runs");
+    let program = bindir.join("pg_restore");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --list ] && exit 0\necho run >> {}\nexec sleep 30\n",
+            runs.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, private).unwrap();
+    std::fs::write(output.join("a.dump"), "x").unwrap();
+    let rig = rig_with(&scratch, Some(output), Some(bindir)).await;
+    let arguments = json!({
+        "file": "a.dump",
+        "data_only": true,
+        "jobs": "4",
+        "timeout_seconds": 1,
+        "confirm": true,
+        "run_once_key": "restore-0001"
+    });
+    for _ in 0..2 {
+        let failure = rig.failed("pg_restore", arguments.clone()).await;
+        assert_eq!(failure["code"], "commit.outcome_unknown", "{failure}");
+    }
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
     rig.finish().await;
 }

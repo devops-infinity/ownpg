@@ -3,9 +3,9 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 
-fn ownpg() -> Command {
-    let mut command = Command::cargo_bin("ownpg").expect("the binary is built for the test run");
-    command.env("NO_COLOR", "1");
+fn program() -> std::process::Command {
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ownpg"));
+    command.env("NO_COLOR", "1").env("TERM", "xterm");
     for variable in [
         "RUST_LOG",
         "RUST_BACKTRACE",
@@ -25,6 +25,10 @@ fn ownpg() -> Command {
         }
     }
     command
+}
+
+fn ownpg() -> Command {
+    Command::from_std(program())
 }
 
 struct Home {
@@ -117,7 +121,7 @@ fn help_goes_to_stdout_and_exits_zero() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Model Context Protocol"))
-        .stdout(predicate::str::contains("EXIT CODES:"))
+        .stdout(predicate::str::contains("Exit codes:"))
         .stderr(predicate::str::is_empty());
 }
 
@@ -216,12 +220,11 @@ fn config_path_and_init_write_under_the_config_directory() {
     let printed = path.args(["config", "path"]).assert().success();
     let text = String::from_utf8_lossy(&printed.get_output().stdout).into_owned();
     assert!(text.contains("profiles.toml"), "{text}");
-    assert!(text.contains("data:"), "{text}");
-    assert!(!text.contains("cache:"), "{text}");
-    assert!(text.contains("logs:"), "{text}");
+    assert!(text.contains("Data:"), "{text}");
+    assert!(text.contains("Logs:"), "{text}");
     let profiles_line = text
         .lines()
-        .find(|line| line.starts_with("profiles: "))
+        .find(|line| line.starts_with("Profile file: "))
         .expect("a profiles line");
     assert!(
         profiles_line.contains(&home.directory.path().display().to_string()),
@@ -250,7 +253,11 @@ fn config_path_and_init_write_under_the_config_directory() {
     init.args(["config", "init"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("profiles.toml"));
+        .stdout(predicate::str::starts_with(
+            "Wrote the starter profile file.\n  File: ",
+        ))
+        .stdout(predicate::str::contains("profiles.toml"))
+        .stderr(predicate::str::is_empty());
 
     let mut again = ownpg();
     home.apply(&mut again);
@@ -278,6 +285,11 @@ fn config_path_and_init_write_under_the_config_directory() {
         .stderr(predicate::str::contains("code: profile.unknown"));
 }
 
+fn setting(name: &str, value: &str, source: &str) -> predicates::str::RegexPredicate {
+    let name = name.replace('.', "\\.");
+    predicate::str::is_match(format!("(?m)^  {name}: +{value} +{source}$")).expect("a pattern")
+}
+
 #[test]
 fn config_show_masks_a_password_from_the_environment() {
     let home = Home::new();
@@ -287,7 +299,7 @@ fn config_show_masks_a_password_from_the_environment() {
         .args(["config", "show", "-d", "app"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("password = set (libpq)"))
+        .stdout(setting("password", "set", "libpq"))
         .stdout(predicate::str::contains("hunter2").not());
 }
 
@@ -324,14 +336,14 @@ fn doctor_reports_the_live_connection_in_json_and_text() {
         "{verdict}"
     );
     assert_eq!(verdict["report"]["database"], live.database);
-    assert_eq!(verdict["report"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(verdict["report"]["tools"].as_array().unwrap().len(), 9);
 
     let mut text = connected(&live, &home);
     text.arg("doctor")
         .assert()
         .success()
-        .stdout(predicate::str::contains("check connection [ok]"))
-        .stdout(predicate::str::contains("verdict:"));
+        .stdout(predicate::str::is_match("(?m)^  ok +connection ").expect("a pattern"))
+        .stdout(predicate::str::is_match("(?m)^Result: (ok|warning)\\. ").expect("a pattern"));
 
     let mut unreachable = connected(&live, &home);
     unreachable
@@ -377,10 +389,8 @@ fn a_port_of_zero_is_a_usage_error() {
 fn a_closed_stdout_pipe_ends_the_manual_without_an_error() {
     use std::io::Read;
     use std::process::Stdio;
-    let binary = assert_cmd::cargo::cargo_bin("ownpg");
-    let mut child = std::process::Command::new(binary)
+    let mut child = program()
         .arg("man")
-        .env("NO_COLOR", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -471,7 +481,7 @@ fn serve_answers_a_client_over_stdio_and_stops_on_eof() {
             .unwrap()
     };
     assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(by_id(3)["result"]["structuredContent"]["rows"][0][0], 1);
     let audit_directory_entries =
         std::fs::read_dir(home.directory.path().join("data").join("ownpg")).unwrap();
@@ -578,6 +588,220 @@ fn the_skill_is_printed_for_an_agent() {
         .stderr(predicate::str::is_empty());
 }
 
+fn at_home(home: &Home, words: &[&str]) -> Command {
+    let mut command = ownpg();
+    home.apply(&mut command);
+    command.args(words);
+    command
+}
+
+fn skill_file(home: &Home, folder: &str) -> std::path::PathBuf {
+    home.directory
+        .path()
+        .join(folder)
+        .join("skills")
+        .join("ownpg")
+        .join("SKILL.md")
+}
+
+fn make_tool_folder(home: &Home, folder: &str) {
+    std::fs::create_dir(home.directory.path().join(folder)).expect("a tool folder");
+}
+
+fn switch_status(home: &Home, variable: Option<&str>) -> serde_json::Value {
+    let mut command = at_home(
+        home,
+        &["skill", "auto-install", "status", "--format", "json"],
+    );
+    if let Some(setting) = variable {
+        command.env("OWNPG_SKILL_AUTO_INSTALL", setting);
+    }
+    let answer = command.assert().success().get_output().stdout.clone();
+    serde_json::from_slice(&answer).expect("the status is JSON")
+}
+
+fn start_serve(home: &Home) -> Command {
+    at_home(
+        home,
+        &[
+            "serve",
+            "-d",
+            "app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "1",
+            "--no-input",
+        ],
+    )
+}
+
+#[test]
+fn skill_install_auto_writes_nothing_without_a_tool_folder() {
+    let home = Home::new();
+    at_home(&home, &["skill", "install"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing was written.\nName the tool to install it anyway:\n  ownpg skill install --to claude\n"));
+    assert!(!home.directory.path().join(".claude").exists());
+}
+
+#[test]
+fn skill_install_needs_force_over_different_content() {
+    let home = Home::new();
+    let install = ["skill", "install", "--to", "commandcode"];
+    at_home(&home, &install)
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "Created the commandcode copy of the ownpg skill.\n  File: ",
+        ));
+    at_home(&home, &install)
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "Left the commandcode copy of the ownpg skill as it is",
+        ));
+    let file = skill_file(&home, ".commandcode");
+    std::fs::write(&file, "edited\n").expect("the edit");
+    at_home(&home, &install)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("  code: skill.refused\n"))
+        .stderr(predicate::str::contains(
+            "\n    ownpg skill install --to commandcode --force\n",
+        ));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the edited copy"),
+        "edited\n"
+    );
+    at_home(
+        &home,
+        &["skill", "install", "--to", "commandcode", "--force"],
+    )
+    .assert()
+    .success()
+    .stdout(predicate::str::starts_with(
+        "Replaced the commandcode copy of the ownpg skill.\n  File: ",
+    ));
+    at_home(&home, &["skill", "install", "--force"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--force"));
+}
+
+#[test]
+fn skill_install_reports_one_bad_folder_and_still_writes_the_others() {
+    let home = Home::new();
+    for folder in [".claude", ".agents", ".commandcode"] {
+        make_tool_folder(&home, folder);
+    }
+    std::fs::write(
+        home.directory.path().join(".agents").join("skills"),
+        "a file",
+    )
+    .expect("a file in the way");
+    at_home(&home, &["skill", "install"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("error: "));
+    assert!(skill_file(&home, ".claude").is_file());
+    assert!(skill_file(&home, ".commandcode").is_file());
+}
+
+#[test]
+fn the_skill_switch_is_written_and_the_environment_variable_wins() {
+    let home = Home::new();
+    let unset = switch_status(&home, None);
+    assert_eq!(unset["auto_install"], "on");
+    assert_eq!(unset["decided_by"], "default");
+    assert!(unset["switch_file_setting"].is_null());
+    at_home(&home, &["skill", "auto-install", "off"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Switched the skill install at startup off.",
+        ));
+    let off = switch_status(&home, None);
+    assert_eq!(off["auto_install"], "off");
+    assert_eq!(off["decided_by"], "file");
+    let both = switch_status(&home, Some("on"));
+    assert_eq!(both["auto_install"], "on");
+    assert_eq!(both["decided_by"], "environment");
+    assert_eq!(both["variable_setting"], "on");
+    assert_eq!(both["switch_file_setting"], "off");
+}
+
+#[test]
+fn serve_installs_the_skill_until_the_switch_is_off() {
+    let home = Home::new();
+    make_tool_folder(&home, ".claude");
+    at_home(&home, &["skill", "auto-install", "off"])
+        .assert()
+        .success();
+    start_serve(&home).assert().code(5);
+    assert!(!skill_file(&home, ".claude").exists());
+    at_home(&home, &["skill", "auto-install", "on"])
+        .assert()
+        .success();
+    start_serve(&home)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("installed the ownpg skill at"));
+    let file = skill_file(&home, ".claude");
+    std::fs::write(&file, "older\n").expect("an older copy");
+    start_serve(&home)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("replaced the ownpg skill at"))
+        .stderr(predicate::str::contains("ownpg skill auto-install off"));
+    start_serve(&home)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("ownpg skill").not());
+    assert!(!home.directory.path().join(".agents").exists());
+}
+
+#[test]
+fn doctor_reports_each_skill_copy_without_a_database() {
+    let home = Home::new();
+    at_home(&home, &["skill", "install", "--to", "claude"])
+        .assert()
+        .success();
+    at_home(&home, &["doctor"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_match("(?m)^  ok +auto install +on$").expect("a pattern"))
+        .stdout(predicate::str::is_match("(?m)^  ok +claude +current$").expect("a pattern"))
+        .stdout(predicate::str::contains(
+            "\n  No folder here for: agents, commandcode.\n",
+        ))
+        .stdout(predicate::str::contains(" doctor: 3 ok, 1 failed, "))
+        .stdout(predicate::str::contains(
+            "\nResult: failed. 3 ok, 1 failed, ",
+        ));
+    let answer = at_home(&home, &["doctor", "--format", "json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let verdict: serde_json::Value = serde_json::from_slice(&answer).expect("json report");
+    let agents = verdict["checks"]
+        .as_array()
+        .expect("the checks")
+        .iter()
+        .find(|check| check["name"] == "skill_agents")
+        .expect("the agents row");
+    assert_eq!(agents["status"], "ok");
+    assert!(
+        agents["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("missing: ")),
+        "{agents}"
+    );
+}
+
 #[test]
 fn the_manual_is_written_for_the_tool_and_for_each_command() {
     ownpg()
@@ -604,24 +828,346 @@ fn an_unknown_manual_command_carries_its_error_id_and_the_usage_class() {
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("error: `nope` is not a command"))
         .stderr(predicate::str::contains(
-            "try: Use one of: serve, doctor, health, config, audit, man, skill, sbom, update, completions, version.",
+            "  fix: Use one of: serve, doctor, health, config, audit, man, skill, sbom, update, completions, version.",
         ))
         .stderr(predicate::str::contains("code: command.unknown"));
 }
 
 #[test]
-fn the_version_command_prints_exactly_what_the_version_flag_does() {
+fn the_version_command_is_a_record_and_its_json_agrees_with_the_version_flag() {
     let flag = ownpg()
         .arg("--version")
         .output()
         .expect("the version flag runs");
-    let command = ownpg()
+    let line = String::from_utf8_lossy(&flag.stdout).into_owned();
+    ownpg()
         .arg("version")
-        .output()
-        .expect("the version command runs");
-    assert_eq!(command.status.code(), Some(0));
-    assert_eq!(command.stdout, flag.stdout);
-    assert!(command.stderr.is_empty());
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::is_match("^Version:  [^\n]+\nCommit:   [^\n]+\nBuilt:    [^\n]+\n$")
+                .expect("a pattern"),
+        )
+        .stderr(predicate::str::is_empty());
+    let answer = ownpg()
+        .args(["version", "--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&answer).expect("the version is JSON");
+    assert_eq!(document["format_version"], 1);
+    let word = |name: &str| document[name].as_str().expect("a word").to_owned();
+    assert_eq!(
+        line,
+        format!(
+            "ownpg {} (commit {}, built {})\n",
+            word("version"),
+            word("commit"),
+            word("built")
+        )
+    );
+}
+
+const ESCAPE: &str = "\u{1b}[";
+
+#[test]
+fn the_color_flag_rules_the_output_the_help_and_the_errors() {
+    let shows_color = |words: &[&str], variables: &[(&str, &str)]| {
+        let answer = ownpg()
+            .env_remove("NO_COLOR")
+            .envs(variables.iter().copied())
+            .args(words)
+            .output()
+            .expect("the command runs");
+        let text = [answer.stdout, answer.stderr].concat();
+        String::from_utf8_lossy(&text).contains(ESCAPE)
+    };
+    let commands: [&[&str]; 6] = [
+        &["--help"],
+        &["serve", "-h"],
+        &["config"],
+        &["serve", "--databse", "app"],
+        &["man", "nope"],
+        &["doctor"],
+    ];
+    for command in commands {
+        let with = |flag: &'static str| [&[flag], command].concat();
+        assert!(!shows_color(command, &[]), "{command:?} in a pipe");
+        for setting in ["", "0"] {
+            let unforced = [("CLICOLOR_FORCE", setting)];
+            assert!(!shows_color(command, &unforced), "{command:?} {setting:?}");
+        }
+        assert!(shows_color(&with("--color=always"), &[]), "{command:?}");
+        let forced = [("CLICOLOR_FORCE", "1")];
+        assert!(shows_color(command, &forced), "{command:?} with the force");
+        assert!(!shows_color(&with("--color=never"), &forced), "{command:?}");
+        let refused = [("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")];
+        assert!(!shows_color(command, &refused), "{command:?} with NO_COLOR");
+        assert!(
+            shows_color(&with("--color=always"), &refused),
+            "{command:?} with the flag over NO_COLOR"
+        );
+    }
+}
+
+#[test]
+fn a_pipe_is_never_wrapped_also_when_the_shell_exports_a_width() {
+    let home = Home::new();
+    let run = |words: &[&str], columns: Option<&str>| {
+        let mut command = at_home(&home, words);
+        if let Some(columns) = columns {
+            command.env("COLUMNS", columns);
+        }
+        let answer = command.output().expect("the command runs");
+        String::from_utf8_lossy(&[answer.stdout, answer.stderr].concat()).into_owned()
+    };
+    let fix = "     fix: Pass `--database <name>`, set OWNPG_DATABASE or PGDATABASE, or name it in the profile.\n";
+    assert!(run(&["doctor"], Some("50")).contains(fix));
+    for words in [
+        &["doctor"][..],
+        &["--help"],
+        &["serve"],
+        &["serve", "--databse", "app"],
+    ] {
+        assert_eq!(run(words, Some("50")), run(words, None), "{words:?}");
+    }
+}
+
+#[test]
+fn raw_output_carries_no_escape_code_even_when_color_is_forced() {
+    let home = Home::new();
+    let log_path = home.directory.path().join("audit.jsonl");
+    std::fs::write(
+        &log_path,
+        "{\"v\":1,\"timestamp\":\"2026-02-01T00:00:00Z\"}\n",
+    )
+    .expect("the log is writable");
+    let log_file = log_path.display().to_string();
+    let commands: [&[&str]; 18] = [
+        &["--version"],
+        &["version", "--format", "json"],
+        &["config", "show", "-d", "app", "--format", "json"],
+        &["config", "path", "--format", "json"],
+        &["config", "init", "--dry-run"],
+        &["doctor", "--format", "json"],
+        &["skill"],
+        &["skill", "auto-install", "status", "--format", "json"],
+        &["sbom"],
+        &["man"],
+        &["man", "serve"],
+        &["man", "config", "show"],
+        &["completions", "bash"],
+        &["completions", "elvish"],
+        &["completions", "fish"],
+        &["completions", "powershell"],
+        &["completions", "zsh"],
+        &["audit", "export", "--file", &log_file],
+    ];
+    for words in commands {
+        let run = |flags: &[&str], force: Option<&str>| {
+            let mut command = at_home(&home, &[flags, words].concat());
+            command.env_remove("NO_COLOR");
+            if let Some(force) = force {
+                command.env("CLICOLOR_FORCE", force);
+            }
+            command.output().expect("the command runs").stdout
+        };
+        let plain = run(&[], None);
+        assert!(!plain.is_empty(), "{words:?}");
+        for forced in [run(&[], Some("1")), run(&["--color", "always"], None)] {
+            assert!(!forced.contains(&0x1b), "{words:?}");
+            assert_eq!(forced, plain, "{words:?}");
+        }
+    }
+}
+
+#[test]
+fn the_text_settings_say_not_set_and_none_and_the_json_keeps_its_words() {
+    let home = Home::new();
+    at_home(&home, &["config", "show", "-d", "app"])
+        .assert()
+        .success()
+        .stdout(setting("profile", "not set", "built-in default"))
+        .stdout(setting("password", "not set", "built-in default"))
+        .stdout(setting("output_dir", "not set", "built-in default"))
+        .stdout(setting("tools", "none", "built-in default"))
+        .stdout(setting("http.trusted_proxies", "none", "built-in default"))
+        .stdout(predicate::str::contains("unset").not());
+    at_home(&home, &["config", "show", "-d", "unset"])
+        .assert()
+        .success()
+        .stdout(setting("database", "unset", "flag"));
+    let answer = at_home(&home, &["config", "show", "-d", "app", "--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&answer).expect("json settings");
+    let text_of = |name: &str| {
+        document["settings"]
+            .as_array()
+            .expect("the settings")
+            .iter()
+            .find(|line| line["name"] == name)
+            .map(|line| line["text"].clone())
+            .expect("the setting")
+    };
+    assert_eq!(text_of("profile"), "none");
+    assert_eq!(text_of("password"), "unset");
+    assert_eq!(text_of("http.trusted_proxies"), "");
+}
+
+#[test]
+fn a_failed_connection_names_the_doctor_command_for_the_same_target() {
+    let home = Home::new();
+    let profiles = home.directory.path().join("my profiles.toml");
+    std::fs::write(
+        &profiles,
+        "format = 1\n\n[profiles.near]\ndatabase = \"app\"\n",
+    )
+    .expect("the profile file is writable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o600))
+            .expect("the mode is set");
+    }
+    let config_flag = format!("--config={}", profiles.display());
+    let refused = |words: &[&str]| {
+        let mut command = at_home(&home, words);
+        command
+            .env("OWNPG_CONFIG", &profiles)
+            .env("OWNPG_SSLMODE", "disable")
+            .env("OWNPG_PASSWORD", "hunter2")
+            .env("OWNPG_SKILL_AUTO_INSTALL", "off");
+        let answer = command.output().expect("the command runs");
+        String::from_utf8_lossy(&[answer.stdout, answer.stderr].concat()).into_owned()
+    };
+    let typed = refused(&[
+        "serve",
+        "--no-input",
+        "-p",
+        "near",
+        "-d",
+        "my app",
+        "-U",
+        "o'neil",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "1",
+        "--sslmode",
+        "prefer",
+        &config_flag,
+    ]);
+    let config_words = format!("--config '{}'", profiles.display());
+    let command = format!(
+        "\n    ownpg doctor -d 'my app' -p near --host 127.0.0.1 --port 1 --user 'o'\\''neil' --sslmode prefer {config_words}\n"
+    );
+    assert!(typed.contains(&command), "{typed}");
+    let from_environment = refused(&["serve", "--no-input", "-p", "near", "--port", "1"]);
+    assert!(
+        from_environment.contains("\n    ownpg doctor -p near --port 1\n"),
+        "{from_environment}"
+    );
+    let checked = refused(&[
+        "doctor",
+        "-p",
+        "near",
+        "--user",
+        "app reader",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "1",
+    ]);
+    assert!(
+        checked.contains(
+            "\n       ownpg doctor -p near --host 127.0.0.1 --port 5432 --user 'app reader'\n"
+        ),
+        "{checked}"
+    );
+    for text in [typed, from_environment, checked] {
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+}
+
+#[test]
+fn a_command_line_mistake_has_the_error_shape_of_every_other_failure() {
+    ownpg()
+        .args(["serve", "--databse", "app"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr("error: unexpected argument '--databse' found\n  fix: A similar argument exists: '--database'. See what the command accepts:\n    ownpg serve --help\n  code: argument.invalid\n");
+}
+
+#[test]
+fn a_secret_dry_run_names_the_change_and_the_file() {
+    let home = Home::new();
+    at_home(&home, &["config", "init"]).assert().success();
+    at_home(&home, &["config", "set-password", "local", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "Would store the password of profile `local` in the keychain.\n  File: ",
+        ))
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn a_replaced_profile_file_names_its_backup() {
+    let home = Home::new();
+    at_home(&home, &["config", "init"]).assert().success();
+    at_home(&home, &["config", "init", "--force"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Replaced the profile file with the starter one.",
+        ))
+        .stdout(predicate::str::contains("profiles.toml.bak\n"));
+}
+
+#[test]
+fn audit_export_says_what_it_wrote_and_keeps_stdout_for_the_records() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let log_path = directory.path().join("audit.jsonl");
+    let kept_path = directory.path().join("kept.jsonl");
+    let record = "{\"v\":1,\"timestamp\":\"2026-02-01T00:00:00Z\"}\n";
+    std::fs::write(&log_path, record).expect("the log is writable");
+    let export = |extra: &[&str]| {
+        let mut command = ownpg();
+        command.args(["audit", "export", "--file"]).arg(&log_path);
+        command.args(extra);
+        command
+    };
+    export(&[])
+        .assert()
+        .success()
+        .stdout(record)
+        .stderr(predicate::str::is_empty());
+    export(&["--since", "2026-03-01T00:00:00Z"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "No audit record lies in that time range",
+        ));
+    export(&["--out"])
+        .arg(&kept_path)
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::starts_with(
+            "Wrote 1 audit record.\n  File: ",
+        ));
+    assert_eq!(
+        std::fs::read_to_string(&kept_path).expect("the kept file"),
+        record
+    );
 }
 
 #[test]
@@ -698,9 +1244,15 @@ fn health_reports_a_running_http_server_as_ready() {
     let live_only = probe(&["--live"]);
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(answer.as_deref(), Some("ready"));
+    assert_eq!(
+        answer,
+        Some(format!("Result: ok. The server at {bind} is ready."))
+    );
     assert!(live_only.status.success());
-    assert_eq!(String::from_utf8_lossy(&live_only.stdout).trim(), "live");
+    assert_eq!(
+        String::from_utf8_lossy(&live_only.stdout).trim(),
+        format!("Result: ok. The server at {bind} is live.")
+    );
 }
 
 #[test]
@@ -793,7 +1345,7 @@ fn the_platform_keychain_holds_the_password_and_the_ssh_passphrase() {
         .args(["config", "show", "--profile", &profile])
         .assert()
         .success()
-        .stdout(predicate::str::contains("password = set (profile)"))
+        .stdout(setting("password", "set", "profile"))
         .stdout(predicate::str::contains("keychain-secret-1").not());
     let stored = std::fs::read_to_string(&profiles).unwrap();
     assert!(stored.contains("password_keychain = true"), "{stored}");
@@ -808,7 +1360,7 @@ fn the_platform_keychain_holds_the_password_and_the_ssh_passphrase() {
         .args(["config", "show", "--profile", &profile])
         .assert()
         .success()
-        .stdout(predicate::str::contains("ssh.password = set (profile)"))
+        .stdout(setting("ssh.password", "set", "profile"))
         .stdout(predicate::str::contains("phrase-secret-2").not());
     let stored = std::fs::read_to_string(&profiles).unwrap();
     assert!(stored.contains("passphrase_keychain = true"), "{stored}");
@@ -825,7 +1377,60 @@ fn the_platform_keychain_holds_the_password_and_the_ssh_passphrase() {
         .args(["config", "show", "--profile", &profile])
         .assert()
         .success()
-        .stdout(predicate::str::contains("password = set").not());
+        .stdout(setting("password", "set", "profile").not());
+}
+
+#[test]
+fn a_bad_command_line_value_points_at_the_help_and_not_at_a_tool_schema() {
+    let directory = tempfile::tempdir().unwrap();
+    let profiles = directory.path().join("profiles.toml");
+    std::fs::write(
+        &profiles,
+        "format = 1\n\n[profiles.plain]\ndatabase = \"app\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    ownpg()
+        .env("OWNPG_CONFIG", &profiles)
+        .args(["config", "set-ssh-passphrase", "plain"])
+        .write_stdin("phrase\n")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("code: argument.invalid"))
+        .stderr(predicate::str::contains("--help"))
+        .stderr(predicate::str::contains("schema").not());
+}
+
+#[test]
+fn doctor_speaks_of_flags_and_addresses_and_not_of_internal_names() {
+    let home = Home::new();
+    let mut doctor = ownpg();
+    home.apply(&mut doctor);
+    let run = doctor
+        .args([
+            "doctor",
+            "--database",
+            "app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "1",
+        ])
+        .assert()
+        .failure();
+    let text = String::from_utf8_lossy(&run.get_output().stdout).into_owned();
+    assert!(
+        text.contains("flags, environment variables, and libpq settings apply"),
+        "{text}"
+    );
+    assert!(text.contains("     tried: 127.0.0.1:1 as "), "{text}");
+    for internal in ["flag_layer", "tried_addresses"] {
+        assert!(!text.contains(internal), "{internal}: {text}");
+    }
 }
 
 #[test]
@@ -843,7 +1448,9 @@ fn audit_verify_checks_a_written_log_and_names_the_bad_line() {
         .arg(&log_path)
         .assert()
         .success()
-        .stdout(predicate::str::contains("0 chained lines verified"));
+        .stdout(predicate::str::contains(
+            "0 chained lines verified\n\nResult: ok. 2 ok.",
+        ));
     std::fs::write(
         &log_path,
         "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}\n{\"tool\":\"x\",\"prev\":\"nope\"}\n",
@@ -856,6 +1463,12 @@ fn audit_verify_checks_a_written_log_and_names_the_bad_line() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains("line 2"));
+    ownpg()
+        .args(["audit", "verify"])
+        .arg(directory.path().join("missing.jsonl"))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("code: config.unreadable"));
 }
 
 #[test]

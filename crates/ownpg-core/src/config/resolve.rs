@@ -118,10 +118,20 @@ pub(crate) fn env_bool(env: &Environment, name: &str) -> Result<Option<bool>> {
     let Some(raw) = env.var(name) else {
         return Ok(None);
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(Some(true)),
-        "0" | "false" | "no" | "off" => Ok(Some(false)),
-        other => Err(invalid(name, other, "expected true or false")),
+    bool_word(raw).map(Some).ok_or_else(|| {
+        invalid(
+            name,
+            &raw.trim().to_ascii_lowercase(),
+            "expected true or false",
+        )
+    })
+}
+
+pub(crate) fn bool_word(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -540,6 +550,19 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
     )
     .or_preset(flag_layer.http.enabled);
 
+    let allow_masking_changes = Pick::new(
+        None,
+        env_bool(env, "OWNPG_ALLOW_MASKING_CHANGES")?,
+        profile.allow_masking_changes,
+    )
+    .or_preset(false);
+    let require_migration_approval = Pick::new(
+        None,
+        env_bool(env, "OWNPG_REQUIRE_MIGRATION_APPROVAL")?,
+        profile.require_migration_approval,
+    )
+    .or_preset(false);
+
     let tools = Pick::new(
         flag_layer.tools.clone(),
         env.var("OWNPG_TOOLS").map(parse_tool_groups).transpose()?,
@@ -628,6 +651,8 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
         limits,
         strict_role,
         tools,
+        allow_masking_changes,
+        require_migration_approval,
         result_text,
         ssh,
         keychain_scope,
@@ -1113,6 +1138,31 @@ mod tests {
         assert_eq!(settings.limits.cursor_expiry.value.as_secs(), 30);
         assert_eq!(settings.loaded_groups(), Vec::new());
         assert_eq!(settings.result_text.value, ResultText::Full);
+    }
+
+    #[test]
+    fn the_two_operator_switches_are_off_until_the_operator_turns_them_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let resolved = |env: Environment| {
+            let flag_layer = FlagLayer {
+                database: Some("app".to_owned()),
+                ..FlagLayer::default()
+            };
+            resolve_with(flag_layer, &env, paths_under(directory.path()))
+                .unwrap()
+                .0
+        };
+        let settings = resolved(Environment::default());
+        assert!(!settings.allow_masking_changes.value);
+        assert!(!settings.require_migration_approval.value);
+        let settings = resolved(
+            Environment::default()
+                .with_var("OWNPG_ALLOW_MASKING_CHANGES", "true")
+                .with_var("OWNPG_REQUIRE_MIGRATION_APPROVAL", "on"),
+        );
+        assert!(settings.allow_masking_changes.value);
+        assert!(settings.require_migration_approval.value);
+        assert_eq!(settings.allow_masking_changes.origin, Origin::Environment);
     }
 
     #[test]

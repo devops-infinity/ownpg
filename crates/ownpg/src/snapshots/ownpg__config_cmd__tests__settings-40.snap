@@ -1,0 +1,37 @@
+---
+source: crates/ownpg/src/config_cmd.rs
+expression: shown
+---
+General:
+  mode: read-only
+      source: built-in default
+  allow_masking_changes: false
+      source: built-in default
+
+Connection:
+  sslmode: prefer
+      source: built-in default
+  database: app
+      source: flag
+  password: set
+      source: environment
+
+Limits:
+  lock_timeout: 5000 ms
+      source: built-in default
+
+SSH tunnel:
+  ssh.connect_timeout: 10000 ms
+      source: profile
+
+Audit and files:
+  audit_path: /var/lib/ownpg/data/audit/of/a/long/folder/name/that/never/wraps/audit.jsonl
+      source: profile
+
+HTTP server:
+  http.allowed_hosts: localhost,
+      127.0.0.1, db.example.com:8765,
+      db.example.com, [::1]:8765
+      source: environment
+  http.trusted_proxies: none
+      source: built-in default

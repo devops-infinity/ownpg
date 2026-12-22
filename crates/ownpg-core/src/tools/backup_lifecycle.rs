@@ -23,6 +23,8 @@ const RUN_DESCRIPTION: &str = "Run pg_dump on the host for the connected databas
 
 const REHEARSAL_DESCRIPTION: &str = "Prove a backup can be restored without touching the live database: create a scratch database named ownpg_rehearsal_<unix seconds>, pg_restore the named archive from output_dir into it with --exit-on-error, compare the table count in the scoped schema against the source database, then drop the scratch database in every path. dry_run checks the setup and returns the scratch database name without creating it; a real run needs confirm. restored is true only when the restore succeeded and both table counts match.";
 
+const BACKUP_PREFIX: &str = "ownpg-backup-";
+const BACKUP_SUFFIX: &str = ".dump";
 const POLICY_FILE: &str = "backup-policy.json";
 const DEFAULT_FORMAT: &str = "custom";
 const STDERR_TAIL: usize = 10;
@@ -243,7 +245,18 @@ fn read_policy(data_dir: &Path) -> Result<Option<BackupPolicy>> {
 }
 
 fn backup_file_name(epoch: u128) -> String {
-    format!("ownpg-backup-{epoch}.dump")
+    format!("{BACKUP_PREFIX}{epoch}{BACKUP_SUFFIX}")
+}
+
+fn backup_epoch(name: &str) -> Option<u128> {
+    let digits = name
+        .strip_prefix(BACKUP_PREFIX)?
+        .strip_suffix(BACKUP_SUFFIX)?;
+    digits
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| digits.parse().ok())
+        .flatten()
 }
 
 fn scratch_database_name(epoch: u128, pid: u32) -> String {
@@ -255,6 +268,7 @@ fn dump_arguments(database: &str, schema: &str, format: &str, path: &Path) -> Ve
         format!("--dbname={database}"),
         format!("--schema={}", quote_identifier(schema)),
         format!("--format={format}"),
+        "--no-password".to_owned(),
         format!("--file={}", path.display()),
     ]
 }
@@ -263,32 +277,39 @@ fn restore_arguments(scratch: &str, schema: &str, path: &Path) -> Vec<String> {
     vec![
         format!("--dbname={scratch}"),
         "--exit-on-error".to_owned(),
+        "--no-password".to_owned(),
         format!("--schema={schema}"),
         path.display().to_string(),
     ]
 }
 
-fn create_schema_arguments(database: &str, schema: &str) -> Vec<String> {
+fn psql_arguments(database: &str, sql: String) -> Vec<String> {
     vec![
+        "--no-psqlrc".to_owned(),
+        "--no-password".to_owned(),
         "-d".to_owned(),
         database.to_owned(),
         "-tA".to_owned(),
         "-c".to_owned(),
-        format!("CREATE SCHEMA IF NOT EXISTS {}", quote_identifier(schema)),
+        sql,
     ]
 }
 
+fn create_schema_arguments(database: &str, schema: &str) -> Vec<String> {
+    psql_arguments(
+        database,
+        format!("CREATE SCHEMA IF NOT EXISTS {}", quote_identifier(schema)),
+    )
+}
+
 fn table_count_arguments(database: &str, schema: &str) -> Vec<String> {
-    vec![
-        "-d".to_owned(),
-        database.to_owned(),
-        "-tA".to_owned(),
-        "-c".to_owned(),
+    psql_arguments(
+        database,
         format!(
             "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = {}",
             quote_literal(schema)
         ),
-    ]
+    )
 }
 
 fn failure_status(code: Option<i32>, stderr: &str) -> String {
@@ -328,9 +349,14 @@ fn table_count(captured: &super::host::Captured) -> Result<i64> {
         })
 }
 
+fn scratch_arguments(scratch: &str) -> Vec<String> {
+    vec!["--no-password".to_owned(), scratch.to_owned()]
+}
+
 async fn drop_scratch(call: &Call, scratch: &str) -> bool {
     let captured =
-        super::host::capture_program(call, "dropdb", &[scratch.to_owned()], PROGRAM_TIMEOUT).await;
+        super::host::capture_program(call, "dropdb", &scratch_arguments(scratch), PROGRAM_TIMEOUT)
+            .await;
     match captured {
         Ok(captured) => captured.exit_code == Some(0),
         Err(_) => false,
@@ -624,16 +650,16 @@ fn prune(directory: &Path, keep: u32) -> (u64, Option<String>) {
             Some("the output directory could not be read for pruning".to_owned()),
         );
     };
-    let mut names: Vec<String> = directory_entries
+    let mut backups: Vec<(u128, String)> = directory_entries
         .filter_map(std::result::Result::ok)
         .map(|directory_entry| directory_entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("ownpg-backup-"))
+        .filter_map(|name| backup_epoch(&name).map(|epoch| (epoch, name)))
         .collect();
-    names.sort();
-    let excess = names.len().saturating_sub(keep as usize);
+    backups.sort();
+    let excess = backups.len().saturating_sub(keep as usize);
     let mut pruned = 0_u64;
     let mut warning = None;
-    for name in names.into_iter().take(excess) {
+    for (_, name) in backups.into_iter().take(excess) {
         let path = directory.join(&name);
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -687,7 +713,7 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
         let created = super::host::capture_program(
             &call,
             "createdb",
-            std::slice::from_ref(&scratch),
+            &scratch_arguments(&scratch),
             PROGRAM_TIMEOUT,
         )
         .await;
@@ -762,7 +788,12 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
                 && tables_restored == tables_source
                 && tables_restored >= 0,
             is_dropped: dropped,
-            stderr_tail: tail_lines(&restore.stderr, STDERR_TAIL),
+            stderr_tail: if super::masking::read_rules(&call.settings().paths.data_dir)?.is_empty()
+            {
+                tail_lines(&restore.stderr, STDERR_TAIL)
+            } else {
+                Vec::new()
+            },
             dry_run: false,
         };
         let text = payload.render();
@@ -849,6 +880,7 @@ mod tests {
                 "--dbname=app".to_owned(),
                 "--schema=\"it's\"".to_owned(),
                 "--format=custom".to_owned(),
+                "--no-password".to_owned(),
                 "--file=/backups/ownpg-backup-5.dump".to_owned(),
             ]
         );
@@ -857,6 +889,7 @@ mod tests {
             vec![
                 "--dbname=ownpg_rehearsal_7".to_owned(),
                 "--exit-on-error".to_owned(),
+                "--no-password".to_owned(),
                 "--schema=app".to_owned(),
                 "/backups/ownpg-backup-5.dump".to_owned(),
             ]
@@ -868,15 +901,47 @@ mod tests {
                 .any(|part| part == "CREATE SCHEMA IF NOT EXISTS \"it's\"")
         );
         let arguments = table_count_arguments("ownpg_rehearsal_7", "it's");
-        assert_eq!(arguments.first().map(String::as_str), Some("-d"));
         assert_eq!(
-            arguments.get(1).map(String::as_str),
-            Some("ownpg_rehearsal_7")
+            arguments,
+            [
+                "--no-psqlrc",
+                "--no-password",
+                "-d",
+                "ownpg_rehearsal_7",
+                "-tA",
+                "-c",
+                "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'it''s'",
+            ]
         );
-        assert_eq!(arguments.get(2).map(String::as_str), Some("-tA"));
+    }
+
+    #[test]
+    fn pruning_counts_only_the_dumps_this_tool_wrote_and_keeps_the_newest() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in [
+            "ownpg-backup-900.dump",
+            "ownpg-backup-1000.dump",
+            "ownpg-backup-2000.dump",
+            "ownpg-backup-2000.dump.ownpg-partial",
+            "ownpg-backup-before-upgrade.dump",
+            "ownpg-backup-.dump",
+        ] {
+            std::fs::write(directory.path().join(name), b"x").unwrap();
+        }
+        assert_eq!(prune(directory.path(), 1), (2, None));
+        let mut left: Vec<String> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
         assert_eq!(
-            arguments.get(4).map(String::as_str),
-            Some("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'it''s'")
+            left,
+            [
+                "ownpg-backup-.dump",
+                "ownpg-backup-2000.dump",
+                "ownpg-backup-2000.dump.ownpg-partial",
+                "ownpg-backup-before-upgrade.dump",
+            ]
         );
     }
 

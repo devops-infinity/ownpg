@@ -45,7 +45,9 @@ pub struct Policy {
 
 impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let is_absent = std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if is_absent {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(path).map_err(|source| Error::ConfigUnreadable {
@@ -96,14 +98,35 @@ impl Policy {
     }
 
     pub fn check(&self, caller: &str, tool: &str, now: Instant) -> Result<()> {
-        let Some(rule) = self.rules.get(caller) else {
-            return Ok(());
-        };
         if !self.permits(caller, tool) {
             return Err(Error::PolicyRefused {
                 reason: format!("the caller policy for {caller} does not allow {tool}"),
             });
         }
+        self.spend(caller, now)
+    }
+
+    pub fn check_request(
+        &self,
+        caller: &str,
+        tools: &[&str],
+        request: &str,
+        now: Instant,
+    ) -> Result<()> {
+        if let Some(tool) = tools.iter().find(|tool| !self.permits(caller, tool)) {
+            return Err(Error::PolicyRefused {
+                reason: format!(
+                    "{request} needs {tool}, which the caller policy for {caller} does not allow"
+                ),
+            });
+        }
+        self.spend(caller, now)
+    }
+
+    fn spend(&self, caller: &str, now: Instant) -> Result<()> {
+        let Some(rule) = self.rules.get(caller) else {
+            return Ok(());
+        };
         let mut usage = self
             .usage
             .lock()
@@ -160,12 +183,49 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_that_cannot_be_reached_stops_the_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("callers.json");
+        assert!(Policy::load(&path).unwrap().rules.is_empty());
+        std::os::unix::fs::symlink(directory.path().join("gone.json"), &path).unwrap();
+        let refused = Policy::load(&path).unwrap_err();
+        assert_eq!(refused.id().as_str(), "config.unreadable");
+        let behind_a_file = directory.path().join("file");
+        std::fs::write(&behind_a_file, "x").unwrap();
+        assert!(Policy::load(&behind_a_file.join("callers.json")).is_err());
+    }
+
     #[test]
     fn a_rule_limits_the_tools_a_caller_may_use() {
         let policy = policy(r#"{"callers": {"reader": {"tools": ["pg_health", "pg_run_query"]}}}"#);
         assert!(policy.permits("reader", "pg_health"));
         assert!(!policy.permits("reader", "pg_delete"));
         assert!(policy.permits("other", "pg_delete"));
+    }
+
+    #[test]
+    fn a_rule_also_holds_for_a_request_that_is_not_a_tool_call() {
+        let policy =
+            policy(r#"{"callers": {"reader": {"tools": ["pg_describe"], "callsPerMinute": 2}}}"#);
+        let now = Instant::now();
+        let ask = |tools: &[&str]| policy.check_request("reader", tools, "resources/read", now);
+        let refused = ask(&["pg_describe", "pg_list_objects"]).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("resources/read needs pg_list_objects"),
+            "{refused}"
+        );
+        assert!(ask(&["pg_describe"]).is_ok());
+        assert!(policy.check("reader", "pg_describe", now).is_ok());
+        assert!(ask(&["pg_describe"]).is_err(), "one budget holds for both");
+        assert!(
+            policy
+                .check_request("other", &["pg_list_objects"], "resources/read", now)
+                .is_ok()
+        );
     }
 
     #[test]

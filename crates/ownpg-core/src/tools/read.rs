@@ -3,6 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::catalog;
+use super::confirm::{Verdict, ask};
 use super::{AuditFacts, Call, Context, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::short_statement;
 use crate::classify::{self, Classification, SchemaScope, StatementClass};
@@ -16,7 +17,9 @@ const RUN_QUERY_DESCRIPTION: &str = "Run one read statement (SELECT, VALUES, TAB
 
 const COUNT_DESCRIPTION: &str = "Count the rows of one table. By default the count is the planner's estimate (reltuples, or the EXPLAIN estimate when a filter is given), which is instant and may be stale. Set exact = true to run SELECT count(*) inside the read-only transaction, which scans the table. The filter is a SQL boolean expression placed after WHERE and is checked by the statement classifier before it runs.";
 
-const EXPLAIN_DESCRIPTION: &str = "Show the planner's execution plan for one statement. Options map onto EXPLAIN: analyze runs the statement and reports real timing, buffers adds buffer usage, settings adds non-default settings, wal adds WAL usage, generic_plan (PostgreSQL 16 and later) plans with parameters unbound, memory and serialize (PostgreSQL 17 and later) add planner memory and output serialization costs. The format is text or json. ANALYZE of a statement that writes is refused in read-only mode; in a mode that allows writes it runs inside a transaction that is rolled back.";
+const EXPLAIN_DESCRIPTION: &str = "Show the planner's execution plan for one statement. Pass the statement alone in sql, without EXPLAIN or its options. Options map onto EXPLAIN: analyze runs the statement and reports real timing, buffers adds buffer usage, settings adds non-default settings, wal adds WAL usage, generic_plan (PostgreSQL 16 and later) plans with parameters unbound, memory and serialize (PostgreSQL 17 and later) add planner memory and output serialization costs. The format is text or json. It never runs a statement that writes: without analyze it shows the plan only, and analyze of one is refused and belongs to pg_explain_write.";
+
+const EXPLAIN_WRITE_DESCRIPTION: &str = "Run EXPLAIN ANALYZE on one statement that changes data, and roll the change back. It reports the real plan with timing, which the plan from pg_explain only estimates. The statement runs for real before the rollback: its triggers fire, its locks are held, a sequence it uses keeps the numbers it gave out, and a trigger or function that writes a file, uses dblink, or runs in an untrusted language keeps its effect, so it needs confirm: true. A read belongs to pg_explain.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -137,12 +140,20 @@ pub fn run_query(call: Call, args: RunQueryArgs) -> BoxFuture<'static, Outcome> 
                 cursor_id: Some(args.cursor.clone()),
                 ..AuditFacts::default()
             };
+            if !super::masking::read_rules(&context.settings().paths.data_dir)?.is_empty() {
+                return Err(ToolFailure::from(Error::ArgumentInvalid {
+                    argument: "cursor".to_owned(),
+                    detail: "a masked read cannot be paged; raise row_cap and run it again"
+                        .to_owned(),
+                })
+                .with_facts(facts));
+            }
             let fetched = context
                 .engine
                 .fetch(&args.cursor, caps, &call.principal)
                 .await
                 .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-            return rows_reply(&call, None, fetched, facts);
+            return rows_reply(&fetched, facts);
         }
         if args.close {
             return Err(Error::ArgumentInvalid {
@@ -161,34 +172,24 @@ pub fn run_query(call: Call, args: RunQueryArgs) -> BoxFuture<'static, Outcome> 
         let classification = classify_checked(&call, &args.sql).await?;
         refuse_non_read(&classification, context.settings().mode.value)?;
         let facts = facts_for(&classification);
+        let guard = super::masking::guard(&call, &args.sql, None)
+            .await
+            .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
         let should_keep_cursor = classification.kind == "SelectStmt";
-        let paged = context
+        let mut paged = context
             .engine
             .run_read_paged(&args.sql, should_keep_cursor, caps, &call.principal)
             .await
-            .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        rows_reply(&call, Some(&args.sql), paged, facts)
+            .map_err(|error| ToolFailure::from(guard.shown(error)).with_facts(facts.clone()))?;
+        guard.mask(&mut paged);
+        rows_reply(&paged, facts)
     })
 }
 
-fn rows_reply(call: &Call, sql: Option<&str>, mut rows: ResultSet, facts: AuditFacts) -> Outcome {
-    let rules = super::masking::read_rules(&call.settings().paths.data_dir)?;
-    match sql {
-        Some(sql) => super::masking::mask_result_for_sql(&mut rows, &rules, sql)?,
-        None if !rules.is_empty() => {
-            return Err(Error::ArgumentInvalid {
-                argument: "cursor".to_owned(),
-                detail: "a masked read cannot be paged; raise row_cap and run it again".to_owned(),
-            }
-            .into());
-        }
-        None => {}
-    }
-    let facts = facts.with_result(&rows);
+fn rows_reply(rows: &ResultSet, facts: AuditFacts) -> Outcome {
+    let facts = facts.with_result(rows);
     let text = rows.render_text();
-    Ok(ToolOutput::structured(&rows, text)?
-        .with_facts(facts)
-        .into())
+    Ok(ToolOutput::structured(rows, text)?.with_facts(facts).into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -233,6 +234,8 @@ pub fn count_rows(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
         } else {
             format!(" WHERE {}", crate::render::expression("filter", filter)?)
         };
+        let checked_sql = format!("SELECT count(*) FROM {qualified}{where_clause}");
+        let guard = super::masking::guard(&call, &checked_sql, None).await?;
         let facts_base = AuditFacts {
             operation: Some(if args.exact { "count" } else { "estimate" }.to_owned()),
             ..AuditFacts::default()
@@ -245,7 +248,7 @@ pub fn count_rows(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
                 .engine
                 .run_read(&sql, context.caps(1))
                 .await
-                .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+                .map_err(|error| ToolFailure::from(guard.shown(error)).with_facts(facts.clone()))?;
             let count_value = rows
                 .rows
                 .first()
@@ -272,7 +275,8 @@ pub fn count_rows(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
                 .map_or(Ok(-1.0), |row| catalog::read_column(row, 0))?;
             if reltuples < 0.0 {
                 let estimate =
-                    explain_estimate(&context, &format!("SELECT 1 FROM {qualified}")).await?;
+                    explain_estimate(&context, &format!("SELECT 1 FROM {qualified}"), &guard)
+                        .await?;
                 (estimate, "explain", facts_base)
             } else {
                 (reltuples.round() as i64, "reltuples", facts_base)
@@ -281,7 +285,7 @@ pub fn count_rows(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
             let sql = format!("SELECT 1 FROM {qualified}{where_clause}");
             let classification = classify_checked(&call, &sql).await?;
             let facts = facts_for(&classification);
-            let estimate = explain_estimate(&context, &sql)
+            let estimate = explain_estimate(&context, &sql, &guard)
                 .await
                 .map_err(|error| error.with_facts(facts.clone()))?;
             (estimate, "explain", facts)
@@ -311,12 +315,17 @@ pub fn count_rows(call: Call, args: CountArgs) -> BoxFuture<'static, Outcome> {
     })
 }
 
-async fn explain_estimate(context: &Context, sql: &str) -> Result<i64, ToolFailure> {
+async fn explain_estimate(
+    context: &Context,
+    sql: &str,
+    guard: &super::masking::Guard,
+) -> Result<i64, ToolFailure> {
     let explain_sql = format!("EXPLAIN (FORMAT JSON) {sql}");
     let explain_rows = context
         .engine
         .run_read(&explain_sql, context.caps(1_000).without_cell_cap())
-        .await?;
+        .await
+        .map_err(|error| guard.shown(error))?;
     let text: String = explain_rows
         .rows
         .iter()
@@ -360,7 +369,7 @@ pub struct ExplainArgs {
     #[schemars(description = "The statement to explain.")]
     pub sql: String,
     #[serde(default)]
-    #[schemars(description = "Run the statement and report actual timing.")]
+    #[schemars(description = "Run the read statement and report actual timing.")]
     pub analyze: bool,
     #[serde(default)]
     #[schemars(description = "Add buffer usage (needs analyze on PostgreSQL 16 and older).")]
@@ -385,6 +394,25 @@ pub struct ExplainArgs {
     #[serde(default)]
     #[schemars(description = "text or json.")]
     pub format: ExplainFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExplainWriteArgs {
+    #[schemars(description = "The data-changing statement to measure.")]
+    pub sql: String,
+    #[serde(default)]
+    #[schemars(description = "Add buffer usage.")]
+    pub buffers: bool,
+    #[serde(default)]
+    #[schemars(description = "Add WAL usage.")]
+    pub wal: bool,
+    #[serde(default)]
+    #[schemars(description = "text or json.")]
+    pub format: ExplainFormat,
+    #[serde(default)]
+    #[schemars(description = "Run the statement, measure it, and roll it back.")]
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -457,7 +485,7 @@ fn explain_options(args: &ExplainArgs, server_version_num: i32) -> Result<String
     Ok(options.join(", "))
 }
 
-fn scope_for_class(class: StatementClass) -> &'static str {
+pub(super) const fn scope_for_class(class: StatementClass) -> &'static str {
     match class {
         StatementClass::Read => tool_specs::SCOPE_READ,
         StatementClass::Write | StatementClass::Procedure => tool_specs::SCOPE_WRITE,
@@ -467,79 +495,199 @@ fn scope_for_class(class: StatementClass) -> &'static str {
     }
 }
 
+pub(super) fn require_scope(
+    scopes: Option<&[String]>,
+    scope: &'static str,
+) -> crate::error::Result<()> {
+    if crate::identity::scope_allowed(scopes, scope) {
+        return Ok(());
+    }
+    Err(Error::ScopeInsufficient {
+        scope: scope.to_owned(),
+    })
+}
+
+pub(super) fn require_scope_for_rows(
+    scopes: Option<&[String]>,
+    classification: &Classification,
+) -> crate::error::Result<()> {
+    let copies_out =
+        classification.kind == "CopyStmt" && classification.class == StatementClass::Read;
+    if classification.returns_rows || copies_out {
+        return require_scope(scopes, tool_specs::SCOPE_READ);
+    }
+    Ok(())
+}
+
+fn explain_statement(args: &ExplainArgs, server_version_num: i32) -> Result<String, Error> {
+    let sql = args.sql.trim();
+    if sql.is_empty() {
+        return Err(Error::ArgumentInvalid {
+            argument: "sql".to_owned(),
+            detail: "a statement is required".to_owned(),
+        });
+    }
+    let own_kind = classify::classify(sql)?.kind;
+    let options = explain_options(args, server_version_num)?;
+    let statement = if options.is_empty() {
+        format!("EXPLAIN {sql}")
+    } else {
+        format!("EXPLAIN ({options}) {sql}")
+    };
+    if classify::explained_kind(&statement).as_ref() != Some(&own_kind) {
+        return Err(Error::ArgumentInvalid {
+            argument: "sql".to_owned(),
+            detail: "pass the statement alone; the options of EXPLAIN are arguments of this tool"
+                .to_owned(),
+        });
+    }
+    Ok(statement)
+}
+
+fn refuse_measured_write(classification: &Classification, mode: Mode) -> Result<(), Error> {
+    if classification.class == StatementClass::Read {
+        return Ok(());
+    }
+    Err(Error::StatementRefused {
+        file: None,
+        rule: "pg_explain never runs a statement that writes; leave analyze out for the plan, or measure it with pg_explain_write, which runs it after a confirmation and rolls it back".to_owned(),
+        mode: mode.to_string(),
+    })
+}
+
+fn measured_write(classification: Classification, mode: Mode) -> Result<Classification, Error> {
+    if classification.class == StatementClass::Read {
+        return Err(Error::StatementRefused {
+            file: None,
+            rule: "pg_explain_write measures a statement that writes; a read belongs to pg_explain with analyze".to_owned(),
+            mode: mode.to_string(),
+        });
+    }
+    let effect =
+        "EXPLAIN ANALYZE runs the statement before it is rolled back, with its triggers and locks";
+    Ok(Classification {
+        destructive_reason: Some(match &classification.destructive_reason {
+            Some(reason) => format!("{effect}; {reason}"),
+            None => effect.to_owned(),
+        }),
+        ..classification
+    })
+}
+
+fn explain_reply(
+    format: ExplainFormat,
+    is_analyzed: bool,
+    is_rolled_back: bool,
+    outcome: &ResultSet,
+    facts: AuditFacts,
+) -> Outcome {
+    let lines: Vec<String> = outcome
+        .rows
+        .iter()
+        .filter_map(|row| row.first().and_then(|cell| cell.as_ref().map(Cell::text)))
+        .collect();
+    let (plan_text, plan_json, text) = match format {
+        ExplainFormat::Text => {
+            let joined = lines.join("\n");
+            let text = format!("{UNTRUSTED_NOTICE}\n{joined}\n");
+            (Some(joined), None, text)
+        }
+        ExplainFormat::Json => {
+            let raw = lines.concat();
+            let plan: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+                ToolFailure::from(Error::ProtocolFailed {
+                    detail: format!("the plan could not be read: {error}"),
+                })
+            })?;
+            let text = format!("{UNTRUSTED_NOTICE}\n{plan}\n");
+            (None, Some(plan), text)
+        }
+    };
+    let explained = ExplainResult {
+        format,
+        analyzed: is_analyzed,
+        rolled_back: is_rolled_back,
+        truncated: outcome.truncated,
+        plan_text,
+        plan_json,
+        notice: UNTRUSTED_NOTICE,
+    };
+    Ok(ToolOutput::structured(&explained, text)?
+        .with_facts(AuditFacts {
+            row_count: Some(outcome.row_count as u64),
+            ..facts
+        })
+        .into())
+}
+
 pub fn explain(call: Call, args: ExplainArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let context = call.context.clone();
-        if args.sql.trim().is_empty() {
-            return Err(Error::ArgumentInvalid {
-                argument: "sql".to_owned(),
-                detail: "a statement is required".to_owned(),
-            }
-            .into());
-        }
         let version = context.engine.features().server_version_num;
-        let options = explain_options(&args, version)?;
-        let statement = if options.is_empty() {
-            format!("EXPLAIN {}", args.sql.trim())
-        } else {
-            format!("EXPLAIN ({options}) {}", args.sql.trim())
-        };
+        let statement = explain_statement(&args, version)?;
         let classification = classify_checked(&call, &statement).await?;
         let facts = facts_for(&classification);
+        let failed = |error: Error| ToolFailure::from(error).with_facts(facts.clone());
+        refuse_measured_write(&classification, context.settings().mode.value).map_err(failed)?;
+        let guard = super::masking::guard(&call, &statement, None)
+            .await
+            .map_err(failed)?;
         let caps = context.caps(1_000).without_cell_cap();
-        let does_write = classification.class != StatementClass::Read;
-        if does_write {
-            let required_scope = scope_for_class(classification.class);
-            if !call.allows(required_scope) {
-                return Err(ToolFailure::from(Error::ScopeInsufficient {
-                    scope: required_scope.to_owned(),
-                })
-                .with_facts(facts));
-            }
-        }
-        let outcome = if does_write {
-            context.engine.run_and_rollback(&statement, caps).await
-        } else {
-            context.engine.run_read(&statement, caps).await
-        }
-        .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-        let lines: Vec<String> = outcome
-            .rows
-            .iter()
-            .filter_map(|row| row.first().and_then(|cell| cell.as_ref().map(Cell::text)))
-            .collect();
-        let (plan_text, plan_json, text) = match args.format {
-            ExplainFormat::Text => {
-                let joined = lines.join("\n");
-                let text = format!("{UNTRUSTED_NOTICE}\n{joined}\n");
-                (Some(joined), None, text)
-            }
-            ExplainFormat::Json => {
-                let raw = lines.concat();
-                let plan: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
-                    ToolFailure::from(Error::ProtocolFailed {
-                        detail: format!("the plan could not be read: {error}"),
-                    })
-                })?;
-                let text = format!("{UNTRUSTED_NOTICE}\n{plan}\n");
-                (None, Some(plan), text)
-            }
-        };
-        let explained = ExplainResult {
+        let outcome = context
+            .engine
+            .run_read(&statement, caps)
+            .await
+            .map_err(|error| failed(guard.shown(error)))?;
+        explain_reply(args.format, args.analyze, false, &outcome, facts)
+    })
+}
+
+pub fn explain_write(call: Call, args: ExplainWriteArgs) -> BoxFuture<'static, Outcome> {
+    Box::pin(async move {
+        let context = call.context.clone();
+        let version = context.engine.features().server_version_num;
+        let options = ExplainArgs {
+            sql: args.sql,
+            analyze: true,
+            buffers: args.buffers,
+            settings: false,
+            wal: args.wal,
+            generic_plan: false,
+            memory: false,
+            serialize: SerializeMode::None,
             format: args.format,
-            analyzed: args.analyze,
-            rolled_back: does_write,
-            truncated: outcome.truncated,
-            plan_text,
-            plan_json,
-            notice: UNTRUSTED_NOTICE,
         };
-        Ok(ToolOutput::structured(&explained, text)?
-            .with_facts(AuditFacts {
-                row_count: Some(outcome.row_count as u64),
-                ..facts
+        let statement = explain_statement(&options, version)?;
+        let settings = context.settings();
+        let mode = settings.mode.value;
+        let checked = classify_checked(&call, &statement).await?;
+        let mut facts = facts_for(&checked);
+        let classification = measured_write(checked, mode)
+            .and_then(|checked| {
+                require_scope(call.scopes.as_deref(), scope_for_class(checked.class))?;
+                let schema = &settings.schema.value;
+                super::approvals::refuse_direct_change(&checked, schema, mode)?;
+                Ok(checked)
             })
-            .into())
+            .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+        let guard = super::masking::guard(&call, &statement, None)
+            .await
+            .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
+        let tool = tool_specs::PG_EXPLAIN_WRITE.name;
+        let verdict = context
+            .gate
+            .check(&call, tool, &classification, args.confirm, false)?;
+        facts.decision = Some(match verdict {
+            Verdict::Proceed(decision) => decision,
+            Verdict::Ask(result) => return Ok(ask(*result)),
+        });
+        let caps = context.caps(1_000).without_cell_cap();
+        let outcome = context
+            .engine
+            .run_and_rollback(&statement, caps)
+            .await
+            .map_err(|error| ToolFailure::from(guard.shown(error)).with_facts(facts.clone()))?;
+        explain_reply(options.format, true, true, &outcome, facts)
     })
 }
 
@@ -555,6 +703,11 @@ pub fn routes() -> Result<Vec<Route>, Error> {
             &tool_specs::PG_EXPLAIN,
             EXPLAIN_DESCRIPTION,
             explain,
+        )?,
+        route::<ExplainWriteArgs, ExplainResult, _>(
+            &tool_specs::PG_EXPLAIN_WRITE,
+            EXPLAIN_WRITE_DESCRIPTION,
+            explain_write,
         )?,
     ])
 }
@@ -592,6 +745,96 @@ mod tests {
             "SERIALIZE BINARY"
         );
         assert_eq!(explain_options(&args(), 140_000).unwrap(), "");
+    }
+
+    #[test]
+    fn the_options_of_explain_never_come_from_the_statement_text() {
+        for sql in [
+            "(ANALYZE) SELECT 1 FROM app.users WHERE id = 1 AND (email || 'x')::int = 0",
+            "ANALYZE SELECT 1",
+            "(ANALYZE, VERBOSE) SELECT 1",
+            "ANALYZE values (a)",
+            "VERBOSE SELECT 1",
+            "SELECT 1; SELECT 2",
+        ] {
+            for analyze in [false, true] {
+                let hidden = ExplainArgs {
+                    sql: sql.to_owned(),
+                    analyze,
+                    ..args()
+                };
+                assert!(explain_statement(&hidden, 180_000).is_err(), "{sql}");
+            }
+        }
+        for sql in [
+            "SELECT 1",
+            "(SELECT 1)",
+            "UPDATE app.t SET a = 1",
+            "VALUES (1)",
+        ] {
+            let plain = ExplainArgs {
+                sql: sql.to_owned(),
+                ..args()
+            };
+            assert_eq!(
+                explain_statement(&plain, 180_000).unwrap(),
+                format!("EXPLAIN {sql}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_measured_write_leaves_the_read_only_tool_and_asks_first() {
+        for sql in [
+            "EXPLAIN (ANALYZE) UPDATE app.t SET a = 1 WHERE id = 2",
+            "EXPLAIN (ANALYZE) INSERT INTO app.t VALUES (1)",
+            "EXPLAIN (ANALYZE) SELECT nextval('app.s')",
+        ] {
+            let classification = classify::classify(sql).unwrap();
+            let refused = refuse_measured_write(&classification, Mode::ReadWrite).unwrap_err();
+            assert_eq!(refused.id().as_str(), "statement.refused", "{sql}");
+            assert!(
+                refused.to_string().contains("pg_explain_write"),
+                "{refused}"
+            );
+            let measured = measured_write(classification, Mode::ReadWrite).unwrap();
+            let reason = measured.destructive_reason.unwrap();
+            assert!(reason.contains("runs the statement"), "{sql}: {reason}");
+        }
+        for sql in [
+            "EXPLAIN UPDATE app.t SET a = 1",
+            "EXPLAIN (ANALYZE) SELECT * FROM app.t",
+        ] {
+            let classification = classify::classify(sql).unwrap();
+            refuse_measured_write(&classification, Mode::ReadWrite).unwrap();
+            let refused = measured_write(classification, Mode::ReadWrite).unwrap_err();
+            assert!(
+                refused.to_string().contains("pg_explain with analyze"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_without_the_read_scope_gets_no_rows_out_of_a_write_tool() {
+        let writer = [tool_specs::SCOPE_WRITE.to_owned()];
+        for sql in [
+            "WITH i AS (INSERT INTO app.log VALUES (1)) SELECT * FROM app.orders",
+            "COPY app.orders TO STDOUT",
+        ] {
+            let classification = classify::classify(sql).unwrap();
+            let refused = require_scope_for_rows(Some(&writer), &classification).unwrap_err();
+            assert_eq!(refused.id().as_str(), "scope.insufficient", "{sql}");
+            assert!(refused.to_string().contains("ownpg:read"), "{refused}");
+            require_scope_for_rows(None, &classification).unwrap();
+        }
+        for sql in [
+            "COPY app.orders FROM STDIN",
+            "INSERT INTO app.log VALUES (1) RETURNING id",
+        ] {
+            let classification = classify::classify(sql).unwrap();
+            require_scope_for_rows(Some(&writer), &classification).unwrap();
+        }
     }
 
     #[test]

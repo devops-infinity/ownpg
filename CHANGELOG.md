@@ -6,6 +6,90 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+### Added
+
+- `ownpg skill install` and the startup install also cover Command Code: `--to commandcode` writes `~/.commandcode/skills`.
+- `ownpg skill auto-install on`, `off`, and `status` set and show the switch for the startup install. `status --format json` prints it as JSON and names what decides it.
+- `.ownpg-skill-build` beside the skill folder records the version that wrote the skill and the SHA-256 of its text. An older build keeps a copy that a newer build wrote and says so.
+- `ownpg doctor` reports the skill switch and each installed copy: current, missing, differs, newer, or link.
+- The error code `skill.refused`.
+- The error codes `run_once.full`, for a call that did not run because the server holds 4,096 `run_once_key` values, and `source.refused`, for a REST request whose `Host` or `Origin` is not accepted.
+- `pg_privileges` takes `confirm: true`, which `apply_template` asked for and could not accept.
+- The audit log records the version and checksum of an applied migration, the approval that was requested or decided, the masked columns, and the cluster action.
+- `--color auto|always|never` on every command. It also rules the help and the usage errors, and `NO_COLOR`, `CLICOLOR_FORCE`, and `TERM=dumb` are honored.
+- `ownpg version --format json`.
+- Help pages with examples, options in named groups, commands grouped by task, and one line per option with `-h`. The manual page has an EXAMPLES section.
+- `ownpg audit export --out` says how many records it wrote, and an export with no match says so on stderr.
+- `pg_explain_write` measures a statement that changes data and rolls it back. It needs the write scope and `confirm: true`.
+- The settings `allow_masking_changes` and `require_migration_approval`, both off by default. The second one makes an approval a condition for `pg_migration_apply`.
+
+### Changed
+
+- **Breaking:** the text output of every command has a new shape: a report with sections, numbered problems, and a result line, aligned settings, and one form for a change. JSON output, exit codes, and streams stay as they were. A script that read the text of `doctor`, `config show`, `config path`, `health`, `version`, `update`, `skill install`, or `skill auto-install` moves to `--format json` or the exit code.
+- **Breaking:** an error on stderr reads `error:`, `cause:`, `tried:`, `fix:`, `code:`. The labels `caused by:` and `try:` are gone, and a usage error has the same shape and a code.
+- **Breaking:** `ownpg version` prints a record. `ownpg --version` still prints one line.
+- **Breaking:** `pg_masking_rules` only reads the rules, takes no argument, and loads in every mode. `pg_masking_rules_set` replaces them and loads only when the operator sets `allow_masking_changes`.
+- **Breaking:** masking is an allow-list. A masked column may only be a plain output column of the outermost SELECT or RETURNING, under its own name. It is refused in expressions, conditions, joins, sorting, grouping, DISTINCT, aliases, INSERT sources, routines, and definitions, also when the name stays the same, and in a migration file. The filter of an UPDATE or DELETE may compare it with a literal by `=`. `ON CONFLICT` may name it in a plain list of columns, with DO NOTHING or a DO UPDATE that neither tests it nor copies it to another column.
+- **Breaking:** an approval for a migration is bound to the checksum of its file. `pg_approval` takes `checksum`, and `pg_migration_apply` refuses an approval that names no checksum or another one. Request a pending approval again.
+- **Breaking:** `pg_explain` with `analyze: true` refuses a statement that writes, in every mode. Use `pg_explain_write`.
+- **Breaking:** the caller policy in `callers.json` also rules the MCP resources, prompts, completions, and subscriptions, and they count against its budget.
+- **Breaking:** the `ownpg-core` API lost `Error::command_line_remedy` and `SkillInstall::describe`, and `SkillInstall`, `Settings`, `ApprovalRow`, and `ApprovalResult` have new fields.
+- **Breaking:** `ownpg skill install` with a named target refuses to replace different content without `--force`, and says whether a newer build wrote it.
+- **Breaking:** `ownpg skill install --to auto` and the startup install write only for a tool whose own folder exists. With none, nothing is written, and `~/.claude` is no longer created.
+- **Breaking:** `OWNPG_SKILL_AUTO_INSTALL=on` wins over a switch file that says off.
+- **Breaking:** the skill install refuses a symbolic link at the tool folder or its `skills` folder too, not only at the skill's own folder and file.
+- **Breaking:** the `ownpg-core` skill API changed: `install` takes options and returns one outcome per folder, and `SkillTarget`, `SkillChange`, and `SkillInstall` have new shapes.
+- **Breaking:** `/v1` and `/metrics` refuse a `Host` or `Origin` outside `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS`, as `/mcp` already did. A scraper that uses another host name needs that name in the list.
+- **Breaking:** SQL that calls `query_to_xml` and its family, `ts_stat`, `ts_rewrite`, `crosstab`, `connectby`, `xpath_table`, any `dblink` function, or a function that reads a logical replication slot is refused in every mode. `nextval`, `setval`, and functions that change replication, backup, statistics, or cache state count as writes. A call in dot notation, such as `x.pg_sleep`, counts as the same call.
+- **Breaking:** `pg_explain` refuses `sql` that carries options of EXPLAIN, such as `(ANALYZE) SELECT 1`. The options are arguments of the tool.
+- **Breaking:** a `pg_restore` that started and ended without a clear answer reports `commit.outcome_unknown` instead of `subprocess.failed`, and its `run_once_key` stays held. The message of `commit.outcome_unknown` no longer speaks of a lost connection.
+- **Breaking:** a repeat with a finished `run_once_key` needs the scope and spends the budget of its caller.
+- **Breaking:** a write to a system catalog or to `pg_settings` is refused, and a `GRANT`, `COMMENT`, `CREATE TYPE`, `CREATE TRIGGER`, or `CREATE EXTENSION` that names another schema is refused in a migration file.
+- **Breaking:** `pg_copy` direction out, and a write statement that ends in a SELECT, need the `ownpg:read` scope. `pg_migration_apply` needs the scope of every statement in the file.
+- **Breaking:** only `pg_approval` writes the `ownpg_approvals` table. A routine that names it, a rename to it, and a `pg_restore` that would bring it back are refused.
+- **Breaking:** while masking rules exist, a refused read answers with `statement.refused` instead of `argument.invalid`; `pg_explain` refuses a masked condition without `analyze` too; `pg_stat_activity`, `pg_stat_statements`, `pg_prepared_statements`, `pg_cursors`, and the `pg_stats` family are refused in SQL; a PL/pgSQL body with EXECUTE, `*`, or a row variable is refused; and a server error about a table with a masked column comes back as its SQLSTATE and a fixed text.
+- **Breaking:** the `ownpg-core` server API changed: `Server::answer` and `Server::answer_to_the_end` replace `call`, `run_once_check`, `run_once_settle`, and `run_once_abandon`, and `Classification`, `Gatekeeper`, and `PrivilegesArgs` have new fields.
+- The MCP hints of `pg_delete`, `pg_backend`, and `pg_cluster_action` say that a repeat has a further effect, and those of `pg_privileges` say that it is destructive (`destructiveHint: true`).
+- A `DELETE` or `UPDATE` whose WHERE clause names no column needs confirmation.
+- The agent skill is now under 5,000 characters.
+- `scripts/rehearse.sh` reuses a gate pass recorded for the same clean tree.
+- `scripts/release.sh` reads the version of a built binary from `ownpg version --format json`.
+- `ownpg skill install --dry-run` prints `Would create` or `Would replace`, and the file.
+- A startup replacement logs the file, the reason, and how to switch it off.
+- `scripts/release.sh` has named steps. `cut`, `resume`, `yank`, and `unyank` run only from a plan: `--dry-run` prints it with an id, and `--approve ID` runs it once.
+- `scripts/rehearse.sh` has two steps, `end-to-end` and `artifacts`. The second one builds and tests every file a release sends, and `scripts/release.sh cut` sends only those files, so a target that does not build stops the work before anything is public.
+- `scripts/release.sh` commits nothing. The version bump of a hotfix branch is made with `prepare` and committed before the gate.
+- The development scripts run on a newer kit: a test step that ran nothing fails, a step that publishes without approval is stopped, and `--last` shows the last result of a script.
+- The agent skill grants read-only tools only, says what to do when the server is not there, asks before `pg_restore_rehearsal`, and hands the creation and removal of a local database to the `postgres-databases` skill.
+
+### Fixed
+
+- Text from a file or a server can no longer color, move, or reorder the terminal output of `ownpg`: control characters and direction marks are removed before it is printed.
+- `ownpg audit verify` on a file that cannot be opened says so, with the code `config.unreadable` and exit code 2. It called the log tampered with before.
+- `pg_masking_rules` no longer shows the data directory to a caller over HTTP.
+- After `commit.outcome_unknown` a `run_once_key` stays held, so a retry cannot write twice. A call that stops before it answers holds its key too.
+- A statement that touches no table with a masked column is no longer limited by masking: a literal that equals the name of a rule, a column with the name of its table, `RETURNING now()`, and a CTE or `UNION ALL` that keeps the names all run.
+- A masked value no longer leaves through an error message, a row estimate, a function in dot notation, a `SELECT *` used as a value, a renamed CTE column, or a view and routine from before the rule.
+- A caller policy file that cannot be reached stops the server. It started without limits before.
+- `pg_approval` reads its answer from the write itself, so a connection that drops after the commit no longer looks like a failure that is safe to repeat.
+- A migration that fails no longer uses up its approval.
+- `pg_migration_plan` takes the checksum, the statement kinds, and the summary from one read of the file.
+- A call that runs as a task honors its `run_once_key`.
+- A write cut off by a lost connection, and a cluster action that Patroni never answered, report `commit.outcome_unknown` instead of a plain failure.
+- A REST caller that hangs up no longer leaves a write without an audit line or a key that says "still running" for a day. The statement is cancelled, and the call is finished and audited.
+- `pg_backup_run` removes only its own dumps. A file such as `ownpg-backup-before-upgrade.dump` no longer counts, which could remove the dump the run had just taken.
+- `pg_restore_rehearsal` ignores the operator's `.psqlrc`, and the backup programs never wait for a password prompt.
+- `pg_backup_status` and `pg_backup_list` find the newest backup in a directory with more than 200 items.
+- `pg_migration_apply` records the schema fingerprint in the same transaction as the migration, so it no longer reports a failure after the migration was committed.
+- `pg_trigger` and `pg_policy` can drop a trigger or a policy. The table name was read as a schema outside the served one.
+- A call that the caller policy refuses is audited as refused.
+- A bad command-line value points at `--help` instead of a tool schema, and `ownpg doctor` and the manual page no longer print internal names.
+- A failed release prints the compiler errors first and keeps its logs under `target/release-logs/`.
+- `scripts/rehearse.sh` gives the server a home with a `.claude` folder, so the skill install case can pass.
+- One skills folder that cannot be written no longer stops the skill install for the other AI tools.
+- A failed skill write leaves no staging file, and a replaced copy keeps its file mode.
+- The agent skill no longer says that a `pg_delete` retry after a timeout does no harm.
+
 ## [3.0.0] - 2026-12-15
 
 ### Added

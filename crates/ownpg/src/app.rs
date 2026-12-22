@@ -1,16 +1,27 @@
-use clap::CommandFactory;
 use ownpg_core::{Error, ExitClass, Result};
 
-use crate::cli::{Cli, Command, ServeArgs, ShellOption, SkillArgs, SkillCommand};
-use crate::output::{emit, report_error, stdout_error};
-use crate::{audit_cmd, config_cmd, context, doctor, health, logging, serve, update};
+use crate::cli::{
+    Cli, Command, ConnectionArgs, OutputFormatOption, ServeArgs, ShellOption, VersionArgs, command,
+};
+use crate::output::{
+    FORMAT_VERSION, page, report_failure, show, show_json, show_raw, stdout_error,
+};
+use crate::ui::Row;
+use crate::{
+    audit_cmd, build_info, config_cmd, context, doctor, health, logging, serve, skill_cmd, update,
+};
 
 pub(crate) fn run(args: Cli) -> ExitClass {
-    let outcome = dispatch(args);
-    match outcome {
+    let doctor_command = match &args.command {
+        Some(Command::Serve(serve_args)) => {
+            doctor::doctor_command(&serve_args.connection, &args.global, None)
+        }
+        _ => doctor::doctor_command(&ConnectionArgs::default(), &args.global, None),
+    };
+    match dispatch(args) {
         Ok(class) => class,
         Err(error) => {
-            report_error(&error);
+            report_failure(&error, doctor_command);
             error.exit_class()
         }
     }
@@ -19,29 +30,17 @@ pub(crate) fn run(args: Cli) -> ExitClass {
 fn dispatch(args: Cli) -> Result<ExitClass> {
     match &args.command {
         Some(Command::Man { command_words }) => return show_manual(command_words),
-        Some(Command::Skill(skill_args)) => return run_skill(skill_args),
+        Some(Command::Skill(skill_args)) => return skill_cmd::run(&args.global, skill_args),
         Some(Command::Sbom) => return show_sbom(),
         Some(Command::Completions { shell }) => return show_completions(*shell),
-        Some(Command::Version) => return show_version(),
+        Some(Command::Version(version_args)) => return show_version(version_args),
         _ => {}
     }
     let process = context::detect(&args.global)?;
     let is_human_output = !matches!(args.command, None | Some(Command::Serve(_)));
     let _log_guard = logging::init(&args.global, &process.paths, is_human_output)?;
     match args.command {
-        None => {
-            let defaults = ServeArgs {
-                connection: crate::cli::ConnectionArgs::default(),
-                no_audit: false,
-                audit_path: None,
-                pg_bindir: None,
-                output_dir: None,
-                http: false,
-                bind: None,
-                auth: None,
-            };
-            serve::run(&args.global, &defaults, &process)
-        }
+        None => serve::run(&args.global, &ServeArgs::default(), &process),
         Some(Command::Serve(serve_args)) => serve::run(&args.global, &serve_args, &process),
         Some(Command::Doctor(doctor_args)) => doctor::run(&args.global, &doctor_args, &process),
         Some(Command::Health(health_args)) => health::run(&health_args, &process),
@@ -54,21 +53,38 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
             | Command::Completions { .. }
             | Command::Skill(..)
             | Command::Sbom
-            | Command::Version,
+            | Command::Version(..),
         ) => Ok(ExitClass::Success),
     }
 }
 
-fn show_version() -> Result<ExitClass> {
-    let text = Cli::command()
-        .version(crate::build_info::version_line())
-        .render_version();
-    emit(|out| out.write_all(text.as_bytes())).map_err(crate::output::stdout_error)?;
+fn show_version(args: &VersionArgs) -> Result<ExitClass> {
+    let version = ownpg_core::VERSION;
+    match args.output.format {
+        OutputFormatOption::Json => show_json(&serde_json::json!({
+            "format_version": FORMAT_VERSION,
+            "version": version,
+            "commit": build_info::COMMIT,
+            "built": build_info::DATE,
+        }))?,
+        OutputFormatOption::Text => {
+            let mut page = page();
+            page.record(&[(
+                "",
+                vec![
+                    Row::new("Version", version),
+                    Row::new("Commit", build_info::COMMIT),
+                    Row::new("Built", build_info::DATE),
+                ],
+            )]);
+            show(page)?;
+        }
+    }
     Ok(ExitClass::Success)
 }
 
 fn show_manual(command_words: &[String]) -> Result<ExitClass> {
-    let root = Cli::command();
+    let root = command(None);
     let mut current = root.clone();
     let mut walked_steps: Vec<String> = Vec::new();
     for step in command_words {
@@ -90,6 +106,7 @@ fn show_manual(command_words: &[String]) -> Result<ExitClass> {
         walked_steps.push(step.clone());
     }
 
+    let walked_path = walked_steps.join(" ");
     let page = if walked_steps.is_empty() {
         root
     } else {
@@ -99,40 +116,14 @@ fn show_manual(command_words: &[String]) -> Result<ExitClass> {
     };
 
     let mut rendered_pages = Vec::new();
-    crate::man::render(&page, &mut rendered_pages).map_err(stdout_error)?;
-    emit(|out| out.write_all(&rendered_pages)).map_err(stdout_error)?;
+    crate::man::render(&page, &walked_path, &mut rendered_pages).map_err(stdout_error)?;
+    show_raw(&rendered_pages)?;
     Ok(ExitClass::Success)
 }
 
 fn show_sbom() -> Result<ExitClass> {
-    crate::sbom::print().map_err(stdout_error)?;
+    crate::sbom::print()?;
     Ok(ExitClass::Success)
-}
-
-fn show_skill() -> Result<ExitClass> {
-    emit(|out| out.write_all(ownpg_core::skill::markdown().as_bytes())).map_err(stdout_error)?;
-    Ok(ExitClass::Success)
-}
-
-fn run_skill(args: &SkillArgs) -> Result<ExitClass> {
-    let Some(command) = &args.command else {
-        return show_skill();
-    };
-    match command {
-        SkillCommand::Install(install) => {
-            let target = ownpg_core::skill::SkillTarget::parse(&install.to)?;
-            let home = etcetera::home_dir().ok();
-            let installed = ownpg_core::skill::install(target, home.as_deref(), install.dry_run)?;
-            emit(|out| {
-                for install in &installed {
-                    writeln!(out, "{}", install.describe())?;
-                }
-                Ok(())
-            })
-            .map_err(stdout_error)?;
-            Ok(ExitClass::Success)
-        }
-    }
 }
 
 fn show_completions(shell: ShellOption) -> Result<ExitClass> {
@@ -145,8 +136,8 @@ fn show_completions(shell: ShellOption) -> Result<ExitClass> {
     };
 
     let mut script_lines = Vec::new();
-    clap_complete::generate(target, &mut Cli::command(), "ownpg", &mut script_lines);
-    emit(|out| out.write_all(&script_lines)).map_err(stdout_error)?;
+    clap_complete::generate(target, &mut command(None), "ownpg", &mut script_lines);
+    show_raw(&script_lines)?;
     Ok(ExitClass::Success)
 }
 

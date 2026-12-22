@@ -4,7 +4,8 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Call, Outcome, Route, ToolOutput, route};
+use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
+use crate::audit::Decision;
 use crate::error::{Error, Result};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
@@ -132,6 +133,34 @@ fn token() -> Option<String> {
         .filter(|raw| !raw.is_empty())
 }
 
+fn reply(action: &ClusterAction, decision: Decision) -> Outcome {
+    let facts = AuditFacts {
+        operation: Some(action.operation.clone()),
+        statement: Some(crate::shape::cut_graphemes(
+            &format!("{} to {}", action.operation, action.candidate),
+            crate::audit::SHORT_STATEMENT_CAP,
+        )),
+        decision: Some(decision),
+        ..AuditFacts::default()
+    };
+    Ok(ToolOutput::structured(action, action.render())?
+        .with_facts(facts)
+        .into())
+}
+
+fn request_failure(error: &reqwest::Error, base: &str, url: &str, operation: &str) -> Error {
+    if error.is_connect() || error.is_builder() {
+        return Error::ConfigInvalid {
+            setting: BASE_URL_VARIABLE.to_owned(),
+            value: base.to_owned(),
+            detail: format!("the Patroni request to {url} failed: {error}"),
+        };
+    }
+    Error::CommitOutcomeUnknown {
+        operation: format!("the {operation} request to Patroni"),
+    }
+}
+
 pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let operation = validate(&args)?;
@@ -146,8 +175,7 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
                 body: format!("dry run: the request to {url} was not sent"),
                 dry_run: true,
             };
-            let text = action.render();
-            return Ok(ToolOutput::structured(&action, text)?.into());
+            return reply(&action, Decision::DryRun);
         }
         require_confirm(&args, operation)?;
         crate::connect::tls::ensure_tls_provider();
@@ -163,18 +191,10 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
             request = request.bearer_auth(token);
         }
         let answer = request.send().await;
-        let answer = answer.map_err(|error| Error::ConfigInvalid {
-            setting: BASE_URL_VARIABLE.to_owned(),
-            value: base.clone(),
-            detail: format!("the Patroni request to {url} failed: {error}"),
-        })?;
+        let answer = answer.map_err(|error| request_failure(&error, &base, &url, operation))?;
         let status = answer.status();
         let body = answer.text().await;
-        let body = body.map_err(|error| Error::ConfigInvalid {
-            setting: BASE_URL_VARIABLE.to_owned(),
-            value: base.clone(),
-            detail: format!("the Patroni answer at {url} could not be read: {error}"),
-        })?;
+        let body = body.map_err(|error| request_failure(&error, &base, &url, operation))?;
         let action = ClusterAction {
             operation: operation.to_owned(),
             candidate: args.candidate.trim().to_owned(),
@@ -183,8 +203,7 @@ pub fn cluster_action(_call: Call, args: ClusterArgs) -> BoxFuture<'static, Outc
             body: crate::shape::cut_graphemes(&body, BODY_CAP),
             dry_run: false,
         };
-        let text = action.render();
-        Ok(ToolOutput::structured(&action, text)?.into())
+        reply(&action, Decision::ConfirmedArgument)
     })
 }
 
@@ -220,6 +239,28 @@ mod tests {
             payload("db2", "failover"),
             serde_json::json!({"candidate": "db2", "data_loss": "ok"})
         );
+    }
+
+    async fn failure_from(url: &str) -> Error {
+        crate::connect::tls::ensure_tls_provider();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let error = client.post(url).send().await.unwrap_err();
+        request_failure(&error, url, url, "switchover")
+    }
+
+    #[tokio::test]
+    async fn a_request_that_patroni_received_but_never_answered_has_an_unknown_outcome() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap();
+        let lost = failure_from(&format!("http://{address}/switchover")).await;
+        assert_eq!(lost.id().as_str(), "commit.outcome_unknown");
+        drop(silent);
+        let refused = failure_from(&format!("http://{address}/switchover")).await;
+        assert_eq!(refused.id().as_str(), "config.invalid");
     }
 
     #[test]

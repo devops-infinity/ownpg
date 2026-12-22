@@ -165,24 +165,15 @@ pub(crate) const fn sslmode_of(mode: SslModeOption) -> SslMode {
 mod tests {
     use super::*;
 
-    fn global() -> GlobalArgs {
-        GlobalArgs {
-            verbose: 0,
-            quiet: false,
-            no_input: false,
-            log_format: crate::cli::LogFormatOption::Text,
-            log_file: None,
-            config: None,
-        }
-    }
-
     #[test]
     fn the_no_input_flag_and_the_ssh_transport_flags_are_passed_through() {
-        let mut flagged = global();
-        flagged.no_input = true;
+        let flagged = GlobalArgs {
+            no_input: true,
+            ..GlobalArgs::default()
+        };
         let layer = flag_layer(&ConnectionArgs::default(), &flagged, None).unwrap();
         assert_eq!(layer.no_input, Some(true));
-        let plain = flag_layer(&ConnectionArgs::default(), &global(), None).unwrap();
+        let plain = flag_layer(&ConnectionArgs::default(), &GlobalArgs::default(), None).unwrap();
         assert_eq!(plain.no_input, None);
         let ssh = flag_layer(
             &ConnectionArgs {
@@ -190,7 +181,7 @@ mod tests {
                 ssh_trust_new_host: true,
                 ..ConnectionArgs::default()
             },
-            &global(),
+            &GlobalArgs::default(),
             None,
         )
         .unwrap();
@@ -209,7 +200,7 @@ mod tests {
                 mode: Some(ModeOption::WriteOnly),
                 ..ConnectionArgs::default()
             },
-            &global(),
+            &GlobalArgs::default(),
             None,
         )
         .unwrap();
