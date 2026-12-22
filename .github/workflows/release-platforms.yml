@@ -6,11 +6,9 @@ on:
       version:
         description: Release version without the leading v
         required: true
-        default: 2.0.0
       tag:
         description: Release tag to fill
         required: true
-        default: v2.0.0
       publish_only:
         description: Skip the builds and publish artifacts from an earlier run
         type: boolean
@@ -21,8 +19,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
 
 env:
   PYTHONUTF8: "1"
@@ -37,7 +34,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
           - target: x86_64-apple-darwin
             runner: macos-15-intel
           - target: x86_64-unknown-linux-gnu
@@ -109,6 +106,16 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           TARGET: ${{ matrix.target }}
+      - name: Check the signature of the Apple Silicon program
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          stage="$RUNNER_TEMP/signature-$TARGET"
+          mkdir -p "$stage"
+          tar -xzf "target/distrib/ownpg-$TARGET.tar.gz" -C "$stage" --strip-components=1 "ownpg-$TARGET/ownpg"
+          codesign --verify --strict --verbose=2 "$stage/ownpg"
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
       - name: Install the MCPB tool
         if: ${{ !contains(matrix.target, 'musl') }}
         run: npm install -g @anthropic-ai/mcpb@2.1.2
@@ -165,6 +172,9 @@ jobs:
     name: Publish the release assets
     needs: build
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

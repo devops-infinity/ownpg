@@ -113,19 +113,8 @@ run_check "no unused dependency" "cargo machete found an unused dependency; run:
 	cargo machete
 say SUCCESS "no unused dependency"
 
-read_workspace_version() {
-	awk '
-		/^\[/ { section = $0 }
-		section == "[workspace.package]" && /^version[[:space:]]*=/ {
-			if (match($0, /"[^"]*"/)) {
-				print substr($0, RSTART + 1, RLENGTH - 2)
-				exit
-			}
-		}
-	' Cargo.toml
-}
 STEP="manifest versions"
-WORKSPACE_VERSION="$(read_workspace_version)"
+WORKSPACE_VERSION="$(workspace_version Cargo.toml)"
 [[ -n "$WORKSPACE_VERSION" ]] || die "no version in [workspace.package] of Cargo.toml"
 json_versions_match mcpb/manifest.json "$WORKSPACE_VERSION" '.version' ||
 	die "mcpb/manifest.json does not carry $WORKSPACE_VERSION; set its version to $WORKSPACE_VERSION by hand, because scripts/release.sh prepare needs a passing gate"

@@ -145,7 +145,9 @@ cleanup() {
 trap cleanup EXIT
 
 port_busy && die "port $PORT is already in use; stop that process first"
-command -v curl >/dev/null 2>&1 || die "curl is not installed; install it with: brew install curl"
+for tool in curl jq; do
+	command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed; install it with: brew install $tool"
+done
 
 if [[ -z "$BINARY" && "$SKIP_GATE" -eq 0 ]] && gate_passed_on_this_tree "$REPO"; then
 	say SUCCESS "the verification gate already passed on this exact tree, so it is not run again"
@@ -153,8 +155,7 @@ if [[ -z "$BINARY" && "$SKIP_GATE" -eq 0 ]] && gate_passed_on_this_tree "$REPO";
 fi
 
 WORK="$(mktemp -d /tmp/ownpg-rehearsal.XXXXXX)"
-mkdir -p "$WORK/home/.claude" "$WORK/config" "$WORK/data" "$WORK/state" "$WORK/cache" "$WORK/bin" "$WORK/backups"
-chmod 700 "$WORK/backups"
+mkdir -p "$WORK/home/.claude" "$WORK/config" "$WORK/data" "$WORK/state" "$WORK/cache" "$WORK/bin"
 isolate_home "$WORK/home"
 export XDG_CONFIG_HOME="$WORK/config"
 export XDG_DATA_HOME="$WORK/data"
@@ -178,7 +179,6 @@ say SUCCESS "skill install"
 "$BINARY" serve --http --auth none \
 	--database "$DATABASE" --user "$ROLE" \
 	--host 127.0.0.1 --port "$PG_PORT" --bind "127.0.0.1:$PORT" \
-	--tools monitoring,host --output-dir "$WORK/backups" \
 	--audit-path "$WORK/audit.jsonl" >"$WORK/server.out" 2>"$WORK/server.err" &
 SERVER_PID=$!
 for ((attempt = 0; attempt < 30; attempt++)); do
@@ -199,6 +199,11 @@ say SUCCESS "server is ready at $BASE"
 cmp <("$BINARY" skill) "$WORK/home/.claude/skills/ownpg/SKILL.md" ||
 	die "the skill installed by the server differs from the printed one"
 say SUCCESS "skill auto install on serve"
+EXPECTED_TOOLS="$(jq '.tools | length' "$REPO/mcpb/manifest.json")"
+LOADED_TOOLS="$(curl -fsS "$BASE/v1/tools" | jq '.tool_count')"
+[[ "$LOADED_TOOLS" == "$EXPECTED_TOOLS" ]] ||
+	die "a plain start loaded $LOADED_TOOLS tools, and there are $EXPECTED_TOOLS"
+say SUCCESS "a plain start loads all $LOADED_TOOLS tools"
 
 case_ok() {
 	local name="$1"

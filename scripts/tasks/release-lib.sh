@@ -5,6 +5,7 @@ BIN_CRATE="ownpg"
 ROOT_MANIFEST="Cargo.toml"
 CLI_MANIFEST="crates/ownpg/Cargo.toml"
 CHANGELOG="CHANGELOG.md"
+UPGRADE_NOTES="UPGRADING.md"
 ATTRIBUTION="THIRD_PARTY_NOTICES"
 MCPB_MANIFEST="mcpb/manifest.json"
 REGISTRY_MANIFEST="server.json"
@@ -209,18 +210,6 @@ next_version() {
 	esac
 }
 
-read_current_version() {
-	awk '
-		/^\[/ { section = $0 }
-		section == "[workspace.package]" && /^version[[:space:]]*=/ {
-			if (match($0, /"[^"]*"/)) {
-				print substr($0, RSTART + 1, RLENGTH - 2)
-				exit
-			}
-		}
-	' "$ROOT_MANIFEST"
-}
-
 version_greater() {
 	local -a new old
 	IFS=. read -r -a new <<<"$1"
@@ -238,7 +227,7 @@ version_greater() {
 }
 
 load_current_version() {
-	CURRENT_VERSION="$(read_current_version)"
+	CURRENT_VERSION="$(workspace_version "$ROOT_MANIFEST")"
 	[[ -n "$CURRENT_VERSION" ]] || die "could not read the version from $ROOT_MANIFEST"
 	valid_version "$CURRENT_VERSION" || die "the version in $ROOT_MANIFEST is not a semver triple: $CURRENT_VERSION"
 	if [[ -n "$BUMP" ]]; then
@@ -431,6 +420,15 @@ move_changelog_section() {
 	fi
 	add_changelog_link
 	advance_unreleased_link
+}
+
+name_the_release_in_upgrade_notes() {
+	local program="$WORK_DIR/upgrade-notes.awk"
+	[[ -f "$UPGRADE_NOTES" ]] || return 0
+	printf '{ gsub(/the next release/, new); print }\n' >"$program"
+	rewrite_file "$UPGRADE_NOTES" "$program" -v new="$VERSION" ||
+		die "could not name $VERSION in $UPGRADE_NOTES"
+	say SUCCESS "$UPGRADE_NOTES names $VERSION"
 }
 
 advance_unreleased_link() {

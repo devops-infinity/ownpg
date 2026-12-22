@@ -67,7 +67,7 @@ git switch -c prepare-X-Y-Z
 scripts/release.sh prepare -- --patch
 ```
 
-Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch` as needed. `prepare` sets the version in `Cargo.toml`, `crates/ownpg/Cargo.toml`, `Cargo.lock`, `mcpb/manifest.json`, and `server.json`. It adds a dated `## [X.Y.Z] - YYYY-MM-DD` heading to `CHANGELOG.md`, adds the version link to the release tag, and moves the `[Unreleased]` compare link. Write the entries under that heading, because the release refuses an empty section. Then commit, push, open a pull request, and squash-merge it.
+Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch` as needed. `prepare` sets the version in `Cargo.toml`, `crates/ownpg/Cargo.toml`, `Cargo.lock`, `mcpb/manifest.json`, and `server.json`. It adds a dated `## [X.Y.Z] - YYYY-MM-DD` heading to `CHANGELOG.md`, adds the version link to the release tag, and moves the `[Unreleased]` compare link. In `UPGRADING.md` it writes the version in place of "the next release". Write the entries under the new changelog heading, because the release refuses an empty section. Then commit, push, open a pull request, and squash-merge it.
 
 For a hotfix cut from a release tag, make the branch from the tag, run `prepare` with `--branch NAME`, commit the bump on that branch, and push it. Then do the steps below on that branch, with `--branch NAME` after the version.
 
@@ -109,7 +109,7 @@ Linux cannot build every target. `dist` refuses the two macOS ones there, and th
 gh workflow run release-platforms.yml --repo devops-infinity/ownpg -f version=X.Y.Z -f tag=vX.Y.Z
 ```
 
-Start it right after `cut` ends. Until it is done, the installers offer files that the release does not have yet. It replaces the files of the release, so take the npm package and `server.json` from the release, not from `target/distrib`. The npm package names the oldest glibc its Linux binaries run on, and only the one from the release fits the binaries that users download. Check the package against the signed checksums, then publish it:
+Start it right after `cut` ends. Until it is done, the installers offer files that the release does not have yet. It replaces the files of the release, so take the npm package and `server.json` from the release, not from `target/distrib`. `scripts/release.sh resume` leaves a release alone that holds a file under every name built here, so a resume after the workflow does not put the partial Linux set over the full one. The npm package names the oldest glibc its Linux binaries run on, and only the one from the release fits the binaries that users download. Check the package against the signed checksums, then publish it:
 
 ```bash
 gh release download vX.Y.Z --repo devops-infinity/ownpg --dir target/registry
@@ -118,19 +118,23 @@ minisign -V -p minisign.pub -m target/registry/sha256.sum -x target/registry/sha
 npm publish target/registry/ownpg-npm-package.tar.gz --access public
 ```
 
-Do step 4 in `target/registry` instead of `target/distrib`. Linux has no `pbpaste`, so read the token with `read -rs TOKEN`, log in with `--token "$TOKEN"`, and run `unset TOKEN` at the end.
+Do step 4 in `target/registry` instead of `target/distrib`.
+
+The workflow builds the Linux binaries on `ubuntu-22.04` and `ubuntu-22.04-arm`, because they have to run on glibc 2.35. GitHub retires both runners on April 17, 2027, and lets their jobs fail on purpose on March 23, March 30, April 6, and April 13, 2027. Before that, move these jobs to `ubuntu-24.04` runners with an `ubuntu:22.04` container, which keeps glibc 2.35. Both macOS binaries are built on `macos-15-intel`, so no step may run the Apple Silicon one there.
 
 ### 4. Publish to the MCP Registry
 
 Do this by hand after the release. The browser login (`mcp-publisher login github` on its own) grants only your personal namespace, so it cannot publish `io.github.devops-infinity/ownpg`. Log in with a token instead:
 
 1. Create a classic token with only `read:org` and a short expiry: <https://github.com/settings/tokens/new?scopes=read:org&description=mcp-registry-publish>
-2. Copy it, then run:
+2. Copy it, run these lines, and paste the token when `read` waits for it. It is not shown, and it stays out of the command line and the shell history:
 
    ```bash
    cd target/distrib
-   mcp-publisher login github --token "$(pbpaste)"
+   read -rs MCP_GITHUB_TOKEN && export MCP_GITHUB_TOKEN
+   mcp-publisher login github
    mcp-publisher publish
+   unset MCP_GITHUB_TOKEN
    ```
 
 3. Delete the token on the same GitHub page.
@@ -145,7 +149,7 @@ npm view @devops-infinity/ownpg version --color=false
 curl -s "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.devops-infinity/ownpg&version=latest" | jq -r '.servers[].server.version'
 curl -sL https://raw.githubusercontent.com/devops-infinity/homebrew-tap/main/Formula/ownpg.rb | grep 'version "'
 gh release view --repo devops-infinity/ownpg-releases --json tagName --jq .tagName
-docker buildx imagetools inspect ghcr.io/devops-infinity/ownpg:X.Y.Z
+docker run --rm --platform linux/amd64 ghcr.io/devops-infinity/ownpg:X.Y.Z --version
 ```
 
 Each one prints the released version. npm's public side can lag a few minutes behind the publish.
@@ -162,7 +166,7 @@ After a deployment, `scripts/smoke.sh -- [base-url]` probes the running server: 
 - A target was skipped for a missing cross toolchain: install it and rehearse again. `OWNPG_ALLOW_PARTIAL=1`, set for the rehearsal and for the release, publishes the targets that did build, but the installers still offer every target. A target that fails for any other reason stops the rehearsal, because that's a real build error.
 - "the llvm-tools component is missing": run `rustup component add llvm-tools`.
 - "npm is not logged in", or npm asks for a one-time password: the bypass token in `~/.npmrc` is missing, expired, or was replaced by `npm login`. Put a bypass token there and resume.
-- The MCP Registry answers 403 and names your personal namespace in the message: you logged in through the browser. Log in again with `--token`, as in step 4.
+- The MCP Registry answers 403 and names your personal namespace in the message: you logged in through the browser. Log in again with `MCP_GITHUB_TOKEN` set, as in step 4.
 - The MCP Registry answers 400: fix `target/distrib/server.json`, check it with `mcp-publisher validate`, and publish again.
 - A published version is broken: `scripts/release.sh yank --dry-run -- X.Y.Z` prints a plan, and the command in it yanks the version from both crates. `scripts/release.sh unyank --dry-run -- X.Y.Z` does the same to bring it back. Ship the fix as the next version.
 - To try the version bump and every release check without publishing anything: `scripts/release.sh rehearsal -- --patch`. It reverts the bump.

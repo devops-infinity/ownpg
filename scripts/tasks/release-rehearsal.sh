@@ -30,7 +30,7 @@ USAGE
 
 tracked_release_files() {
 	local file
-	for file in "$ROOT_MANIFEST" "$CLI_MANIFEST" "$LOCK_FILE" "$CHANGELOG" "$MCPB_MANIFEST" "$REGISTRY_MANIFEST"; do
+	for file in "$ROOT_MANIFEST" "$CLI_MANIFEST" "$LOCK_FILE" "$CHANGELOG" "$UPGRADE_NOTES" "$MCPB_MANIFEST" "$REGISTRY_MANIFEST"; do
 		[[ -f "$file" ]] && printf '%s\n' "$file"
 	done
 	return 0
@@ -110,8 +110,9 @@ run "cargo check after the bump" cargo check --workspace --all-targets --all-fea
 run "cargo check --locked" cargo check --workspace --all-targets --all-features --locked --color=never
 say SUCCESS "$LOCK_FILE records $VERSION"
 
-step "changelog"
+step "changelog and upgrade notes"
 move_changelog_section
+name_the_release_in_upgrade_notes
 
 step "release-profile rebuild"
 run "cargo build --release" cargo build --release --locked --color=never

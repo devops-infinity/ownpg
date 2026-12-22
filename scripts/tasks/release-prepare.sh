@@ -42,6 +42,7 @@ step "version bump"
 bump_workspace_version
 run "cargo check after the bump" cargo check --workspace --all-targets --all-features --color=never
 say SUCCESS "Cargo.lock records $VERSION"
-step "changelog"
+step "changelog and upgrade notes"
 move_changelog_section
+name_the_release_in_upgrade_notes
 say SUCCESS "the $CURRENT_VERSION -> $VERSION bump is in the working tree; write the changelog entries, commit it, and bring it to $BRANCH, then run scripts/verify.sh and scripts/rehearse.sh there, and make the plan with scripts/release.sh cut --dry-run -- --version $VERSION"
