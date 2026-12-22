@@ -262,7 +262,7 @@ Settings for the HTTP listener:
 - `OWNPG_BODY_CAP_BYTES`: the largest request body, 1 MiB by default.
 - `OWNPG_MAX_CONNECTIONS`: concurrent HTTP connections, 256 by default; `0` is refused.
 - `OWNPG_POOL_SIZE`: database connections shared by all callers, 4 by default.
-- `OWNPG_SHUTDOWN_SECONDS`: how long a shutdown waits for calls in flight, 10 by default.
+- `OWNPG_SHUTDOWN_SECONDS`: how long a shutdown waits for the calls that are still running, 10 by default.
 - `OWNPG_OLDER_CLIENT_SESSIONS=true`: keeps an `Mcp-Session-Id` session, with `GET` and `DELETE` on `/mcp`, for clients on MCP revisions before 2026-07-28.
 - `OWNPG_STATE_KEY_FILE`: a private file of at least 32 random bytes. Every instance that shares it can check a confirmation another instance issued.
 

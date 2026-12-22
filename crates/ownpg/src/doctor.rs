@@ -48,7 +48,7 @@ pub(crate) struct Check {
     #[serde(skip)]
     pub problem: Problem,
     #[serde(skip)]
-    pub has_no_folder: bool,
+    pub is_folder_missing: bool,
 }
 
 impl Check {
@@ -174,7 +174,7 @@ fn shown_report(verdict: &Verdict) -> Report {
             let (absent, shown): (Vec<&Check>, Vec<&Check>) = checks
                 .iter()
                 .filter(|check| section_of(check.name) == heading)
-                .partition(|check| check.has_no_folder);
+                .partition(|check| check.is_folder_missing);
             let absent: Vec<String> = absent.iter().map(|check| label_of(check.name)).collect();
             Section {
                 heading,
@@ -225,7 +225,7 @@ fn check(
             what: detail.clone(),
             ..Problem::default()
         },
-        has_no_folder: false,
+        is_folder_missing: false,
         detail,
     }
 }
@@ -517,7 +517,7 @@ fn skill_copy_check(copy: &SkillClientCopy) -> Check {
         )
         .valued("not installed; ownpg serve installs it when auto install is on"),
         Ok(SkillCopy::Missing) => Check {
-            has_no_folder: true,
+            is_folder_missing: true,
             ..check(
                 name,
                 CheckStatus::Ok,

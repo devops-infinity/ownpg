@@ -46,7 +46,7 @@ fn slot(caller: &str, tool: &str, key: &str) -> Slot {
 }
 
 impl RunOnce {
-    fn entries(&self) -> MutexGuard<'_, HashMap<Slot, Entry>> {
+    fn claims(&self) -> MutexGuard<'_, HashMap<Slot, Entry>> {
         self.claim_entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -60,7 +60,7 @@ impl RunOnce {
         fingerprint: &str,
         now: Instant,
     ) -> Claim {
-        let mut claims = self.entries();
+        let mut claims = self.claims();
         claims.retain(|_, claim| now.duration_since(claim.started) < TTL);
         let slot = slot(caller, tool, key);
         if let Some(claim) = claims.get(&slot) {
@@ -93,7 +93,7 @@ impl RunOnce {
     }
 
     pub fn abandon(&self, caller: &str, tool: &str, key: &str) {
-        self.entries().remove(&slot(caller, tool, key));
+        self.claims().remove(&slot(caller, tool, key));
     }
 
     pub fn settle(&self, caller: &str, tool: &str, key: &str, answer: Value) {
@@ -105,7 +105,7 @@ impl RunOnce {
     }
 
     fn set_state(&self, caller: &str, tool: &str, key: &str, state: State) {
-        if let Some(claim) = self.entries().get_mut(&slot(caller, tool, key)) {
+        if let Some(claim) = self.claims().get_mut(&slot(caller, tool, key)) {
             claim.state = state;
         }
     }

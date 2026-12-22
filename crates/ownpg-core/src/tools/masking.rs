@@ -174,7 +174,7 @@ const WITHHELD: &str = "the server's message is withheld, because the statement 
 #[derive(Debug, Default)]
 pub(crate) struct Guard {
     rules: Vec<MaskRule>,
-    touches_masked: bool,
+    can_reach_masked: bool,
 }
 
 impl Guard {
@@ -198,7 +198,7 @@ impl Guard {
 
     pub(crate) fn shown(&self, error: Error) -> Error {
         match error {
-            Error::SqlFailed { sqlstate, .. } if self.touches_masked => Error::SqlFailed {
+            Error::SqlFailed { sqlstate, .. } if self.can_reach_masked => Error::SqlFailed {
                 sqlstate,
                 message: WITHHELD.to_owned(),
             },
@@ -270,10 +270,10 @@ async fn catalog_text(call: &Call, sql: &str, handle: Option<&str>) -> Result<St
 async fn load_catalog(
     call: &Call,
     handle: Option<&str>,
-    masked: Vec<String>,
+    masked_columns: Vec<String>,
     trees: &[serde_json::Value],
 ) -> Result<Catalog> {
-    let mut catalog = Catalog::new(&call.settings().schema.value, masked);
+    let mut catalog = Catalog::new(&call.settings().schema.value, masked_columns);
     let mut names = Names::default();
     trees.iter().for_each(|tree| names.add_tree(tree));
     let mut known = Names::default();
@@ -290,12 +290,12 @@ async fn load_catalog(
     Ok(catalog)
 }
 
-fn refusal(masked: &[String], reason: &str, mode: Mode) -> Error {
+fn refusal(masked_columns: &[String], reason: &str, mode: Mode) -> Error {
     Error::StatementRefused {
         file: None,
         rule: format!(
             "masking rules cover {}, and {reason}",
-            masked
+            masked_columns
                 .iter()
                 .map(|name| format!("`{name}`"))
                 .collect::<Vec<String>>()
@@ -330,29 +330,29 @@ async fn guard_statements(
     if rules.is_empty() {
         return Ok(Guard::default());
     }
-    let masked: Vec<String> = rules.iter().map(|rule| rule.column.clone()).collect();
+    let masked_columns: Vec<String> = rules.iter().map(|rule| rule.column.clone()).collect();
     let mode = call.settings().mode.value;
-    let trees = parsed(statements, &masked, mode)?;
-    let mut catalog = load_catalog(call, handle, masked.clone(), &trees)
+    let trees = parsed(statements, &masked_columns, mode)?;
+    let mut catalog = load_catalog(call, handle, masked_columns.clone(), &trees)
         .await
         .map_err(|error| (0, error))?;
-    let touches_masked = check_all(&trees, &mut catalog, &masked, mode)?;
+    let can_reach_masked = check_all(&trees, &mut catalog, &masked_columns, mode)?;
     Ok(Guard {
         rules,
-        touches_masked,
+        can_reach_masked,
     })
 }
 
 fn parsed(
     statements: &[&str],
-    masked: &[String],
+    masked_columns: &[String],
     mode: Mode,
 ) -> std::result::Result<Vec<serde_json::Value>, (usize, Error)> {
     statements
         .iter()
         .enumerate()
         .map(|(index, sql)| {
-            mask_guard::parse(sql).ok_or_else(|| (index, refusal(masked, UNREADABLE, mode)))
+            mask_guard::parse(sql).ok_or_else(|| (index, refusal(masked_columns, UNREADABLE, mode)))
         })
         .collect()
 }
@@ -360,19 +360,19 @@ fn parsed(
 fn check_all(
     trees: &[serde_json::Value],
     catalog: &mut Catalog,
-    masked: &[String],
+    masked_columns: &[String],
     mode: Mode,
 ) -> std::result::Result<bool, (usize, Error)> {
-    let mut touches = false;
+    let mut can_reach_masked = false;
     for (index, tree) in trees.iter().enumerate() {
-        touches |= catalog
+        can_reach_masked |= catalog
             .check(tree)
-            .map_err(|reason| (index, refusal(masked, &reason, mode)))?;
+            .map_err(|reason| (index, refusal(masked_columns, &reason, mode)))?;
         if trees.len() > 1 {
             catalog.learn(tree);
         }
     }
-    Ok(touches)
+    Ok(can_reach_masked)
 }
 
 pub(crate) fn refuse_when_rules_exist(call: &Call, tool: &str) -> Result<()> {
@@ -427,7 +427,7 @@ fn set_rules(data_dir: &Path, args: &MaskingSetArgs) -> Result<MaskingReport> {
 }
 
 fn rules_answer(report: &MaskingReport, operation: &str, decision: Decision) -> Outcome {
-    let masked: Vec<&str> = report
+    let masked_columns: Vec<&str> = report
         .columns
         .iter()
         .map(|rule| rule.column.as_str())
@@ -435,7 +435,7 @@ fn rules_answer(report: &MaskingReport, operation: &str, decision: Decision) -> 
     let facts = AuditFacts {
         operation: Some(operation.to_owned()),
         statement: Some(crate::shape::cut_graphemes(
-            &format!("masked columns: {}", masked.join(", ")),
+            &format!("masked columns: {}", masked_columns.join(", ")),
             crate::audit::SHORT_STATEMENT_CAP,
         )),
         decision: Some(decision),
@@ -603,7 +603,7 @@ mod tests {
     fn mask_result(rows: &mut ResultSet, rules: &[MaskRule]) {
         let guard = Guard {
             rules: rules.to_vec(),
-            touches_masked: true,
+            can_reach_masked: true,
         };
         guard.mask(rows);
     }
@@ -614,9 +614,9 @@ mod tests {
             sqlstate: Some("22P02".to_owned()),
             message: "invalid input syntax for type integer: \"alice@example.comx\"".to_owned(),
         };
-        let guard = |touches_masked| Guard {
+        let guard = |can_reach_masked| Guard {
             rules: vec![rule("redact")],
-            touches_masked,
+            can_reach_masked,
         };
         let shown = guard(true).shown(failed()).to_string();
         assert!(!shown.contains("alice"), "{shown}");

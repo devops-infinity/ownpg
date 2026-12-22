@@ -131,7 +131,7 @@ impl Gate {
 
     fn consume(&self, nonce: u64, tool: &str, accepts_dry_run: bool) -> Result<(), Error> {
         let mut consumed = self.consumed.lock().map_err(|_| Error::ProtocolFailed {
-            detail: "the confirmation ledger is poisoned".to_owned(),
+            detail: "the confirmation lock is poisoned".to_owned(),
         })?;
         let now = Instant::now();
         while consumed

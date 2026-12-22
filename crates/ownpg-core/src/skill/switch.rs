@@ -145,8 +145,8 @@ mod tests {
 
     #[test]
     fn nothing_set_means_on_by_default() {
-        let data = tempfile::tempdir().expect("a data folder");
-        let switch = SkillSwitch::read(&Environment::default(), data.path());
+        let data_dir = tempfile::tempdir().expect("a data folder");
+        let switch = SkillSwitch::read(&Environment::default(), data_dir.path());
         assert!(switch.is_on);
         assert_eq!(switch.source, SkillSwitchSource::Default);
         assert_eq!(switch.file_setting, None);
@@ -156,8 +156,8 @@ mod tests {
 
     #[test]
     fn the_switch_file_is_written_and_read_back() {
-        let data = tempfile::tempdir().expect("a data folder");
-        let folder = data.path().join("ownpg");
+        let data_dir = tempfile::tempdir().expect("a data folder");
+        let folder = data_dir.path().join("ownpg");
         for is_on in [false, true] {
             let switch = write_switch(&Environment::default(), &folder, is_on).expect("the write");
             assert_eq!(switch.is_on, is_on);
@@ -176,10 +176,10 @@ mod tests {
 
     #[test]
     fn the_environment_variable_wins_over_the_switch_file_both_ways() {
-        let data = tempfile::tempdir().expect("a data folder");
+        let data_dir = tempfile::tempdir().expect("a data folder");
         for (variable, in_file, is_on) in [("on", false, true), ("off", true, false)] {
             let env = with_variable(variable);
-            let switch = write_switch(&env, data.path(), in_file).expect("the write");
+            let switch = write_switch(&env, data_dir.path(), in_file).expect("the write");
             assert_eq!(switch.is_on, is_on, "{variable}");
             assert_eq!(switch.source, SkillSwitchSource::Environment);
             assert_eq!(switch.file_setting, Some(in_file));
@@ -190,13 +190,14 @@ mod tests {
 
     #[test]
     fn a_word_neither_on_nor_off_is_reported_and_decides_nothing() {
-        let data = tempfile::tempdir().expect("a data folder");
-        let switch = write_switch(&with_variable("maybe"), data.path(), false).expect("the write");
+        let data_dir = tempfile::tempdir().expect("a data folder");
+        let switch =
+            write_switch(&with_variable("maybe"), data_dir.path(), false).expect("the write");
         assert!(!switch.is_on);
         assert_eq!(switch.source, SkillSwitchSource::File);
         assert_eq!(switch.problems.len(), 1);
         std::fs::write(&switch.file, "maybe\n").expect("a broken switch file");
-        let broken = SkillSwitch::read(&Environment::default(), data.path());
+        let broken = SkillSwitch::read(&Environment::default(), data_dir.path());
         assert!(broken.is_on);
         assert_eq!(broken.source, SkillSwitchSource::Default);
         assert_eq!(broken.problems.len(), 1);
@@ -204,14 +205,14 @@ mod tests {
 
     #[test]
     fn a_folder_in_place_of_the_switch_file_is_reported_and_not_replaced() {
-        let data = tempfile::tempdir().expect("a data folder");
-        std::fs::create_dir(data.path().join(SWITCH_FILE_NAME)).expect("a folder in the way");
-        let switch = SkillSwitch::read(&Environment::default(), data.path());
+        let data_dir = tempfile::tempdir().expect("a data folder");
+        std::fs::create_dir(data_dir.path().join(SWITCH_FILE_NAME)).expect("a folder in the way");
+        let switch = SkillSwitch::read(&Environment::default(), data_dir.path());
         assert!(switch.is_on);
         assert_eq!(switch.problems.len(), 1);
-        let error = write_switch(&Environment::default(), data.path(), false)
+        let error = write_switch(&Environment::default(), data_dir.path(), false)
             .expect_err("a folder is in the way");
         assert_eq!(error.id().as_str(), "config.unwritable");
-        assert!(data.path().join(SWITCH_FILE_NAME).is_dir());
+        assert!(data_dir.path().join(SWITCH_FILE_NAME).is_dir());
     }
 }

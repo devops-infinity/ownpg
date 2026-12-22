@@ -384,8 +384,8 @@ mod tests {
         names
     }
 
-    fn default_switch(data: &Path) -> SkillSwitch {
-        SkillSwitch::read(&Environment::default(), data)
+    fn default_switch(data_dir: &Path) -> SkillSwitch {
+        SkillSwitch::read(&Environment::default(), data_dir)
     }
 
     #[test]
@@ -644,9 +644,9 @@ mod tests {
     #[test]
     fn startup_names_the_file_the_reason_and_the_switch_when_it_replaces_a_copy() {
         let home = home_with(&[]);
-        let data = home_with(&[]);
+        let data_dir = home_with(&[]);
         let file = seed(home.path(), SkillClient::Claude, "older\n", None);
-        let switch = default_switch(data.path());
+        let switch = default_switch(data_dir.path());
         let notices = install_on_start(Some(home.path()), &switch);
         assert_eq!(notices.len(), 1);
         assert!(!notices[0].is_warning);
@@ -662,15 +662,15 @@ mod tests {
 
     #[test]
     fn startup_is_quiet_without_a_tool_folder_and_writes_nothing_when_switched_off() {
-        let data = home_with(&[]);
+        let data_dir = home_with(&[]);
         let empty = home_with(&[]);
-        let switch = default_switch(data.path());
+        let switch = default_switch(data_dir.path());
         assert!(install_on_start(Some(empty.path()), &switch).is_empty());
         assert!(install_on_start(None, &switch).is_empty());
         assert!(names_in(empty.path()).is_empty());
         let home = home_with(&[".claude"]);
         let off = Environment::default().with_var("OWNPG_SKILL_AUTO_INSTALL", "off");
-        let switch = SkillSwitch::read(&off, data.path());
+        let switch = SkillSwitch::read(&off, data_dir.path());
         assert!(install_on_start(Some(home.path()), &switch).is_empty());
         assert!(names_in(&home.path().join(".claude")).is_empty());
     }
@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn startup_warns_about_a_newer_copy_and_about_each_folder_it_could_not_write() {
         let home = home_with(&[".agents", ".commandcode"]);
-        let data = home_with(&[]);
+        let data_dir = home_with(&[]);
         seed(
             home.path(),
             SkillClient::Claude,
@@ -686,7 +686,7 @@ mod tests {
             Some(NEWER_BUILD),
         );
         std::fs::write(home.path().join(".agents/skills"), "a file").expect("a file in the way");
-        let notices = install_on_start(Some(home.path()), &default_switch(data.path()));
+        let notices = install_on_start(Some(home.path()), &default_switch(data_dir.path()));
         let warnings: Vec<bool> = notices.iter().map(|notice| notice.is_warning).collect();
         assert_eq!(warnings, [true, true, false]);
         assert!(notices[0].text.contains(NEWER_BUILD), "{}", notices[0].text);

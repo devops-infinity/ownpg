@@ -922,11 +922,11 @@ async fn supervise_child(
     }
 }
 
-fn settle_staging(job: &Job, succeeded: bool) -> Result<()> {
+fn settle_staging(job: &Job, has_succeeded: bool) -> Result<()> {
     let Some(staging) = &job.staging else {
         return Ok(());
     };
-    if succeeded {
+    if has_succeeded {
         if let (Some(output), Err(error)) = (
             &job.output,
             std::fs::rename(staging, job.output.as_deref().unwrap_or(staging)),
@@ -1051,11 +1051,11 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     .await;
     drop(env);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let succeeded = supervised
+    let has_succeeded = supervised
         .status
         .as_ref()
         .is_ok_and(std::process::ExitStatus::success);
-    if let Err(error) = settle_staging(&job, succeeded) {
+    if let Err(error) = settle_staging(&job, has_succeeded) {
         return Err(ToolFailure::from(error).with_facts(facts));
     }
     let is_settled = job.effect.is_settled(supervised.status.as_ref().ok());

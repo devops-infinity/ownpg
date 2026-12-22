@@ -813,11 +813,13 @@ pub async fn serve(
             }
         });
     };
-    tracing::info!("stopping; draining in-flight calls (a second signal exits at once)");
+    tracing::info!(
+        "stopping; waiting for the calls that are still running (a second signal exits at once)"
+    );
     stop.cancel();
     limiter_sweeper.abort();
     drop(listener);
-    let has_second_signal = drain_in_flight(graceful, deadline).await;
+    let has_second_signal = wait_for_running_calls(graceful, deadline).await;
     gatekeeper.cancel.cancel();
     let teardown = if has_second_signal {
         Duration::from_secs(2)
@@ -836,7 +838,7 @@ pub async fn serve(
     Ok(super::stdio::exit_for(reason))
 }
 
-async fn drain_in_flight(
+async fn wait_for_running_calls(
     graceful: hyper_util::server::graceful::GracefulShutdown,
     deadline: Duration,
 ) -> bool {
@@ -852,7 +854,7 @@ async fn drain_in_flight(
         tracing::warn!("a second signal arrived; releasing handles and flushing the audit log now");
     } else if !drained {
         tracing::warn!(
-            "in-flight calls did not finish within {} ms; closing them",
+            "the running calls did not finish within {} ms; closing them",
             deadline.as_millis()
         );
     }
