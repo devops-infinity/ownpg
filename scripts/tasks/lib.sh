@@ -55,6 +55,20 @@ compiler_error_lines() {
 	'
 }
 
+check_banned_words() {
+	local checker="$1" terms
+	shift
+	if ! terms="$(python3 "$checker" --list)" || [[ -z "$terms" ]]; then
+		say FAILED "no banned term came back from $checker --list"
+		return 1
+	fi
+	if [[ $# -eq 0 ]]; then
+		say FAILED "no file was named for $checker"
+		return 1
+	fi
+	python3 "$checker" "$@"
+}
+
 report_failed_log() {
 	local log="$1" errors
 	errors="$(compiler_error_lines "$log")"

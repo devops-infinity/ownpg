@@ -52,6 +52,7 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 - The MCP hints of `pg_delete`, `pg_backend`, and `pg_cluster_action` say that a repeat has a further effect, and those of `pg_privileges` say that it is destructive (`destructiveHint: true`).
 - A `DELETE` or `UPDATE` whose WHERE clause names no column needs confirmation.
 - The agent skill is now under 5,000 characters.
+- `scripts/verify.sh` checks the Markdown files with `~/.claude/scripts/check_banned_words.py` and stops when that script lists no words. Without the script it warns and goes on.
 - `scripts/rehearse.sh` reuses a gate pass recorded for the same clean tree.
 - `scripts/release.sh` reads the version of a built binary from `ownpg version --format json`.
 - `ownpg skill install --dry-run` prints `Would create` or `Would replace`, and the file.

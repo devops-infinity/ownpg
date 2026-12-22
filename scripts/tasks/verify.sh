@@ -153,19 +153,14 @@ if [[ -n "$hits" ]]; then
 fi
 say SUCCESS "no banned wording"
 
-if [[ -f "$HOME/.claude/rules/banned-words-checked.md" ]]; then
-	banned_terms=$(awk '/MACHINE-CHECKED LIST BEGIN/,/MACHINE-CHECKED LIST END/' "$HOME/.claude/rules/banned-words-checked.md" |
-		sed -n 's/^- \([^(]*\) (.*)$/\1/p' | sed 's/[[:space:]]*$//')
-	[[ -n "$banned_terms" ]] || die "no terms were read from \$HOME/.claude/rules/banned-words-checked.md; its list markers changed"
-	hits=$(git ls-files -z -- ':(top,glob)*.md' |
-		xargs -0 grep -nwiIF -f <(printf '%s\n' "$banned_terms") 2>/dev/null || true)
-	if [[ -n "$hits" ]]; then
-		printf '%s\n' "$hits"
-		die "AI-footprint wording found in a markdown file; see \$HOME/.claude/rules/banned-words-checked.md"
-	fi
+word_checker="$HOME/.claude/scripts/check_banned_words.py"
+if [[ -f "$word_checker" ]]; then
+	mapfile -d '' -t markdown_files < <(git ls-files -z -- ':(top,glob)*.md')
+	run_check "AI-footprint wording" "AI-footprint wording found in a markdown file; run: python3 \$HOME/.claude/scripts/check_banned_words.py ${markdown_files[*]}" \
+		check_banned_words "$word_checker" "${markdown_files[@]}"
 	say SUCCESS "no AI-footprint wording"
 else
-	say WARNING "\$HOME/.claude/rules/banned-words-checked.md is not present, so AI-footprint wording was not checked"
+	say WARNING "\$HOME/.claude/scripts/check_banned_words.py is not present, so AI-footprint wording was not checked"
 fi
 
 em_dash="$(printf '\342\200\224')"
