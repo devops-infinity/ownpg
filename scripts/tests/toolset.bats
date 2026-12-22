@@ -44,6 +44,24 @@ setup() {
 	[ "$stderr" = "[WARNING] the live tests were skipped" ]
 }
 
+@test "check_banned_words fails on a hit, on an empty word list, and without a file, and passes on clean text" {
+	printf '%s\n' 'import os, sys' 'if sys.argv[1:] == ["--list"]:' '    print(os.environ.get("TERMS", ""), end="")' '    sys.exit(0)' 'found = [name for name in sys.argv[1:] if os.environ["TERMS"] in open(name).read()]' 'print(*found)' 'sys.exit(1 if found else 0)' >checker.py
+	printf 'plain text\n' >clean.md
+	printf 'a zebra of text\n' >hit.md
+	check=(bash -c 'set -Eeuo pipefail; source scripts/tasks/lib.sh; check_banned_words "$@"' check checker.py)
+	TERMS=zebra run "${check[@]}" clean.md
+	[ "$status" -eq 0 ]
+	TERMS=zebra run "${check[@]}" clean.md hit.md
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"hit.md"* ]]
+	TERMS="" run "${check[@]}" clean.md
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"no banned term came back from checker.py --list"* ]]
+	TERMS=zebra run "${check[@]}"
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"no file was named"* ]]
+}
+
 @test "the gate prints a test summary that the count pattern of the kit reads" {
 	printf '   Compiling ownpg\n     Summary [  12.345s] 1204 tests run: 1204 passed (3 slow), 2 skipped\n' >nextest.log
 	printf 'running 2 tests\ntest result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\ntest result: ok. 4 passed; 0 failed\n' >cargo.log
@@ -208,7 +226,7 @@ setup() {
 	[[ "$output" == *"scripts/verify.sh is missing or not executable"* ]]
 }
 
-@test "pre-push propagates the exit code of scripts/verify.sh" {
+@test "pre-push passes on the exit code of scripts/verify.sh" {
 	printf '#!/usr/bin/env bash\nexit 7\n' >scripts/verify.sh
 	chmod +x scripts/verify.sh
 	run .githooks/pre-push
@@ -483,6 +501,28 @@ STUB
 	[[ "$stderr" == *"tag v1.2.3 names another commit"* ]]
 	[[ "$stderr" != *"[RESUME]"* ]]
 	run ! grep -q '^cargo publish\|^gh \|^npm ' "$CALLS"
+}
+
+@test "the rehearsal skips Windows ARM64 for the C code of pg_query, and no other target or crate that fails the same way" {
+	eval "$(sed -n '/^skip_reason() {$/,/^}$/p' "$REPO_ROOT/scripts/tasks/rehearse-artifacts.sh")"
+	failed_build_log() {
+		printf '%s\n' '   Compiling pg_query v18.1.0' \
+			"warning: $1@1.0.0: syscache_info.h:74:3: error: initializer element is not a compile-time constant" \
+			"error: failed to run custom build command for \`$1 v1.0.0\`" \
+			"  error occurred in cc-rs: command did not execute successfully: \"clang\" \"-O3\" \"--target=$2\"" >build.log
+	}
+	failed_build_log pg_query aarch64-pc-windows-msvc
+	run skip_reason build.log
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"pg_query"*"release-platforms.yml"* ]]
+	failed_build_log pg_query x86_64-pc-windows-msvc
+	run skip_reason build.log
+	[ "$status" -eq 1 ]
+	[ -z "$output" ]
+	failed_build_log ring aarch64-pc-windows-msvc
+	run skip_reason build.log
+	[ "$status" -eq 1 ]
+	[ -z "$output" ]
 }
 
 @test "a failed log shows the compiler errors first, even when the tail has lost them" {

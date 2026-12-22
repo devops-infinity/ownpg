@@ -2061,7 +2061,7 @@ mod tests {
             let classification = classify_ok(sql);
             assert!(
                 classification.destructive_reason.is_some(),
-                "{sql} was not flagged even though its body is opaque to the classifier"
+                "{sql} was not flagged even though the classifier cannot see inside its body"
             );
         }
     }

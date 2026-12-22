@@ -308,7 +308,7 @@ pub(super) struct Relation {
     #[serde(skip)]
     is_unreadable: bool,
     #[serde(skip)]
-    touches: bool,
+    can_reach_masked: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -326,7 +326,7 @@ pub(super) struct Routine {
     #[serde(skip)]
     refusal: Option<String>,
     #[serde(skip)]
-    touches: bool,
+    can_reach_masked: bool,
 }
 
 const fn unread_body() -> Body {
@@ -342,7 +342,7 @@ pub(super) struct Found {
 #[derive(Debug)]
 pub(super) struct Catalog {
     served: String,
-    masked: Vec<String>,
+    masked_columns: Vec<String>,
     relations: Vec<Relation>,
     routines: Vec<Routine>,
 }
@@ -534,10 +534,10 @@ struct Guard<'a> {
 }
 
 impl Catalog {
-    pub(super) fn new(served: &str, masked: Vec<String>) -> Self {
+    pub(super) fn new(served: &str, masked_columns: Vec<String>) -> Self {
         Self {
             served: served.to_owned(),
-            masked,
+            masked_columns,
             relations: Vec::new(),
             routines: Vec::new(),
         }
@@ -599,18 +599,19 @@ impl Catalog {
             let mut has_changed = false;
             for (index, verdict) in views {
                 if let Some(relation) = self.relations.get_mut(index) {
-                    let touches = relation.touches || verdict == Ok(true);
-                    has_changed |= verdict.is_err() || touches != relation.touches;
+                    let can_reach_masked = relation.can_reach_masked || verdict == Ok(true);
+                    has_changed |=
+                        verdict.is_err() || can_reach_masked != relation.can_reach_masked;
                     relation.is_unreadable = verdict.is_err();
-                    relation.touches = touches;
+                    relation.can_reach_masked = can_reach_masked;
                 }
             }
             for (index, verdict) in routines {
                 if let Some(routine) = self.routines.get_mut(index) {
-                    let touches = routine.touches || verdict == Ok(true);
-                    has_changed |= verdict.is_err() || touches != routine.touches;
+                    let can_reach_masked = routine.can_reach_masked || verdict == Ok(true);
+                    has_changed |= verdict.is_err() || can_reach_masked != routine.can_reach_masked;
                     routine.refusal = verdict.err();
-                    routine.touches = touches;
+                    routine.can_reach_masked = can_reach_masked;
                 }
             }
             if !has_changed {
@@ -620,7 +621,7 @@ impl Catalog {
     }
 
     fn is_masked(&self, name: &str) -> bool {
-        self.masked.iter().any(|masked| masked == name)
+        self.masked_columns.iter().any(|masked| masked == name)
     }
 
     fn columns(&self, names: &[String]) -> Columns {
@@ -654,7 +655,7 @@ impl Catalog {
     }
 
     fn holds_masked(&self, relation: &Relation) -> bool {
-        relation.touches
+        relation.can_reach_masked
             || relation.is_unreadable
             || relation.columns.iter().any(|column| self.is_masked(column))
     }
@@ -683,13 +684,13 @@ impl Catalog {
         })
     }
 
-    fn touches(&self, node: &Value, ctes: &BTreeSet<&str>) -> Checked<bool> {
-        let mut touches = false;
+    fn can_reach_masked(&self, node: &Value, ctes: &BTreeSet<&str>) -> Checked<bool> {
+        let mut can_reach_masked = false;
         if let (Some(name), Some(_)) = (text(node, "/relname"), node.get("schemaname")) {
             if let Some(reason) = raw_source(name) {
                 return Err(reason);
             }
-            touches = match self.relation(node) {
+            can_reach_masked = match self.relation(node) {
                 Some(relation) => self.holds_masked(relation),
                 None => {
                     text(node, "/schemaname").is_some()
@@ -699,44 +700,51 @@ impl Catalog {
             };
         }
         for (key, child) in node.as_object().into_iter().flatten() {
-            touches |= self.touches_field(key, child, ctes)?;
+            can_reach_masked |= self.can_reach_masked_in_field(key, child, ctes)?;
         }
         for item in node.as_array().into_iter().flatten() {
-            touches |= self.touches(item, ctes)?;
+            can_reach_masked |= self.can_reach_masked(item, ctes)?;
         }
-        Ok(touches)
+        Ok(can_reach_masked)
     }
 
-    fn touches_field(&self, key: &str, child: &Value, ctes: &BTreeSet<&str>) -> Checked<bool> {
-        let mut touches = false;
+    fn can_reach_masked_in_field(
+        &self,
+        key: &str,
+        child: &Value,
+        ctes: &BTreeSet<&str>,
+    ) -> Checked<bool> {
+        let mut can_reach_masked = false;
         if let Some(names) = called_names(key, child) {
             if let Some(reason) = self.routine_refusal(&names) {
                 return Err(reason);
             }
-            touches = self.routines(&names).any(|routine| routine.touches);
+            can_reach_masked = self
+                .routines(&names)
+                .any(|routine| routine.can_reach_masked);
         }
-        touches |= dotted_names(key, child)
+        can_reach_masked |= dotted_names(key, child)
             .iter()
             .any(|names| self.routine_refusal(names).is_some());
         let created = match key {
-            "LockingClause" => return Ok(touches),
+            "LockingClause" => return Ok(can_reach_masked),
             "CreateStmt" => "relation",
             "ViewStmt" => "view",
             "into" | "into_clause" => "rel",
             "CreateSeqStmt" => "sequence",
             "CompositeTypeStmt" => "typevar",
-            _ => return Ok(self.touches(child, ctes)? || touches),
+            _ => return Ok(self.can_reach_masked(child, ctes)? || can_reach_masked),
         };
         for (field, part) in child.as_object().into_iter().flatten() {
             if field != created {
-                touches |= self.touches_field(field, part, ctes)?;
+                can_reach_masked |= self.can_reach_masked_in_field(field, part, ctes)?;
             }
         }
-        Ok(touches)
+        Ok(can_reach_masked)
     }
 
     fn view(&self, relation: &Relation, tree: &Value) -> Checked<bool> {
-        let (touches, output) = self.checked(tree)?;
+        let (can_reach_masked, output) = self.checked(tree)?;
         let keeps_names = output.masked_name().is_none()
             || (!output.is_open
                 && output.named.len() == relation.columns.len()
@@ -746,20 +754,21 @@ impl Catalog {
                     .zip(&relation.columns)
                     .all(|(column, name)| !column.is_masked || &column.name == name));
         if keeps_names {
-            return Ok(touches);
+            return Ok(can_reach_masked);
         }
         Err(unreadable(&relation.name))
     }
 
     pub(super) fn check(&self, tree: &Value) -> Checked<bool> {
-        self.checked(tree).map(|(touches, _)| touches)
+        self.checked(tree)
+            .map(|(can_reach_masked, _)| can_reach_masked)
     }
 
     fn checked(&self, tree: &Value) -> Checked<(bool, Columns)> {
         let mut output = Columns::default();
         let mut ctes = BTreeSet::new();
         cte_names(tree, &mut ctes);
-        let touches = self.touches(tree, &ctes)?;
+        let can_reach_masked = self.can_reach_masked(tree, &ctes)?;
         let guard = Guard {
             catalog: self,
             allows_guess: true,
@@ -773,11 +782,11 @@ impl Catalog {
                     .iter()
                     .any(|column| self.is_masked(column))
             };
-            if touches || kind == "CreateFunctionStmt" || names_masked() {
+            if can_reach_masked || kind == "CreateFunctionStmt" || names_masked() {
                 output = guard.statement(kind, body, &Scope::default())?;
             }
         }
-        Ok((touches, output))
+        Ok((can_reach_masked, output))
     }
 
     fn body(&self, name: &str, arguments: Vec<String>, body: &Body) -> Checked<bool> {
@@ -787,8 +796,8 @@ impl Catalog {
             Body::Sql(tree) => {
                 let mut ctes = BTreeSet::new();
                 cte_names(tree, &mut ctes);
-                let touches = self.touches(tree, &ctes)?;
-                if touches {
+                let can_reach_masked = self.can_reach_masked(tree, &ctes)?;
+                if can_reach_masked {
                     let mut scope = Scope::default();
                     scope
                         .ranges
@@ -799,7 +808,7 @@ impl Catalog {
                     }
                     .walk(tree, &scope)?;
                 }
-                Ok(touches)
+                Ok(can_reach_masked)
             }
             Body::Words(words) => {
                 for word in words {
@@ -891,16 +900,22 @@ impl Catalog {
             .filter(|columns| !columns.is_open && !columns.is_unreadable);
         let mut ctes = BTreeSet::new();
         cte_names(body, &mut ctes);
-        let touches = body
+        let can_reach_masked = body
             .get("query")
-            .is_none_or(|query| self.touches(query, &ctes) != Ok(false));
+            .is_none_or(|query| self.can_reach_masked(query, &ctes) != Ok(false));
         if let Some(columns) = columns {
             let names = columns.named.into_iter().map(|column| column.name);
-            self.learn_relation(body, "/view", names.collect(), touches);
+            self.learn_relation(body, "/view", names.collect(), can_reach_masked);
         }
     }
 
-    fn learn_relation(&mut self, body: &Value, path: &str, columns: Vec<String>, touches: bool) {
+    fn learn_relation(
+        &mut self,
+        body: &Value,
+        path: &str,
+        columns: Vec<String>,
+        can_reach_masked: bool,
+    ) {
         let Some(name) = body
             .pointer(path)
             .and_then(|relation| text(relation, "/relname"))
@@ -925,7 +940,7 @@ impl Catalog {
             definition: None,
             tree: None,
             is_unreadable: false,
-            touches,
+            can_reach_masked,
         });
     }
 }
@@ -1828,7 +1843,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_1_and_7_a_plan_never_measures_a_masked_condition() {
+    fn a_plan_never_measures_a_masked_condition() {
         refused(&[
             "EXPLAIN (ANALYZE) SELECT 1 FROM app.users WHERE id = 1 AND (email || 'x')::int = 0",
             "EXPLAIN SELECT 1 FROM app.users WHERE email < 'm'",
@@ -1843,7 +1858,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_2_dot_notation_is_not_read_as_a_column() {
+    fn dot_notation_is_not_read_as_a_column() {
         refused(&[
             "SELECT u.to_jsonb FROM app.users u",
             "SELECT u.row_to_json FROM app.users u",
@@ -1862,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_3_a_star_in_a_value_sub_select_is_refused() {
+    fn a_star_in_a_value_sub_select_is_refused() {
         refused(&[
             "UPDATE app.t SET (a, b, c) = (SELECT * FROM app.users WHERE id = 1) WHERE id = 1 RETURNING b",
             "SELECT (1, 'm', NULL) < (SELECT * FROM app.users WHERE id = 1) AS hit",
@@ -1874,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_4_a_write_cannot_rename_a_masked_column_inside_itself() {
+    fn a_write_cannot_rename_a_masked_column_inside_itself() {
         refused(&[
             "INSERT INTO app.log (note) SELECT s.b FROM (SELECT id, email FROM app.users) AS s(a, b) RETURNING note",
             "WITH d(a, b) AS (SELECT id, email FROM app.users) INSERT INTO app.log (note) SELECT b FROM d RETURNING note",
@@ -1886,7 +1901,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_5_a_write_filter_compares_a_masked_column_only_with_a_literal() {
+    fn a_write_filter_compares_a_masked_column_only_with_a_literal() {
         refused(&[
             "DELETE FROM app.users WHERE id = 1 AND (email || 'x')::int = 0",
             "UPDATE app.users SET note = 'x' WHERE email LIKE 'a%'",
@@ -1911,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_8_a_new_routine_cannot_carry_a_masked_column() {
+    fn a_new_routine_cannot_carry_a_masked_column() {
         let sql = |body: &str| {
             format!(
                 "CREATE FUNCTION app.f() RETURNS TABLE(a int, b text, c text) LANGUAGE sql AS $f${body}$f$"
@@ -1988,7 +2003,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_11_a_masked_column_is_never_sorted_grouped_or_joined() {
+    fn a_masked_column_is_never_sorted_grouped_or_joined() {
         refused(&[
             "SELECT id, email FROM app.users ORDER BY 2",
             "SELECT * FROM app.users ORDER BY 2",
@@ -2020,7 +2035,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_12_the_views_with_statement_text_and_statistics_name_the_tool_to_use() {
+    fn the_views_with_statement_text_and_statistics_name_the_tool_to_use() {
         for (sql, tool) in [
             ("SELECT query FROM pg_stat_activity", "pg_activity"),
             (

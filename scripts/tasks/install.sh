@@ -74,7 +74,7 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--stale-days)
-		[[ $# -ge 2 ]] || usage_error "--stale-days needs a number of days"
+		[[ $# -ge 2 ]] || usage_error "--stale-days needs a whole number of days"
 		STALE_DAYS="$2"
 		shift 2
 		;;

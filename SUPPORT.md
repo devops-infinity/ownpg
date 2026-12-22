@@ -12,7 +12,7 @@ Open an issue at [devops-infinity/ownpg-releases](https://github.com/devops-infi
 
 ## Supported versions
 
-`2.0.0` and later 2.x releases receive fixes. Releases before `2.0.0` are unsupported. See [SECURITY.md](SECURITY.md) for the policy.
+`2.0.0` and later releases receive fixes. Releases before `2.0.0` are unsupported. See [SECURITY.md](SECURITY.md) for the policy.
 
 ## Security reports
 

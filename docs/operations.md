@@ -51,7 +51,7 @@ When a client declares the tasks extension (`io.modelcontextprotocol/tasks`), fi
 
 With `OTEL_EXPORTER_OTLP_ENDPOINT` set, OwnPG sends OpenTelemetry metrics over OTLP/HTTP every 30 seconds, and exports tracing spans over OTLP/HTTP to the same endpoint at `/v1/traces`. The metrics are: tool calls, refusals, call duration, open handles, dropped audit lines, refused HTTP requests, and the connection pool (`db.client.connection.count`, `.max`, and `.pending_requests`).
 
-`GET /metrics` returns a JSON snapshot of the process counters behind the same authentication as the rest of the HTTP surface: calls, errors, refusals, refused HTTP requests, and in-flight work. `GET /metrics/prometheus` returns the same counters as Prometheus text for a scrape. The same numbers are also pushed over OTLP when an endpoint is set. `GET /metrics/history` returns the last 200 samples of those counters.
+`GET /metrics` returns a JSON snapshot of the process counters behind the same authentication as the rest of the HTTP surface: calls, errors, refusals, refused HTTP requests, and calls that are still running. `GET /metrics/prometheus` returns the same counters as Prometheus text for a scrape. The same numbers are also pushed over OTLP when an endpoint is set. `GET /metrics/history` returns the last 200 samples of those counters.
 
 The REST routes answer CORS for an origin named in `OWNPG_ALLOWED_ORIGINS`, including the preflight request, and carry no CORS header for any other origin.
 

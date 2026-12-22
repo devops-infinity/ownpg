@@ -18,7 +18,7 @@ OwnPG sends data to PostgreSQL and PgBouncer's admin console, an SSH bastion whe
 
 ## Supported versions
 
-- `2.0.0` and later 2.x releases: supported. Fixes ship in the next release; earlier releases get none.
+- `2.0.0` and later releases: supported. Fixes ship in the next release; earlier releases get none.
 - Releases before `2.0.0`: unsupported.
 
 ## How to report

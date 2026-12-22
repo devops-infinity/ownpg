@@ -356,12 +356,12 @@ fn pool_error(error: deadpool::managed::PoolError<Error>, waited: Duration) -> E
     }
 }
 
-enum Conn {
+enum Connection {
     Owned(Session),
     Pooled(PooledSession),
 }
 
-impl std::fmt::Debug for Conn {
+impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Owned(session) => f
@@ -376,7 +376,7 @@ impl std::fmt::Debug for Conn {
     }
 }
 
-impl Conn {
+impl Connection {
     fn session(&self) -> &Session {
         match self {
             Self::Owned(session) => session,
@@ -395,7 +395,7 @@ impl Conn {
 
 #[derive(Debug)]
 struct Lane {
-    conn: Conn,
+    connection: Connection,
     is_in_read_transaction: bool,
     cursors: BTreeMap<String, Cursor>,
     next_cursor: u64,
@@ -403,12 +403,12 @@ struct Lane {
 
 impl Lane {
     fn new(session: Session) -> Self {
-        Self::from_conn(Conn::Owned(session))
+        Self::from_connection(Connection::Owned(session))
     }
 
-    const fn from_conn(conn: Conn) -> Self {
+    const fn from_connection(connection: Connection) -> Self {
         Self {
-            conn,
+            connection,
             is_in_read_transaction: false,
             cursors: BTreeMap::new(),
             next_cursor: 0,
@@ -613,19 +613,19 @@ impl Engine {
         self.pinned
             .lock()
             .await
-            .retain(|lane| !lane.conn.client().is_closed());
+            .retain(|lane| !lane.connection.client().is_closed());
         let pooled_session = pool
             .get()
             .await
             .map_err(|error| pool_error(error, self.settings.connection.connect_timeout.value))?;
-        Ok(Lane::from_conn(Conn::Pooled(pooled_session)))
+        Ok(Lane::from_connection(Connection::Pooled(pooled_session)))
     }
 
     async fn reuse_pinned(&self) -> Option<Lane> {
         let mut pinned = self.pinned.lock().await;
-        let position = pinned
-            .iter()
-            .position(|lane| lane.cursors.len() < CURSOR_CAP && !lane.conn.client().is_closed())?;
+        let position = pinned.iter().position(|lane| {
+            lane.cursors.len() < CURSOR_CAP && !lane.connection.client().is_closed()
+        })?;
         Some(pinned.remove(position))
     }
 
@@ -694,7 +694,7 @@ impl Engine {
             .lock()
             .await
             .lane
-            .conn
+            .connection
             .session()
             .details
             .clone()
@@ -704,14 +704,14 @@ impl Engine {
         self.role
             .get_or_try_init(|| async {
                 let primary = self.primary.lock().await;
-                RoleProfile::load(primary.lane.conn.client()).await
+                RoleProfile::load(primary.lane.connection.client()).await
             })
             .await
     }
 
     pub async fn is_alive(&self) -> bool {
         let Some(pool) = &self.pool else {
-            return self.primary.lock().await.lane.conn.is_alive().await;
+            return self.primary.lock().await.lane.connection.is_alive().await;
         };
         if pool.get().await.is_err() {
             return false;
@@ -900,7 +900,7 @@ impl Engine {
 
     async fn ensure_progress_lane(&self, slot: &mut Option<Lane>) -> Result<()> {
         let alive = match slot {
-            Some(lane) => !lane.conn.client().is_closed(),
+            Some(lane) => !lane.connection.client().is_closed(),
             None => false,
         };
         if alive {
@@ -919,7 +919,7 @@ impl Engine {
     ) -> Result<Vec<tokio_postgres::Row>> {
         if self.pool.is_some() {
             let mut lane = self.checkout().await?;
-            let _tracked = self.track(lane.conn.session())?;
+            let _tracked = self.track(lane.connection.session())?;
             return catalog_on_lane(&mut lane, self.transaction_prefix(), sql, params).await;
         }
         let mut slot = self.progress.lock().await;
@@ -927,7 +927,7 @@ impl Engine {
         let lane = slot.as_mut().ok_or_else(|| Error::ProtocolFailed {
             detail: "the progress connection is missing".to_owned(),
         })?;
-        let _tracked = self.track(lane.conn.session())?;
+        let _tracked = self.track(lane.connection.session())?;
         catalog_on_lane(lane, self.transaction_prefix(), sql, params).await
     }
 
@@ -952,7 +952,7 @@ impl Engine {
 
     async fn ensure_secondary(&self, slot: &mut Option<Lane>) -> Result<()> {
         let alive = match slot {
-            Some(lane) => lane.conn.is_alive().await,
+            Some(lane) => lane.connection.is_alive().await,
             None => false,
         };
         if alive {
@@ -1003,7 +1003,7 @@ impl Engine {
         let expiry = self.settings.limits.cursor_expiry.value;
         let mut hold = self.read_hold().await?;
         let lane = hold.lane()?;
-        let _tracked = self.track(lane.conn.session())?;
+        let _tracked = self.track(lane.connection.session())?;
         let read = read_on_lane(lane, self.transaction_prefix(), sql, None, caps, expiry).await;
         self.release_hold(hold).await;
         read
@@ -1020,7 +1020,7 @@ impl Engine {
         let owner = should_keep_cursor.then_some(principal);
         let mut hold = self.read_hold().await?;
         let lane = hold.lane()?;
-        let _tracked = self.track(lane.conn.session())?;
+        let _tracked = self.track(lane.connection.session())?;
         let read = read_on_lane(lane, self.transaction_prefix(), sql, owner, caps, expiry).await;
         self.release_hold(hold).await;
         read
@@ -1033,7 +1033,7 @@ impl Engine {
             sweep_expired(&mut primary.lane).await?;
             if primary.lane.cursors.contains_key(id) {
                 check_cursor_owner(&primary.lane, id, principal)?;
-                let _tracked = self.track(primary.lane.conn.session())?;
+                let _tracked = self.track(primary.lane.connection.session())?;
                 return fetch_on_lane(&mut primary.lane, id, caps, expiry).await;
             }
         }
@@ -1041,7 +1041,7 @@ impl Engine {
             sweep_expired(lane).await?;
             if lane.cursors.contains_key(id) {
                 check_cursor_owner(lane, id, principal)?;
-                let _tracked = self.track(lane.conn.session())?;
+                let _tracked = self.track(lane.connection.session())?;
                 return fetch_on_lane(lane, id, caps, expiry).await;
             }
         }
@@ -1052,7 +1052,7 @@ impl Engine {
                 check_cursor_owner(lane, id, principal)?;
             }
             let mut lane = pinned.remove(position);
-            let _tracked = self.track(lane.conn.session())?;
+            let _tracked = self.track(lane.connection.session())?;
             let page = fetch_on_lane(&mut lane, id, caps, expiry).await;
             if !lane.cursors.is_empty() {
                 pinned.push(lane);
@@ -1073,7 +1073,7 @@ impl Engine {
         Box::pin(async move {
             let mut hold = self.read_hold().await?;
             let lane = hold.lane()?;
-            let _tracked = self.track(lane.conn.session())?;
+            let _tracked = self.track(lane.connection.session())?;
             let catalog_read = catalog_on_lane(lane, self.transaction_prefix(), sql, params).await;
             self.release_hold(hold).await;
             catalog_read
@@ -1081,7 +1081,7 @@ impl Engine {
     }
 
     async fn ensure_alive(&self, primary: &mut Primary) -> Result<()> {
-        if primary.lane.conn.is_alive().await {
+        if primary.lane.connection.is_alive().await {
             return Ok(());
         }
         tracing::warn!("the database connection was lost; reconnecting once");
@@ -1116,12 +1116,12 @@ impl Engine {
             let reason = handle.expiry_reason(now);
             self.note_ended(&handle.id, &handle.principal, HandleState::Expired, reason);
             self.note_closed(&mut primary.closed, handle.id, HandleState::Expired);
-            if primary.lane.conn.client().is_closed() {
+            if primary.lane.connection.client().is_closed() {
                 return Ok(());
             }
             primary
                 .lane
-                .conn
+                .connection
                 .client()
                 .batch_execute("ROLLBACK")
                 .await
@@ -1196,10 +1196,10 @@ impl Engine {
             });
         }
         rollback_all(&mut primary.lane).await?;
-        let _tracked = self.track(primary.lane.conn.session())?;
+        let _tracked = self.track(primary.lane.connection.session())?;
         primary
             .lane
-            .conn
+            .connection
             .client()
             .batch_execute(&begin_statement(self.transaction_prefix()))
             .await
@@ -1231,7 +1231,7 @@ impl Engine {
         }
         let mut primary = self.primary.lock().await;
         self.expire_write_handle(&mut primary).await?;
-        if primary.lane.conn.client().is_closed()
+        if primary.lane.connection.client().is_closed()
             && let Some(handle) = primary.write_handle.take()
         {
             self.note_ended(
@@ -1286,15 +1286,15 @@ impl Engine {
             let mut primary = self.primary.lock().await;
             self.expire_write_handle(&mut primary).await?;
             Self::check_handle(&mut primary, id, principal)?;
-            let _tracked = self.track(primary.lane.conn.session())?;
-            if primary.lane.conn.client().is_closed() {
+            let _tracked = self.track(primary.lane.connection.session())?;
+            if primary.lane.connection.client().is_closed() {
                 if let Some(handle) = primary.write_handle.take() {
                     self.note_closed(&mut primary.closed, handle.id, HandleState::Lost);
                 }
                 return Err(lost_handle(id));
             }
             let outcome = finish_block(
-                primary.lane.conn.client(),
+                primary.lane.connection.client(),
                 self.commit_probe(),
                 id,
                 statement,
@@ -1315,7 +1315,7 @@ impl Engine {
                     Ok(handle_status)
                 }
                 Err(error) => {
-                    let settled_state = if primary.lane.conn.client().is_closed() {
+                    let settled_state = if primary.lane.connection.client().is_closed() {
                         HandleState::Lost
                     } else {
                         HandleState::RolledBack
@@ -1348,10 +1348,10 @@ impl Engine {
         let mut primary = self.primary.lock().await;
         self.expire_write_handle(&mut primary).await?;
         Self::check_handle(&mut primary, id, principal)?;
-        let _tracked = self.track(primary.lane.conn.session())?;
+        let _tracked = self.track(primary.lane.connection.session())?;
         primary
             .lane
-            .conn
+            .connection
             .client()
             .batch_execute(&statement)
             .await
@@ -1383,10 +1383,10 @@ impl Engine {
             let handle = Self::check_handle(&mut primary, id, principal)?;
             check_savepoint(handle, id, name)?;
         }
-        let _tracked = self.track(primary.lane.conn.session())?;
+        let _tracked = self.track(primary.lane.connection.session())?;
         primary
             .lane
-            .conn
+            .connection
             .client()
             .batch_execute(&statement)
             .await
@@ -1456,22 +1456,22 @@ impl Engine {
             let mut primary = self.primary.lock().await;
             self.expire_write_handle(&mut primary).await?;
             Self::check_handle(&mut primary, id, principal)?;
-            let _tracked = self.track(primary.lane.conn.session())?;
-            if primary.lane.conn.client().is_closed() {
+            let _tracked = self.track(primary.lane.connection.session())?;
+            if primary.lane.connection.client().is_closed() {
                 self.drop_lost_write_handle(&mut primary);
                 return Err(lost_handle(id));
             }
-            report_backend_pid(primary.lane.conn.client(), backend_pid).await;
+            report_backend_pid(primary.lane.connection.client(), backend_pid).await;
             let call = timeout.map(|per_call| (Instant::now(), per_call));
             let statement = timed(
-                primary.lane.conn.session(),
+                primary.lane.connection.session(),
                 self.timeout_plan(timeout),
                 true,
-                || guarded_statement(primary.lane.conn.client(), sql, caps),
+                || guarded_statement(primary.lane.connection.client(), sql, caps),
             )
             .await;
             let expiry = self.settings.limits.handle_expiry.value;
-            if primary.lane.conn.client().is_closed() {
+            if primary.lane.connection.client().is_closed() {
                 self.drop_lost_write_handle(&mut primary);
             } else if let Ok(handle) = Self::check_handle(&mut primary, id, principal) {
                 if statement.is_ok() {
@@ -1483,10 +1483,10 @@ impl Engine {
         }
         if self.pool.is_some() {
             let lane = self.checkout().await?;
-            let _tracked = self.track(lane.conn.session())?;
-            report_backend_pid(lane.conn.client(), backend_pid).await;
+            let _tracked = self.track(lane.connection.session())?;
+            report_backend_pid(lane.connection.client(), backend_pid).await;
             return autocommit(
-                lane.conn.session(),
+                lane.connection.session(),
                 self.commit_probe(),
                 self.transaction_prefix(),
                 self.timeout_plan(timeout),
@@ -1508,10 +1508,10 @@ impl Engine {
         sweep_expired(&mut primary.lane).await?;
         finish_if_idle(&mut primary.lane).await?;
         if !primary.lane.is_in_read_transaction {
-            let _tracked = self.track(primary.lane.conn.session())?;
-            report_backend_pid(primary.lane.conn.client(), backend_pid).await;
+            let _tracked = self.track(primary.lane.connection.session())?;
+            report_backend_pid(primary.lane.connection.client(), backend_pid).await;
             return autocommit(
-                primary.lane.conn.session(),
+                primary.lane.connection.session(),
                 self.commit_probe(),
                 self.transaction_prefix(),
                 self.timeout_plan(timeout),
@@ -1536,10 +1536,10 @@ impl Engine {
                     .to_owned(),
             });
         }
-        let _tracked = self.track(lane.conn.session())?;
-        report_backend_pid(lane.conn.client(), backend_pid).await;
+        let _tracked = self.track(lane.connection.session())?;
+        report_backend_pid(lane.connection.client(), backend_pid).await;
         autocommit(
-            lane.conn.session(),
+            lane.connection.session(),
             self.commit_probe(),
             self.transaction_prefix(),
             self.timeout_plan(timeout),
@@ -1585,9 +1585,9 @@ impl Engine {
                 }
             }
         }
-        let _tracked = self.track(primary.lane.conn.session())?;
+        let _tracked = self.track(primary.lane.connection.session())?;
         let rows = copy_in_on(
-            primary.lane.conn.client(),
+            primary.lane.connection.client(),
             self.commit_probe(),
             self.transaction_prefix(),
             handle.is_some(),
@@ -1607,7 +1607,7 @@ impl Engine {
     pub async fn copy_out(&self, sql: &str, byte_cap: usize) -> Result<(Vec<u8>, bool)> {
         let mut hold = self.read_hold().await?;
         let lane = hold.lane()?;
-        let _tracked = self.track(lane.conn.session())?;
+        let _tracked = self.track(lane.connection.session())?;
         let copy = copy_out_on_lane(lane, self.transaction_prefix(), sql, byte_cap).await;
         self.release_hold(hold).await;
         copy
@@ -1616,9 +1616,14 @@ impl Engine {
     pub async fn run_and_rollback(&self, sql: &str, caps: Caps) -> Result<ResultSet> {
         if self.pool.is_some() {
             let lane = self.checkout().await?;
-            let _tracked = self.track(lane.conn.session())?;
-            return run_then_rollback(lane.conn.client(), self.transaction_prefix(), sql, caps)
-                .await;
+            let _tracked = self.track(lane.connection.session())?;
+            return run_then_rollback(
+                lane.connection.client(),
+                self.transaction_prefix(),
+                sql,
+                caps,
+            )
+            .await;
         }
         let mut primary = self.primary.lock().await;
         self.expire_write_handle(&mut primary).await?;
@@ -1633,9 +1638,9 @@ impl Engine {
         sweep_expired(&mut primary.lane).await?;
         finish_if_idle(&mut primary.lane).await?;
         if !primary.lane.is_in_read_transaction {
-            let _tracked = self.track(primary.lane.conn.session())?;
+            let _tracked = self.track(primary.lane.connection.session())?;
             return run_then_rollback(
-                primary.lane.conn.client(),
+                primary.lane.connection.client(),
                 self.transaction_prefix(),
                 sql,
                 caps,
@@ -1656,8 +1661,14 @@ impl Engine {
                 state: "open on both connections; close a cursor or let it expire first".to_owned(),
             });
         }
-        let _tracked = self.track(lane.conn.session())?;
-        run_then_rollback(lane.conn.client(), self.transaction_prefix(), sql, caps).await
+        let _tracked = self.track(lane.connection.session())?;
+        run_then_rollback(
+            lane.connection.client(),
+            self.transaction_prefix(),
+            sql,
+            caps,
+        )
+        .await
     }
 
     pub async fn release_everything(&self) -> Result<()> {
@@ -1665,8 +1676,13 @@ impl Engine {
         {
             let mut primary = self.primary.lock().await;
             if let Some(handle) = primary.write_handle.take() {
-                if !primary.lane.conn.client().is_closed() {
-                    let _ = primary.lane.conn.client().batch_execute("ROLLBACK").await;
+                if !primary.lane.connection.client().is_closed() {
+                    let _ = primary
+                        .lane
+                        .connection
+                        .client()
+                        .batch_execute("ROLLBACK")
+                        .await;
                 }
                 self.note_ended(
                     &handle.id,
@@ -1676,14 +1692,14 @@ impl Engine {
                 );
                 self.note_closed(&mut primary.closed, handle.id, HandleState::RolledBack);
             }
-            if primary.lane.conn.client().is_closed() {
+            if primary.lane.connection.client().is_closed() {
                 primary.lane.forget_state();
             } else if let Err(error) = rollback_all(&mut primary.lane).await {
                 failure = Some(error);
             }
         }
         if let Some(lane) = self.secondary.lock().await.as_mut() {
-            if lane.conn.client().is_closed() {
+            if lane.connection.client().is_closed() {
                 lane.forget_state();
             } else if let Err(error) = rollback_all(lane).await {
                 failure.get_or_insert(error);
@@ -1692,7 +1708,7 @@ impl Engine {
         *self.progress.lock().await = None;
         let mut pinned_lanes = self.pinned.lock().await;
         for lane in pinned_lanes.iter_mut() {
-            if lane.conn.client().is_closed() {
+            if lane.connection.client().is_closed() {
                 lane.forget_state();
             } else {
                 let _ = rollback_all(lane).await;
@@ -1704,8 +1720,13 @@ impl Engine {
             let open_handles: Vec<(String, PooledSlot)> = handles.open.drain().collect();
             for (id, slot) in open_handles {
                 let held = slot.held.lock().await;
-                if !held.lane.conn.client().is_closed() {
-                    let _ = held.lane.conn.client().batch_execute("ROLLBACK").await;
+                if !held.lane.connection.client().is_closed() {
+                    let _ = held
+                        .lane
+                        .connection
+                        .client()
+                        .batch_execute("ROLLBACK")
+                        .await;
                 }
                 self.note_ended(
                     &id,
@@ -1736,7 +1757,7 @@ impl Engine {
         for (id, guard) in expired_guards {
             handles.open.remove(&id);
             let reason = guard.handle.expiry_reason(now);
-            roll_back_ignoring_failure(guard.lane.conn.client()).await;
+            roll_back_ignoring_failure(guard.lane.connection.client()).await;
             self.note_ended(&id, &guard.handle.principal, HandleState::Expired, reason);
             self.note_closed(&mut handles.closed, id, HandleState::Expired);
         }
@@ -1772,8 +1793,8 @@ impl Engine {
             }
         }
         let lane = self.checkout().await?;
-        let _tracked = self.track(lane.conn.session())?;
-        lane.conn
+        let _tracked = self.track(lane.connection.session())?;
+        lane.connection
             .client()
             .batch_execute(&begin_statement(self.transaction_prefix()))
             .await
@@ -1782,7 +1803,7 @@ impl Engine {
         let handle_status = Self::describe_handle(&handle);
         let mut handles = self.pooled_handles.lock().await;
         if let Some(open) = Self::open_handle_for(&handles, principal) {
-            roll_back_ignoring_failure(lane.conn.client()).await;
+            roll_back_ignoring_failure(lane.connection.client()).await;
             return Err(second_handle(open));
         }
         handles.open.insert(
@@ -1806,7 +1827,7 @@ impl Engine {
             }
         };
         let guard = held.lock().await;
-        if guard.lane.conn.client().is_closed() {
+        if guard.lane.connection.client().is_closed() {
             drop(guard);
             self.pooled_lose(id).await;
             return Err(lost_handle(id));
@@ -1877,17 +1898,22 @@ impl Engine {
             });
         };
         let guard = held.lock().await;
-        if guard.lane.conn.client().is_closed() {
+        if guard.lane.connection.client().is_closed() {
             drop(guard);
             let mut handles = self.pooled_handles.lock().await;
             self.note_closed(&mut handles.closed, id.to_owned(), HandleState::Lost);
             return Err(lost_handle(id));
         }
-        let _tracked = self.track(guard.lane.conn.session())?;
-        let outcome =
-            finish_block(guard.lane.conn.client(), self.commit_probe(), id, statement).await;
+        let _tracked = self.track(guard.lane.connection.session())?;
+        let outcome = finish_block(
+            guard.lane.connection.client(),
+            self.commit_probe(),
+            id,
+            statement,
+        )
+        .await;
         let mut handle_status = Self::describe_handle(&guard.handle);
-        let is_closed = guard.lane.conn.client().is_closed();
+        let is_closed = guard.lane.connection.client().is_closed();
         drop(guard);
         let mut handles = self.pooled_handles.lock().await;
         match outcome {
@@ -1924,15 +1950,15 @@ impl Engine {
         let held = self.pooled_lookup(id, principal).await?;
         let mut guard = held.lock().await;
         check(&guard.handle)?;
-        if guard.lane.conn.client().is_closed() {
+        if guard.lane.connection.client().is_closed() {
             drop(guard);
             self.pooled_lose(id).await;
             return Err(lost_handle(id));
         }
-        let _tracked = self.track(guard.lane.conn.session())?;
+        let _tracked = self.track(guard.lane.connection.session())?;
         guard
             .lane
-            .conn
+            .connection
             .client()
             .batch_execute(statement)
             .await
@@ -1954,22 +1980,22 @@ impl Engine {
     ) -> Result<ResultSet> {
         let held = self.pooled_lookup(id, principal).await?;
         let mut guard = held.lock().await;
-        if guard.lane.conn.client().is_closed() {
+        if guard.lane.connection.client().is_closed() {
             drop(guard);
             self.pooled_lose(id).await;
             return Err(lost_handle(id));
         }
-        let _tracked = self.track(guard.lane.conn.session())?;
-        let client = guard.lane.conn.client();
+        let _tracked = self.track(guard.lane.connection.session())?;
+        let client = guard.lane.connection.client();
         let call = timeout.map(|per_call| (Instant::now(), per_call));
         let statement = timed(
-            guard.lane.conn.session(),
+            guard.lane.connection.session(),
             self.timeout_plan(timeout),
             true,
             || guarded_statement(client, sql, caps),
         )
         .await;
-        if guard.lane.conn.client().is_closed() {
+        if guard.lane.connection.client().is_closed() {
             drop(guard);
             self.pooled_lose(id).await;
         } else {
@@ -1992,9 +2018,9 @@ impl Engine {
     ) -> Result<u64> {
         let Some(id) = handle else {
             let lane = self.checkout().await?;
-            let _tracked = self.track(lane.conn.session())?;
+            let _tracked = self.track(lane.connection.session())?;
             return copy_in_on(
-                lane.conn.client(),
+                lane.connection.client(),
                 self.commit_probe(),
                 self.transaction_prefix(),
                 false,
@@ -2005,14 +2031,14 @@ impl Engine {
         };
         let held = self.pooled_lookup(id, principal).await?;
         let mut guard = held.lock().await;
-        if guard.lane.conn.client().is_closed() {
+        if guard.lane.connection.client().is_closed() {
             drop(guard);
             self.pooled_lose(id).await;
             return Err(lost_handle(id));
         }
-        let _tracked = self.track(guard.lane.conn.session())?;
+        let _tracked = self.track(guard.lane.connection.session())?;
         let rows = copy_in_on(
-            guard.lane.conn.client(),
+            guard.lane.connection.client(),
             self.commit_probe(),
             self.transaction_prefix(),
             true,
@@ -2306,16 +2332,16 @@ async fn catalog_on_lane(
 ) -> Result<Vec<tokio_postgres::Row>> {
     if transaction_prefix.is_none() {
         if lane.is_in_read_transaction {
-            let client = lane.conn.client();
+            let client = lane.connection.client();
             let outcome = guarded(client, || query_rows(client, sql, params)).await;
             settle_lane(lane, &outcome).await;
             return outcome;
         }
-        return query_rows(lane.conn.client(), sql, params).await;
+        return query_rows(lane.connection.client(), sql, params).await;
     }
     sweep_expired(lane).await?;
     begin_read(lane, transaction_prefix).await?;
-    let client = lane.conn.client();
+    let client = lane.connection.client();
     let outcome = guarded(client, || query_rows(client, sql, params)).await;
     settle_lane(lane, &outcome).await;
     outcome
@@ -2326,7 +2352,7 @@ fn block_aborted(error: &Error) -> bool {
 }
 
 async fn settle_lane<T>(lane: &mut Lane, outcome: &Result<T>) {
-    if lane.conn.client().is_closed() {
+    if lane.connection.client().is_closed() {
         lane.forget_state();
         return;
     }
@@ -2486,7 +2512,7 @@ async fn copy_out_on_lane(
 ) -> Result<(Vec<u8>, bool)> {
     sweep_expired(lane).await?;
     begin_read(lane, transaction_prefix).await?;
-    let session = lane.conn.session();
+    let session = lane.connection.session();
     let outcome = guarded(&session.client, || async {
         let stream = session
             .client
@@ -2574,7 +2600,7 @@ async fn read_on_lane(
     begin_read(lane, transaction_prefix).await?;
     let outcome = match owner {
         Some(principal) => read_through_cursor(lane, sql, principal, caps, expiry).await,
-        None => guarded_statement(lane.conn.client(), sql, caps)
+        None => guarded_statement(lane.connection.client(), sql, caps)
             .await
             .map(|mut rows| {
                 rows.rows_affected = None;
@@ -2602,7 +2628,7 @@ async fn fetch_on_lane(
     let estimate = cursor.estimate;
     let mut pending_rows = std::mem::take(&mut cursor.pending_rows);
     let shared = lane.cursors.len() > 1;
-    let client = lane.conn.client();
+    let client = lane.connection.client();
     let page = if shared {
         guarded(client, || {
             page_from_cursor(client, &name, &mut pending_rows, columns, caps)
@@ -2613,7 +2639,7 @@ async fn fetch_on_lane(
     };
     let (collector, has_more) = match page {
         Ok(page) => page,
-        Err(error) if shared && !lane.conn.client().is_closed() => {
+        Err(error) if shared && !lane.connection.client().is_closed() => {
             close_cursor_now(lane, id).await?;
             return Err(error);
         }
@@ -2644,7 +2670,7 @@ async fn read_through_cursor(
     caps: Caps,
     expiry: Duration,
 ) -> Result<ResultSet> {
-    let client = &lane.conn.client();
+    let client = &lane.connection.client();
     client
         .batch_execute(&format!("SAVEPOINT {SAVEPOINT_NAME}"))
         .await
@@ -2678,7 +2704,7 @@ async fn read_through_cursor(
     }
     let mut pending_rows = VecDeque::new();
     let page = page_from_cursor(
-        lane.conn.client(),
+        lane.connection.client(),
         &name,
         &mut pending_rows,
         columns.clone(),
@@ -2734,7 +2760,7 @@ async fn begin_read(lane: &mut Lane, transaction_prefix: Option<&str>) -> Result
         }
         None => "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY".to_owned(),
     };
-    lane.conn
+    lane.connection
         .client()
         .batch_execute(&statement)
         .await
@@ -2758,7 +2784,7 @@ async fn rollback_all(lane: &mut Lane) -> Result<()> {
     lane.cursors.clear();
     if lane.is_in_read_transaction {
         lane.is_in_read_transaction = false;
-        lane.conn
+        lane.connection
             .client()
             .batch_execute("ROLLBACK")
             .await
@@ -2777,7 +2803,7 @@ async fn finish_if_idle(lane: &mut Lane) -> Result<()> {
 async fn close_cursor_now(lane: &mut Lane, id: &str) -> Result<()> {
     if let Some(cursor) = lane.cursors.remove(id) {
         let closed = lane
-            .conn
+            .connection
             .client()
             .batch_execute(&format!("CLOSE {}", cursor.name))
             .await;
@@ -2791,7 +2817,7 @@ async fn close_cursor_now(lane: &mut Lane, id: &str) -> Result<()> {
 async fn prune_pinned(pinned_lanes: &mut Vec<Lane>) -> usize {
     let mut swept = 0;
     for lane in pinned_lanes.iter_mut() {
-        if lane.conn.client().is_closed() {
+        if lane.connection.client().is_closed() {
             lane.forget_state();
             continue;
         }
@@ -2808,7 +2834,7 @@ async fn prune_pinned(pinned_lanes: &mut Vec<Lane>) -> usize {
             lane.forget_state();
         }
     }
-    pinned_lanes.retain(|lane| !lane.cursors.is_empty() && !lane.conn.client().is_closed());
+    pinned_lanes.retain(|lane| !lane.cursors.is_empty() && !lane.connection.client().is_closed());
     swept
 }
 

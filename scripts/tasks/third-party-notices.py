@@ -31,7 +31,7 @@ def generated_date():
 
 def run_cargo(root, command):
     try:
-        result = subprocess.run(
+        completed = subprocess.run(
             command,
             cwd=str(root),
             stdout=subprocess.PIPE,
@@ -44,14 +44,14 @@ def run_cargo(root, command):
     except OSError as error:
         sys.stderr.write(f"error: could not run {command[0]}: {error}\n")
         raise SystemExit(1)
-    if result.returncode != 0:
-        if result.stderr:
-            sys.stderr.write(result.stderr)
+    if completed.returncode != 0:
+        if completed.stderr:
+            sys.stderr.write(completed.stderr)
         else:
-            sys.stderr.write(f"error: {command[0]} failed with exit {result.returncode}\n")
-        raise SystemExit(result.returncode)
+            sys.stderr.write(f"error: {command[0]} failed with exit {completed.returncode}\n")
+        raise SystemExit(completed.returncode)
     try:
-        return json.loads(result.stdout)
+        return json.loads(completed.stdout)
     except json.JSONDecodeError as error:
         sys.stderr.write(f"error: {command[0]} returned invalid JSON: {error}\n")
         raise SystemExit(1)
@@ -160,8 +160,8 @@ def direct_pairs(about, lock_packages):
 
 def normalized_license(entry):
     package = entry["package"]
-    value = package.get("license") or entry.get("license") or "Unknown"
-    return " ".join(str(value).split())
+    license_expression = package.get("license") or entry.get("license") or "Unknown"
+    return " ".join(str(license_expression).split())
 
 
 def is_notice_file(path):
@@ -180,9 +180,9 @@ def copyright_line(package, license_indexes, license_entries):
                 cleaned = re.sub(
                     r"^[^A-Za-z0-9]*copyright\b[\s:.-]*", "", line, flags=re.IGNORECASE
                 ).strip()
-                value = cleaned or line
-                if value not in lines:
-                    lines.append(value)
+                copyright_holder = cleaned or line
+                if copyright_holder not in lines:
+                    lines.append(copyright_holder)
                 if len(lines) == 3:
                     break
         if len(lines) == 3:
@@ -196,12 +196,12 @@ def copyright_line(package, license_indexes, license_entries):
 
 
 def render(about, lock_packages, output_name):
-    third_party = []
+    third_party_crates = []
     for entry in about.get("crates", []):
         package = entry["package"]
         if package.get("source") is None:
             continue
-        third_party.append(entry)
+        third_party_crates.append(entry)
     direct = direct_pairs(about, lock_packages)
     license_entries = []
     crate_licenses = {}
@@ -245,9 +245,9 @@ def render(about, lock_packages, output_name):
         )
     for license_id in sorted(counts, key=lambda key: (-len(counts[key]), str(names[key]))):
         lines.append(f"- {names[license_id]} ({license_id}): {len(counts[license_id])} crates")
-    lines.extend(["", f"Third-party components ({len(third_party)})", ""])
+    lines.extend(["", f"Third-party components ({len(third_party_crates)})", ""])
     for entry in sorted(
-        third_party, key=lambda item: (item["package"]["name"], item["package"]["version"])
+        third_party_crates, key=lambda item: (item["package"]["name"], item["package"]["version"])
     ):
         package = entry["package"]
         name = package["name"]
@@ -316,16 +316,16 @@ def main():
     root = Path(__file__).resolve().parents[2]
     about = run_cargo_about(root)
     lock_packages = parse_lock(root / "Cargo.lock")
-    output = Path(args.output)
-    if not output.is_absolute():
-        output = root / output
+    output_path = Path(args.output)
+    if not output_path.is_absolute():
+        output_path = root / output_path
     try:
-        output.write_text(
-            render(about, lock_packages, output.name),
+        output_path.write_text(
+            render(about, lock_packages, output_path.name),
             encoding="utf-8",
         )
     except OSError as error:
-        sys.stderr.write(f"error: could not write {output}: {error}\n")
+        sys.stderr.write(f"error: could not write {output_path}: {error}\n")
         raise SystemExit(1)
     if args.licenses:
         licenses = Path(args.licenses)

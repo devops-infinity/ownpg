@@ -101,6 +101,20 @@ The first command prints the plan and its id. The approval and the exact version
 
 It ends with `released X.Y.Z`.
 
+### Release from Linux
+
+Linux cannot build every target. `dist` refuses the two macOS ones there, and the C code of `pg_query` builds for Windows ARM64 only on Windows. Set `OWNPG_ALLOW_PARTIAL=1` for `scripts/rehearse.sh` and for both `cut` commands, and send the targets that did build. Then let the workflow build all eight on their own systems, fill both GitHub releases, sign the new checksums, and push the Homebrew formula again:
+
+```bash
+gh workflow run release-platforms.yml --repo devops-infinity/ownpg -f version=X.Y.Z -f tag=vX.Y.Z
+```
+
+Start it right after `cut` ends. Until it is done, the installers offer files that the release does not have yet. It replaces the files of the release, so for the next step download `server.json` from the release instead of the one in `target/distrib`:
+
+```bash
+gh release download vX.Y.Z --repo devops-infinity/ownpg --pattern server.json --dir target/registry
+```
+
 ### 4. Publish to the MCP Registry
 
 Do this by hand after the release. The browser login (`mcp-publisher login github` on its own) grants only your personal namespace, so it cannot publish `io.github.devops-infinity/ownpg`. Log in with a token instead:

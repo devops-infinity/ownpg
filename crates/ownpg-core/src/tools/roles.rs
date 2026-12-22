@@ -476,7 +476,7 @@ async fn grant_target_object(
     call: &Call,
     args: &GrantArgs,
     schema: &str,
-    privileges: &str,
+    privileges_sql: &str,
 ) -> Result<String> {
     let named = |kind: &str| -> Result<String> {
         if args.names.is_empty() {
@@ -529,7 +529,7 @@ async fn grant_target_object(
         )),
         GrantTarget::Parameter => {
             identifier_list("names", &args.names)?;
-            let touches_settings = privileges.split(',').any(|privilege| {
+            let touches_settings = privileges_sql.split(',').any(|privilege| {
                 matches!(
                     privilege.trim().to_ascii_uppercase().as_str(),
                     "SET" | "ALTER SYSTEM"
@@ -551,13 +551,13 @@ async fn grant_target_object(
 
 fn grant_statement(
     args: &GrantArgs,
-    privileges: &str,
+    privileges_sql: &str,
     target_object: &str,
-    roles: &str,
+    roles_sql: &str,
 ) -> (String, &'static [&'static str]) {
     (
         format!(
-            "GRANT {privileges} ON {target_object} TO {roles}{}",
+            "GRANT {privileges_sql} ON {target_object} TO {roles_sql}{}",
             if args.with_grant_option {
                 " WITH GRANT OPTION"
             } else {
@@ -570,13 +570,13 @@ fn grant_statement(
 
 fn revoke_statement(
     args: &GrantArgs,
-    privileges: &str,
+    privileges_sql: &str,
     target_object: &str,
-    roles: &str,
+    roles_sql: &str,
 ) -> (String, &'static [&'static str]) {
     (
         format!(
-            "REVOKE {}{privileges} ON {target_object} FROM {roles}{}",
+            "REVOKE {}{privileges_sql} ON {target_object} FROM {roles_sql}{}",
             if args.with_grant_option {
                 "GRANT OPTION FOR "
             } else {
@@ -590,26 +590,26 @@ fn revoke_statement(
 
 fn default_grant_statement(
     args: &GrantArgs,
-    privileges: &str,
-    roles: &str,
+    privileges_sql: &str,
+    roles_sql: &str,
     schema: &str,
 ) -> Result<(String, &'static [&'static str])> {
-    default_privileges_statement(args, privileges, roles, schema, true)
+    default_privileges_statement(args, privileges_sql, roles_sql, schema, true)
 }
 
 fn default_revoke_statement(
     args: &GrantArgs,
-    privileges: &str,
-    roles: &str,
+    privileges_sql: &str,
+    roles_sql: &str,
     schema: &str,
 ) -> Result<(String, &'static [&'static str])> {
-    default_privileges_statement(args, privileges, roles, schema, false)
+    default_privileges_statement(args, privileges_sql, roles_sql, schema, false)
 }
 
 fn default_privileges_statement(
     args: &GrantArgs,
-    privileges: &str,
-    roles: &str,
+    privileges_sql: &str,
+    roles_sql: &str,
     schema: &str,
     is_grant: bool,
 ) -> Result<(String, &'static [&'static str])> {
@@ -634,11 +634,11 @@ fn default_privileges_statement(
     };
     let sql = if is_grant {
         format!(
-            "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA {schema} GRANT {privileges} ON {kind} TO {roles}"
+            "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA {schema} GRANT {privileges_sql} ON {kind} TO {roles_sql}"
         )
     } else {
         format!(
-            "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA {schema} REVOKE {privileges} ON {kind} FROM {roles}"
+            "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA {schema} REVOKE {privileges_sql} ON {kind} FROM {roles_sql}"
         )
     };
     Ok((sql, &["AlterDefaultPrivilegesStmt"]))
@@ -648,20 +648,24 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let scoped = call.settings().schema.value.clone();
         let schema = quote_identifier(&scoped);
-        let privileges = privilege_list(
+        let privileges_sql = privilege_list(
             &args.privileges,
             call.engine().features().supports_maintain_privilege(),
         )?;
-        let roles = role_list(&args.roles)?;
-        let target_object = grant_target_object(&call, &args, &schema, &privileges).await?;
+        let roles_sql = role_list(&args.roles)?;
+        let target_object = grant_target_object(&call, &args, &schema, &privileges_sql).await?;
         let (sql, kinds) = match args.operation {
-            GrantOperation::Grant => grant_statement(&args, &privileges, &target_object, &roles),
-            GrantOperation::Revoke => revoke_statement(&args, &privileges, &target_object, &roles),
+            GrantOperation::Grant => {
+                grant_statement(&args, &privileges_sql, &target_object, &roles_sql)
+            }
+            GrantOperation::Revoke => {
+                revoke_statement(&args, &privileges_sql, &target_object, &roles_sql)
+            }
             GrantOperation::DefaultGrant => {
-                default_grant_statement(&args, &privileges, &roles, &schema)?
+                default_grant_statement(&args, &privileges_sql, &roles_sql, &schema)?
             }
             GrantOperation::DefaultRevoke => {
-                default_revoke_statement(&args, &privileges, &roles, &schema)?
+                default_revoke_statement(&args, &privileges_sql, &roles_sql, &schema)?
             }
         };
         run_ddl(
