@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::output::emit;
+use crate::output::show_json;
 
 const LOCKFILE: &str = include_str!(concat!(env!("OUT_DIR"), "/Cargo.lock"));
 const LICENSES: &str = include_str!("sbom_licenses.json");
@@ -84,12 +84,8 @@ pub(crate) fn document() -> Value {
     })
 }
 
-pub(crate) fn print() -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(&document()).unwrap_or_default();
-    emit(|out| {
-        out.write_all(text.as_bytes())?;
-        out.write_all(b"\n")
-    })
+pub(crate) fn print() -> ownpg_core::Result<()> {
+    show_json(&document())
 }
 
 fn package_reference(package: &Locked) -> String {

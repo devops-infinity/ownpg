@@ -1,16 +1,16 @@
-use std::io::Write;
 use std::sync::Arc;
 
 use ownpg_core::audit::Transport;
-use ownpg_core::config::{Settings, Sources, resolve};
+use ownpg_core::config::{Sources, resolve};
 use ownpg_core::engine::Engine;
 use ownpg_core::identity::Principal;
 use ownpg_core::server::{Server, audit_sink, http, stdio};
-use ownpg_core::skill::{self, SkillChange, SkillTarget};
+use ownpg_core::skill::{self, SkillSwitch};
 use ownpg_core::{Error, ExitClass, Result};
 
 use crate::cli::{GlobalArgs, ServeArgs};
 use crate::context::{self, ProcessContext};
+use crate::output::tell;
 
 pub(crate) fn run(
     global: &GlobalArgs,
@@ -31,7 +31,7 @@ pub(crate) fn run(
         tracing::warn!(code = warning.code, "{}", warning.message);
     }
     let settings = Arc::new(settings);
-    install_skill_on_start(process, &settings);
+    install_skill_on_start(process);
     let ssh_hints = context::ssh_hints(&process.env);
     let principal = Principal::local(process.env.os_user());
     let runtime = if args.http {
@@ -49,8 +49,7 @@ pub(crate) fn run(
     let environment_token_text = process.env.var("OWNPG_BEARER_TOKENS").map(str::to_owned);
     let over_http = args.http;
     if !over_http && let Some(notice) = stdio::terminal_notice() {
-        let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(stderr, "{notice}");
+        tell(|page| page.sentence(notice));
     }
     let outcome = runtime.block_on(async move {
         let engine = if over_http {
@@ -128,42 +127,13 @@ pub(crate) fn run(
     outcome
 }
 
-fn install_skill_on_start(process: &ProcessContext, settings: &Settings) {
-    if !skill_auto_install_on(process, settings) {
-        return;
-    }
-    match skill::install(SkillTarget::Auto, process.env.home(), false) {
-        Ok(installed) => {
-            for install in installed {
-                if install.change != SkillChange::Unchanged {
-                    tracing::info!(
-                        file = %install.file.display(),
-                        "the agent skill was installed; the client reads it on its next start"
-                    );
-                }
-            }
+fn install_skill_on_start(process: &ProcessContext) {
+    let switch = SkillSwitch::read(&process.env, &process.paths.data_dir);
+    for notice in skill::install_on_start(process.env.home(), &switch) {
+        if notice.is_warning {
+            tracing::warn!("{}", notice.text);
+        } else {
+            tracing::info!("{}", notice.text);
         }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "the agent skill was not installed; run: ownpg skill install --to auto"
-            );
-        }
-    }
-}
-
-fn skill_auto_install_on(process: &ProcessContext, settings: &Settings) -> bool {
-    let is_off = |text: &str| matches!(text.trim(), "off" | "0" | "false");
-    if process
-        .env
-        .var("OWNPG_SKILL_AUTO_INSTALL")
-        .is_some_and(is_off)
-    {
-        return false;
-    }
-    let switch = settings.paths.data_dir.join("skill-auto-install");
-    match std::fs::read_to_string(switch) {
-        Ok(text) => !is_off(&text),
-        Err(_) => true,
     }
 }

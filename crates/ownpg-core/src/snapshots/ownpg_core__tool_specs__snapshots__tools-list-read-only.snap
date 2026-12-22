@@ -1288,7 +1288,7 @@ expression: tools
   {
     "name": "pg_explain",
     "title": "Explain a statement's plan",
-    "description": "Show the planner's execution plan for one statement. Options map onto EXPLAIN: analyze runs the statement and reports real timing, buffers adds buffer usage, settings adds non-default settings, wal adds WAL usage, generic_plan (PostgreSQL 16 and later) plans with parameters unbound, memory and serialize (PostgreSQL 17 and later) add planner memory and output serialization costs. The format is text or json. ANALYZE of a statement that writes is refused in read-only mode; in a mode that allows writes it runs inside a transaction that is rolled back.",
+    "description": "Show the planner's execution plan for one statement. Pass the statement alone in sql, without EXPLAIN or its options. Options map onto EXPLAIN: analyze runs the statement and reports real timing, buffers adds buffer usage, settings adds non-default settings, wal adds WAL usage, generic_plan (PostgreSQL 16 and later) plans with parameters unbound, memory and serialize (PostgreSQL 17 and later) add planner memory and output serialization costs. The format is text or json. It never runs a statement that writes: without analyze it shows the plan only, and analyze of one is refused and belongs to pg_explain_write.",
     "inputSchema": {
       "$defs": {
         "ExplainFormat": {
@@ -1312,7 +1312,7 @@ expression: tools
       "properties": {
         "analyze": {
           "default": false,
-          "description": "Run the statement and report actual timing.",
+          "description": "Run the read statement and report actual timing.",
           "type": "boolean"
         },
         "buffers": {
@@ -1719,6 +1719,67 @@ expression: tools
     },
     "annotations": {
       "title": "Report the connection and its settings",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "pg_masking_rules",
+    "title": "Read the column masking rules",
+    "description": "Read the column masking rules the operator stored in masking.json in the data directory. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. The rules mask every column of that name in results. A masked column may only be a plain output column under its own name; anywhere else a statement that uses it is refused with statement.refused.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "MaskRule": {
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "strategy": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "column",
+            "strategy"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "columns": {
+          "items": {
+            "$ref": "#/$defs/MaskRule"
+          },
+          "type": "array"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        },
+        "is_applied": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file",
+        "columns",
+        "is_applied",
+        "dry_run"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Read the column masking rules",
       "readOnlyHint": true,
       "destructiveHint": false,
       "idempotentHint": true,

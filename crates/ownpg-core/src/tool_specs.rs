@@ -91,6 +91,9 @@ impl ToolSpec {
         if !self.allowed_in(mode) {
             return false;
         }
+        if self.name == PG_MASKING_RULES_SET.name && !settings.allow_masking_changes.value {
+            return false;
+        }
         let group_loaded = match self.group {
             None => true,
             Some(group) => settings.loaded_groups().contains(&group),
@@ -156,6 +159,11 @@ pub const PG_DOCTOR: ToolSpec = read_tool(
     "Report the connection and its settings",
     ALL_MODES,
 );
+pub const PG_MASKING_RULES: ToolSpec = read_tool(
+    "pg_masking_rules",
+    "Read the column masking rules",
+    ALL_MODES,
+);
 pub const PG_TRIAGE: ToolSpec = read_tool(
     "pg_triage",
     "Diagnose the database with a bounded check plan",
@@ -167,10 +175,17 @@ pub const PG_INSERT: ToolSpec =
 pub const PG_UPDATE: ToolSpec =
     write_tool("pg_update", "Update rows", ToolGroup::Write, true, false);
 pub const PG_DELETE: ToolSpec =
-    write_tool("pg_delete", "Delete rows", ToolGroup::Write, true, true);
+    write_tool("pg_delete", "Delete rows", ToolGroup::Write, true, false);
 pub const PG_MERGE: ToolSpec = write_tool(
     "pg_merge",
     "Upsert rows with MERGE",
+    ToolGroup::Write,
+    true,
+    false,
+);
+pub const PG_EXPLAIN_WRITE: ToolSpec = write_tool(
+    "pg_explain_write",
+    "Measure a data-changing statement and roll it back",
     ToolGroup::Write,
     true,
     false,
@@ -251,7 +266,7 @@ pub const PG_PRIVILEGES: ToolSpec = write_tool(
     "pg_privileges",
     "List privileges or apply a template",
     ToolGroup::Roles,
-    false,
+    true,
     true,
 );
 
@@ -285,8 +300,13 @@ pub const PG_REFRESH: ToolSpec =
     maintenance_tool("pg_refresh", "Refresh a materialized view", false);
 pub const PG_VACUUM_NEEDS: ToolSpec =
     monitoring_tool("pg_vacuum_needs", "Report tables that need a vacuum");
-pub const PG_BACKEND: ToolSpec =
-    maintenance_tool("pg_backend", "Cancel or terminate a backend", true);
+pub const PG_BACKEND: ToolSpec = write_tool(
+    "pg_backend",
+    "Cancel or terminate a backend",
+    ToolGroup::Maintenance,
+    true,
+    false,
+);
 pub const PG_ACTIVITY: ToolSpec = monitoring_tool("pg_activity", "List running sessions");
 pub const PG_LOCKS: ToolSpec = monitoring_tool("pg_locks", "List lock waits and blockers");
 pub const PG_REPLICATION: ToolSpec = monitoring_tool("pg_replication", "Report replication state");
@@ -511,9 +531,9 @@ pub const PG_APPROVAL: ToolSpec = write_tool(
 pub const PG_ALERTS: ToolSpec =
     monitoring_tool("pg_alerts", "Evaluate the alert rules against the database");
 
-pub const PG_MASKING_RULES: ToolSpec = write_tool(
-    "pg_masking_rules",
-    "Read or set the column masking rules",
+pub const PG_MASKING_RULES_SET: ToolSpec = write_tool(
+    "pg_masking_rules_set",
+    "Replace the column masking rules",
     ToolGroup::Write,
     true,
     true,
@@ -532,10 +552,12 @@ pub const PG_CAPACITY: ToolSpec = monitoring_tool(
     "Report sizes, connections, and the oldest transaction",
 );
 
-pub const PG_CLUSTER_ACTION: ToolSpec = maintenance_tool(
+pub const PG_CLUSTER_ACTION: ToolSpec = write_tool(
     "pg_cluster_action",
     "Switch over or fail over the cluster through Patroni",
+    ToolGroup::Maintenance,
     true,
+    false,
 );
 
 pub const TOOLS: &[ToolSpec] = &[
@@ -546,12 +568,14 @@ pub const TOOLS: &[ToolSpec] = &[
     PG_EXPLAIN,
     PG_HEALTH,
     PG_DOCTOR,
+    PG_MASKING_RULES,
     PG_TRIAGE,
     PG_INSERT,
     PG_UPDATE,
     PG_DELETE,
     PG_MERGE,
     PG_RUN_WRITE,
+    PG_EXPLAIN_WRITE,
     PG_COPY,
     PG_TRANSACTION,
     PG_TABLE,
@@ -603,7 +627,7 @@ pub const TOOLS: &[ToolSpec] = &[
     PG_MIGRATION_DRIFT,
     PG_APPROVAL,
     PG_ALERTS,
-    PG_MASKING_RULES,
+    PG_MASKING_RULES_SET,
     PG_SAMPLE,
     PG_COMPLIANCE_REPORT,
     PG_CAPACITY,
@@ -765,6 +789,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_tool_whose_second_run_changes_nothing_more_is_marked_repeat_safe() {
+        let repeat_safe: Vec<&str> = TOOLS
+            .iter()
+            .filter(|tool| !tool.is_read_only && tool.is_repeat_safe)
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(
+            repeat_safe,
+            [
+                "pg_comment",
+                "pg_grant",
+                "pg_privileges",
+                "pg_vacuum",
+                "pg_analyze",
+                "pg_reindex",
+                "pg_refresh",
+                "pg_dump",
+                "pg_dumpall_globals",
+                "pg_basebackup",
+                "pg_upgrade_check",
+                "pg_backup_policy_set",
+                "pg_masking_rules_set",
+            ]
+        );
+    }
+
+    #[test]
     fn default_tools_are_read_only_and_closed_world() {
         for tool in TOOLS.iter().filter(|tool| tool.group.is_none()) {
             let annotations = tool.annotations();
@@ -772,6 +823,17 @@ mod tests {
             assert_eq!(annotations.open_world_hint, Some(false), "{}", tool.name);
             assert_eq!(annotations.title.as_deref(), Some(tool.title));
         }
+    }
+
+    #[test]
+    fn a_measured_write_never_carries_the_read_only_hint() {
+        let explain = spec("pg_explain").unwrap();
+        assert_eq!(explain.annotations().read_only_hint, Some(true));
+        let measured = spec("pg_explain_write").unwrap();
+        assert_eq!(measured.annotations().read_only_hint, Some(false));
+        assert_eq!(measured.annotations().destructive_hint, Some(true));
+        assert_eq!(measured.scope, SCOPE_WRITE);
+        assert!(!measured.allowed_in(Mode::ReadOnly));
     }
 
     #[test]
@@ -818,13 +880,14 @@ mod tests {
             "pg_backup_policy_set",
             "pg_backup_run",
             "pg_restore_rehearsal",
-            "pg_masking_rules",
+            "pg_masking_rules_set",
+            "pg_explain_write",
             "pg_migration_apply",
         ] {
             let tool = spec(name).unwrap();
             assert_eq!(tool.annotations().read_only_hint, Some(false), "{name}");
         }
-        let masking = spec("pg_masking_rules").unwrap();
+        let masking = spec("pg_masking_rules_set").unwrap();
         assert_eq!(masking.annotations().destructive_hint, Some(true));
     }
 }
@@ -869,6 +932,24 @@ mod snapshots {
             .filter_map(|spec| routes.iter().find(|route| route.spec.name == spec.name))
             .map(|route| route.tool.clone())
             .collect()
+    }
+
+    #[test]
+    fn a_caller_always_reads_the_masking_rules_and_sets_them_only_when_the_operator_allows_it() {
+        let names = |settings: &Settings| -> Vec<&str> {
+            loaded(settings).iter().map(|tool| tool.name).collect()
+        };
+        for mode in [Mode::ReadOnly, Mode::WriteOnly, Mode::ReadWrite] {
+            assert!(names(&settings_for(mode, "")).contains(&"pg_masking_rules"));
+        }
+        let mut settings = settings_for(Mode::ReadWrite, "write");
+        assert!(names(&settings).contains(&"pg_run_write"));
+        assert!(!names(&settings).contains(&"pg_masking_rules_set"));
+        settings.allow_masking_changes.value = true;
+        assert!(names(&settings).contains(&"pg_masking_rules_set"));
+        let mut read_only = settings_for(Mode::ReadOnly, "");
+        read_only.allow_masking_changes.value = true;
+        assert!(!names(&read_only).contains(&"pg_masking_rules_set"));
     }
 
     #[test]

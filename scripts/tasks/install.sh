@@ -34,7 +34,8 @@ Usage: scripts/install.sh -- [options]
 
 Every run drops stale and orphaned build data from target/ and says how much
 it reclaimed. The caches the next build reuses are kept, so a rebuild stays
-fast. Use --full-clean to reclaim all of it and pay for one cold build.
+fast, and so are the rehearsed release files in target/distrib. Use
+--full-clean to reclaim all of it and pay for one cold build.
 
 Environment:
   OWNPG_INSTALL_DIR   same as --dir
@@ -223,7 +224,7 @@ prune_stale_directories() {
 	local active="$BUILD_DIR/$PROFILE" cutoff entry touched
 	cutoff=$(($(date +%s) - STALE_DAYS * 86400))
 	while IFS= read -r entry; do
-		if [[ "$entry" == "$active" ]]; then
+		if [[ "$entry" == "$active" || "$entry" == "$BUILD_DIR/distrib" ]]; then
 			continue
 		fi
 		if [[ "$entry" == "$BUILD_DIR/tmp" ]]; then

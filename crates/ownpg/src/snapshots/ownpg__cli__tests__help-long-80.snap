@@ -1,0 +1,1821 @@
+---
+source: crates/ownpg/src/cli.rs
+expression: "page_text(&pages(80, true))"
+---
+===== ownpg =====
+OwnPG serves one PostgreSQL database and one schema to an AI client over the
+Model Context Protocol, in read-only, write-only, or read-write mode.
+
+With no command, ownpg serves over stdio with the default settings.
+
+Usage: ownpg [OPTIONS] [COMMAND]
+
+Examples:
+  ownpg serve -d app
+  ownpg doctor -d app
+  ownpg config init
+  ownpg skill install --to claude
+
+Serve and check:
+  serve        Serve the database to an MCP client over stdio or HTTP
+  doctor       Check the settings, the connection, and the agent skill
+  health       Ask a running HTTP server whether it is ready
+
+Set up:
+  config       Manage the profile file and stored passwords
+  skill        Print the agent skill, or install it for your AI tools
+
+Audit log:
+  audit        Check or export the audit log
+
+About this program:
+  version      Print the version, the commit, and the build date
+  update       Check for a newer release
+  man          Write the manual page to stdout
+  completions  Write a shell completion script to stdout
+  sbom         Print a CycloneDX bill of materials as JSON
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Help for one command: ownpg serve -h
+Documentation: https://github.com/devops-infinity/ownpg-releases
+Report a bug: https://github.com/devops-infinity/ownpg-releases/issues/new
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg serve =====
+Serve the database to an MCP client over stdio or Streamable HTTP. This is what
+ownpg does with no command.
+
+Usage: ownpg serve [OPTIONS]
+
+Examples:
+  ownpg serve -d app
+  ownpg serve -d app -m read-write --tools write,transactions
+  ownpg serve -d app -m read-only --ssh deploy@bastion.example
+  ownpg serve -d app --http --auth bearer --bind 127.0.0.1:8765
+
+Connection:
+  -d, --database <NAME>
+          Database to use.
+          Variable: OWNPG_DATABASE.
+
+  -s, --schema <NAME>
+          Schema that every call is held to. The default is public.
+          Variable: OWNPG_SCHEMA.
+
+  -p, --profile <NAME>
+          Profile to read from the profile file.
+          Variable: OWNPG_PROFILE.
+
+      --host <HOST>
+          Host name, address, or socket directory.
+          Variable: OWNPG_HOST.
+
+      --port <PORT>
+          TCP port, or the socket file suffix.
+          Variable: OWNPG_PORT.
+
+  -U, --user <ROLE>
+          Role to connect as.
+          Variable: OWNPG_USER.
+
+      --sslmode <MODE>
+          TLS requirement. Each value means what it means in libpq.
+          Values: disable, allow, prefer, require, verify-ca, verify-full.
+          Variable: OWNPG_SSLMODE.
+
+      --sslrootcert <FILE>
+          Root certificate file, or system for the trust store of the platform.
+          Variable: OWNPG_SSLROOTCERT.
+
+Access:
+  -m, --mode <MODE>
+          Access mode for this run. The default is read-only.
+          Values: read-only, write-only, read-write. Variable: OWNPG_MODE.
+
+      --tools <GROUPS>
+          Extra tool groups to load, separated by commas: write, transactions,
+          ddl, roles, maintenance, monitoring, host.
+          Variable: OWNPG_TOOLS.
+
+      --strict-role
+          Refuse to start on a superuser, rds_superuser, or BYPASSRLS role. It
+          is on by default with --http and off otherwise.
+          Variable: OWNPG_STRICT_ROLE.
+
+SSH tunnel:
+      --ssh <[USER@]HOST[:PORT]>
+          Connect through this bastion.
+          Variable: OWNPG_SSH.
+
+      --ssh-transport <TRANSPORT>
+          SSH client to use: the built-in one, or the ssh command of the system.
+          Values: in-process, system. Variable: OWNPG_SSH_TRANSPORT.
+
+      --ssh-trust-new-host
+          Record the host key of an unknown bastion on first use.
+          Variable: OWNPG_SSH_TRUST_NEW_HOST.
+
+HTTP server:
+      --http
+          Serve Streamable HTTP instead of stdio.
+
+      --bind <ADDR>
+          Address to bind: host:port, a bare address, or :port. The default is
+          127.0.0.1:8765.
+          Variable: OWNPG_BIND.
+
+      --auth <MODE>
+          How HTTP clients prove who they are.
+          Values: none, bearer, oauth. Variable: OWNPG_AUTH.
+
+Audit and files:
+      --no-audit
+          Turn the audit log off for this run.
+          Variable: OWNPG_AUDIT=false.
+
+      --audit-path <FILE>
+          Write the audit log to this file instead of the data directory.
+          Variable: OWNPG_AUDIT_PATH.
+
+      --pg-bindir <DIR>
+          Directory that holds pg_dump and the other PostgreSQL programs.
+          Variable: OWNPG_PG_BINDIR.
+
+      --output-dir <DIR>
+          Directory that the tools which run a PostgreSQL program write their
+          files into.
+          Variable: OWNPG_OUTPUT_DIR.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Most options also read OWNPG_<NAME>, such as OWNPG_DATABASE.
+OWNPG_SKILL_AUTO_INSTALL=off leaves the agent skill as it is at startup.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg doctor =====
+Check the settings, the connection, and the agent skill
+
+Usage: ownpg doctor [OPTIONS]
+
+Examples:
+  ownpg doctor -d app
+  ownpg doctor -p staging --format json
+
+Options:
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
+Connection:
+  -d, --database <NAME>
+          Database to use.
+          Variable: OWNPG_DATABASE.
+
+  -s, --schema <NAME>
+          Schema that every call is held to. The default is public.
+          Variable: OWNPG_SCHEMA.
+
+  -p, --profile <NAME>
+          Profile to read from the profile file.
+          Variable: OWNPG_PROFILE.
+
+      --host <HOST>
+          Host name, address, or socket directory.
+          Variable: OWNPG_HOST.
+
+      --port <PORT>
+          TCP port, or the socket file suffix.
+          Variable: OWNPG_PORT.
+
+  -U, --user <ROLE>
+          Role to connect as.
+          Variable: OWNPG_USER.
+
+      --sslmode <MODE>
+          TLS requirement. Each value means what it means in libpq.
+          Values: disable, allow, prefer, require, verify-ca, verify-full.
+          Variable: OWNPG_SSLMODE.
+
+      --sslrootcert <FILE>
+          Root certificate file, or system for the trust store of the platform.
+          Variable: OWNPG_SSLROOTCERT.
+
+Access:
+  -m, --mode <MODE>
+          Access mode for this run. The default is read-only.
+          Values: read-only, write-only, read-write. Variable: OWNPG_MODE.
+
+      --tools <GROUPS>
+          Extra tool groups to load, separated by commas: write, transactions,
+          ddl, roles, maintenance, monitoring, host.
+          Variable: OWNPG_TOOLS.
+
+      --strict-role
+          Refuse to start on a superuser, rds_superuser, or BYPASSRLS role. It
+          is on by default with --http and off otherwise.
+          Variable: OWNPG_STRICT_ROLE.
+
+SSH tunnel:
+      --ssh <[USER@]HOST[:PORT]>
+          Connect through this bastion.
+          Variable: OWNPG_SSH.
+
+      --ssh-transport <TRANSPORT>
+          SSH client to use: the built-in one, or the ssh command of the system.
+          Values: in-process, system. Variable: OWNPG_SSH_TRANSPORT.
+
+      --ssh-trust-new-host
+          Record the host key of an unknown bastion on first use.
+          Variable: OWNPG_SSH_TRUST_NEW_HOST.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg health =====
+Ask a running HTTP server whether it is ready. The exit code is 0 when it is and
+1 when it is not.
+
+Usage: ownpg health [OPTIONS]
+
+Examples:
+  ownpg health
+  ownpg health --bind :9000 --live
+
+Options:
+      --bind <ADDR>
+          Address the server binds: host:port, a bare address, or :port. The
+          default is 127.0.0.1:8765.
+          Variable: OWNPG_BIND.
+
+      --live
+          Only check that the process answers, not that PostgreSQL and the audit
+          log are ready.
+
+      --timeout-seconds <SECONDS>
+          Give up after this many seconds, from 1 to 60.
+          Default: 5.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg config =====
+Manage the profile file and stored passwords
+
+Usage: ownpg config [OPTIONS] <COMMAND>
+
+Examples:
+  ownpg config init
+  ownpg config show -p staging
+  ownpg config set-password staging
+
+Profile file:
+  init                  Write a starter profile file
+  show                  Print every setting and where it came from
+  path                  Print where the profile file, the data, and the logs are
+
+Stored secrets:
+  set-password          Store a profile's password in the keychain
+  unset-password        Remove a profile's password from the keychain
+  set-ssh-passphrase    Store a profile's SSH key passphrase
+  unset-ssh-passphrase  Remove a profile's SSH key passphrase
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Help for one command: ownpg config show -h
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg config show =====
+Print every setting and where it came from. A secret is shown as the word set.
+
+Usage: ownpg config show [OPTIONS]
+
+Examples:
+  ownpg config show -d app
+  ownpg config show -p staging --format json
+
+Options:
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
+Connection:
+  -d, --database <NAME>
+          Database to use.
+          Variable: OWNPG_DATABASE.
+
+  -s, --schema <NAME>
+          Schema that every call is held to. The default is public.
+          Variable: OWNPG_SCHEMA.
+
+  -p, --profile <NAME>
+          Profile to read from the profile file.
+          Variable: OWNPG_PROFILE.
+
+      --host <HOST>
+          Host name, address, or socket directory.
+          Variable: OWNPG_HOST.
+
+      --port <PORT>
+          TCP port, or the socket file suffix.
+          Variable: OWNPG_PORT.
+
+  -U, --user <ROLE>
+          Role to connect as.
+          Variable: OWNPG_USER.
+
+      --sslmode <MODE>
+          TLS requirement. Each value means what it means in libpq.
+          Values: disable, allow, prefer, require, verify-ca, verify-full.
+          Variable: OWNPG_SSLMODE.
+
+      --sslrootcert <FILE>
+          Root certificate file, or system for the trust store of the platform.
+          Variable: OWNPG_SSLROOTCERT.
+
+Access:
+  -m, --mode <MODE>
+          Access mode for this run. The default is read-only.
+          Values: read-only, write-only, read-write. Variable: OWNPG_MODE.
+
+      --tools <GROUPS>
+          Extra tool groups to load, separated by commas: write, transactions,
+          ddl, roles, maintenance, monitoring, host.
+          Variable: OWNPG_TOOLS.
+
+      --strict-role
+          Refuse to start on a superuser, rds_superuser, or BYPASSRLS role. It
+          is on by default with --http and off otherwise.
+          Variable: OWNPG_STRICT_ROLE.
+
+SSH tunnel:
+      --ssh <[USER@]HOST[:PORT]>
+          Connect through this bastion.
+          Variable: OWNPG_SSH.
+
+      --ssh-transport <TRANSPORT>
+          SSH client to use: the built-in one, or the ssh command of the system.
+          Values: in-process, system. Variable: OWNPG_SSH_TRANSPORT.
+
+      --ssh-trust-new-host
+          Record the host key of an unknown bastion on first use.
+          Variable: OWNPG_SSH_TRUST_NEW_HOST.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg config path =====
+Print where the profile file, the data, and the logs are
+
+Usage: ownpg config path [OPTIONS]
+
+Examples:
+  ownpg config path
+  ownpg config path --format json
+
+Options:
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg config init =====
+Write a starter profile file
+
+Usage: ownpg config init [OPTIONS]
+
+Examples:
+  ownpg config init --dry-run
+  ownpg config init
+
+Options:
+      --force
+          Replace a profile file that exists. The old one is kept beside it with
+          the ending .bak.
+
+      --dry-run
+          Print the file instead of writing it.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg config set-password =====
+Store a profile's password in the platform keychain. It is read from the
+terminal without echo, or from stdin.
+
+Usage: ownpg config set-password [OPTIONS] <PROFILE>
+
+Examples:
+  ownpg config set-password staging --dry-run
+  ownpg config set-password staging
+
+Arguments:
+  <PROFILE>
+          Profile the secret belongs to.
+
+Options:
+      --dry-run
+          Say what would change, and touch neither the keychain nor the file.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg config unset-password =====
+Remove a profile's password from the keychain
+
+Usage: ownpg config unset-password [OPTIONS] <PROFILE>
+
+Examples:
+  ownpg config unset-password staging --dry-run
+  ownpg config unset-password staging
+
+Arguments:
+  <PROFILE>
+          Profile the secret belongs to.
+
+Options:
+      --dry-run
+          Say what would change, and touch neither the keychain nor the file.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg config set-ssh-passphrase =====
+Store the passphrase of a profile's SSH key in the platform keychain. It is read
+from the terminal without echo, or from stdin.
+
+Usage: ownpg config set-ssh-passphrase [OPTIONS] <PROFILE>
+
+Examples:
+  ownpg config set-ssh-passphrase staging --dry-run
+  ownpg config set-ssh-passphrase staging
+
+Arguments:
+  <PROFILE>
+          Profile the secret belongs to.
+
+Options:
+      --dry-run
+          Say what would change, and touch neither the keychain nor the file.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg config unset-ssh-passphrase =====
+Remove a profile's SSH key passphrase
+
+Usage: ownpg config unset-ssh-passphrase [OPTIONS] <PROFILE>
+
+Examples:
+  ownpg config unset-ssh-passphrase staging --dry-run
+  ownpg config unset-ssh-passphrase staging
+
+Arguments:
+  <PROFILE>
+          Profile the secret belongs to.
+
+Options:
+      --dry-run
+          Say what would change, and touch neither the keychain nor the file.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg audit =====
+Check or export the audit log
+
+Usage: ownpg audit [OPTIONS] <COMMAND>
+
+Examples:
+  ownpg audit verify audit.jsonl
+  ownpg audit export --file audit.jsonl --since 2026-12-01T00:00:00Z
+
+Commands:
+  verify  Check that no line of an audit log was changed
+  export  Write the audit records of a time range
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Help for one command: ownpg audit export -h
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg audit verify =====
+Check that no line of an audit log was changed: every line must chain to the one
+before it.
+
+Usage: ownpg audit verify [OPTIONS] <FILE>
+
+Examples:
+  ownpg audit verify audit.jsonl
+
+Arguments:
+  <FILE>
+          Audit log to check.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg audit export =====
+Write the audit records of a time range
+
+Usage: ownpg audit export [OPTIONS] --file <FILE>
+
+Examples:
+  ownpg audit export --file audit.jsonl --since 2026-12-01T00:00:00Z
+  ownpg audit export --file audit.jsonl --out december.jsonl
+
+Options:
+      --file <FILE>
+          Audit log to read.
+
+      --since <TIME>
+          Keep records at or after this RFC 3339 time, such as
+          2026-12-01T00:00:00Z. Without it, there is no lower limit.
+
+      --until <TIME>
+          Keep records at or before this RFC 3339 time, such as
+          2026-12-31T23:59:59Z. Without it, there is no upper limit.
+
+      --out <FILE>
+          Write the records here instead of stdout.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg man =====
+Write the manual page to stdout
+
+Usage: ownpg man [OPTIONS] [COMMAND]...
+
+Examples:
+  ownpg man
+  ownpg man config show
+
+Arguments:
+  [COMMAND]...
+          Write the page for one command instead of the whole tool. A nested
+          command is named in full, as in config show.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg skill =====
+Print the agent skill, or install it for your AI tools
+
+Usage: ownpg skill [OPTIONS] [COMMAND]
+
+Examples:
+  ownpg skill
+  ownpg skill install --to auto
+  ownpg skill auto-install off
+
+Commands:
+  install       Install or update the skill for an AI tool
+  auto-install  Switch the install that serve runs at startup
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+With no command, ownpg skill prints the skill text.
+Help for one command: ownpg skill install -h
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg skill install =====
+Install or update the skill for an AI tool
+
+Usage: ownpg skill install [OPTIONS]
+
+Examples:
+  ownpg skill install --to auto
+  ownpg skill install --to claude --dry-run
+  ownpg skill install --to claude --force
+
+Options:
+      --to <TARGET>
+          Where to install: claude (~/.claude/skills), agents
+          (~/.agents/skills), commandcode (~/.commandcode/skills), auto (every
+          tool whose folder exists), or the absolute path of a skills folder.
+          Default: auto.
+
+      --force
+          Replace a copy whose content differs, also one that a newer build
+          wrote. It needs one named target.
+
+      --dry-run
+          Say what would change and write nothing.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg skill auto-install =====
+Switch the install that serve runs at startup
+
+Usage: ownpg skill auto-install [OPTIONS] <COMMAND>
+
+Examples:
+  ownpg skill auto-install status
+  ownpg skill auto-install off
+
+Commands:
+  status  Show whether the switch is on, and what decides it
+  on      Let serve write the skill for each AI tool it finds
+  off     Stop serve from writing the skill
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+OWNPG_SKILL_AUTO_INSTALL wins over the switch that these commands write.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg skill auto-install on =====
+Let serve write the skill for each AI tool it finds
+
+Usage: ownpg skill auto-install on [OPTIONS]
+
+Examples:
+  ownpg skill auto-install on
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg skill auto-install off =====
+Stop serve from writing the skill
+
+Usage: ownpg skill auto-install off [OPTIONS]
+
+Examples:
+  ownpg skill auto-install off
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg skill auto-install status =====
+Show whether the switch is on, and what decides it
+
+Usage: ownpg skill auto-install status [OPTIONS]
+
+Examples:
+  ownpg skill auto-install status
+  ownpg skill auto-install status --format json
+
+Options:
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg sbom =====
+Print a CycloneDX bill of materials as JSON
+
+Usage: ownpg sbom [OPTIONS]
+
+Examples:
+  ownpg sbom
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg update =====
+Check for a newer release. It never upgrades itself.
+
+Usage: ownpg update [OPTIONS]
+
+Examples:
+  ownpg update
+  ownpg update --format json
+
+Options:
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg completions =====
+Write a shell completion script to stdout
+
+Usage: ownpg completions [OPTIONS] <SHELL>
+
+Examples:
+  ownpg completions bash
+  ownpg completions zsh
+
+Arguments:
+  <SHELL>
+          Shell to write the script for.
+          Values: bash, elvish, fish, powershell, zsh.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it
+
+===== ownpg version =====
+Print the version, the commit, and the build date
+
+Usage: ownpg version [OPTIONS]
+
+Examples:
+  ownpg version
+  ownpg version --format json
+
+Options:
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
+Global options:
+  -v, --verbose...
+          Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
+          it.
+
+  -q, --quiet
+          Log errors only.
+
+      --no-input
+          Never prompt; fail instead. CI=true has the same effect.
+          Variable: OWNPG_NO_INPUT.
+
+      --color <WHEN>
+          When to color the output, also this help. auto follows NO_COLOR, then
+          CLICOLOR_FORCE, then the terminal.
+          Default: auto. Values: auto, always, never.
+
+      --log-format <FORMAT>
+          Shape of the log lines on stderr.
+          Default: text. Values: text, json.
+
+      --log-file <PATH>
+          Also write logs to this file. It is rotated each day, and the newest
+          eight files are kept. A bare name lands in the log directory that
+          ownpg config path prints.
+
+      --config <FILE>
+          Profile file to read instead of the one in the config directory.
+          Variable: OWNPG_CONFIG.
+
+  -h, --help
+          Print the full text, or a summary with -h.
+
+  -V, --version
+          Print the version line.
+
+Exit codes:
+  0    success
+  1    a runtime failure, such as a statement the database refused
+  2    a usage or configuration error
+  4    refused by policy: the mode, the scope, or the role check said no
+  5    an external failure: the database, the bastion, or a host program
+  130  interrupted from a terminal before the work finished
+  101  a bug in OwnPG; the panic message names where to report it

@@ -1033,8 +1033,10 @@ mod tests {
             },
             &Environment::default(),
         );
-        let Err(Error::ConnectFailed { tried, source }) =
-            Connector::new(Arc::new(settings)).connect().await
+        let Err(Error::ConnectFailed {
+            tried_addresses: tried,
+            source,
+        }) = Connector::new(Arc::new(settings)).connect().await
         else {
             panic!("a socket directory host connected off Unix");
         };

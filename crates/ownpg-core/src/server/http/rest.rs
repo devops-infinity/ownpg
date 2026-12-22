@@ -14,8 +14,8 @@ use super::Gatekeeper;
 use crate::config::MCP_PATH;
 use crate::error::ErrorId;
 use crate::identity::Principal;
-use crate::server::RoundTrip;
-use crate::tools::{Reply, Route, ToolFailure};
+use crate::server::{Answer, RoundTrip};
+use crate::tools::{Route, ToolFailure};
 
 pub const REST_PREFIX: &str = "/v1";
 pub const TOOLS_PATH: &str = "/v1/tools";
@@ -129,82 +129,33 @@ pub async fn call_tool(
         }
     };
     let request_id = format!("rest-{}", NEXT_REST_CALL.fetch_add(1, Ordering::Relaxed));
-    let next_arguments = arguments.clone();
-    match gatekeeper.server.run_once_check(
-        &principal.name,
-        &name,
-        route.spec.is_read_only,
-        &next_arguments,
-    ) {
-        Ok(None) => {}
-        Ok(Some(replay)) => return (StatusCode::OK, Json(replay)).into_response(),
-        Err(error) => {
-            let failure = ToolFailure::from(error);
-            return failure_problem(failure, Vec::new());
-        }
-    }
     let round_trip = RoundTrip {
         request_state: None,
         input_responses: None,
         can_elicit: false,
         progress: None,
         older_peer: None,
-        principal: principal.clone(),
+        principal,
     };
-    let outcome = gatekeeper
-        .server
-        .call(
-            &name,
+    let answer = Arc::clone(&gatekeeper.server)
+        .answer_to_the_end(
+            name.clone(),
             arguments,
             request_id,
             CancellationToken::new(),
             round_trip,
         )
         .await;
-    match outcome {
-        Some(Ok(Reply::Output(output))) => {
-            match serde_json::to_value(output.into_call_result(gatekeeper.server.result_text())) {
-                Ok(result) => {
-                    gatekeeper.server.run_once_settle(
-                        &principal.name,
-                        &name,
-                        &next_arguments,
-                        result.clone(),
-                    );
-                    (StatusCode::OK, Json(result)).into_response()
-                }
-                Err(error) => problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "protocol.failed",
-                    format!("the result of {name} could not be serialized: {error}"),
-                    "This is a server fault; report it".to_owned(),
-                ),
-            }
-        }
-        Some(Ok(Reply::InputRequired(_))) => {
-            gatekeeper
-                .server
-                .run_once_abandon(&principal.name, &name, &next_arguments);
-            problem(
-                StatusCode::CONFLICT,
-                "confirmation.required",
-                format!("{name} asks for confirmation, which REST cannot prompt for"),
-                "Send the same call again with confirm set to true after showing the user the dry run"
-                    .to_owned(),
-            )
-        }
-        Some(Err(failure)) => {
-            gatekeeper
-                .server
-                .run_once_abandon(&principal.name, &name, &next_arguments);
-            let suggestions = crate::tools::recovery::suggestions(
-                route.spec,
-                failure.error(),
-                &next_arguments,
-                &principal,
-            );
-            failure_problem(failure, suggestions)
-        }
+    match answer {
+        Some(Answer::Complete(call_result)) => (StatusCode::OK, Json(call_result)).into_response(),
+        Some(Answer::InputRequired(_)) => problem(
+            StatusCode::CONFLICT,
+            "confirmation.required",
+            format!("{name} asks for confirmation, which REST cannot prompt for"),
+            "Send the same call again with confirm set to true after showing the user the dry run"
+                .to_owned(),
+        ),
+        Some(Answer::Failed(failure)) => failure_problem(failure),
         None => problem(
             StatusCode::NOT_FOUND,
             "tool.not_found",
@@ -363,7 +314,7 @@ fn tool_entry(route: &Route) -> Option<Value> {
     Some(tool_value)
 }
 
-fn failure_problem(failure: ToolFailure, next_calls: Vec<Value>) -> Response {
+fn failure_problem(failure: ToolFailure) -> Response {
     let id = failure.error().id();
     let status = status_for(id);
     let mut body = Map::new();
@@ -388,8 +339,8 @@ fn failure_problem(failure: ToolFailure, next_calls: Vec<Value>) -> Response {
     if let Some(sqlstate) = failure.sqlstate() {
         body.insert("sqlstate".to_owned(), json!(sqlstate));
     }
-    if !next_calls.is_empty() {
-        body.insert("nextCalls".to_owned(), Value::Array(next_calls));
+    if !failure.next_calls().is_empty() {
+        body.insert("nextCalls".to_owned(), json!(failure.next_calls()));
     }
     (
         status,
@@ -397,6 +348,20 @@ fn failure_problem(failure: ToolFailure, next_calls: Vec<Value>) -> Response {
         Json(Value::Object(body)),
     )
         .into_response()
+}
+
+pub fn source_refused(reason: &str) -> Response {
+    let (header, setting) = if reason == "origin_not_allowed" {
+        ("Origin", "OWNPG_ALLOWED_ORIGINS")
+    } else {
+        ("Host", "OWNPG_ALLOWED_HOSTS")
+    };
+    problem(
+        StatusCode::FORBIDDEN,
+        "source.refused",
+        format!("the {header} header of this request is not one this server accepts"),
+        format!("Call the server by an accepted name, or ask the operator to add it to {setting}"),
+    )
 }
 
 fn problem(status: StatusCode, code: &str, detail: String, remedy: String) -> Response {
@@ -437,6 +402,7 @@ fn status_for(id: ErrorId) -> StatusCode {
         | ErrorId::SubprocessFailed => StatusCode::BAD_GATEWAY,
         ErrorId::ServerNotReady
         | ErrorId::PoolExhausted
+        | ErrorId::RunOnceFull
         | ErrorId::AuditUnwritable
         | ErrorId::AuditDegraded => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,

@@ -19,7 +19,7 @@ WORK=""
 
 usage() {
 	cat <<'USAGE'
-Usage: scripts/rehearse.sh -- [options]
+Usage: scripts/rehearse.sh end-to-end -- [options]
 Rehearse an installed OwnPG on this machine, the way the rehearsal skill says.
 It installs the current checkout into a temporary directory, starts the HTTP
 server on 127.0.0.1:8765 against the local PostgreSQL, runs the smoke test and
@@ -29,7 +29,9 @@ Options:
   --database <name>   the database to serve (default postgres)
   --user <role>       the role to connect as (default claude_dev)
   --pg-port <port>    the PostgreSQL port (default 5432)
-  --skip-gate         install without running the verification gate first
+  --skip-gate         install without running the verification gate first; a gate
+                      that scripts/verify.sh recorded for this clean tree is
+                      reused without this option
   --keep              keep the temporary folder and the server log
   --check             print the plan and change nothing
   -h, --help          show this
@@ -145,8 +147,13 @@ trap cleanup EXIT
 port_busy && die "port $PORT is already in use; stop that process first"
 command -v curl >/dev/null 2>&1 || die "curl is not installed; install it with: brew install curl"
 
+if [[ -z "$BINARY" && "$SKIP_GATE" -eq 0 ]] && gate_passed_on_this_tree "$REPO"; then
+	say SUCCESS "the verification gate already passed on this exact tree, so it is not run again"
+	SKIP_GATE=1
+fi
+
 WORK="$(mktemp -d /tmp/ownpg-rehearsal.XXXXXX)"
-mkdir -p "$WORK/home" "$WORK/config" "$WORK/data" "$WORK/state" "$WORK/cache" "$WORK/bin" "$WORK/backups"
+mkdir -p "$WORK/home/.claude" "$WORK/config" "$WORK/data" "$WORK/state" "$WORK/cache" "$WORK/bin" "$WORK/backups"
 chmod 700 "$WORK/backups"
 isolate_home "$WORK/home"
 export XDG_CONFIG_HOME="$WORK/config"

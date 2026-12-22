@@ -2380,8 +2380,10 @@ async fn autocommit(
 ) -> Result<ResultSet> {
     let client = &session.client;
     let Some(transaction_prefix) = transaction_prefix.filter(|_| !is_outside_transaction) else {
-        return timed(session, plan, false, || {
-            autocommit_statement(client, sql, caps)
+        return timed(session, plan, false, || async {
+            run_statement(client, sql, caps)
+                .await
+                .map_err(|error| settling_error(client, &error))
         })
         .await;
     };
@@ -2390,7 +2392,7 @@ async fn autocommit(
         .await
         .map_err(|error| describe_sqlstate(&error))?;
     let statement = timed(session, plan, true, || {
-        autocommit_statement(client, sql, caps)
+        statement_in_block(client, sql, caps)
     })
     .await;
     settle_transaction(client, probe, statement.is_ok()).await?;
@@ -2445,20 +2447,21 @@ async fn copy_in_on(
             .await
             .map_err(|error| describe_sqlstate(&error))?;
     }
+    let commits_on_its_own = !is_inside_handle && wrap.is_none();
     let copy = async {
-        let sink = client
-            .copy_in(sql)
-            .await
-            .map_err(|error| describe_sqlstate(&error))?;
+        let sink = client.copy_in(sql).await?;
         let mut sink = std::pin::pin!(sink);
-        sink.send(bytes::Bytes::copy_from_slice(payload))
-            .await
-            .map_err(|error| describe_sqlstate(&error))?;
-        sink.finish()
-            .await
-            .map_err(|error| describe_sqlstate(&error))
+        sink.send(bytes::Bytes::copy_from_slice(payload)).await?;
+        sink.finish().await
     }
-    .await;
+    .await
+    .map_err(|error| {
+        if commits_on_its_own {
+            settling_error(client, &error)
+        } else {
+            describe_sqlstate(&error)
+        }
+    });
     if is_inside_handle {
         if copy.is_ok() {
             client
@@ -2923,7 +2926,7 @@ async fn guarded_statement(
     sql: &str,
     caps: Caps,
 ) -> Result<ResultSet> {
-    guarded(client, || autocommit_statement(client, sql, caps)).await
+    guarded(client, || statement_in_block(client, sql, caps)).await
 }
 
 const TIMEOUT_HEADROOM: Duration = Duration::from_secs(5);
@@ -3021,18 +3024,31 @@ where
     }
 }
 
-async fn autocommit_statement(
+async fn run_statement(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    caps: Caps,
+) -> std::result::Result<ResultSet, tokio_postgres::Error> {
+    collect_stream(client.simple_query_raw(sql).await?, caps).await
+}
+
+async fn statement_in_block(
     client: &tokio_postgres::Client,
     sql: &str,
     caps: Caps,
 ) -> Result<ResultSet> {
-    let stream = client
-        .simple_query_raw(sql)
-        .await
-        .map_err(|error| describe_sqlstate(&error))?;
-    collect_stream(stream, caps)
+    run_statement(client, sql, caps)
         .await
         .map_err(|error| describe_sqlstate(&error))
+}
+
+fn settling_error(client: &tokio_postgres::Client, error: &tokio_postgres::Error) -> Error {
+    if connection_lost(client, error) {
+        return Error::CommitOutcomeUnknown {
+            operation: "a statement that commits on its own".to_owned(),
+        };
+    }
+    describe_sqlstate(error)
 }
 
 async fn run_then_rollback(
@@ -3148,6 +3164,52 @@ mod tests {
         assert_eq!(eighteen.as_map().len(), 11);
         assert!(Features::from_version(130_000).reports_commit_status());
         assert!(!Features::from_version(120_022).reports_commit_status());
+    }
+
+    async fn client_whose_server_hangs_up_on_the_first_query() -> tokio_postgres::Client {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (client_side, mut server_side) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let length = server_side.read_u32().await.unwrap();
+            let mut startup = vec![0_u8; length as usize - 4];
+            server_side.read_exact(&mut startup).await.unwrap();
+            server_side
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            server_side.read_u8().await.unwrap();
+        });
+        let (client, connection) = tokio_postgres::Config::new()
+            .user("tester")
+            .connect_raw(client_side, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+    }
+
+    #[tokio::test]
+    async fn a_write_cut_off_by_a_lost_connection_has_an_unknown_outcome() {
+        let caps = Caps {
+            row_cap: 1,
+            byte_cap: 1_024,
+            cell_cap: 1_024,
+        };
+        let sql = "INSERT INTO app.orders VALUES (1)";
+        let client = client_whose_server_hangs_up_on_the_first_query().await;
+        let lost = run_statement(&client, sql, caps).await.unwrap_err();
+        assert_eq!(
+            settling_error(&client, &lost).id().as_str(),
+            "commit.outcome_unknown"
+        );
+        let client = client_whose_server_hangs_up_on_the_first_query().await;
+        let copied = copy_in_on(&client, None, None, false, "COPY t FROM STDIN", b"1\n").await;
+        assert_eq!(copied.unwrap_err().id().as_str(), "commit.outcome_unknown");
+        let client = client_whose_server_hangs_up_on_the_first_query().await;
+        let inside = statement_in_block(&client, sql, caps).await.unwrap_err();
+        assert_eq!(inside.id().as_str(), "sql.failed");
     }
 
     async fn live_connector() -> Option<(Connector, tempfile::TempDir)> {

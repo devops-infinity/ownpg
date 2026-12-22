@@ -886,6 +886,9 @@ pub struct PrivilegesArgs {
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
+    #[schemars(description = "apply_template: run the grants of the template.")]
+    pub confirm: bool,
+    #[serde(default)]
     pub transaction: String,
 }
 
@@ -1179,7 +1182,7 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                     sql,
                     &["DoStmt"],
                     args.dry_run,
-                    false,
+                    args.confirm,
                     &args.transaction,
                 )
                 .await

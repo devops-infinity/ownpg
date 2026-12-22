@@ -38,17 +38,26 @@ use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::identity::{Principal, PrincipalKind};
 use crate::tool_specs;
-use crate::tools::{self, Call, Context, Outcome, Reply, Route};
+use crate::tools::run_once::Admission;
+use crate::tools::{self, Call, Context, Outcome, Reply, Route, ToolFailure};
 
 pub const LIST_TTL_MS: u64 = 60_000;
 const MAX_TOOL_NAME_CHARS: usize = 64;
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(1);
 pub const SHUTDOWN_HEADROOM: Duration = Duration::from_secs(2);
+const TASK_CANCEL_WAIT: Duration = Duration::from_secs(2);
 pub const SUPPORTED_VERSIONS: &[ProtocolVersion] =
     &[ProtocolVersion::V_2025_11_25, ProtocolVersion::V_2026_07_28];
 pub const WEBSITE_URL: &str = "https://github.com/devops-infinity/ownpg-releases";
 
 static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub enum Answer {
+    Complete(CallToolResult),
+    InputRequired(rmcp::model::InputRequiredResult),
+    Failed(ToolFailure),
+}
 
 #[derive(Debug, Clone)]
 pub struct RoundTrip {
@@ -243,71 +252,132 @@ impl Server {
         self.policy.permits(caller, tool)
     }
 
-    pub fn run_once_check(
+    pub async fn answer(
         &self,
-        caller: &str,
-        tool: &str,
-        is_read_only: bool,
-        arguments: &rmcp::model::JsonObject,
-    ) -> crate::error::Result<Option<serde_json::Value>> {
-        let Some(key) = arguments
-            .get("run_once_key")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(None);
-        };
-        if is_read_only {
-            return Err(crate::error::Error::ArgumentInvalid {
-                argument: "run_once_key".to_owned(),
-                detail: "only a tool that changes the database takes this key".to_owned(),
+        name: &str,
+        arguments: rmcp::model::JsonObject,
+        request_id: String,
+        cancel: tokio_util::sync::CancellationToken,
+        round_trip: RoundTrip,
+    ) -> Option<Answer> {
+        let route = self.route(name)?;
+        let principal = round_trip.principal.clone();
+        let started = Instant::now();
+        if let Some(error) = self.admit(route, &principal, name, started).await {
+            let outcome: Outcome = Err(error.into());
+            self.record_tool_call(
+                name,
+                &outcome,
+                request_id,
+                NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed),
+                started.elapsed(),
+                &principal,
+            );
+            let next_calls = outcome.as_ref().err().map(|failure| {
+                tools::recovery::suggestions(route.spec, failure.error(), &arguments, &principal)
+            });
+            return outcome.err().map(|failure| {
+                Answer::Failed(failure.with_next_calls(next_calls.unwrap_or_default()))
             });
         }
-        tools::run_once::validate_key(key).map_err(|detail| {
-            crate::error::Error::ArgumentInvalid {
-                argument: "run_once_key".to_owned(),
-                detail,
+        let held = match self.run_once.claim(
+            &principal.name,
+            name,
+            route.spec.is_read_only,
+            &arguments,
+            started,
+        ) {
+            Ok(Admission::Unkeyed) => None,
+            Ok(Admission::Claimed(held)) => Some(held),
+            Ok(Admission::Replay(stored)) => {
+                self.record_protocol_request(
+                    name,
+                    request_id,
+                    started.elapsed(),
+                    &principal,
+                    Decision::Allowed,
+                    Some("answered again from its run_once_key; nothing ran".to_owned()),
+                    None,
+                );
+                return Some(match serde_json::from_value(stored) {
+                    Ok(call_result) => Answer::Complete(call_result),
+                    Err(error) => Answer::Failed(ToolFailure::from(Error::ProtocolFailed {
+                        detail: format!("the stored run-once answer could not be read: {error}"),
+                    })),
+                });
             }
-        })?;
-        let digest = tools::run_once::fingerprint(arguments);
+            Err(error) => {
+                let outcome: Outcome = Err(error.into());
+                self.record_tool_call(
+                    name,
+                    &outcome,
+                    request_id,
+                    NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed),
+                    started.elapsed(),
+                    &principal,
+                );
+                return outcome.err().map(Answer::Failed);
+            }
+        };
+        let next_arguments = arguments.clone();
         match self
-            .run_once
-            .begin(caller, tool, key, &digest, Instant::now())
+            .run(route, arguments, request_id, cancel, round_trip)
+            .await
         {
-            tools::run_once::Claim::Fresh => Ok(None),
-            tools::run_once::Claim::Replay(value) => Ok(Some(value)),
-            tools::run_once::Claim::Running => Err(crate::error::Error::ArgumentInvalid {
-                argument: "run_once_key".to_owned(),
-                detail: "a call with this key is still running; wait for it to finish".to_owned(),
-            }),
-            tools::run_once::Claim::Reused => Err(crate::error::Error::ArgumentInvalid {
-                argument: "run_once_key".to_owned(),
-                detail: "this key was already used with different arguments".to_owned(),
-            }),
+            Ok(Reply::Output(output)) => {
+                let call_result = output.into_call_result(self.result_text());
+                if let Some(held) = held
+                    && let Ok(stored) = serde_json::to_value(&call_result)
+                {
+                    held.answer(stored);
+                }
+                Some(Answer::Complete(call_result))
+            }
+            Ok(Reply::InputRequired(result)) => {
+                if let Some(held) = held {
+                    held.release();
+                }
+                Some(Answer::InputRequired(result))
+            }
+            Err(failure) => {
+                if let Some(held) = held {
+                    held.fail(failure.error());
+                }
+                tracing::info!(
+                    code = failure.error().id().as_str(),
+                    "tool call ended in an error result"
+                );
+                let next_calls = tools::recovery::suggestions(
+                    route.spec,
+                    failure.error(),
+                    &next_arguments,
+                    &principal,
+                );
+                Some(Answer::Failed(failure.with_next_calls(next_calls)))
+            }
         }
     }
 
-    pub fn run_once_settle(
-        &self,
-        caller: &str,
-        tool: &str,
-        arguments: &rmcp::model::JsonObject,
-        result: serde_json::Value,
-    ) {
-        if let Some(key) = arguments
-            .get("run_once_key")
-            .and_then(serde_json::Value::as_str)
-        {
-            self.run_once.settle(caller, tool, key, result);
-        }
-    }
-
-    pub fn run_once_abandon(&self, caller: &str, tool: &str, arguments: &rmcp::model::JsonObject) {
-        if let Some(key) = arguments
-            .get("run_once_key")
-            .and_then(serde_json::Value::as_str)
-        {
-            self.run_once.abandon(caller, tool, key);
-        }
+    pub async fn answer_to_the_end(
+        self: Arc<Self>,
+        name: String,
+        arguments: rmcp::model::JsonObject,
+        request_id: String,
+        cancel: tokio_util::sync::CancellationToken,
+        round_trip: RoundTrip,
+    ) -> Option<Answer> {
+        let _cancel_when_abandoned = cancel.clone().drop_guard();
+        let work = async move {
+            self.answer(&name, arguments, request_id, cancel, round_trip)
+                .await
+        };
+        tokio::spawn(work.in_current_span())
+            .await
+            .unwrap_or_else(|error| {
+                Some(Answer::Failed(ToolFailure::from(Error::ProtocolFailed {
+                    detail: format!("the call stopped before it answered: {error}"),
+                })))
+            })
     }
 
     #[must_use]
@@ -399,6 +469,36 @@ impl Server {
         Err(ErrorData::invalid_request(error.to_string(), None))
     }
 
+    fn require_policy(
+        &self,
+        principal: &Principal,
+        tools: &[&str],
+        request: &str,
+        request_id: &str,
+        started: Instant,
+    ) -> std::result::Result<(), ErrorData> {
+        let Err(error) = self
+            .policy
+            .check_request(&principal.name, tools, request, started)
+        else {
+            return Ok(());
+        };
+        let rule = match &error {
+            Error::PolicyRefused { reason } => reason.clone(),
+            other => other.to_string(),
+        };
+        self.record_protocol_request(
+            request,
+            request_id.to_owned(),
+            started.elapsed(),
+            principal,
+            Decision::Refused,
+            Some(rule),
+            Some(error.id().as_str().to_owned()),
+        );
+        Err(ErrorData::invalid_request(error.to_string(), None))
+    }
+
     fn record_protocol_request(
         &self,
         request: &str,
@@ -461,15 +561,15 @@ impl Server {
         self.audit_admits(route.spec.is_read_only).await.err()
     }
 
-    pub async fn call(
+    async fn run(
         &self,
-        name: &str,
+        route: &Route,
         arguments: rmcp::model::JsonObject,
         request_id: String,
         cancel: tokio_util::sync::CancellationToken,
         round_trip: RoundTrip,
-    ) -> Option<Outcome> {
-        let route = self.route(name)?;
+    ) -> Outcome {
+        let name = route.spec.name;
         let started = Instant::now();
         let call_id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
         let RoundTrip {
@@ -480,18 +580,6 @@ impl Server {
             older_peer,
             principal,
         } = round_trip;
-        if let Some(error) = self.admit(route, &principal, name, started).await {
-            let outcome: Outcome = Err(error.into());
-            self.record_tool_call(
-                name,
-                &outcome,
-                request_id,
-                call_id,
-                started.elapsed(),
-                &principal,
-            );
-            return Some(outcome);
-        }
         let call = Call {
             context: self.context.clone(),
             arguments,
@@ -560,7 +648,7 @@ impl Server {
                 _ => {}
             }
         }
-        Some(outcome)
+        outcome
     }
 
     fn park_invalidation(&self, handle: &str, relations: &[String]) {
@@ -783,6 +871,30 @@ fn request_id_from(context: &RequestContext<RoleServer>) -> String {
 }
 
 impl Server {
+    fn require_subscription_policy(
+        &self,
+        principal: &Principal,
+        uris: &[String],
+        request: &str,
+        request_id: &str,
+        started: Instant,
+    ) -> std::result::Result<(), ErrorData> {
+        let settings = self.context.settings();
+        let mut tools: Vec<&str> = uris
+            .iter()
+            .filter_map(|uri| {
+                resources::parse_uri(uri, &settings.database.value, &settings.schema.value).ok()
+            })
+            .map(|target| target.required_tool())
+            .collect();
+        tools.sort_unstable();
+        tools.dedup();
+        if tools.is_empty() {
+            return Ok(());
+        }
+        self.require_policy(principal, &tools, request, request_id, started)
+    }
+
     async fn require_subscribed_tables(
         &self,
         uris: &[String],
@@ -858,96 +970,29 @@ impl ServerHandler for Server {
         async move {
             let arguments = request.arguments.unwrap_or_default();
             let principal = self.principal_for(&context);
-            let next_arguments = arguments.clone();
-            let Some(route) = self.route(&name) else {
+            if self.route(&name).is_none() {
                 return Err(ErrorData::invalid_params(
                     format!("tool not found: {span_name}"),
                     None,
                 ));
-            };
-            let is_read_only = route.spec.is_read_only;
+            }
             if tasks::is_task_tool(&name)
                 && context
                     .client_capabilities()
                     .is_some_and(|capabilities| capabilities.supports_tasks())
                 && let Some(server) = self.self_ref.get().and_then(Weak::upgrade)
             {
-                let arguments = next_arguments.clone();
-                let tool = name.clone();
-                let task_principal = principal.clone();
-                let result_text = self.context.settings().result_text.value;
-                let task = self.tasks.start(&principal.name, move |task_context| {
-                    let server = Arc::clone(&server);
-                    let arguments = arguments.clone();
-                    let tool = tool.clone();
-                    let cancel = tokio_util::sync::CancellationToken::new();
-                    let task_cancel = cancel.clone();
-                    Box::pin(async move {
-                        task_context.set_status_message(format!("{tool} is running"));
-                        let round_trip = RoundTrip {
-                            request_state: None,
-                            input_responses: None,
-                            can_elicit: false,
-                            progress: None,
-                            older_peer: None,
-                            principal: task_principal,
-                        };
-                        let request_id = format!("task-{}", task_context.task_id());
-                        let mut call = std::pin::pin!(server.call(
-                            &tool,
-                            arguments,
-                            request_id,
-                            task_cancel.clone(),
-                            round_trip,
-                        ));
-                        let outcome = tokio::select! {
-                            outcome = &mut call => outcome,
-                            () = task_context.cancelled() => {
-                                cancel.cancel();
-                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut call).await;
-                                return Err(TaskExit::Cancelled);
-                            }
-                        };
-                        let call_result = match outcome {
-                            Some(Ok(Reply::Output(output))) => {
-                                output.into_call_result(result_text)
-                            }
-                            Some(Ok(Reply::InputRequired(_))) => {
-                                return Err(TaskExit::Error(ErrorData::internal_error(
-                                    "the call needs input that a task cannot collect",
-                                    None,
-                                )));
-                            }
-                            Some(Err(failure)) => failure.into_call_result(),
-                            None => {
-                                return Err(TaskExit::Error(ErrorData::internal_error(
-                                    "the tool is no longer loaded",
-                                    None,
-                                )));
-                            }
-                        };
-                        task_context.set_status_message("finished");
-                        Ok(call_result)
-                    })
+                let owner = principal.name.clone();
+                let task = self.tasks.start(&owner, move |task_context| {
+                    Box::pin(run_as_task(
+                        server,
+                        name,
+                        arguments,
+                        principal,
+                        task_context,
+                    ))
                 });
                 return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
-            }
-            match self.run_once_check(&principal.name, &name, is_read_only, &next_arguments) {
-                Ok(None) => {}
-                Ok(Some(replay)) => {
-                    let call_result: CallToolResult =
-                        serde_json::from_value(replay).map_err(|error| {
-                            ErrorData::internal_error(
-                                format!("the stored run-once answer could not be read: {error}"),
-                                None,
-                            )
-                        })?;
-                    return Ok(CallToolResponse::Complete(call_result));
-                }
-                Err(error) => {
-                    let failure = tools::ToolFailure::from(error);
-                    return Ok(CallToolResponse::Complete(failure.into_call_result()));
-                }
             }
             let can_elicit = context
                 .protocol_version()
@@ -972,47 +1017,18 @@ impl ServerHandler for Server {
                 can_elicit,
                 progress,
                 older_peer,
-                principal: principal.clone(),
+                principal,
             };
-            let outcome = self
-                .call(&name, arguments, request_id, context.ct.clone(), round_trip)
+            let answer = self
+                .answer(&name, arguments, request_id, context.ct.clone(), round_trip)
                 .await
                 .ok_or_else(|| {
                     ErrorData::invalid_params(format!("tool not found: {name}"), None)
                 })?;
-            let reply = match outcome {
-                Ok(Reply::Output(output)) => {
-                    let call_result = output.into_call_result(self.context.settings().result_text.value);
-                    match serde_json::to_value(&call_result) {
-                        Ok(value) => {
-                            self.run_once_settle(&principal.name, &name, &next_arguments, value)
-                        }
-                        Err(_) => self.run_once_abandon(&principal.name, &name, &next_arguments),
-                    }
-                    CallToolResponse::Complete(call_result)
-                }
-                Ok(Reply::InputRequired(result)) => {
-                    self.run_once_abandon(&principal.name, &name, &next_arguments);
-                    CallToolResponse::InputRequired(result)
-                }
-                Err(failure) => {
-                    self.run_once_abandon(&principal.name, &name, &next_arguments);
-                    tracing::info!(
-                        code = failure.error().id().as_str(),
-                        "tool call ended in an error result"
-                    );
-                    let suggestions = self.route(&name).map_or_else(Vec::new, |route| {
-                        tools::recovery::suggestions(
-                            route.spec,
-                            failure.error(),
-                            &next_arguments,
-                            &principal,
-                        )
-                    });
-                    CallToolResponse::Complete(
-                        failure.with_next_calls(suggestions).into_call_result(),
-                    )
-                }
+            let reply = match answer {
+                Answer::Complete(call_result) => CallToolResponse::Complete(call_result),
+                Answer::InputRequired(result) => CallToolResponse::InputRequired(result),
+                Answer::Failed(failure) => CallToolResponse::Complete(failure.into_call_result()),
             };
             Ok(reply)
         }
@@ -1035,6 +1051,19 @@ impl ServerHandler for Server {
             &request_id,
             started,
         )?;
+        if !self
+            .policy
+            .permits(&principal.name, resources::LISTING_TOOL)
+        {
+            return Ok(resources::list_skill_only());
+        }
+        self.require_policy(
+            &principal,
+            &[resources::LISTING_TOOL],
+            "resources/list",
+            &request_id,
+            started,
+        )?;
         let cursor = request.and_then(|request| request.cursor);
         let listed = self.list_resource_items(cursor.as_deref()).await;
         self.record_protocol_request(
@@ -1052,9 +1081,12 @@ impl ServerHandler for Server {
     async fn list_resource_templates(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListResourceTemplatesResult, ErrorData> {
-        Ok(resources::list_templates())
+        let principal = self.principal_for(&context);
+        Ok(resources::list_templates(|tool| {
+            self.policy.permits(&principal.name, tool)
+        }))
     }
 
     async fn read_resource(
@@ -1074,6 +1106,21 @@ impl ServerHandler for Server {
                 &request_id,
                 started,
             )?;
+            let settings = self.context.settings();
+            let target = resources::parse_uri(
+                &request.uri,
+                &settings.database.value,
+                &settings.schema.value,
+            );
+            if let Ok(target) = &target {
+                self.require_policy(
+                    &principal,
+                    &[target.required_tool()],
+                    "resources/read",
+                    &request_id,
+                    started,
+                )?;
+            }
             let contents = self.read_resource_item(&request.uri, &principal).await;
             self.record_protocol_request(
                 "resources/read",
@@ -1155,9 +1202,12 @@ impl ServerHandler for Server {
     async fn list_prompts(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListPromptsResult, ErrorData> {
-        Ok(prompts::list_prompts())
+        let principal = self.principal_for(&context);
+        Ok(prompts::list_prompts(|tool| {
+            self.policy.permits(&principal.name, tool)
+        }))
     }
 
     async fn get_prompt(
@@ -1171,6 +1221,13 @@ impl ServerHandler for Server {
         self.require_scope(
             &principal,
             tool_specs::SCOPE_READ,
+            "prompts/get",
+            &request_id,
+            started,
+        )?;
+        self.require_policy(
+            &principal,
+            prompts::required_tools(&request.name),
             "prompts/get",
             &request_id,
             started,
@@ -1194,6 +1251,15 @@ impl ServerHandler for Server {
             &request_id,
             started,
         )?;
+        if let Some(tool) = prompts::completed_with(&request) {
+            self.require_policy(
+                &principal,
+                &[tool],
+                "completion/complete",
+                &request_id,
+                started,
+            )?;
+        }
         let completions = self.completion(&request).await;
         self.record_protocol_request(
             "completion/complete",
@@ -1234,6 +1300,13 @@ impl ServerHandler for Server {
         self.require_scope(
             &principal,
             tool_specs::SCOPE_READ,
+            "resources/subscribe",
+            &request_id,
+            started,
+        )?;
+        self.require_subscription_policy(
+            &principal,
+            std::slice::from_ref(&request.uri),
             "resources/subscribe",
             &request_id,
             started,
@@ -1319,6 +1392,13 @@ impl ServerHandler for Server {
             .resource_subscriptions
             .clone()
             .unwrap_or_default();
+        self.require_subscription_policy(
+            &principal,
+            &subscribed_tables,
+            "subscriptions/listen",
+            &request_id,
+            started,
+        )?;
         self.require_subscribed_tables(&subscribed_tables).await?;
         if let Ok(mut sinks) = self.sinks.lock() {
             if sinks.len() >= MAX_SUBSCRIPTION_SINKS {
@@ -1347,6 +1427,52 @@ impl ServerHandler for Server {
     async fn on_initialized(&self, _context: NotificationContext<RoleServer>) {
         tracing::info!("client initialized");
     }
+}
+
+async fn run_as_task(
+    server: Arc<Server>,
+    name: String,
+    arguments: rmcp::model::JsonObject,
+    principal: Principal,
+    task_context: rmcp::task_manager::TaskContext,
+) -> std::result::Result<CallToolResult, TaskExit> {
+    let failed = |detail: &'static str| TaskExit::Error(ErrorData::internal_error(detail, None));
+    task_context.set_status_message(format!("{name} is running"));
+    let round_trip = RoundTrip {
+        request_state: None,
+        input_responses: None,
+        can_elicit: false,
+        progress: None,
+        older_peer: None,
+        principal,
+    };
+    let request_id = format!("task-{}", task_context.task_id());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut call = std::pin::pin!(server.answer_to_the_end(
+        name,
+        arguments,
+        request_id,
+        cancel.clone(),
+        round_trip,
+    ));
+    let answer = tokio::select! {
+        answer = &mut call => answer,
+        () = task_context.cancelled() => {
+            cancel.cancel();
+            let _ = tokio::time::timeout(TASK_CANCEL_WAIT, &mut call).await;
+            return Err(TaskExit::Cancelled);
+        }
+    };
+    let call_result = match answer {
+        Some(Answer::Complete(call_result)) => call_result,
+        Some(Answer::Failed(failure)) => failure.into_call_result(),
+        Some(Answer::InputRequired(_)) => {
+            return Err(failed("the call needs input that a task cannot collect"));
+        }
+        None => return Err(failed("the tool is no longer loaded")),
+    };
+    task_context.set_status_message("finished");
+    Ok(call_result)
 }
 
 fn protocol_outcome(error: &ErrorData) -> String {

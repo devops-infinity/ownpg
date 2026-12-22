@@ -136,6 +136,14 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
             settings.tools.origin,
         ),
     ];
+    lines.push(SettingLine::resolved(
+        "allow_masking_changes",
+        &settings.allow_masking_changes,
+    ));
+    lines.push(SettingLine::resolved(
+        "require_migration_approval",
+        &settings.require_migration_approval,
+    ));
     match &settings.ssh {
         Some(ssh) => {
             lines.push(SettingLine::resolved("ssh.host", &ssh.host));

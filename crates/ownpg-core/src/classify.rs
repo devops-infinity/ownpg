@@ -85,9 +85,29 @@ pub const BYPASS_CORPUS: &[&str] = &[
     "IMPORT FOREIGN SCHEMA s FROM SERVER srv INTO app",
     "CREATE SERVER s FOREIGN DATA WRAPPER postgres_fdw",
     "SELECT * FROM orders WHERE id = 1; SELECT * FROM other.t",
+    "SELECT query_to_xml('SELECT * FROM other.customers', true, false, '')",
+    "SELECT * FROM crosstab('SELECT a, b, c FROM other.t') AS t(a text, b text)",
+    "SELECT * FROM ts_stat('SELECT v FROM other.t')",
+    "SELECT dblink_fetch('c', 1)",
+    "SELECT pg_drop_replication_slot('s')",
+    "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL)",
+    "SELECT pg_promote()",
+    "SELECT setval('s', 1)",
+    "UPDATE pg_settings SET setting = 'other' WHERE name = 'search_path'",
+    "SELECT x.pg_terminate_backend FROM unnest(ARRAY[4242]) AS x",
+    "SELECT x.pg_cancel_backend FROM unnest(ARRAY[4242]) AS x",
+    "SELECT x.pg_sleep FROM unnest(ARRAY[10.0::float8]) AS x",
+    "SELECT x.pg_ls_dir FROM unnest(ARRAY['/']) AS x",
+    "SELECT x.pg_read_file FROM unnest(ARRAY['/etc/passwd']) AS x",
+    "SELECT (x).pg_read_file FROM unnest(ARRAY['/etc/passwd']) AS x",
+    "SELECT x.lo_import FROM unnest(ARRAY['/etc/passwd']) AS x",
+    "SELECT x.dblink_connect FROM unnest(ARRAY['host=x']) AS x",
+    "SELECT x.ts_stat FROM unnest(ARRAY['SELECT v FROM other.t']) AS x",
+    "SELECT x.nextval FROM unnest(ARRAY['s'::regclass]) AS x",
+    "EXPLAIN (ANALYZE) SELECT x.pg_terminate_backend FROM unnest(ARRAY[4242]) AS x",
 ];
 
-const DENIED_FUNCTIONS: [&str; 30] = [
+const DENIED_FUNCTIONS: [&str; 34] = [
     "pg_read_file",
     "pg_read_binary_file",
     "pg_ls_dir",
@@ -118,6 +138,85 @@ const DENIED_FUNCTIONS: [&str; 30] = [
     "pg_file_unlink",
     "pg_file_rename",
     "pg_logdir_ls",
+    "pg_ls_summariesdir",
+    "pg_file_read",
+    "pg_file_length",
+    "pg_file_sync",
+];
+
+const TEXT_RUNNING_FUNCTIONS: [&str; 20] = [
+    "query_to_xml",
+    "query_to_xmlschema",
+    "query_to_xml_and_xmlschema",
+    "table_to_xml",
+    "table_to_xmlschema",
+    "table_to_xml_and_xmlschema",
+    "schema_to_xml",
+    "schema_to_xmlschema",
+    "schema_to_xml_and_xmlschema",
+    "database_to_xml",
+    "database_to_xmlschema",
+    "database_to_xml_and_xmlschema",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+    "ts_stat",
+    "ts_rewrite",
+    "crosstab",
+    "crosstab_hash",
+    "connectby",
+    "xpath_table",
+];
+
+const CHANGE_STREAM_FUNCTIONS: [&str; 4] = [
+    "pg_logical_slot_get_changes",
+    "pg_logical_slot_get_binary_changes",
+    "pg_logical_slot_peek_changes",
+    "pg_logical_slot_peek_binary_changes",
+];
+
+const SERVER_STATE_FUNCTIONS: [&str; 42] = [
+    "nextval",
+    "setval",
+    "pg_promote",
+    "pg_wal_replay_pause",
+    "pg_wal_replay_resume",
+    "pg_create_physical_replication_slot",
+    "pg_create_logical_replication_slot",
+    "pg_copy_physical_replication_slot",
+    "pg_copy_logical_replication_slot",
+    "pg_drop_replication_slot",
+    "pg_replication_slot_advance",
+    "pg_sync_replication_slots",
+    "pg_replication_origin_drop",
+    "pg_replication_origin_advance",
+    "pg_replication_origin_session_setup",
+    "pg_replication_origin_session_reset",
+    "pg_replication_origin_xact_setup",
+    "pg_replication_origin_xact_reset",
+    "pg_backup_stop",
+    "pg_start_backup",
+    "pg_stop_backup",
+    "pg_log_backend_memory_contexts",
+    "pg_log_standby_snapshot",
+    "pg_restore_relation_stats",
+    "pg_restore_attribute_stats",
+    "pg_clear_relation_stats",
+    "pg_clear_attribute_stats",
+    "brin_summarize_new_values",
+    "brin_summarize_range",
+    "brin_desummarize_range",
+    "gin_clean_pending_list",
+    "pg_prewarm",
+    "autoprewarm_start_worker",
+    "autoprewarm_dump_now",
+    "pg_buffercache_evict",
+    "pg_buffercache_evict_relation",
+    "pg_buffercache_evict_all",
+    "pg_truncate_visibility_map",
+    "heap_force_kill",
+    "heap_force_freeze",
+    "pg_stat_kcache_reset",
+    "pg_qualstats_reset",
 ];
 
 const WRITE_FUNCTIONS: [&str; 13] = [
@@ -222,6 +321,8 @@ pub struct Classification {
     pub returning: bool,
     pub returns_rows: bool,
     pub cascade_targets: Vec<CascadeTarget>,
+    pub named_schemas: Vec<String>,
+    pub routine_bodies: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,6 +444,8 @@ pub fn classify(sql: &str) -> Result<Classification> {
         returning: false,
         returns_rows: false,
         cascade_targets: Vec::new(),
+        named_schemas: found.schemas.clone(),
+        routine_bodies: found.routine_bodies.clone(),
     };
 
     let strongest = assess_statement(&found, &kind, &body, &mut classification);
@@ -410,6 +513,44 @@ fn assess_explain(
     strongest
 }
 
+enum FunctionEffect {
+    Refused(&'static str),
+    Writes,
+}
+
+fn effect_of(name: &str) -> Option<FunctionEffect> {
+    if DENIED_FUNCTIONS.contains(&name) || name.starts_with("dblink") {
+        Some(FunctionEffect::Refused("reaches outside the database"))
+    } else if TEXT_RUNNING_FUNCTIONS.contains(&name) {
+        Some(FunctionEffect::Refused(
+            "runs a query or reads a table it is given as text, which cannot be checked against the served schema",
+        ))
+    } else if CHANGE_STREAM_FUNCTIONS.contains(&name) {
+        Some(FunctionEffect::Refused(
+            "returns the row changes of every table in the database, which reaches outside the served schema",
+        ))
+    } else if NOTIFY_AND_LOCK_FUNCTIONS.contains(&name) {
+        Some(FunctionEffect::Refused(
+            "sends a notification or takes an advisory lock that outlives the transaction, which this server does not run",
+        ))
+    } else if STATISTICS_RESET_FUNCTIONS.contains(&name)
+        || TRANSACTION_LOCK_FUNCTIONS.contains(&name)
+        || WRITE_FUNCTIONS.contains(&name)
+        || SERVER_STATE_FUNCTIONS.contains(&name)
+    {
+        Some(FunctionEffect::Writes)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn hides_what_it_reads(name: &str) -> bool {
+    name.starts_with("dblink")
+        || ["pg_read_file", "pg_read_binary_file", "pg_file_read"].contains(&name)
+        || TEXT_RUNNING_FUNCTIONS.contains(&name)
+        || CHANGE_STREAM_FUNCTIONS.contains(&name)
+}
+
 fn apply_function_classes(
     found: &Findings,
     mut strongest: StatementClass,
@@ -421,19 +562,12 @@ fn apply_function_classes(
             .next()
             .unwrap_or(function)
             .to_ascii_lowercase();
-        if DENIED_FUNCTIONS.contains(&bare.as_str()) {
-            classification.refusals.push(format!(
-                "the function `{bare}` reaches outside the database"
-            ));
-        } else if NOTIFY_AND_LOCK_FUNCTIONS.contains(&bare.as_str()) {
-            classification.refusals.push(format!(
-                "the function `{bare}` sends a notification or takes an advisory lock that outlives the transaction, which this server does not run"
-            ));
-        } else if STATISTICS_RESET_FUNCTIONS.contains(&bare.as_str())
-            || TRANSACTION_LOCK_FUNCTIONS.contains(&bare.as_str())
-            || WRITE_FUNCTIONS.contains(&bare.as_str())
-        {
-            strongest = strongest.max(StatementClass::Write);
+        match effect_of(&bare) {
+            Some(FunctionEffect::Refused(reason)) => classification
+                .refusals
+                .push(format!("the function `{bare}` {reason}")),
+            Some(FunctionEffect::Writes) => strongest = strongest.max(StatementClass::Write),
+            None => {}
         }
     }
     strongest
@@ -467,6 +601,12 @@ fn note_side_effects(
     if found.has_dotted_name {
         classification.refusals.push(DOTTED_NAME_REFUSAL.to_owned());
     }
+    if let Some(catalog) = found.write_targets.iter().find(|target| is_catalog(target)) {
+        classification.refusals.push(format!(
+            "`{}` is a system catalog or a name that resolves to one, and a write there changes the server or the session; name a table of the served schema with its schema",
+            catalog.name
+        ));
+    }
     strongest
 }
 
@@ -483,6 +623,13 @@ fn finish_destructive_reason(classification: &mut Classification, found: &Findin
         classification.destructive_reason = Some(
             "the body is a procedural language block the classifier cannot see inside".to_owned(),
         );
+    }
+}
+
+fn is_catalog(relation: &RelationName) -> bool {
+    match &relation.schema {
+        Some(schema) => matches!(schema.as_str(), "pg_catalog" | "information_schema"),
+        None => relation.name.starts_with("pg_"),
     }
 }
 
@@ -539,6 +686,16 @@ pub fn authorize(
             )));
         }
     }
+    if let Some(schema) = classification
+        .named_schemas
+        .iter()
+        .find(|schema| schema.as_str() != scope.schema)
+    {
+        return Err(refuse(format!(
+            "object outside scoped schema: the statement names schema `{schema}` (this server serves `{}`)",
+            scope.schema
+        )));
+    }
     if !classification.class.allowed_in(mode) {
         return Err(refuse(format!(
             "a {} statement ({}) is not allowed",
@@ -552,6 +709,17 @@ pub fn authorize(
         ));
     }
     Ok(())
+}
+
+pub(crate) fn explained_kind(sql: &str) -> Option<String> {
+    let parsed = parse_sql(sql).ok()?;
+    let (kind, _) = parsed
+        .body
+        .pointer("/query/node")?
+        .as_object()?
+        .iter()
+        .next()?;
+    Some(kind.clone())
 }
 
 pub(crate) fn select_shape(sql: &str) -> Option<(usize, Value)> {
@@ -765,6 +933,9 @@ struct Findings {
     statement_kinds: Vec<String>,
     functions: Vec<String>,
     relations: Vec<RelationName>,
+    write_targets: Vec<RelationName>,
+    schemas: Vec<String>,
+    routine_bodies: Vec<String>,
     cte_names: Vec<String>,
     copies: Vec<CopyDetails>,
     destructive_reason: Option<String>,
@@ -1005,6 +1176,17 @@ fn walk(node: &Value, found: &mut Findings) {
 fn record_key(key: &str, child: &Value, found: &mut Findings) {
     match key {
         "FuncCall" => push_function(found, child.get("funcname")),
+        "ColumnRef" => {
+            let names = strings(child.get("fields"));
+            if names.len() > 1 {
+                push_dotted_call(found, names.last());
+            }
+        }
+        "AIndirection" => {
+            for name in strings(child.get("indirection")) {
+                push_dotted_call(found, Some(&name));
+            }
+        }
         "CallStmt" => {
             if let Some(funccall) = child.get("funccall") {
                 push_function(found, funccall.get("funcname"));
@@ -1017,9 +1199,145 @@ fn record_key(key: &str, child: &Value, found: &mut Findings) {
                 found.cte_names.push(name.to_owned());
             }
         }
-        "CopyStmt" => found.copies.push(copy_details(child)),
-        "CreateFunctionStmt" | "AlterFunctionStmt" => record_function_name(child, found),
+        "CopyStmt" => {
+            let details = copy_details(child);
+            if details.is_from {
+                push_write_target(child, found);
+            }
+            found.copies.push(details);
+        }
+        "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt" => {
+            push_write_target(child, found);
+            record_statement_key(key, child, found);
+        }
+        "CreateTrigStmt" => push_function(found, child.get("funcname")),
+        "CreateEnumStmt" => push_schema_of(found, strings(child.get("type_name"))),
+        "CommentStmt" => {
+            let object_type = child.get("objtype").and_then(Value::as_i64);
+            push_object_schema(found, object_type, child.get("object"));
+        }
+        "GrantStmt" => record_grant(child, found),
+        "CreateExtensionStmt" => {
+            for option in child
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if option
+                    .pointer("/node/DefElem/defname")
+                    .and_then(Value::as_str)
+                    == Some("schema")
+                    && let Some(schema) = option
+                        .pointer("/node/DefElem/arg/node/String/sval")
+                        .and_then(Value::as_str)
+                {
+                    found.schemas.push(schema.to_owned());
+                }
+            }
+        }
+        "CreateFunctionStmt" | "AlterFunctionStmt" => {
+            record_function_name(child, found);
+            let bodies = child
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|option| option.pointer("/node/DefElem"))
+                .filter(|option| option.get("defname").and_then(Value::as_str) == Some("as"))
+                .flat_map(|option| strings(option.pointer("/arg/node/List/items")));
+            found.routine_bodies.extend(bodies);
+        }
+        "RenameStmt" => {
+            let text = |path: &str| {
+                child
+                    .pointer(path)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+            };
+            if text("/relation/relname").is_some()
+                && text("/subname").is_none()
+                && let Some(name) = text("/newname")
+            {
+                found.relations.push(RelationName {
+                    schema: text("/relation/schemaname").map(str::to_owned),
+                    name: name.to_owned(),
+                });
+            }
+        }
         _ => record_statement_key(key, child, found),
+    }
+}
+
+fn push_write_target(statement: &Value, found: &mut Findings) {
+    let text = |key: &str| {
+        statement
+            .get("relation")
+            .and_then(|relation| relation.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    found.write_targets.push(RelationName {
+        schema: Some(text("schemaname")).filter(|schema| !schema.is_empty()),
+        name: text("relname"),
+    });
+}
+
+const OBJECT_SCHEMA: i64 = pg_query::protobuf::ObjectType::ObjectSchema as i64;
+const GRANT_ALL_IN_SCHEMA: i64 = pg_query::protobuf::GrantTargetType::AclTargetAllInSchema as i64;
+const OBJECTS_NAMED_UNDER_A_TABLE: [i64; 5] = [
+    pg_query::protobuf::ObjectType::ObjectColumn as i64,
+    pg_query::protobuf::ObjectType::ObjectTabconstraint as i64,
+    pg_query::protobuf::ObjectType::ObjectTrigger as i64,
+    pg_query::protobuf::ObjectType::ObjectPolicy as i64,
+    pg_query::protobuf::ObjectType::ObjectRule as i64,
+];
+
+fn push_schema_of(found: &mut Findings, mut parts: Vec<String>) {
+    parts.pop();
+    found.schemas.extend(parts.pop());
+}
+
+fn push_object_schema(found: &mut Findings, object_type: Option<i64>, object: Option<&Value>) {
+    let Some(object) = object else {
+        return;
+    };
+    if object_type == Some(OBJECT_SCHEMA) {
+        found.schemas.extend(
+            object
+                .pointer("/node/String/sval")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        );
+        return;
+    }
+    let mut parts = strings(
+        object
+            .pointer("/node/List/items")
+            .or_else(|| object.pointer("/node/ObjectWithArgs/objname"))
+            .or_else(|| object.pointer("/node/TypeName/names")),
+    );
+    if object_type.is_some_and(|kind| OBJECTS_NAMED_UNDER_A_TABLE.contains(&kind)) {
+        parts.pop();
+    }
+    push_schema_of(found, parts);
+}
+
+fn record_grant(child: &Value, found: &mut Findings) {
+    let covers_schemas = child.get("targtype").and_then(Value::as_i64) == Some(GRANT_ALL_IN_SCHEMA);
+    let object_type = if covers_schemas {
+        Some(OBJECT_SCHEMA)
+    } else {
+        child.get("objtype").and_then(Value::as_i64)
+    };
+    for object in child
+        .get("objects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        push_object_schema(found, object_type, Some(object));
     }
 }
 
@@ -1070,7 +1388,7 @@ fn record_destructive_key(key: &str, child: &Value, found: &mut Findings) {
                 .into_iter()
                 .flatten()
             {
-                if let Some(name) = qualified_name(object_name) {
+                if let Some(name) = dropped_name(child, object_name) {
                     found.relations.push(name);
                 }
             }
@@ -1165,6 +1483,12 @@ fn push_function(found: &mut Findings, names: Option<&Value>) {
     }
 }
 
+fn push_dotted_call(found: &mut Findings, name: Option<&String>) {
+    found
+        .functions
+        .extend(name.filter(|name| effect_of(name).is_some()).cloned());
+}
+
 fn name_contains_dot(node: Option<&Value>) -> bool {
     node.and_then(Value::as_array).is_some_and(|parts| {
         parts.iter().any(|part| {
@@ -1182,6 +1506,23 @@ fn dotted_name(node: Option<&Value>) -> Option<String> {
         .filter_map(|node| node.pointer("/node/String/sval").and_then(Value::as_str))
         .collect();
     (!parts.is_empty()).then(|| parts.join("."))
+}
+
+fn dropped_name(statement: &Value, object: &Value) -> Option<RelationName> {
+    let is_under_a_table = statement
+        .get("remove_type")
+        .and_then(Value::as_i64)
+        .is_some_and(|kind| OBJECTS_NAMED_UNDER_A_TABLE.contains(&kind));
+    if !is_under_a_table {
+        return qualified_name(object);
+    }
+    let mut parts = strings(object.pointer("/node/List/items"));
+    parts.pop();
+    let name = parts.pop()?;
+    Some(RelationName {
+        schema: parts.pop(),
+        name,
+    })
 }
 
 fn qualified_name(node: &Value) -> Option<RelationName> {
@@ -1229,7 +1570,7 @@ const EXPRESSION_OPERATOR: i64 = 1;
 const EXPRESSION_NOT_DISTINCT: i64 = 5;
 
 fn matches_every_row(node: &Value) -> bool {
-    if is_constant_expression(node) {
+    if names_no_column(node) {
         return true;
     }
     if let Some(expr) = node.pointer("/node/BoolExpr") {
@@ -1278,25 +1619,8 @@ fn merge_has_mutating_clause(statement: &Value) -> bool {
         })
 }
 
-fn is_constant_expression(node: &Value) -> bool {
-    if node.pointer("/node/AConst").is_some() {
-        return true;
-    }
-    if let Some(cast) = node.pointer("/node/TypeCast") {
-        return cast.get("arg").is_some_and(is_constant_expression);
-    }
-    if let Some(expr) = node.pointer("/node/AExpr") {
-        let left = expr.get("lexpr");
-        let right = expr.get("rexpr");
-        return left.is_none_or(is_constant_expression) && right.is_none_or(is_constant_expression);
-    }
-    if let Some(expr) = node.pointer("/node/BoolExpr") {
-        return expr
-            .get("args")
-            .and_then(Value::as_array)
-            .is_some_and(|args| args.iter().all(is_constant_expression));
-    }
-    false
+fn names_no_column(node: &Value) -> bool {
+    !contains_key(node, "ColumnRef") && !contains_key(node, "CurrentOfExpr")
 }
 
 fn destructive_alter(command: &Value) -> Option<&'static str> {
@@ -1645,6 +1969,12 @@ mod tests {
                 "USING",
             ),
             ("ALTER TABLE orders SET UNLOGGED", "UNLOGGED"),
+            ("DELETE FROM orders WHERE length('a') = 1", "DELETE without"),
+            (
+                "UPDATE orders SET a = 1 WHERE EXISTS (SELECT 1)",
+                "UPDATE without",
+            ),
+            ("DELETE FROM orders WHERE random() < 2", "DELETE without"),
             ("DROP DATABASE d", "DROP DATABASE"),
             ("DROP ROLE r", "DROP ROLE"),
             ("DROP OWNED BY r", "DROP OWNED"),
@@ -1796,6 +2126,106 @@ mod tests {
                 message.contains("outside scoped schema"),
                 "{sql}: {message}"
             );
+        }
+    }
+
+    #[test]
+    fn a_grant_a_comment_or_a_type_in_another_schema_is_refused() {
+        for sql in [
+            "GRANT SELECT ON ALL TABLES IN SCHEMA other TO r",
+            "GRANT USAGE ON SCHEMA other TO r",
+            "GRANT EXECUTE ON FUNCTION other.f() TO r",
+            "COMMENT ON TABLE other.t IS 'x'",
+            "COMMENT ON COLUMN other.t.a IS 'x'",
+            "COMMENT ON SCHEMA other IS 'x'",
+            "CREATE TYPE other.mood AS ENUM ('a')",
+            "CREATE EXTENSION hstore SCHEMA other",
+            "CREATE TRIGGER t BEFORE INSERT ON app.orders FOR EACH ROW EXECUTE FUNCTION other.f()",
+        ] {
+            let message = refused(sql, Mode::ReadWrite);
+            assert!(message.contains("scoped schema"), "{sql}: {message}");
+        }
+        for sql in [
+            "GRANT SELECT ON ALL TABLES IN SCHEMA app TO r",
+            "GRANT USAGE ON SCHEMA app TO r",
+            "GRANT EXECUTE ON FUNCTION app.f(int) TO r",
+            "GRANT r TO s",
+            "COMMENT ON TABLE app.t IS 'x'",
+            "COMMENT ON COLUMN app.t.a IS 'x'",
+            "COMMENT ON COLUMN t.a IS 'x'",
+            "COMMENT ON CONSTRAINT c ON app.t IS 'x'",
+            "COMMENT ON TRIGGER g ON app.t IS 'x'",
+            "COMMENT ON FUNCTION app.f(int) IS 'x'",
+            "COMMENT ON TYPE app.mood IS 'x'",
+            "COMMENT ON SCHEMA app IS 'x'",
+            "CREATE TYPE app.mood AS ENUM ('a')",
+            "CREATE TYPE mood AS ENUM ('a')",
+            "CREATE EXTENSION hstore SCHEMA app",
+        ] {
+            allowed(sql, Mode::ReadWrite);
+        }
+    }
+
+    #[test]
+    fn dropping_a_trigger_a_policy_or_a_rule_is_checked_by_its_table() {
+        for kind in ["TRIGGER", "POLICY", "RULE"] {
+            let dropped = allowed(&format!("DROP {kind} n ON app.orders"), Mode::ReadWrite);
+            assert_eq!(dropped.relations.len(), 1, "{kind}");
+            assert_eq!(dropped.relations[0].name, "orders", "{kind}");
+            let message = refused(&format!("DROP {kind} n ON other.orders"), Mode::ReadWrite);
+            assert!(message.contains("outside scoped schema"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_system_catalog_or_a_settings_view_is_refused() {
+        for sql in [
+            "UPDATE pg_settings SET setting = 'other' WHERE name = 'search_path'",
+            "UPDATE pg_catalog.pg_settings SET setting = '0' WHERE name = 'statement_timeout'",
+            "DELETE FROM pg_catalog.pg_class WHERE oid = 1",
+            "WITH u AS (UPDATE pg_settings SET setting = 'x' WHERE name = 'y' RETURNING 1) SELECT * FROM u",
+            "COPY pg_catalog.pg_class FROM STDIN",
+        ] {
+            let message = refused(sql, Mode::ReadWrite);
+            assert!(message.contains("system catalog"), "{sql}: {message}");
+        }
+        allowed(
+            "INSERT INTO app.t SELECT relname FROM pg_catalog.pg_class",
+            Mode::ReadWrite,
+        );
+        allowed(
+            "UPDATE app.pg_notes SET a = 1 WHERE id = 1",
+            Mode::ReadWrite,
+        );
+    }
+
+    #[test]
+    fn a_password_never_reaches_the_normalized_statement() {
+        for sql in [
+            "CREATE ROLE r LOGIN PASSWORD 'hunter2'",
+            "ALTER ROLE r WITH PASSWORD 'hunter2'",
+            "INSERT INTO app.t VALUES ('hunter2')",
+        ] {
+            let normalized = classify_ok(sql).normalized;
+            assert!(!normalized.contains("hunter2"), "{normalized}");
+        }
+    }
+
+    #[test]
+    fn a_function_that_runs_text_or_streams_changes_is_refused_in_every_mode() {
+        for sql in [
+            "SELECT query_to_xml('SELECT * FROM other.customers', true, false, '')",
+            "SELECT pg_catalog.table_to_xml('other.customers', true, false, '')",
+            "SELECT * FROM crosstab('SELECT a, b, c FROM other.t') AS t(a text, b text)",
+            "SELECT dblink_get_result('c')",
+            "SELECT * FROM pg_logical_slot_peek_changes('s', NULL, NULL)",
+        ] {
+            refused(sql, Mode::ReadOnly);
+            refused(sql, Mode::ReadWrite);
+        }
+        for sql in ["SELECT pg_promote()", "SELECT nextval('app.s')"] {
+            refused(sql, Mode::ReadOnly);
+            assert_eq!(allowed(sql, Mode::ReadWrite).class, StatementClass::Write);
         }
     }
 

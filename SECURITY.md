@@ -39,6 +39,8 @@ OwnPG acknowledges a report within 3 business days and sends a triage update. A 
 
 A report about your PostgreSQL server, role, or network, or an over-privileged role, is out of scope. OwnPG warns on a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`, and `--strict-role` refuses to start, but the grant is the operator's decision. Client, network, or database misconfiguration is out of scope.
 
+Column masking helps an honest client avoid seeing values, and it is not a security boundary. The boundary is a database role without SELECT on the column. `docs/tools.md` gives the two SQL lines for it and lists what masking leaves open.
+
 ## Verifying releases
 
 Each release signs its `sha256.sum` with minisign; the public key is in `minisign.pub`, and `README.md` gives the check commands. Release archives carry `THIRD_PARTY_NOTICES`, releases publish a CycloneDX 1.7 SBOM, and `ownpg sbom` prints one for the locked dependencies. Advisories are on the [release repository](https://github.com/devops-infinity/ownpg-releases/security/advisories).

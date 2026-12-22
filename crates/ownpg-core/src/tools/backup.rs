@@ -147,7 +147,6 @@ pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing
         })?;
     let mut backup_entries = Vec::new();
     let mut total_bytes = 0_u64;
-    let mut skipped = 0_usize;
     for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
         let name = directory_entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name.ends_with(super::host::PARTIAL_SUFFIX) {
@@ -165,10 +164,6 @@ pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing
             ("file", metadata.len())
         };
         total_bytes = total_bytes.saturating_add(size);
-        if backup_entries.len() >= cap {
-            skipped += 1;
-            continue;
-        }
         backup_entries.push(BackupEntry {
             name,
             kind: kind.to_owned(),
@@ -181,6 +176,8 @@ pub(crate) fn list_backups(directory: &Path, cap: usize) -> Result<BackupListing
             .cmp(&right.modified_seconds_ago)
             .then_with(|| left.name.cmp(&right.name))
     });
+    let skipped = backup_entries.len().saturating_sub(cap);
+    backup_entries.truncate(cap);
     let newest_seconds_ago = backup_entries
         .first()
         .map(|backup_entry| backup_entry.modified_seconds_ago);
@@ -394,6 +391,30 @@ pub fn routes() -> Result<Vec<Route>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_listing_still_finds_the_newest_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        for index in 0..6 {
+            let path = directory.path().join(format!("{index}.dump"));
+            std::fs::write(&path, b"x").unwrap();
+            let days_old = if index == 3 { 0 } else { 30 + index };
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - Duration::from_secs(days_old * 24 * 60 * 60),
+                )
+                .unwrap();
+        }
+        let listing = list_backups(directory.path(), 1).unwrap();
+        assert_eq!(listing.backup_entries.len(), 1);
+        assert_eq!(listing.backup_entries[0].name, "3.dump");
+        assert!(listing.newest_seconds_ago.unwrap() < 60);
+        assert_eq!(listing.total_bytes, 6);
+        assert!(listing.truncated);
+    }
 
     #[test]
     fn a_physical_backup_counts_every_nested_file() {

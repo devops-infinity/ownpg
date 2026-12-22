@@ -67,6 +67,7 @@ else
 	run_check "tests" "tests failed; run: cargo test --workspace --all-features" \
 		cargo test --workspace --all-features --locked
 fi
+test_summary_lines "$LOG"
 say SUCCESS "tests"
 if [[ $LIVE_TESTS -eq 0 ]]; then
 	say WARNING "OWNPG_SKIP_LIVE_TESTS=1, so the live database tests were skipped"
@@ -127,9 +128,9 @@ STEP="manifest versions"
 WORKSPACE_VERSION="$(read_workspace_version)"
 [[ -n "$WORKSPACE_VERSION" ]] || die "no version in [workspace.package] of Cargo.toml"
 json_versions_match mcpb/manifest.json "$WORKSPACE_VERSION" '.version' ||
-	die "mcpb/manifest.json does not carry $WORKSPACE_VERSION; run: scripts/release.sh -- --prepare"
+	die "mcpb/manifest.json does not carry $WORKSPACE_VERSION; set its version to $WORKSPACE_VERSION by hand, because scripts/release.sh prepare needs a passing gate"
 json_versions_match server.json "$WORKSPACE_VERSION" '.version' '.packages[] | select(.registryType == "cargo") | .version' ||
-	die "server.json does not carry $WORKSPACE_VERSION; run: scripts/release.sh -- --prepare"
+	die "server.json does not carry $WORKSPACE_VERSION; set its versions to $WORKSPACE_VERSION by hand, because scripts/release.sh prepare needs a passing gate"
 say SUCCESS "manifest versions"
 
 run_check "shell scripts" "shellcheck found a problem; run: shellcheck -x -P . ${SHELL_FILES[*]}" \
@@ -152,18 +153,19 @@ if [[ -n "$hits" ]]; then
 fi
 say SUCCESS "no banned wording"
 
-if [[ -f "$HOME/.claude/rules/banned-words.md" ]]; then
-	banned_terms=$(awk '/MACHINE-CHECKED LIST BEGIN/,/MACHINE-CHECKED LIST END/' "$HOME/.claude/rules/banned-words.md" |
+if [[ -f "$HOME/.claude/rules/banned-words-checked.md" ]]; then
+	banned_terms=$(awk '/MACHINE-CHECKED LIST BEGIN/,/MACHINE-CHECKED LIST END/' "$HOME/.claude/rules/banned-words-checked.md" |
 		sed -n 's/^- \([^(]*\) (.*)$/\1/p' | sed 's/[[:space:]]*$//')
+	[[ -n "$banned_terms" ]] || die "no terms were read from \$HOME/.claude/rules/banned-words-checked.md; its list markers changed"
 	hits=$(git ls-files -z -- ':(top,glob)*.md' |
-		xargs -0 grep -niIF -f <(printf '%s\n' "$banned_terms") 2>/dev/null || true)
+		xargs -0 grep -nwiIF -f <(printf '%s\n' "$banned_terms") 2>/dev/null || true)
 	if [[ -n "$hits" ]]; then
 		printf '%s\n' "$hits"
-		die "AI-footprint wording found in a markdown file; see \$HOME/.claude/rules/banned-words.md"
+		die "AI-footprint wording found in a markdown file; see \$HOME/.claude/rules/banned-words-checked.md"
 	fi
 	say SUCCESS "no AI-footprint wording"
 else
-	say WARNING "\$HOME/.claude/rules/banned-words.md is not present, so AI-footprint wording was not checked"
+	say WARNING "\$HOME/.claude/rules/banned-words-checked.md is not present, so AI-footprint wording was not checked"
 fi
 
 em_dash="$(printf '\342\200\224')"

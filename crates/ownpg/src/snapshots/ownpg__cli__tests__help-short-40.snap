@@ -1,0 +1,126 @@
+---
+source: crates/ownpg/src/cli.rs
+expression: page_text(&narrow)
+---
+===== ownpg =====
+PostgreSQL DBA tools for AI clients over
+the Model Context Protocol
+
+Usage: ownpg [OPTIONS] [COMMAND]
+
+Examples:
+  ownpg serve -d app
+  ownpg doctor -d app
+  ownpg config init
+  ownpg skill install --to claude
+
+Serve and check:
+  serve        Serve the database to an
+               MCP client over stdio or
+               HTTP
+  doctor       Check the settings, the
+               connection, and the agent
+               skill
+  health       Ask a running HTTP server
+               whether it is ready
+
+Set up:
+  config       Manage the profile file
+               and stored passwords
+  skill        Print the agent skill, or
+               install it for your AI
+               tools
+
+Audit log:
+  audit        Check or export the audit
+               log
+
+About this program:
+  version      Print the version, the
+               commit, and the build
+               date
+  update       Check for a newer release
+  man          Write the manual page to
+               stdout
+  completions  Write a shell completion
+               script to stdout
+  sbom         Print a CycloneDX bill of
+               materials as JSON
+
+Global options:
+  -v, --verbose...
+          More log detail; repeat for
+          trace
+  -q, --quiet
+          Log errors only
+      --no-input
+          Never prompt; fail instead
+      --color <WHEN>
+          auto, always, or never
+          (default: auto)
+      --log-format <FORMAT>
+          text or json (default: text)
+      --log-file <PATH>
+          Also write logs to this file
+      --config <FILE>
+          Profile file to read
+  -h, --help
+          Print this summary, or the
+          full text with --help
+  -V, --version
+          Print the version line
+
+Help for one command: ownpg serve -h
+Documentation:
+https://github.com/devops-infinity/ownpg-releases
+Report a bug:
+https://github.com/devops-infinity/ownpg-releases/issues/new
+Use --help for the full text, the
+defaults, and the variables.
+
+===== ownpg health =====
+Ask a running HTTP server whether it is
+ready
+
+Usage: ownpg health [OPTIONS]
+
+Examples:
+  ownpg health
+  ownpg health --bind :9000 --live
+
+Options:
+      --bind <ADDR>
+          Server address (default:
+          127.0.0.1:8765)
+      --live
+          Only check that the process
+          answers
+      --timeout-seconds <SECONDS>
+          Give up after this long, 1 to
+          60 (default: 5)
+
+Global options:
+  -v, --verbose...
+          More log detail; repeat for
+          trace
+  -q, --quiet
+          Log errors only
+      --no-input
+          Never prompt; fail instead
+      --color <WHEN>
+          auto, always, or never
+          (default: auto)
+      --log-format <FORMAT>
+          text or json (default: text)
+      --log-file <PATH>
+          Also write logs to this file
+      --config <FILE>
+          Profile file to read
+  -h, --help
+          Print this summary, or the
+          full text with --help
+  -V, --version
+          Print the version line
+
+Use --help for the full text, the
+defaults, and the variables.

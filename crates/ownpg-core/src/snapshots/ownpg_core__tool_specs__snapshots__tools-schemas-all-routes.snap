@@ -1273,7 +1273,7 @@ expression: schemas
       "properties": {
         "analyze": {
           "default": false,
-          "description": "Run the statement and report actual timing.",
+          "description": "Run the read statement and report actual timing.",
           "type": "boolean"
         },
         "buffers": {
@@ -1322,6 +1322,109 @@ expression: schemas
       "type": "object"
     },
     "name": "pg_explain",
+    "output": {
+      "$defs": {
+        "ExplainFormat": {
+          "enum": [
+            "text",
+            "json"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "analyzed": {
+          "type": "boolean"
+        },
+        "format": {
+          "$ref": "#/$defs/ExplainFormat"
+        },
+        "notice": {
+          "type": "string"
+        },
+        "plan_json": {
+          "description": "The plan exactly as EXPLAIN (FORMAT JSON) returns it: one object per top-level plan.",
+          "items": {
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "plan_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rolled_back": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "format",
+        "analyzed",
+        "rolled_back",
+        "truncated",
+        "notice"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "input": {
+      "$defs": {
+        "ExplainFormat": {
+          "enum": [
+            "text",
+            "json"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "buffers": {
+          "default": false,
+          "description": "Add buffer usage.",
+          "type": "boolean"
+        },
+        "confirm": {
+          "default": false,
+          "description": "Run the statement, measure it, and roll it back.",
+          "type": "boolean"
+        },
+        "format": {
+          "$ref": "#/$defs/ExplainFormat",
+          "default": "text",
+          "description": "text or json."
+        },
+        "run_once_key": {
+          "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
+        "sql": {
+          "description": "The data-changing statement to measure.",
+          "type": "string"
+        },
+        "wal": {
+          "default": false,
+          "description": "Add WAL usage.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sql"
+      ],
+      "type": "object"
+    },
+    "name": "pg_explain_write",
     "output": {
       "$defs": {
         "ExplainFormat": {
@@ -8159,6 +8262,11 @@ expression: schemas
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "confirm": {
+          "default": false,
+          "description": "apply_template: run the grants of the template.",
+          "type": "boolean"
+        },
         "dry_run": {
           "default": false,
           "type": "boolean"
@@ -12973,7 +13081,7 @@ expression: schemas
       "properties": {
         "approval_id": {
           "default": "",
-          "description": "An approval id from pg_approval that must be approved for this version. Empty skips the check.",
+          "description": "An approval id from pg_approval, approved for this version and the checksum of its file. Empty is refused when the operator requires an approval.",
           "type": "string"
         },
         "confirm": {
@@ -13107,6 +13215,11 @@ expression: schemas
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "checksum": {
+          "default": "",
+          "description": "For a migration, the SHA-256 of its file, the checksum that pg_migration_plan returns. The approval then counts only for that content.",
+          "type": "string"
+        },
         "decision": {
           "default": "",
           "description": "approved or denied, for decide.",
@@ -13146,6 +13259,9 @@ expression: schemas
       "$defs": {
         "ApprovalRow": {
           "properties": {
+            "checksum": {
+              "type": "string"
+            },
             "decided_at": {
               "type": [
                 "string",
@@ -13185,7 +13301,8 @@ expression: schemas
             "requested_by",
             "decided_by",
             "requested_at",
-            "decided_at"
+            "decided_at",
+            "checksum"
           ],
           "type": "object"
         }
@@ -13197,6 +13314,9 @@ expression: schemas
             "$ref": "#/$defs/ApprovalRow"
           },
           "type": "array"
+        },
+        "checksum": {
+          "type": "string"
         },
         "decided_at": {
           "type": [
@@ -13224,6 +13344,7 @@ expression: schemas
         "id",
         "subject",
         "state",
+        "checksum",
         "requested_at",
         "decided_at",
         "approvals"
@@ -13314,6 +13435,58 @@ expression: schemas
   },
   {
     "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "name": "pg_masking_rules",
+    "output": {
+      "$defs": {
+        "MaskRule": {
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "strategy": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "column",
+            "strategy"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "columns": {
+          "items": {
+            "$ref": "#/$defs/MaskRule"
+          },
+          "type": "array"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        },
+        "is_applied": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file",
+        "columns",
+        "is_applied",
+        "dry_run"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "input": {
       "$defs": {
         "MaskRule": {
           "properties": {
@@ -13335,8 +13508,7 @@ expression: schemas
       "additionalProperties": false,
       "properties": {
         "columns": {
-          "default": [],
-          "description": "Rules for set: each column name and its strategy, redact, email, or last4.",
+          "description": "The full set of rules: each column name and its strategy, redact, email, or last4. An empty list clears masking.",
           "items": {
             "$ref": "#/$defs/MaskRule"
           },
@@ -13344,17 +13516,13 @@ expression: schemas
         },
         "confirm": {
           "default": false,
-          "description": "For set, write the rules; an empty list clears masking.",
+          "description": "Write the rules.",
           "type": "boolean"
         },
         "dry_run": {
           "default": false,
-          "description": "For set, show the rules that would be written without changing the file.",
+          "description": "Show the rules that would be written without changing the file.",
           "type": "boolean"
-        },
-        "operation": {
-          "description": "get to read the stored rules, or set to replace them.",
-          "type": "string"
         },
         "run_once_key": {
           "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
@@ -13362,11 +13530,11 @@ expression: schemas
         }
       },
       "required": [
-        "operation"
+        "columns"
       ],
       "type": "object"
     },
-    "name": "pg_masking_rules",
+    "name": "pg_masking_rules_set",
     "output": {
       "$defs": {
         "MaskRule": {

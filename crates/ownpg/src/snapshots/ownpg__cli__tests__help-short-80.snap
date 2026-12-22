@@ -1,0 +1,773 @@
+---
+source: crates/ownpg/src/cli.rs
+expression: page_text(&short)
+---
+===== ownpg =====
+PostgreSQL DBA tools for AI clients over the Model Context Protocol
+
+Usage: ownpg [OPTIONS] [COMMAND]
+
+Examples:
+  ownpg serve -d app
+  ownpg doctor -d app
+  ownpg config init
+  ownpg skill install --to claude
+
+Serve and check:
+  serve        Serve the database to an MCP client over stdio or HTTP
+  doctor       Check the settings, the connection, and the agent skill
+  health       Ask a running HTTP server whether it is ready
+
+Set up:
+  config       Manage the profile file and stored passwords
+  skill        Print the agent skill, or install it for your AI tools
+
+Audit log:
+  audit        Check or export the audit log
+
+About this program:
+  version      Print the version, the commit, and the build date
+  update       Check for a newer release
+  man          Write the manual page to stdout
+  completions  Write a shell completion script to stdout
+  sbom         Print a CycloneDX bill of materials as JSON
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Help for one command: ownpg serve -h
+Documentation: https://github.com/devops-infinity/ownpg-releases
+Report a bug: https://github.com/devops-infinity/ownpg-releases/issues/new
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg serve =====
+Serve the database to an MCP client over stdio or HTTP
+
+Usage: ownpg serve [OPTIONS]
+
+Examples:
+  ownpg serve -d app
+  ownpg serve -d app -m read-write --tools write,transactions
+  ownpg serve -d app -m read-only --ssh deploy@bastion.example
+  ownpg serve -d app --http --auth bearer --bind 127.0.0.1:8765
+
+Connection:
+  -d, --database <NAME>     Database to use
+  -s, --schema <NAME>       Schema for every call (default: public)
+  -p, --profile <NAME>      Profile to read from the profile file
+      --host <HOST>         Host name, address, or socket directory
+      --port <PORT>         TCP port, or the socket file suffix
+  -U, --user <ROLE>         Role to connect as
+      --sslmode <MODE>      TLS requirement, as in libpq
+      --sslrootcert <FILE>  Root certificate file, or system
+
+Access:
+  -m, --mode <MODE>     read-only, write-only, or read-write
+      --tools <GROUPS>  Extra tool groups to load, such as write,ddl
+      --strict-role     Refuse to start on a superuser role
+
+SSH tunnel:
+      --ssh <[USER@]HOST[:PORT]>   Connect through this bastion
+      --ssh-transport <TRANSPORT>  in-process or system
+      --ssh-trust-new-host         Record an unknown host key
+
+HTTP server:
+      --http         Serve Streamable HTTP instead of stdio
+      --bind <ADDR>  Address to bind (default: 127.0.0.1:8765)
+      --auth <MODE>  none, bearer, or oauth
+
+Audit and files:
+      --no-audit           Turn the audit log off for this run
+      --audit-path <FILE>  Write the audit log to this file
+      --pg-bindir <DIR>    Directory that holds pg_dump and the rest
+      --output-dir <DIR>   Directory the host tools write into
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Most options also read OWNPG_<NAME>, such as OWNPG_DATABASE.
+OWNPG_SKILL_AUTO_INSTALL=off leaves the agent skill as it is at startup.
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg doctor =====
+Check the settings, the connection, and the agent skill
+
+Usage: ownpg doctor [OPTIONS]
+
+Examples:
+  ownpg doctor -d app
+  ownpg doctor -p staging --format json
+
+Options:
+      --format <FORMAT>  text or json (default: text)
+
+Connection:
+  -d, --database <NAME>     Database to use
+  -s, --schema <NAME>       Schema for every call (default: public)
+  -p, --profile <NAME>      Profile to read from the profile file
+      --host <HOST>         Host name, address, or socket directory
+      --port <PORT>         TCP port, or the socket file suffix
+  -U, --user <ROLE>         Role to connect as
+      --sslmode <MODE>      TLS requirement, as in libpq
+      --sslrootcert <FILE>  Root certificate file, or system
+
+Access:
+  -m, --mode <MODE>     read-only, write-only, or read-write
+      --tools <GROUPS>  Extra tool groups to load, such as write,ddl
+      --strict-role     Refuse to start on a superuser role
+
+SSH tunnel:
+      --ssh <[USER@]HOST[:PORT]>   Connect through this bastion
+      --ssh-transport <TRANSPORT>  in-process or system
+      --ssh-trust-new-host         Record an unknown host key
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg health =====
+Ask a running HTTP server whether it is ready
+
+Usage: ownpg health [OPTIONS]
+
+Examples:
+  ownpg health
+  ownpg health --bind :9000 --live
+
+Options:
+      --bind <ADDR>                Server address (default: 127.0.0.1:8765)
+      --live                       Only check that the process answers
+      --timeout-seconds <SECONDS>  Give up after this long, 1 to 60 (default: 5)
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg config =====
+Manage the profile file and stored passwords
+
+Usage: ownpg config [OPTIONS] <COMMAND>
+
+Examples:
+  ownpg config init
+  ownpg config show -p staging
+  ownpg config set-password staging
+
+Profile file:
+  init                  Write a starter profile file
+  show                  Print every setting and where it came from
+  path                  Print where the profile file, the data, and the logs are
+
+Stored secrets:
+  set-password          Store a profile's password in the keychain
+  unset-password        Remove a profile's password from the keychain
+  set-ssh-passphrase    Store a profile's SSH key passphrase
+  unset-ssh-passphrase  Remove a profile's SSH key passphrase
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Help for one command: ownpg config show -h
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg config show =====
+Print every setting and where it came from
+
+Usage: ownpg config show [OPTIONS]
+
+Examples:
+  ownpg config show -d app
+  ownpg config show -p staging --format json
+
+Options:
+      --format <FORMAT>  text or json (default: text)
+
+Connection:
+  -d, --database <NAME>     Database to use
+  -s, --schema <NAME>       Schema for every call (default: public)
+  -p, --profile <NAME>      Profile to read from the profile file
+      --host <HOST>         Host name, address, or socket directory
+      --port <PORT>         TCP port, or the socket file suffix
+  -U, --user <ROLE>         Role to connect as
+      --sslmode <MODE>      TLS requirement, as in libpq
+      --sslrootcert <FILE>  Root certificate file, or system
+
+Access:
+  -m, --mode <MODE>     read-only, write-only, or read-write
+      --tools <GROUPS>  Extra tool groups to load, such as write,ddl
+      --strict-role     Refuse to start on a superuser role
+
+SSH tunnel:
+      --ssh <[USER@]HOST[:PORT]>   Connect through this bastion
+      --ssh-transport <TRANSPORT>  in-process or system
+      --ssh-trust-new-host         Record an unknown host key
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg config path =====
+Print where the profile file, the data, and the logs are
+
+Usage: ownpg config path [OPTIONS]
+
+Examples:
+  ownpg config path
+  ownpg config path --format json
+
+Options:
+      --format <FORMAT>  text or json (default: text)
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg config init =====
+Write a starter profile file
+
+Usage: ownpg config init [OPTIONS]
+
+Examples:
+  ownpg config init --dry-run
+  ownpg config init
+
+Options:
+      --force    Replace a profile file that exists
+      --dry-run  Print the file instead of writing it
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg config set-password =====
+Store a profile's password in the keychain
+
+Usage: ownpg config set-password [OPTIONS] <PROFILE>
+
+Examples:
+  ownpg config set-password staging --dry-run
+  ownpg config set-password staging
+
+Arguments:
+  <PROFILE>  Profile the secret belongs to
+
+Options:
+      --dry-run  Say what would change and change nothing
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg config unset-password =====
+Remove a profile's password from the keychain
+
+Usage: ownpg config unset-password [OPTIONS] <PROFILE>
+
+Examples:
+  ownpg config unset-password staging --dry-run
+  ownpg config unset-password staging
+
+Arguments:
+  <PROFILE>  Profile the secret belongs to
+
+Options:
+      --dry-run  Say what would change and change nothing
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg config set-ssh-passphrase =====
+Store a profile's SSH key passphrase
+
+Usage: ownpg config set-ssh-passphrase [OPTIONS] <PROFILE>
+
+Examples:
+  ownpg config set-ssh-passphrase staging --dry-run
+  ownpg config set-ssh-passphrase staging
+
+Arguments:
+  <PROFILE>  Profile the secret belongs to
+
+Options:
+      --dry-run  Say what would change and change nothing
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg config unset-ssh-passphrase =====
+Remove a profile's SSH key passphrase
+
+Usage: ownpg config unset-ssh-passphrase [OPTIONS] <PROFILE>
+
+Examples:
+  ownpg config unset-ssh-passphrase staging --dry-run
+  ownpg config unset-ssh-passphrase staging
+
+Arguments:
+  <PROFILE>  Profile the secret belongs to
+
+Options:
+      --dry-run  Say what would change and change nothing
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg audit =====
+Check or export the audit log
+
+Usage: ownpg audit [OPTIONS] <COMMAND>
+
+Examples:
+  ownpg audit verify audit.jsonl
+  ownpg audit export --file audit.jsonl --since 2026-12-01T00:00:00Z
+
+Commands:
+  verify  Check that no line of an audit log was changed
+  export  Write the audit records of a time range
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Help for one command: ownpg audit export -h
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg audit verify =====
+Check that no line of an audit log was changed
+
+Usage: ownpg audit verify [OPTIONS] <FILE>
+
+Examples:
+  ownpg audit verify audit.jsonl
+
+Arguments:
+  <FILE>  Audit log to check
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg audit export =====
+Write the audit records of a time range
+
+Usage: ownpg audit export [OPTIONS] --file <FILE>
+
+Examples:
+  ownpg audit export --file audit.jsonl --since 2026-12-01T00:00:00Z
+  ownpg audit export --file audit.jsonl --out december.jsonl
+
+Options:
+      --file <FILE>   Audit log to read
+      --since <TIME>  Keep records from this time on
+      --until <TIME>  Keep records up to this time
+      --out <FILE>    Write the records here instead of stdout
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg man =====
+Write the manual page to stdout
+
+Usage: ownpg man [OPTIONS] [COMMAND]...
+
+Examples:
+  ownpg man
+  ownpg man config show
+
+Arguments:
+  [COMMAND]...  Command to write the page for, such as config show
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg skill =====
+Print the agent skill, or install it for your AI tools
+
+Usage: ownpg skill [OPTIONS] [COMMAND]
+
+Examples:
+  ownpg skill
+  ownpg skill install --to auto
+  ownpg skill auto-install off
+
+Commands:
+  install       Install or update the skill for an AI tool
+  auto-install  Switch the install that serve runs at startup
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+With no command, ownpg skill prints the skill text.
+Help for one command: ownpg skill install -h
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg skill install =====
+Install or update the skill for an AI tool
+
+Usage: ownpg skill install [OPTIONS]
+
+Examples:
+  ownpg skill install --to auto
+  ownpg skill install --to claude --dry-run
+  ownpg skill install --to claude --force
+
+Options:
+      --to <TARGET>  claude, agents, commandcode, auto, or a folder
+      --force        Replace a copy whose content differs
+      --dry-run      Say what would change and write nothing
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg skill auto-install =====
+Switch the install that serve runs at startup
+
+Usage: ownpg skill auto-install [OPTIONS] <COMMAND>
+
+Examples:
+  ownpg skill auto-install status
+  ownpg skill auto-install off
+
+Commands:
+  status  Show whether the switch is on, and what decides it
+  on      Let serve write the skill for each AI tool it finds
+  off     Stop serve from writing the skill
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+OWNPG_SKILL_AUTO_INSTALL wins over the switch that these commands write.
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg skill auto-install on =====
+Let serve write the skill for each AI tool it finds
+
+Usage: ownpg skill auto-install on [OPTIONS]
+
+Examples:
+  ownpg skill auto-install on
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg skill auto-install off =====
+Stop serve from writing the skill
+
+Usage: ownpg skill auto-install off [OPTIONS]
+
+Examples:
+  ownpg skill auto-install off
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg skill auto-install status =====
+Show whether the switch is on, and what decides it
+
+Usage: ownpg skill auto-install status [OPTIONS]
+
+Examples:
+  ownpg skill auto-install status
+  ownpg skill auto-install status --format json
+
+Options:
+      --format <FORMAT>  text or json (default: text)
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg sbom =====
+Print a CycloneDX bill of materials as JSON
+
+Usage: ownpg sbom [OPTIONS]
+
+Examples:
+  ownpg sbom
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg update =====
+Check for a newer release
+
+Usage: ownpg update [OPTIONS]
+
+Examples:
+  ownpg update
+  ownpg update --format json
+
+Options:
+      --format <FORMAT>  text or json (default: text)
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg completions =====
+Write a shell completion script to stdout
+
+Usage: ownpg completions [OPTIONS] <SHELL>
+
+Examples:
+  ownpg completions bash
+  ownpg completions zsh
+
+Arguments:
+  <SHELL>  bash, elvish, fish, powershell, or zsh
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.
+
+===== ownpg version =====
+Print the version, the commit, and the build date
+
+Usage: ownpg version [OPTIONS]
+
+Examples:
+  ownpg version
+  ownpg version --format json
+
+Options:
+      --format <FORMAT>  text or json (default: text)
+
+Global options:
+  -v, --verbose...           More log detail; repeat for trace
+  -q, --quiet                Log errors only
+      --no-input             Never prompt; fail instead
+      --color <WHEN>         auto, always, or never (default: auto)
+      --log-format <FORMAT>  text or json (default: text)
+      --log-file <PATH>      Also write logs to this file
+      --config <FILE>        Profile file to read
+  -h, --help                 Print this summary, or the full text with --help
+  -V, --version              Print the version line
+
+Use --help for the full text, the defaults, and the variables.

@@ -65,20 +65,31 @@ async fn seed_schema(scratch: &support::Scratch) {
 }
 
 async fn engine_and_audit(scratch: &support::Scratch, mode: Mode) -> (Arc<Engine>, Arc<Sink>) {
+    engine_and_audit_with(scratch, mode, &[]).await
+}
+
+async fn engine_and_audit_with(
+    scratch: &support::Scratch,
+    mode: Mode,
+    environment_pairs: &[(&str, &str)],
+) -> (Arc<Engine>, Arc<Sink>) {
     static AUDIT_SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let sequence = AUDIT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let settings = Arc::new(
-        scratch.settings(FlagLayer {
-            schema: Some("app".to_owned()),
-            mode: Some(mode),
-            audit_path: Some(
-                scratch
-                    .paths
-                    .data_dir
-                    .join(format!("audit-rig-{sequence}.jsonl")),
-            ),
-            ..FlagLayer::default()
-        }),
+        scratch.settings_with(
+            FlagLayer {
+                schema: Some("app".to_owned()),
+                mode: Some(mode),
+                audit_path: Some(
+                    scratch
+                        .paths
+                        .data_dir
+                        .join(format!("audit-rig-{sequence}.jsonl")),
+                ),
+                ..FlagLayer::default()
+            },
+            environment_pairs,
+        ),
     );
     let audit = Arc::new(
         Sink::open(&settings.audit, &settings.paths.data_dir, None).expect("the audit sink opens"),
@@ -616,13 +627,17 @@ async fn masking_applies_to_returning_and_refuses_copy_out() {
         return;
     };
     seed_schema(&scratch).await;
-    let (engine, audit) = engine_and_audit(&scratch, Mode::ReadWrite).await;
+    let (engine, audit) = engine_and_audit_with(
+        &scratch,
+        Mode::ReadWrite,
+        &[("OWNPG_ALLOW_MASKING_CHANGES", "true")],
+    )
+    .await;
     let rig = rig(engine, audit, "writer", (), ClientLifecycleMode::Initialize).await;
     let set = rig
         .call(
-            "pg_masking_rules",
+            "pg_masking_rules_set",
             json!({
-                "operation": "set",
                 "columns": [{ "column": "name", "strategy": "redact" }],
                 "confirm": true
             }),
@@ -648,7 +663,14 @@ async fn masking_applies_to_returning_and_refuses_copy_out() {
             json!({"sql": "UPDATE items SET qty = 8 WHERE id = 1 RETURNING upper(name)"}),
         )
         .await;
-    assert_eq!(structured(&expression)["code"], "argument.invalid");
+    assert_eq!(structured(&expression)["code"], "statement.refused");
+    let copied = rig
+        .call(
+            "pg_run_write",
+            json!({"sql": "INSERT INTO items (id, name, qty) SELECT id + 100, name, length(name) FROM items"}),
+        )
+        .await;
+    assert_eq!(structured(&copied)["code"], "statement.refused");
     let copy_all = rig
         .call(
             "pg_copy",
@@ -672,8 +694,8 @@ async fn masking_applies_to_returning_and_refuses_copy_out() {
     assert_eq!(structured(&copy_query)["code"], "statement.refused");
     let clear = rig
         .call(
-            "pg_masking_rules",
-            json!({"operation": "set", "columns": [], "confirm": true}),
+            "pg_masking_rules_set",
+            json!({"columns": [], "confirm": true}),
         )
         .await;
     assert_ne!(clear.is_error, Some(true), "{clear:?}");

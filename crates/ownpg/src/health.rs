@@ -6,12 +6,15 @@ use ownpg_core::{Error, ExitClass, Result};
 
 use crate::cli::HealthArgs;
 use crate::context::ProcessContext;
-use crate::output::{emit, report_error, stdout_error};
+use crate::output::{page, report_error, show};
+use crate::ui::Status;
 
 pub(crate) fn run(args: &HealthArgs, process: &ProcessContext) -> Result<ExitClass> {
     match check(args, process) {
-        Ok(answer) => {
-            emit(|out| writeln!(out, "{answer}")).map_err(stdout_error)?;
+        Ok(words) => {
+            let mut page = page();
+            page.result(Status::Ok, &words);
+            show(page)?;
             Ok(ExitClass::Success)
         }
         Err(error) => {
@@ -45,5 +48,6 @@ fn check(args: &HealthArgs, process: &ProcessContext) -> Result<String> {
         .map_err(|error| Error::ProtocolFailed {
             detail: format!("the runtime could not start: {error}"),
         })?;
-    runtime.block_on(probe(bind, path, Duration::from_secs(args.timeout_seconds)))
+    let answer = runtime.block_on(probe(bind, path, Duration::from_secs(args.timeout_seconds)))?;
+    Ok(format!("The server at {bind} is {answer}."))
 }

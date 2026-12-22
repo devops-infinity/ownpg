@@ -8,13 +8,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use super::approvals::APPROVALS_TABLE;
 use super::confirm::Verdict;
 use super::ddl::{Toggle, parse_integer, scoped_name};
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::classify::{Classification, StatementClass};
-use crate::config::Settings;
 use crate::config::programs::find_program;
+use crate::config::{Mode, Settings};
 use crate::connect::{Endpoint, Via};
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
@@ -35,7 +36,7 @@ pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DUMP_DESCRIPTION: &str = "Run pg_dump on the host against the connected database, pinned to the scoped schema, and write the archive into the configured output_dir with mode 0600. Choose the plain, custom, directory, or tar format, restrict it to named tables, and dump only the data or only the definitions. Progress comes from the program's own verbose output when the client sends a progress token. The password never reaches the command line.";
 const DUMPALL_DESCRIPTION: &str = "Run pg_dumpall --globals-only on the host to dump roles and tablespaces (no database contents) into the configured output_dir with mode 0600. Role password hashes are left out unless no_role_passwords is false. The maintenance connection uses the connected database.";
-const RESTORE_DESCRIPTION: &str = "Run pg_restore on the host to load a custom, directory, or tar archive from the configured output_dir into the connected database, pinned to the scoped schema. It runs as one transaction by default, so a failed restore leaves the database untouched; parallel jobs or transaction_size switch that off and stop at the first error instead. clean drops the objects first (skipping ones that do not exist yet) and needs confirm or a confirmation prompt. Runs only in a write mode.";
+const RESTORE_DESCRIPTION: &str = "Run pg_restore on the host to load a custom, directory, or tar archive from the configured output_dir into the connected database, pinned to the scoped schema. It runs as one transaction by default, so a failed restore leaves the database untouched; parallel jobs or transaction_size switch that off and stop at the first error instead. clean drops the objects first (skipping ones that do not exist yet) and needs confirm or a confirmation prompt. An archive that would bring back the ownpg_approvals table is refused: name the other tables in tables. A restore that starts and ends without a clear answer reports commit.outcome_unknown, because part of it may be committed. Runs only in a write mode.";
 const BASEBACKUP_DESCRIPTION: &str = "Run pg_basebackup on the host to take a physical copy of the whole cluster into a new directory under the configured output_dir (mode 0700). The connected role needs the REPLICATION attribute. Progress comes from the program's own progress output when the client sends a progress token.";
 const UPGRADE_CHECK_DESCRIPTION: &str = "Run pg_upgrade --check on the host to test whether the old cluster can be upgraded to the new binaries without changing anything. Both data directories and the old binary directory must be absolute paths on this host; the new binary directory defaults to the one that holds pg_upgrade. pg_upgrade 15 and later write their logs to pg_upgrade_output.d inside the new data directory and remove them when the check passes; earlier versions write them to the configured output_dir, where the check runs.";
 
@@ -84,6 +85,7 @@ fn base_command(program: &Path) -> tokio::process::Command {
 }
 
 const CAPTURE_BYTE_CAP: usize = 4 * 1024 * 1024;
+const LISTING_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) struct Captured {
     pub exit_code: Option<i32>,
@@ -710,6 +712,23 @@ impl HostRun {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatabaseEffect {
+    None,
+    OneTransaction,
+    ManyTransactions,
+}
+
+impl DatabaseEffect {
+    fn is_settled(self, status: Option<&std::process::ExitStatus>) -> bool {
+        match self {
+            Self::None => true,
+            Self::OneTransaction => status.is_some_and(|status| status.code().is_some()),
+            Self::ManyTransactions => status.is_some_and(std::process::ExitStatus::success),
+        }
+    }
+}
+
 struct Job {
     tool: &'static str,
     program: &'static str,
@@ -722,6 +741,7 @@ struct Job {
     confirm: bool,
     destructive_reason: Option<String>,
     timeout_seconds: u64,
+    effect: DatabaseEffect,
 }
 
 fn synthetic_classification(
@@ -744,6 +764,8 @@ fn synthetic_classification(
         returning: false,
         returns_rows: false,
         cascade_targets: Vec::new(),
+        named_schemas: Vec::new(),
+        routine_bodies: Vec::new(),
     }
 }
 
@@ -817,11 +839,20 @@ struct Supervised {
     stderr_tail: VecDeque<String>,
 }
 
+fn shown_line(line: String, is_withheld: bool) -> String {
+    if is_withheld {
+        "(withheld: masking rules are set, and a line of pg_restore can hold row values)".to_owned()
+    } else {
+        line
+    }
+}
+
 async fn supervise_child(
     child: &mut tokio::process::Child,
     program: &str,
     call: &Call,
     timeout_seconds: u64,
+    is_output_withheld: bool,
 ) -> Supervised {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -841,7 +872,7 @@ async fn supervise_child(
                     None => std::future::pending().await,
                 }
             } => match line {
-                Ok(Some(line)) => push_tail(&mut stdout_lines, line),
+                Ok(Some(line)) => push_tail(&mut stdout_lines, shown_line(line, is_output_withheld)),
                 _ => out_reader = None,
             },
             line = async {
@@ -851,6 +882,7 @@ async fn supervise_child(
                 }
             } => match line {
                 Ok(Some(line)) => {
+                    let line = shown_line(line, is_output_withheld);
                     if let Some(progress) = &progress
                         && sent < PROGRESS_LINES
                     {
@@ -915,14 +947,14 @@ fn subprocess_failure(
     program: &str,
     status: &std::process::ExitStatus,
     stderr_lines: &VecDeque<String>,
-) -> ToolFailure {
+) -> Error {
     let last = stderr_lines
         .iter()
         .rev()
         .find(|line| !line.trim().is_empty())
         .cloned()
         .unwrap_or_default();
-    ToolFailure::from(Error::SubprocessFailed {
+    Error::SubprocessFailed {
         program: program.to_owned(),
         status: format!(
             "{}{}",
@@ -935,7 +967,16 @@ fn subprocess_failure(
                 format!(": {last}")
             }
         ),
-    })
+    }
+}
+
+fn unknown_outcome(failure: &Error) -> Error {
+    Error::CommitOutcomeUnknown {
+        operation: match failure {
+            Error::SubprocessFailed { program, status } => format!("{program} ({status})"),
+            other => other.to_string(),
+        },
+    }
 }
 
 async fn output_measurements(job: &Job) -> (Option<u64>, Option<String>) {
@@ -986,6 +1027,8 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
             Verdict::Ask(result) => return Ok(super::Reply::InputRequired(*result)),
         };
     facts.decision = Some(decision);
+    let is_output_withheld = job.effect != DatabaseEffect::None
+        && !super::masking::read_rules(&call.settings().paths.data_dir)?.is_empty();
     let env = connection_env(call)
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
@@ -998,7 +1041,14 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         })
         .with_facts(facts.clone())
     })?;
-    let supervised = supervise_child(&mut child, job.program, call, job.timeout_seconds).await;
+    let supervised = supervise_child(
+        &mut child,
+        job.program,
+        call,
+        job.timeout_seconds,
+        is_output_withheld,
+    )
+    .await;
     drop(env);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let succeeded = supervised
@@ -1008,14 +1058,24 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     if let Err(error) = settle_staging(&job, succeeded) {
         return Err(ToolFailure::from(error).with_facts(facts));
     }
-    let status = supervised
-        .status
-        .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    if !status.success() {
-        return Err(
-            subprocess_failure(job.program, &status, &supervised.stderr_tail).with_facts(facts),
-        );
+    let is_settled = job.effect.is_settled(supervised.status.as_ref().ok());
+    let status = match supervised.status {
+        Ok(status) if status.success() => Ok(status),
+        Ok(status) => Err(subprocess_failure(
+            job.program,
+            &status,
+            &supervised.stderr_tail,
+        )),
+        Err(error) => Err(error),
     }
+    .map_err(|failure| {
+        ToolFailure::from(if is_settled {
+            failure
+        } else {
+            unknown_outcome(&failure)
+        })
+        .with_facts(facts.clone())
+    })?;
     let (output_bytes, output_sha256) = output_measurements(&job).await;
     let run = HostRun {
         program: job.program.to_owned(),
@@ -1224,6 +1284,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
                 confirm: true,
                 destructive_reason: None,
                 timeout_seconds: args.timeout_seconds,
+                effect: DatabaseEffect::None,
             },
         )
         .await
@@ -1288,6 +1349,7 @@ pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outc
                 confirm: true,
                 destructive_reason: None,
                 timeout_seconds: args.timeout_seconds,
+                effect: DatabaseEffect::None,
             },
         )
         .await
@@ -1345,6 +1407,49 @@ pub struct RestoreArgs {
     pub confirm: bool,
 }
 
+fn refuse_approvals_restore(
+    schema: &str,
+    tables: &[String],
+    listing: &str,
+    mode: Mode,
+) -> Result<()> {
+    let entry = format!(" {schema} {APPROVALS_TABLE} ");
+    let is_named = tables.iter().any(|table| table == APPROVALS_TABLE);
+    let is_listed = tables.is_empty()
+        && listing
+            .lines()
+            .any(|line| !line.starts_with(';') && line.contains(&entry));
+    if !is_named && !is_listed {
+        return Ok(());
+    }
+    Err(match super::approvals::refused_change(mode) {
+        Error::StatementRefused { rule, mode, file } => Error::StatementRefused {
+            rule: format!(
+                "{rule}; pg_restore can bring back a used approval, so name the other tables of the archive in `tables`"
+            ),
+            mode,
+            file,
+        },
+        other => other,
+    })
+}
+
+async fn archive_listing(call: &Call, archive: &Path) -> Result<String> {
+    let arguments = [
+        "--list".to_owned(),
+        "--".to_owned(),
+        archive.display().to_string(),
+    ];
+    let captured = capture_program(call, "pg_restore", &arguments, LISTING_TIMEOUT).await?;
+    if captured.exit_code == Some(0) && captured.stdout.len() < CAPTURE_BYTE_CAP {
+        return Ok(captured.stdout);
+    }
+    Err(Error::SubprocessFailed {
+        program: "pg_restore --list".to_owned(),
+        status: "no complete list of what the archive holds, so nothing was restored".to_owned(),
+    })
+}
+
 pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         if args.data_only && args.schema_only {
@@ -1384,10 +1489,22 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             format!("--schema={}", settings.schema.value),
             "--no-password".to_owned(),
         ];
+        let mut tables = Vec::new();
         for table in &args.tables {
-            let qualified = scoped_name(&call, "tables", table)?;
-            arguments.push(format!("--table={}", qualified.name));
+            tables.push(scoped_name(&call, "tables", table)?.name);
         }
+        arguments.extend(tables.iter().map(|table| format!("--table={table}")));
+        let listing = if args.dry_run || !tables.is_empty() {
+            String::new()
+        } else {
+            archive_listing(&call, &existing).await?
+        };
+        refuse_approvals_restore(
+            &settings.schema.value,
+            &tables,
+            &listing,
+            settings.mode.value,
+        )?;
         for (flag_name, is_set) in [
             ("--data-only", args.data_only),
             ("--schema-only", args.schema_only),
@@ -1432,6 +1549,11 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
                     )
                 }),
                 timeout_seconds: args.timeout_seconds,
+                effect: if single_transaction {
+                    DatabaseEffect::OneTransaction
+                } else {
+                    DatabaseEffect::ManyTransactions
+                },
             },
         )
         .await
@@ -1553,6 +1675,7 @@ pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcom
                 confirm: true,
                 destructive_reason: None,
                 timeout_seconds: args.timeout_seconds,
+                effect: DatabaseEffect::None,
             },
         )
         .await
@@ -1670,6 +1793,7 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
                 confirm: true,
                 destructive_reason: None,
                 timeout_seconds: args.timeout_seconds,
+                effect: DatabaseEffect::None,
             },
         )
         .await
@@ -1773,6 +1897,69 @@ mod tests {
         assert_eq!(output_name("file", "console.dump").unwrap(), "console.dump");
         let long = "a".repeat(129);
         assert!(output_name("file", &long).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_without_a_clear_end_has_an_unknown_outcome() {
+        use std::os::unix::process::ExitStatusExt;
+        let success = std::process::ExitStatus::from_raw(0);
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        let signalled = std::process::ExitStatus::from_raw(9);
+        let batches = DatabaseEffect::ManyTransactions;
+        let atomic = DatabaseEffect::OneTransaction;
+        for (effect, status, is_settled) in [
+            (batches, Some(&success), true),
+            (batches, Some(&failed), false),
+            (batches, Some(&signalled), false),
+            (batches, None, false),
+            (atomic, Some(&success), true),
+            (atomic, Some(&failed), true),
+            (atomic, Some(&signalled), false),
+            (atomic, None, false),
+            (DatabaseEffect::None, None, true),
+        ] {
+            assert_eq!(
+                effect.is_settled(status),
+                is_settled,
+                "{effect:?} {status:?}"
+            );
+        }
+        let unknown = unknown_outcome(&Error::SubprocessFailed {
+            program: "pg_restore".to_owned(),
+            status: "killed after 1 seconds".to_owned(),
+        });
+        assert!(unknown.leaves_outcome_unknown());
+        assert!(
+            unknown.to_string().contains("killed after 1 seconds"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn a_restore_never_brings_back_the_approvals_table() {
+        let listing = ";\n; Archive created at 2026-12-22\n;  app ownpg_approvals \n\
+             215; 1259 16385 TABLE app orders owner\n\
+             216; 1259 16386 TABLE app ownpg_approvals owner\n";
+        let without = "215; 1259 16385 TABLE app orders owner\n; app ownpg_approvals x\n";
+        let check = |tables: &[&str], listing: &str| {
+            let tables: Vec<String> = tables.iter().map(|name| (*name).to_owned()).collect();
+            refuse_approvals_restore("app", &tables, listing, Mode::ReadWrite)
+        };
+        for (tables, listing) in [(&["orders", "ownpg_approvals"][..], ""), (&[][..], listing)] {
+            let refused = check(tables, listing).unwrap_err();
+            assert_eq!(refused.id().as_str(), "statement.refused");
+            assert!(refused.to_string().contains("`tables`"), "{refused}");
+        }
+        check(&["orders"], listing).unwrap();
+        check(&[], without).unwrap();
+    }
+
+    #[test]
+    fn a_line_of_a_restore_is_withheld_while_rules_exist() {
+        let line = "CONTEXT: COPY users, line 1: \"1 alice@example.com\"";
+        assert!(!shown_line(line.to_owned(), true).contains("alice"));
+        assert_eq!(shown_line(line.to_owned(), false), line);
     }
 
     #[test]

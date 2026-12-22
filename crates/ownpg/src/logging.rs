@@ -77,6 +77,31 @@ impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for EscapedFields {
     }
 }
 
+struct PersonLines;
+
+impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for PersonLines
+where
+    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+    N: for<'writer> tracing_subscriber::fmt::FormatFields<'writer> + 'static,
+{
+    fn format_event(
+        &self,
+        context: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        match *event.metadata().level() {
+            tracing::Level::ERROR => writer.write_str("error: ")?,
+            tracing::Level::WARN => writer.write_str("warning: ")?,
+            _ => {}
+        }
+        context
+            .field_format()
+            .format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
 fn escape_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
@@ -108,8 +133,7 @@ pub(crate) fn init(
     let stderr_layer = match (global.log_format, is_plain) {
         (LogFormatOption::Text, true) => stderr_layer
             .fmt_fields(EscapedFields::default())
-            .without_time()
-            .with_level(false)
+            .event_format(PersonLines)
             .boxed(),
         (LogFormatOption::Text, false) => stderr_layer.fmt_fields(EscapedFields::default()).boxed(),
         (LogFormatOption::Json, _) => stderr_layer.json().flatten_event(true).boxed(),
@@ -294,14 +318,32 @@ mod tests {
         assert!(text.contains("one\\n2026-09-24"), "{text}");
     }
 
+    #[test]
+    fn a_command_for_a_person_logs_the_level_as_a_word_and_no_time() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .fmt_fields(EscapedFields::default())
+            .event_format(PersonLines)
+            .with_writer(move || writer.clone());
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(code = "x.y", "a setting is ignored");
+            tracing::info!("plain words");
+        });
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            text,
+            "warning: a setting is ignored code=\"x.y\"\nplain words\n"
+        );
+    }
+
     fn global(verbose: u8, quiet: bool) -> GlobalArgs {
         GlobalArgs {
             verbose,
             quiet,
-            no_input: false,
-            log_format: LogFormatOption::Text,
-            log_file: None,
-            config: None,
+            ..GlobalArgs::default()
         }
     }
 

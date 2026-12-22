@@ -69,6 +69,8 @@ pub enum ErrorId {
     ServerNotReady,
     UpdateCheckFailed,
     PolicyRefused,
+    SkillRefused,
+    RunOnceFull,
 }
 
 impl ErrorId {
@@ -115,6 +117,8 @@ impl ErrorId {
             Self::ServerNotReady => "server.not_ready",
             Self::UpdateCheckFailed => "update.failed",
             Self::PolicyRefused => "policy.refused",
+            Self::SkillRefused => "skill.refused",
+            Self::RunOnceFull => "run_once.full",
         }
     }
 }
@@ -309,9 +313,7 @@ pub enum Error {
     )]
     CallCancelled,
 
-    #[error(
-        "the connection closed while `{operation}` was finishing, so whether it committed is unknown"
-    )]
+    #[error("`{operation}` ended without a clear answer, so whether it took effect is unknown")]
     CommitOutcomeUnknown { operation: String },
 
     #[error("every pooled connection stayed busy for {waited_seconds} seconds")]
@@ -328,11 +330,28 @@ pub enum Error {
     #[error("the release check failed: {detail}")]
     UpdateCheckFailed { detail: String },
 
-    #[error("the caller policy refused the call: {reason}")]
+    #[error(
+        "the server already remembers {capacity} run_once_key values, so this call did not run"
+    )]
+    RunOnceFull { capacity: usize, wait_seconds: u64 },
+
+    #[error("the policy of this server refused the call: {reason}")]
     PolicyRefused { reason: String },
+
+    #[error("the agent skill was not written: {path} {reason}")]
+    SkillRefused {
+        path: PathBuf,
+        reason: String,
+        step: String,
+    },
 }
 
 impl Error {
+    #[must_use]
+    pub const fn leaves_outcome_unknown(&self) -> bool {
+        matches!(self, Self::CommitOutcomeUnknown { .. })
+    }
+
     #[must_use]
     pub const fn id(&self) -> ErrorId {
         match self {
@@ -376,6 +395,8 @@ impl Error {
             Self::ServerNotReady { .. } => ErrorId::ServerNotReady,
             Self::UpdateCheckFailed { .. } => ErrorId::UpdateCheckFailed,
             Self::PolicyRefused { .. } => ErrorId::PolicyRefused,
+            Self::SkillRefused { .. } => ErrorId::SkillRefused,
+            Self::RunOnceFull { .. } => ErrorId::RunOnceFull,
         }
     }
 
@@ -393,7 +414,8 @@ impl Error {
             | Self::ProfileUnknown { .. }
             | Self::DatabaseMissing
             | Self::DsnInvalid { .. }
-            | Self::ArgumentInvalid { .. } => ExitClass::Usage,
+            | Self::ArgumentInvalid { .. }
+            | Self::SkillRefused { .. } => ExitClass::Usage,
             Self::OutputUnwritable { .. }
             | Self::InputUnreadable { .. }
             | Self::AuditTampered { .. }
@@ -420,6 +442,7 @@ impl Error {
             | Self::HostBinaryMissing { .. }
             | Self::SubprocessFailed { .. }
             | Self::PoolExhausted { .. }
+            | Self::RunOnceFull { .. }
             | Self::UpdateCheckFailed { .. } => ExitClass::External,
             Self::CallCancelled => ExitClass::Interrupted,
         }
@@ -431,7 +454,8 @@ impl Error {
             Self::CommandUnknown { .. }
             | Self::OutputUnwritable { .. }
             | Self::InputUnreadable { .. }
-            | Self::ArgumentInvalid { .. } => self.remedy_cli(),
+            | Self::ArgumentInvalid { .. }
+            | Self::SkillRefused { .. } => self.remedy_cli(),
             Self::StatementUnparsable { .. }
             | Self::StatementMultiple { .. }
             | Self::StatementRefused { .. } => self.remedy_statement(),
@@ -461,6 +485,7 @@ impl Error {
             | Self::ExtensionOutdated { .. }
             | Self::CommitOutcomeUnknown { .. }
             | Self::ServerNotReady { .. }
+            | Self::RunOnceFull { .. }
             | Self::CallCancelled => self.remedy_runtime(),
             Self::HostBinaryMissing { .. } | Self::SubprocessFailed { .. } => self.remedy_host(),
             Self::ConfirmationRequired { .. }
@@ -486,9 +511,8 @@ impl Error {
                 "Pipe the value on stdin, or run the command in a terminal that can prompt for it."
                     .to_owned()
             }
-            Self::ArgumentInvalid { .. } => {
-                "Check the tool's input schema for the accepted shape.".to_owned()
-            }
+            Self::ArgumentInvalid { argument, .. } => argument_remedy(argument),
+            Self::SkillRefused { step, .. } => step.clone(),
             _ => String::new(),
         }
     }
@@ -631,10 +655,13 @@ impl Error {
                 format!("Run `ALTER EXTENSION {name} UPDATE` as a role that may alter extensions.")
             }
             Self::CommitOutcomeUnknown { .. } => {
-                "Read the affected rows before you retry: the transaction may have committed, and running it again could apply it twice.".to_owned()
+                "Read the affected rows before you retry, or the cluster state after a cluster action: the change may have taken effect, and running it again could apply it twice.".to_owned()
             }
             Self::ServerNotReady { .. } => {
                 "Start `ownpg serve --http`, or point --bind or OWNPG_BIND at the address it listens on; a 503 answer names the part that is not ready.".to_owned()
+            }
+            Self::RunOnceFull { wait_seconds, .. } => {
+                format!("Send the call again without `run_once_key`, once and only once, or wait {wait_seconds} seconds until the oldest key expires.")
             }
             Self::CallCancelled => {
                 "Call the tool again if the work is still wanted; statements that finished before the cancel keep their effect.".to_owned()
@@ -663,23 +690,35 @@ impl Error {
                 ..
             } => {
                 if *accepts_dry_run {
-                    format!("Call again with `confirm: true` to run `{operation}`, or with `dry_run: true` to see what it will do first.")
+                    format!(
+                        "Call again with `confirm: true` to run `{operation}`, or with `dry_run: true` to see what it will do first."
+                    )
                 } else {
                     format!("Call again with `confirm: true` to run `{operation}`.")
                 }
             }
             Self::ScopeInsufficient { scope } => {
-                format!("Ask the identity provider for a token that carries the `{scope}` scope, or use a bearer token bound to a mode that allows this tool.")
+                format!(
+                    "Ask the identity provider for a token that carries the `{scope}` scope, or use a bearer token bound to a mode that allows this tool."
+                )
             }
             Self::UpdateCheckFailed { .. } => {
                 "Check the network and the release page, then run `ownpg update` again.".to_owned()
             }
             Self::PolicyRefused { .. } => {
-                "Ask the operator to widen the caller policy for this token, or call a tool it allows.".to_owned()
+                "Ask the operator of this server to allow it, or make a call the policy allows."
+                    .to_owned()
             }
             _ => String::new(),
         }
     }
+}
+
+fn argument_remedy(argument: &str) -> String {
+    if argument == crate::tools::run_once::ARGUMENT {
+        return "Wait for the first call to finish, or send a new key of 8 to 128 characters for a different call.".to_owned();
+    }
+    "Check the tool's input schema for the accepted shape.".to_owned()
 }
 
 fn statement_unparsable_message(file: Option<&StatementFile>, reason: &str) -> String {
@@ -747,6 +786,17 @@ fn config_invalid_remedy(setting: &str) -> String {
         }
     };
     format!("Set it with `{flag}` or `{variable}`, or the `{key}` key in the profile file.")
+}
+
+#[must_use]
+pub fn cause_chain(error: &Error) -> Vec<String> {
+    let mut causes = Vec::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        causes.push(cause.to_string());
+        source = cause.source();
+    }
+    causes
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -910,6 +960,15 @@ mod tests {
             Error::PolicyRefused {
                 reason: "the caller policy does not allow this tool".to_owned(),
             },
+            Error::RunOnceFull {
+                capacity: 4_096,
+                wait_seconds: 60,
+            },
+            Error::SkillRefused {
+                path: "/tmp/skills/ownpg/SKILL.md".into(),
+                reason: "holds different content".to_owned(),
+                step: "Pass --force to replace it.".to_owned(),
+            },
         ]
     }
 
@@ -973,7 +1032,8 @@ mod tests {
                 | ErrorId::ProfileUnknown
                 | ErrorId::DatabaseMissing
                 | ErrorId::DsnInvalid
-                | ErrorId::ArgumentInvalid => ExitClass::Usage,
+                | ErrorId::ArgumentInvalid
+                | ErrorId::SkillRefused => ExitClass::Usage,
                 ErrorId::OutputUnwritable
                 | ErrorId::InputUnreadable
                 | ErrorId::AuditTampered
@@ -1000,6 +1060,7 @@ mod tests {
                 | ErrorId::HostBinaryMissing
                 | ErrorId::SubprocessFailed
                 | ErrorId::PoolExhausted
+                | ErrorId::RunOnceFull
                 | ErrorId::UpdateCheckFailed => ExitClass::External,
                 ErrorId::CallCancelled => ExitClass::Interrupted,
             };
@@ -1116,6 +1177,16 @@ mod tests {
         assert_eq!(refused.id().as_str(), "statement.refused");
         assert!(refused.to_string().contains("0001_two.sql"));
         assert!(refused.remedy().contains("migration file"));
+    }
+
+    #[test]
+    fn a_bad_field_points_at_the_tool_schema() {
+        let invalid = |argument: &str| Error::ArgumentInvalid {
+            argument: argument.to_owned(),
+            detail: "not usable".to_owned(),
+        };
+        assert!(invalid("row_cap").remedy().contains("input schema"));
+        assert!(invalid("run_once_key").remedy().contains("Wait"));
     }
 
     #[test]

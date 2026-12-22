@@ -5,21 +5,25 @@ use ownpg_core::audit::rfc3339_instant;
 use ownpg_core::{Error, ExitClass, Result};
 
 use crate::cli::ExportArgs;
-use crate::output::{emit, stdout_error};
+use crate::output::{page, show, show_raw, tell};
+use crate::ui::{Check, Page, Report, Row, Section, Status};
 
 const TIMESTAMP_FIELD: &str = "timestamp";
 
-pub(crate) fn verify(path: &std::path::Path) -> Result<ExitClass> {
+fn open(path: &Path) -> Result<std::fs::File> {
+    std::fs::File::open(path).map_err(|source| Error::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+pub(crate) fn verify(path: &Path) -> Result<ExitClass> {
+    drop(open(path)?);
     match ownpg_core::audit::verify_chain(path) {
         Ok(line_count) => {
-            emit(|out| {
-                writeln!(
-                    out,
-                    "{}: {line_count} chained lines verified",
-                    path.display()
-                )
-            })
-            .map_err(stdout_error)?;
+            let mut page = page();
+            page.report(&verified(path, line_count));
+            show(page)?;
             Ok(ExitClass::Success)
         }
         Err(problem) => Err(Error::AuditTampered {
@@ -29,25 +33,74 @@ pub(crate) fn verify(path: &std::path::Path) -> Result<ExitClass> {
     }
 }
 
+fn verified(path: &Path, line_count: impl std::fmt::Display) -> Report {
+    let passed = |name: &str, value: String| Check {
+        status: Status::Ok,
+        name: name.to_owned(),
+        value,
+    };
+    Report {
+        title: format!("ownpg {} audit verify", ownpg_core::VERSION),
+        sections: vec![Section {
+            heading: "Audit log",
+            checks: vec![
+                passed("file", path.display().to_string()),
+                passed("chain", format!("{line_count} chained lines verified")),
+            ],
+            note: String::new(),
+        }],
+        not_run: Vec::new(),
+        not_run_reason: String::new(),
+        problems: Vec::new(),
+        result: Status::Ok,
+    }
+}
+
 pub(crate) fn export(args: &ExportArgs) -> Result<ExitClass> {
     let kept = filter_file(&args.file, &args.since, &args.until)?;
+    let record_count = kept.lines().count();
     match &args.out {
         Some(path) => {
             std::fs::write(path, kept.as_bytes()).map_err(|source| Error::ConfigUnwritable {
                 path: path.clone(),
                 source,
-            })?
+            })?;
+            tell(|page| exported(page, record_count, path));
         }
-        None => emit(|out| out.write_all(kept.as_bytes())).map_err(stdout_error)?,
+        None => {
+            show_raw(kept.as_bytes())?;
+            if record_count == 0 {
+                tell(|page| nothing_kept(page, &args.file));
+            }
+        }
     }
     Ok(ExitClass::Success)
 }
 
+fn exported(page: &mut Page, record_count: usize, path: &Path) {
+    let noun = if record_count == 1 {
+        "record"
+    } else {
+        "records"
+    };
+    page.change(
+        &format!("Wrote {record_count} audit {noun}."),
+        vec![Row::path("File", path)],
+    );
+}
+
+fn nothing_kept(page: &mut Page, file: &Path) {
+    page.change(
+        "No audit record lies in that time range, so nothing was written.",
+        vec![
+            Row::path("File", file),
+            Row::new("Next", "widen the range with --since and --until."),
+        ],
+    );
+}
+
 fn filter_file(file: &Path, since: &str, until: &str) -> Result<String> {
-    let opened = std::fs::File::open(file).map_err(|source| Error::ConfigUnreadable {
-        path: file.to_path_buf(),
-        source,
-    })?;
+    let opened = open(file)?;
     let since = bound(since, "since")?;
     let until = bound(until, "until")?;
     let is_bounded = since.is_some() || until.is_some();

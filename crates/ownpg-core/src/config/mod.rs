@@ -24,6 +24,8 @@ pub use resolve::{
     parse_ssh_target, parse_tool_groups, resolve, resolve_bind,
 };
 
+pub(crate) use resolve::bool_word;
+
 pub const FILE_CAP_BYTES: u64 = 1_048_576;
 pub const PROFILE_FORMAT: u32 = 1;
 pub const DEFAULT_SCHEMA: &str = "public";
@@ -600,6 +602,8 @@ pub struct Settings {
     pub limits: LimitSettings,
     pub strict_role: Resolved<bool>,
     pub tools: Resolved<Vec<ToolGroup>>,
+    pub allow_masking_changes: Resolved<bool>,
+    pub require_migration_approval: Resolved<bool>,
     pub result_text: Resolved<ResultText>,
     pub ssh: Option<SshSettings>,
     pub keychain_scope: Resolved<KeychainScope>,

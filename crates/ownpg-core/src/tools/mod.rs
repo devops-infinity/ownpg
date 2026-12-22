@@ -12,6 +12,7 @@ pub mod ddl;
 pub mod health;
 pub mod host;
 pub mod maintenance;
+mod mask_guard;
 pub mod masking;
 pub mod migrations;
 pub mod monitoring;
@@ -322,6 +323,11 @@ impl ToolFailure {
     }
 
     #[must_use]
+    pub fn next_calls(&self) -> &[serde_json::Value] {
+        &self.0.next_calls
+    }
+
+    #[must_use]
     pub fn decision(&self) -> Decision {
         match self.0.error {
             Error::StatementRefused { .. }
@@ -330,6 +336,8 @@ impl ToolFailure {
             | Error::RoleRefused { .. }
             | Error::ConfirmationRequired { .. }
             | Error::ScopeInsufficient { .. }
+            | Error::PolicyRefused { .. }
+            | Error::RunOnceFull { .. }
             | Error::AuditDegraded { .. } => Decision::Refused,
             _ => Decision::Allowed,
         }
@@ -347,6 +355,7 @@ impl ToolFailure {
             Error::ConfirmationRequired { reason, .. } => Some(reason.clone()),
             Error::ArgumentInvalid { argument, .. } => Some(format!("argument `{argument}`")),
             Error::ScopeInsufficient { scope } => Some(format!("token lacks scope {scope}")),
+            Error::PolicyRefused { reason } => Some(reason.clone()),
             Error::AuditDegraded { policy, .. } => Some(format!(
                 "the audit log cannot be written (audit_on_failure = {policy})"
             )),
@@ -705,6 +714,21 @@ mod tests {
             );
         }
         assert_eq!(routes.len(), crate::tool_specs::TOOLS.len());
+    }
+
+    #[test]
+    fn every_destructive_tool_but_the_transaction_tool_takes_the_confirmation_it_asks_for() {
+        for route in all_routes().unwrap() {
+            if !route.spec.is_destructive || route.spec.name == "pg_transaction" {
+                continue;
+            }
+            let schema = serde_json::Value::Object((*route.tool.input_schema).clone());
+            assert!(
+                schema.pointer("/properties/confirm").is_some(),
+                "{} can ask for confirm: true and has no such argument",
+                route.spec.name
+            );
+        }
     }
 
     #[test]
