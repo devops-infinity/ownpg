@@ -3,7 +3,8 @@
 bats_require_minimum_version 1.5.0
 
 setup() {
-	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX DEVKIT_ROOT DEVKIT_TMP DEVKIT_VERB DEVKIT_YES DEVKIT_STRICT
+	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX DEVKIT_ROOT DEVKIT_TMP DEVKIT_VERB DEVKIT_YES DEVKIT_STRICT DEVKIT_APPROVED DEVKIT_APPROVAL_ID NO_COLOR CLICOLOR_FORCE COLUMNS
+	export TERM=dumb
 	REPO_ROOT="$(cd -- "$BATS_TEST_DIRNAME/../.." && pwd)"
 	TEST_REPO="$BATS_TEST_TMPDIR/repo"
 	mkdir -p "$TEST_REPO/scripts/tasks" "$TEST_REPO/.githooks"
@@ -35,6 +36,28 @@ setup() {
 	run --separate-stderr bash -c 'source scripts/tasks/lib.sh; die "went wrong"'
 	[ "$status" -eq 1 ]
 	[[ "$stderr" =~ ^${TIMESTAMP}\ \[FAILED\]\ went\ wrong$ ]]
+}
+
+@test "lib.sh say() starts the line with the tag inside a kit step, so the kit reads warnings, hints, and resume commands" {
+	run --separate-stderr env DEVKIT_VERB=verify bash -c 'source scripts/tasks/lib.sh; say WARNING "the live tests were skipped"'
+	[ "$status" -eq 0 ]
+	[ "$stderr" = "[WARNING] the live tests were skipped" ]
+}
+
+@test "the gate prints a test summary that the count pattern of the kit reads" {
+	printf '   Compiling ownpg\n     Summary [  12.345s] 1204 tests run: 1204 passed (3 slow), 2 skipped\n' >nextest.log
+	printf 'running 2 tests\ntest result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\ntest result: ok. 4 passed; 0 failed\n' >cargo.log
+	run bash -c 'source scripts/tasks/lib.sh; test_summary_lines nextest.log; test_summary_lines cargo.log'
+	[ "$status" -eq 0 ]
+	[ "${#lines[@]}" -eq 3 ]
+	printf '%s\n' "$output" >summary.txt
+	run python3 -c 'import re, sys, tomllib; pattern = tomllib.load(open(sys.argv[1], "rb"))["verify"][0]["count"]; print(sum(int(found.group(1)) for line in open(sys.argv[2]) if (found := re.search(pattern, line))))' "$REPO_ROOT/scripts/devkit.toml" summary.txt
+	[ "$status" -eq 0 ]
+	[ "$output" = "1239" ]
+	printf 'error: nothing ran\n' >empty.log
+	run bash -c 'set -Eeuo pipefail; source scripts/tasks/lib.sh; test_summary_lines empty.log'
+	[ "$status" -eq 0 ]
+	[ -z "$output" ]
 }
 
 @test "version_at_least accepts equal and newer versions and rejects older ones" {
@@ -101,48 +124,6 @@ setup() {
 	[ "$output" = "skipped" ]
 }
 
-@test "acquire_pid_lock takes a free lock and records its own process id" {
-	run bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock && [ "$(cat release.lock/pid)" = "$$" ]'
-	[ "$status" -eq 0 ]
-}
-
-@test "acquire_pid_lock refuses a lock held by a running process" {
-	mkdir release.lock
-	printf '%s\n' "$$" >release.lock/pid
-	run bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock'
-	[ "$status" -eq 1 ]
-	[ "$(cat release.lock/pid)" = "$$" ]
-}
-
-@test "acquire_pid_lock clears a lock left by a process that is gone" {
-	bash -c 'exit 0' &
-	gone=$!
-	wait "$gone" || true
-	mkdir release.lock
-	printf '%s\n' "$gone" >release.lock/pid
-	run --separate-stderr bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock && [ "$(cat release.lock/pid)" = "$$" ]'
-	[ "$status" -eq 0 ]
-	[[ "$stderr" == *"clearing a stale lock left by process $gone"* ]]
-}
-
-@test "acquire_pid_lock refuses a lock directory with no process id in it" {
-	mkdir release.lock
-	run bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock'
-	[ "$status" -eq 1 ]
-	[ -d release.lock ]
-}
-
-@test "release_pid_lock removes its own lock and leaves another process's lock alone" {
-	run bash -c 'source scripts/tasks/lib.sh; acquire_pid_lock release.lock && release_pid_lock release.lock'
-	[ "$status" -eq 0 ]
-	[ ! -e release.lock ]
-	mkdir release.lock
-	printf '%s\n' "$$" >release.lock/pid
-	run bash -c 'source scripts/tasks/lib.sh; release_pid_lock release.lock'
-	[ "$status" -eq 0 ]
-	[ "$(cat release.lock/pid)" = "$$" ]
-}
-
 @test "sweep_stale_install_temps deletes day-old install temp files and keeps everything else" {
 	mkdir bin
 	touch -t 202001010000 bin/.ownpg.abc123 bin/.ownpg.exe.def456 bin/.ownpg.toolong7 bin/ownpg
@@ -159,6 +140,17 @@ setup() {
 @test "sweep_stale_install_temps does nothing when the install directory does not exist" {
 	run bash -c 'source scripts/tasks/lib.sh; sweep_stale_install_temps missing-dir ownpg'
 	[ "$status" -eq 0 ]
+}
+
+@test "install.sh --prune-only drops stale build folders and keeps the rehearsed release files" {
+	cp "$REPO_ROOT/scripts/tasks/install.sh" scripts/tasks/install.sh
+	mkdir -p target/distrib target/abandoned
+	touch target/distrib/sha256.sum target/abandoned/file
+	touch -t 202001010000 target/distrib/sha256.sum target/abandoned/file target/distrib target/abandoned
+	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" bash scripts/tasks/install.sh --prune-only
+	[ "$status" -eq 0 ]
+	[ -f target/distrib/sha256.sum ]
+	[ ! -e target/abandoned ]
 }
 
 @test "isolate_home moves HOME and keeps the machine's rustup and cargo folders" {
@@ -274,24 +266,308 @@ setup() {
 	[ -z "$output" ]
 }
 
+copy_release_tasks() {
+	cp "$REPO_ROOT"/scripts/tasks/release*.sh "$TEST_REPO/scripts/tasks/"
+}
+
 @test "release.sh --resume needs the exact version it finishes" {
-	cp "$REPO_ROOT/scripts/tasks/release.sh" "$TEST_REPO/scripts/tasks/release.sh"
-	chmod +x "$TEST_REPO/scripts/tasks/release.sh"
+	copy_release_tasks
 	run --separate-stderr scripts/tasks/release.sh --resume --patch
 	[ "$status" -eq 1 ]
-	[[ "$stderr" == *"--resume needs the version being finished"* ]]
+	[[ "$stderr" == *"this step needs the exact version: --version X.Y.Z"* ]]
+	run --separate-stderr scripts/tasks/release.sh --resume
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"say which release"* ]]
 	run --separate-stderr scripts/tasks/release.sh --resume --dry-run --version 1.2.3
 	[ "$status" -eq 1 ]
-	[[ "$stderr" == *"cannot be combined with --dry-run"* ]]
-	[ ! -e .git/release.lock ]
+	[[ "$stderr" == *"unknown option: --dry-run"* ]]
 }
 
 @test "release.sh documents --resume in its usage text" {
-	cp "$REPO_ROOT/scripts/tasks/release.sh" "$TEST_REPO/scripts/tasks/release.sh"
-	chmod +x "$TEST_REPO/scripts/tasks/release.sh"
+	copy_release_tasks
 	run scripts/tasks/release.sh --help
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"--resume --version X.Y.Z"* ]]
+	[[ "$output" == *"scripts/release.sh resume --dry-run -- --version X.Y.Z"* ]]
+	[[ "$output" == *"--resume "* ]]
+}
+
+release_without_terminal() {
+	local task="$1"
+	shift
+	copy_release_tasks
+	mkdir -p "$TEST_REPO/stubs"
+	printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/cargo-calls"\n' "$TEST_REPO" >"$TEST_REPO/stubs/cargo"
+	chmod +x "$TEST_REPO/stubs/cargo"
+	CARGO_REGISTRY_TOKEN=unused PATH="$TEST_REPO/stubs:$PATH" python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_session=True).returncode)' \
+		"scripts/tasks/$task" "$@"
+}
+
+@test "every release step that reaches a registry is manual and remote" {
+	run python3 -c 'import sys, tomllib; print(*sorted(step["name"] for step in tomllib.load(open(sys.argv[1], "rb"))["release"] if step.get("effect") == "remote" and step.get("manual")))' "$REPO_ROOT/scripts/devkit.toml"
+	[ "$status" -eq 0 ]
+	[ "$output" = "cut resume unyank yank" ]
+}
+
+@test "the steps that send built files name them, and need a clean tree, a gate pass, and a rehearsal" {
+	run python3 -c 'import sys, tomllib; config = tomllib.load(open(sys.argv[1], "rb")); print(*sorted(step["name"] for step in config["release"] if step.get("artifacts") == ["target/distrib/*"] and step.get("clean_tree") and step.get("needs_verify"))); print(*(step["name"] for step in config["rehearse"] if not step.get("manual")))' "$REPO_ROOT/scripts/devkit.toml"
+	[ "$status" -eq 0 ]
+	[ "${lines[0]}" = "cut resume" ]
+	[ "${lines[1]}" = "end-to-end artifacts" ]
+}
+
+@test "the local release tasks hold no command that publishes, pushes, or uploads" {
+	run grep -nE 'git push|cargo publish|cargo yank|npm publish|gh release (create|upload)|notarytool submit|--push' "$REPO_ROOT"/scripts/tasks/release-lib.sh "$REPO_ROOT"/scripts/tasks/release-prepare.sh "$REPO_ROOT"/scripts/tasks/rehearse-artifacts.sh
+	[ "$status" -eq 1 ]
+	run grep -nE 'cargo publish|git push|gh release (create|upload)' "$REPO_ROOT/scripts/tasks/release-rehearsal.sh"
+	[ "${#lines[@]}" -eq 1 ]
+	[[ "$output" == *"cargo publish --dry-run -p"* ]]
+}
+
+@test "a release task stops before it touches a registry when no plan was approved" {
+	run --separate-stderr release_without_terminal release-yank.sh --yank 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"runs only from an approved plan: scripts/release.sh yank --dry-run -- 1.2.3"* ]]
+	run --separate-stderr release_without_terminal release.sh --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"runs only from an approved plan: scripts/release.sh cut --dry-run -- --version 1.2.3"* ]]
+	export DEVKIT_YES=1
+	run --separate-stderr release_without_terminal release.sh --resume --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"scripts/release.sh resume --dry-run -- --version 1.2.3"* ]]
+	[ ! -e cargo-calls ]
+}
+
+@test "release-yank.sh runs from an approved plan of the kit with the exact version" {
+	export DEVKIT_APPROVED=1
+	run --separate-stderr release_without_terminal release-yank.sh --yank 1.2.3
+	[ "$status" -eq 0 ]
+	[ "$(cat cargo-calls)" = "$(printf 'yank ownpg --version 1.2.3\nyank ownpg-core --version 1.2.3')" ]
+	rm cargo-calls
+	run --separate-stderr release_without_terminal release-yank.sh --unyank 1.2.3
+	[ "$status" -eq 0 ]
+	[ "$(cat cargo-calls)" = "$(printf 'yank ownpg-core --version 1.2.3 --undo\nyank ownpg --version 1.2.3 --undo')" ]
+}
+
+@test "release.sh gives the resume command with the version and a branch that is not main" {
+	copy_release_tasks
+	run bash -c 'REPO="$PWD"; source scripts/tasks/lib.sh; source scripts/tasks/release-lib.sh; VERSION=1.2.3; resume_command; BRANCH=hotfix-one; resume_command'
+	[ "$status" -eq 0 ]
+	[ "${lines[0]}" = "scripts/release.sh resume --dry-run -- --version 1.2.3" ]
+	[ "${lines[1]}" = "scripts/release.sh resume --dry-run -- --version 1.2.3 --branch hotfix-one" ]
+}
+
+release_with_stubbed_registries() {
+	export GIT_CONFIG_GLOBAL=/dev/null DEVKIT_APPROVED=1 CARGO_REGISTRY_TOKEN=unused OWNPG_SKIP_TAP=1 OWNPG_SKIP_CONTAINER=1
+	export OWNPG_MINISIGN_KEY="$BATS_TEST_TMPDIR/minisign.key" CALLS="$BATS_TEST_TMPDIR/calls"
+	copy_release_tasks
+	local stubs="$BATS_TEST_TMPDIR/stubs"
+	mkdir -p "$stubs" target/distrib crates/ownpg mcpb
+	: >"$OWNPG_MINISIGN_KEY"
+	: >"$CALLS"
+	printf '#!/usr/bin/env bash\nprintf "cargo %%s\\n" "$*" >>"$CALLS"\n' >"$stubs/cargo"
+	cp "$stubs/cargo" "$stubs/cargo-semver-checks"
+	cat >"$stubs/curl" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" != "--version" ]] || {
+	echo "curl 8.20.0"
+	exit 0
+}
+name="${*: -1}"
+name="${name##*/}"
+while [[ $# -gt 0 ]]; do
+	[[ "$1" != "-o" ]] || body="$2"
+	shift
+done
+if grep -qx "cargo publish -p $name --locked --color=never" "$CALLS"; then
+	printf '{"versions": [{"num": "1.2.3"}]}' >"$body"
+	printf '200'
+else
+	printf '404'
+fi
+STUB
+	cat >"$stubs/dist" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" != "--version" ]] || echo "cargo-dist 0.34.0"
+[[ "$1" != "plan" ]] || echo '{"ci": {"github": {"artifacts_matrix": {"include": [{"targets": ["target-one"]}, {"targets": ["target-two"]}]}}}}'
+STUB
+	cat >"$stubs/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+"release view")
+	echo "release not found" >&2
+	exit 1
+	;;
+"release create")
+	[[ ! -e "$CALLS.gh-is-down" ]] || exit 9
+	printf 'gh %s\n' "$*" >>"$CALLS"
+	;;
+esac
+STUB
+	printf '#!/usr/bin/env bash\n[[ "$1" != "publish" ]] || printf "npm %%s\\n" "$*" >>"$CALLS"\n' >"$stubs/npm"
+	cat >"$stubs/minisign" <<'STUB'
+#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do
+	[[ "$1" != "-x" ]] || printf 'signature\n' >"$2"
+	shift
+done
+STUB
+	printf '#!/usr/bin/env bash\nprintf "install %%s\\n" "$*" >>"$CALLS"\n' >scripts/install.sh
+	chmod +x "$stubs"/* scripts/install.sh
+	export PATH="$stubs:$PATH"
+	printf '[workspace.package]\nversion = "1.2.3"\n\n[workspace.metadata.dist]\ncargo-dist-version = "0.34.0"\n' >Cargo.toml
+	printf '# Changelog\n\n## [Unreleased]\n\n## [1.2.3] - 2026-01-02\n\n- One fix.\n\n[1.2.3]: https://example.com/v1.2.3\n' >CHANGELOG.md
+	printf '/target\n' >.gitignore
+	printf '{"version": "1.2.3"}\n' >target/distrib/server.json
+	mkdir -p "$BATS_TEST_TMPDIR/npm/package"
+	printf '{"name": "@example/ownpg"}\n' >"$BATS_TEST_TMPDIR/npm/package/package.json"
+	tar -czf target/distrib/ownpg-npm-package.tar.gz -C "$BATS_TEST_TMPDIR/npm" package
+	touch target/distrib/{sha256.sum,ownpg.rb,target-one-dist-manifest.json,target-two-dist-manifest.json}
+	git checkout -q -b main
+	git add -A
+	git commit -qm "a prepared release"
+	git init -q --bare "$BATS_TEST_TMPDIR/remote.git"
+	git remote add origin "$BATS_TEST_TMPDIR/remote.git"
+	git push -q origin main
+}
+
+@test "release.sh publishes the library first, then tags, then sends only the rehearsed files" {
+	release_with_stubbed_registries
+	run --separate-stderr scripts/tasks/release.sh --version 1.2.3
+	[ "$status" -eq 0 ]
+	[ "$(grep -n '^cargo publish -p ownpg-core --locked --color=never$' "$CALLS" | cut -d: -f1)" -lt "$(grep -n '^cargo publish -p ownpg --locked --color=never$' "$CALLS" | cut -d: -f1)" ]
+	[ "$(git --git-dir="$BATS_TEST_TMPDIR/remote.git" rev-parse 'v1.2.3^{commit}')" = "$(git rev-parse HEAD)" ]
+	[ "$(grep -c '^gh release create v1.2.3 ' "$CALLS")" -eq 2 ]
+	grep -q '^gh release create .*target/distrib/sha256.sum .*target/release-signature/sha256.sum.minisig --repo devops-infinity/ownpg-releases' "$CALLS"
+	run ! grep -q 'dist-manifest' "$CALLS"
+	grep -qx 'npm publish target/distrib/ownpg-npm-package.tar.gz --access public' "$CALLS"
+	[ "$(git log --oneline | wc -l)" -eq 1 ]
+	[ -z "$(git status --porcelain)" ]
+}
+
+@test "release.sh gives a resume command after a partial release, and the resume skips what is done" {
+	release_with_stubbed_registries
+	touch "$CALLS.gh-is-down"
+	run --separate-stderr scripts/tasks/release.sh --version 1.2.3
+	[ "$status" -ne 0 ]
+	[[ "$stderr" == *$'\n[RESUME] scripts/release.sh resume --dry-run -- --version 1.2.3\n'* ]]
+	run --separate-stderr scripts/tasks/release.sh --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"already on crates.io"*"scripts/release.sh resume --dry-run -- --version 1.2.3"* ]]
+	rm "$CALLS.gh-is-down"
+	run --separate-stderr scripts/tasks/release.sh --resume --version 1.2.3
+	[ "$status" -eq 0 ]
+	[ "$(grep -c '^cargo publish -p ownpg --locked --color=never$' "$CALLS")" -eq 1 ]
+	[ "$(grep -c '^gh release create v1.2.3 ' "$CALLS")" -eq 2 ]
+}
+
+@test "release.sh stops before a registry when the version, the files, a target, or the tag does not fit" {
+	release_with_stubbed_registries
+	run --separate-stderr scripts/tasks/release.sh --version 1.2.4
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"carry 1.2.3, not 1.2.4"*"scripts/release.sh prepare -- --version 1.2.4"* ]]
+	printf '{"version": "1.2.2"}\n' >target/distrib/server.json
+	run --separate-stderr scripts/tasks/release.sh --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"the rehearsed files are not 1.2.3"* ]]
+	printf '{"version": "1.2.3"}\n' >target/distrib/server.json
+	rm target/distrib/target-two-dist-manifest.json
+	run --separate-stderr scripts/tasks/release.sh --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"no files for: target-two"*"OWNPG_ALLOW_PARTIAL=1"* ]]
+	git tag -a v1.2.3 -m "an older commit"
+	printf 'more\n' >more.txt
+	git add more.txt
+	git commit -qm "a later commit"
+	run --separate-stderr scripts/tasks/release.sh --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"tag v1.2.3 names another commit"* ]]
+	[[ "$stderr" != *"[RESUME]"* ]]
+	run ! grep -q '^cargo publish\|^gh \|^npm ' "$CALLS"
+}
+
+@test "a failed log shows the compiler errors first, even when the tail has lost them" {
+	{
+		printf '   Compiling ownpg-core\n'
+		printf '\033[0m\033[1m\033[38;5;9merror[E0308]\033[0m\033[1m: mismatched types\033[0m\n --> src/a.rs:1:2\n'
+		printf 'cargo:warning=pg.c:12:3: error: incompatible pointer types\n'
+		printf 'filler line %s\n' $(seq 1 100)
+	} >build.log
+	run --separate-stderr bash -c 'source scripts/tasks/lib.sh; report_failed_log build.log'
+	[ "$status" -eq 0 ]
+	[[ "$stderr" == *"compiler errors in the output:"*"error[E0308]: mismatched types"*" --> src/a.rs:1:2"*"pg.c:12:3: error: incompatible"*"last 40 lines of output:"*"filler line 100"* ]]
+	printf 'all good\n' >clean.log
+	run --separate-stderr bash -c 'set -Eeuo pipefail; shopt -s inherit_errexit; source scripts/tasks/lib.sh; report_failed_log clean.log'
+	[ "$status" -eq 0 ]
+	[[ "$stderr" != *"compiler errors"* ]]
+	[[ "$stderr" == *"all good"* ]]
+}
+
+@test "a failed release keeps its logs under target/ and names the folder" {
+	export DEVKIT_APPROVED=1
+	copy_release_tasks
+	mkdir -p stubs
+	printf '#!/usr/bin/env bash\nprintf "error: the registry said no\\n"\nexit 101\n' >stubs/cargo
+	chmod +x stubs/cargo
+	CARGO_REGISTRY_TOKEN=unused PATH="$PWD/stubs:$PATH" run --separate-stderr scripts/tasks/release-yank.sh --yank 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" =~ full\ logs\ kept\ at:\ ([^[:space:]]+) ]]
+	kept="${BASH_REMATCH[1]}"
+	[[ "$kept" == */target/release-logs/ownpg-release.* ]]
+	grep -q "the registry said no" "$kept/yank-ownpg.log"
+}
+
+rehearse_with_a_recorded_install() {
+	cp "$REPO_ROOT/scripts/tasks/rehearse.sh" scripts/tasks/rehearse.sh
+	mkdir -p "$BATS_TEST_TMPDIR/stubs"
+	printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >"%s/install-args"\nexit 1\n' "$BATS_TEST_TMPDIR" >scripts/install.sh
+	printf '#!/usr/bin/env bash\nexit 1\n' >"$BATS_TEST_TMPDIR/stubs/lsof"
+	chmod +x scripts/install.sh "$BATS_TEST_TMPDIR/stubs/lsof"
+	git add -A
+	git commit -q -m "a tree" --allow-empty
+}
+
+@test "rehearse.sh reuses a gate pass recorded for this exact clean tree and nothing less" {
+	rehearse_with_a_recorded_install
+	export PATH="$BATS_TEST_TMPDIR/stubs:$PATH"
+	run bash scripts/tasks/rehearse.sh
+	[[ "$(cat "$BATS_TEST_TMPDIR/install-args")" != *"--skip-gate"* ]]
+	mkdir -p .git/devkit
+	printf '{"tree": "%s"}' "$(git rev-parse 'HEAD^{tree}')" >.git/devkit/verify-passed.json
+	run bash scripts/tasks/rehearse.sh
+	[[ "$output" == *"already passed on this exact tree"* ]]
+	[[ "$(cat "$BATS_TEST_TMPDIR/install-args")" == *"--skip-gate"* ]]
+	printf 'changed\n' >edited.txt
+	run bash scripts/tasks/rehearse.sh
+	[[ "$(cat "$BATS_TEST_TMPDIR/install-args")" != *"--skip-gate"* ]]
+	rm edited.txt
+	printf '{"tree": "0000"}' >.git/devkit/verify-passed.json
+	run bash scripts/tasks/rehearse.sh
+	[[ "$(cat "$BATS_TEST_TMPDIR/install-args")" != *"--skip-gate"* ]]
+}
+
+@test "rehearse.sh gives the server a home that already holds a .claude folder" {
+	rehearse_with_a_recorded_install
+	cat >"$BATS_TEST_TMPDIR/ownpg" <<'STUB'
+#!/usr/bin/env bash
+case "$1 ${2:-}" in
+"skill install")
+	mkdir -p "$4/ownpg"
+	printf 'skill\n' >"$4/ownpg/SKILL.md"
+	;;
+"skill "*) printf 'skill\n' ;;
+"serve "*)
+	if [[ -d "$HOME/.claude" ]]; then
+		mkdir -p "$HOME/.claude/skills/ownpg"
+		printf 'skill\n' >"$HOME/.claude/skills/ownpg/SKILL.md"
+	fi
+	sleep 5
+	;;
+esac
+STUB
+	printf '#!/usr/bin/env bash\n/bin/sleep 0.5\nexit 0\n' >"$BATS_TEST_TMPDIR/stubs/curl"
+	chmod +x "$BATS_TEST_TMPDIR/ownpg" "$BATS_TEST_TMPDIR/stubs/curl"
+	PATH="$BATS_TEST_TMPDIR/stubs:$PATH" run bash scripts/tasks/rehearse.sh --binary "$BATS_TEST_TMPDIR/ownpg"
+	[[ "$output" == *"skill auto install on serve"* ]]
 }
 
 @test "set_json_versions changes only the version values and keeps the layout" {
@@ -315,21 +591,22 @@ setup() {
 	[ "$status" -eq 1 ]
 }
 
-@test "release.sh --prepare is documented and cannot be combined with --resume" {
-	cp "$REPO_ROOT/scripts/tasks/release.sh" "$TEST_REPO/scripts/tasks/release.sh"
-	chmod +x "$TEST_REPO/scripts/tasks/release.sh"
-	run scripts/tasks/release.sh --help
+@test "release-prepare.sh is documented and takes no option of another release step" {
+	copy_release_tasks
+	run scripts/tasks/release-prepare.sh --help
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"--prepare --patch | --minor | --major | --version X.Y.Z"* ]]
-	run --separate-stderr scripts/tasks/release.sh --prepare --resume --version 1.2.3
+	[[ "$output" == *"scripts/release.sh prepare -- --patch | --minor | --major | --version X.Y.Z"* ]]
+	run --separate-stderr scripts/tasks/release-prepare.sh --resume --version 1.2.3
 	[ "$status" -eq 1 ]
-	[[ "$stderr" == *"cannot be combined with --prepare"* ]]
+	[[ "$stderr" == *"unknown option: --resume"* ]]
+	run --separate-stderr scripts/tasks/release-prepare.sh --patch --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"not both"* ]]
 }
 
-@test "release.sh --prepare bumps every release file, keeps the manifest layout, and moves the changelog links" {
-	cp "$REPO_ROOT/scripts/tasks/release.sh" "$TEST_REPO/scripts/tasks/release.sh"
+@test "release-prepare.sh bumps every release file, keeps the manifest layout, and moves the changelog links" {
+	copy_release_tasks
 	cp "$REPO_ROOT/rust-toolchain.toml" "$TEST_REPO/rust-toolchain.toml"
-	chmod +x "$TEST_REPO/scripts/tasks/release.sh"
 	mkdir -p crates/ownpg-core/src crates/ownpg/src mcpb
 	printf '[workspace]\nmembers = ["crates/ownpg-core", "crates/ownpg"]\nresolver = "3"\n\n[workspace.package]\nversion = "0.1.0"\nedition = "2024"\n' >Cargo.toml
 	printf '[package]\nname = "ownpg-core"\nversion.workspace = true\nedition.workspace = true\n' >crates/ownpg-core/Cargo.toml
@@ -343,7 +620,7 @@ setup() {
 	cargo generate-lockfile --offline --quiet
 	git add -A
 	git commit -qm fixture
-	run --separate-stderr scripts/tasks/release.sh --prepare --patch
+	run --separate-stderr scripts/tasks/release-prepare.sh --patch
 	[ "$status" -eq 0 ]
 	grep -qxF 'version = "0.1.1"' Cargo.toml
 	grep -qF 'ownpg-core = { path = "../ownpg-core", version = "0.1.1" }' crates/ownpg/Cargo.toml
@@ -355,5 +632,4 @@ setup() {
 	grep -qxF '[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v0.1.1...HEAD' CHANGELOG.md
 	grep -qxF '[0.1.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v0.1.1' CHANGELOG.md
 	[ "$(git diff --numstat -- mcpb/manifest.json)" = "$(printf '1\t1\tmcpb/manifest.json')" ]
-	[ ! -e .git/release.lock ]
 }

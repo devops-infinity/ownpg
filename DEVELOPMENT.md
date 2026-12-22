@@ -51,7 +51,8 @@ ownpg serve --database app --user app_reader
 `ownpg serve` serves the MCP protocol over stdio by default. Add `--http` for Streamable HTTP on `127.0.0.1:8765`.
 
 - `scripts/smoke.sh -- http://127.0.0.1:8765` checks a running server: the health routes, the MCP handshake and tool list, the REST tool list and one call, the OpenAPI document, the capabilities, the agent skill, `/metrics`, the Prometheus counters, and the topology, backup, and migration checks the loaded groups allow.
-- `scripts/rehearse.sh` installs the checkout, starts the server on the default port against the local PostgreSQL, runs the smoke test and the CLI cases, then stops the server and removes its temporary folder. Pass `-- --skip-gate` when the gate already passed on the tree.
+- `scripts/rehearse.sh end-to-end` installs the checkout, starts the server on the default port against the local PostgreSQL, runs the smoke test and the CLI cases, then stops the server and removes its temporary folder. A pass that `scripts/verify.sh` recorded for this exact clean tree is reused; otherwise the gate runs first. `-- --skip-gate` skips it.
+- `scripts/rehearse.sh` runs that step and then `artifacts`, which builds and tests every file a release sends. That needs the tools in [RELEASING.md](RELEASING.md) and most of an hour.
 
 ## Tests and checks
 

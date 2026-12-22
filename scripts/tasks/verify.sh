@@ -67,6 +67,7 @@ else
 	run_check "tests" "tests failed; run: cargo test --workspace --all-features" \
 		cargo test --workspace --all-features --locked
 fi
+test_summary_lines "$LOG"
 say SUCCESS "tests"
 if [[ $LIVE_TESTS -eq 0 ]]; then
 	say WARNING "OWNPG_SKIP_LIVE_TESTS=1, so the live database tests were skipped"
@@ -127,9 +128,9 @@ STEP="manifest versions"
 WORKSPACE_VERSION="$(read_workspace_version)"
 [[ -n "$WORKSPACE_VERSION" ]] || die "no version in [workspace.package] of Cargo.toml"
 json_versions_match mcpb/manifest.json "$WORKSPACE_VERSION" '.version' ||
-	die "mcpb/manifest.json does not carry $WORKSPACE_VERSION; run: scripts/release.sh -- --prepare"
+	die "mcpb/manifest.json does not carry $WORKSPACE_VERSION; set its version to $WORKSPACE_VERSION by hand, because scripts/release.sh prepare needs a passing gate"
 json_versions_match server.json "$WORKSPACE_VERSION" '.version' '.packages[] | select(.registryType == "cargo") | .version' ||
-	die "server.json does not carry $WORKSPACE_VERSION; run: scripts/release.sh -- --prepare"
+	die "server.json does not carry $WORKSPACE_VERSION; set its versions to $WORKSPACE_VERSION by hand, because scripts/release.sh prepare needs a passing gate"
 say SUCCESS "manifest versions"
 
 run_check "shell scripts" "shellcheck found a problem; run: shellcheck -x -P . ${SHELL_FILES[*]}" \

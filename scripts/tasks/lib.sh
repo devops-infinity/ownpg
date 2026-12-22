@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 
-say() { printf '%s [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" >&2; }
+say() {
+	if [[ -n "${DEVKIT_VERB:-}" ]]; then
+		printf '[%s] %s\n' "$1" "$2" >&2
+	else
+		printf '%s [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" >&2
+	fi
+}
 die() {
 	say FAILED "$1"
 	exit 1
@@ -41,6 +47,49 @@ require_bash() {
 	die "bash $want or newer is required, but $BASH is bash $BASH_VERSION; install a newer bash (for example: brew install bash)"
 }
 
+compiler_error_lines() {
+	sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' -- "$1" | awk '
+		/(^|[^[:alnum:]_])error(\[E[0-9]+\])?:/ { left = 6 }
+		left > 0 && shown < 80 { print; shown++ }
+		left > 0 { left-- }
+	'
+}
+
+report_failed_log() {
+	local log="$1" errors
+	errors="$(compiler_error_lines "$log")"
+	if [[ -n "$errors" ]]; then
+		say INFO "compiler errors in the output:"
+		printf '%s\n' "$errors" >&2
+	fi
+	say INFO "last 40 lines of output:"
+	tail -n 40 "$log" >&2
+}
+
+keep_failed_logs() {
+	local from="$1" under="$2" kept
+	kept="$under/$(basename -- "$from")"
+	if mkdir -p -- "$under" && mv -- "$from" "$kept"; then
+		printf '%s\n' "$kept"
+	else
+		printf '%s\n' "$from"
+	fi
+}
+
+gate_passed_on_this_tree() {
+	local repository="$1" record tree
+	record="$(git -C "$repository" rev-parse --path-format=absolute --git-path devkit/verify-passed.json 2>/dev/null)" || return 1
+	[[ -f "$record" ]] || return 1
+	tree="$(git -C "$repository" status --porcelain 2>/dev/null)" || return 1
+	[[ -z "$tree" ]] || return 1
+	tree="$(git -C "$repository" rev-parse 'HEAD^{tree}' 2>/dev/null)" || return 1
+	[[ "$(jq -r '.tree // empty' "$record" 2>/dev/null)" == "$tree" ]]
+}
+
+test_summary_lines() {
+	grep -E '^[[:space:]]*Summary \[|^test result: ok\.' -- "$1" || true
+}
+
 live_tests_enabled() {
 	local dsn="${OWNPG_TEST_DSN:-}"
 	if [[ -n "${dsn//[[:space:]]/}" ]]; then
@@ -78,37 +127,6 @@ hash_comment_lines() {
 	done < <(existing_files_from_stdin)
 	[[ ${#files[@]} -gt 0 ]] || return 0
 	awk 'FNR == 1 && /^#!/ { next } /^[[:space:]]*#/ { printf "%s:%d:%s\n", FILENAME, FNR, $0 }' "${files[@]}"
-}
-
-acquire_pid_lock() {
-	local directory="$1" holder=""
-	if ! mkdir -- "$directory" 2>/dev/null; then
-		[[ -f "$directory/pid" ]] || return 1
-		IFS= read -r holder <"$directory/pid" || true
-		[[ "$holder" =~ ^[0-9]+$ ]] || return 1
-		if kill -0 "$holder" 2>/dev/null; then
-			return 1
-		fi
-		say WARNING "clearing a stale lock left by process $holder, which is no longer running: $directory"
-		rm -f -- "$directory/pid"
-		rmdir -- "$directory" 2>/dev/null || return 1
-		mkdir -- "$directory" 2>/dev/null || return 1
-	fi
-	if ! printf '%s\n' "$$" >"$directory/pid"; then
-		rmdir -- "$directory" 2>/dev/null || true
-		return 1
-	fi
-}
-
-release_pid_lock() {
-	local directory="$1" holder=""
-	[[ -d "$directory" ]] || return 0
-	if [[ -f "$directory/pid" ]]; then
-		IFS= read -r holder <"$directory/pid" || true
-		[[ "$holder" == "$$" ]] || return 0
-		rm -f -- "$directory/pid"
-	fi
-	rmdir -- "$directory" 2>/dev/null || true
 }
 
 sweep_stale_install_temps() {
