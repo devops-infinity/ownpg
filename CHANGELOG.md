@@ -6,6 +6,10 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+### Fixed
+
+- The tests of the release scripts no longer read the release settings of the caller, so the tag push of a release with `OWNPG_ALLOW_PARTIAL=1` passes the gate.
+
 ## [4.0.0] - 2026-12-22
 
 ### Added
