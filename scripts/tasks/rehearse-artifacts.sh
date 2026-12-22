@@ -55,6 +55,8 @@ skip_reason() {
 		printf 'cross-compilation is not supported'
 	elif grep -qE 'linker .* not found|error: linking with .* failed|error: toolchain .* does not support|no such file or directory.*(gcc|cc1|link\.exe)' "$1"; then
 		printf 'missing linker'
+	elif grep -q 'failed to run custom build command for .pg_query v' "$1" && grep -qF -- '--target=aarch64-pc-windows-msvc' "$1" && grep -qF 'initializer element is not a compile-time constant' "$1"; then
+		printf 'the C code of pg_query builds for it only on Windows; release-platforms.yml does that'
 	else
 		return 1
 	fi

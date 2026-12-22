@@ -503,6 +503,28 @@ STUB
 	run ! grep -q '^cargo publish\|^gh \|^npm ' "$CALLS"
 }
 
+@test "the rehearsal skips Windows ARM64 for the C code of pg_query, and no other target or crate that fails the same way" {
+	eval "$(sed -n '/^skip_reason() {$/,/^}$/p' "$REPO_ROOT/scripts/tasks/rehearse-artifacts.sh")"
+	failed_build_log() {
+		printf '%s\n' '   Compiling pg_query v18.1.0' \
+			"warning: $1@1.0.0: syscache_info.h:74:3: error: initializer element is not a compile-time constant" \
+			"error: failed to run custom build command for \`$1 v1.0.0\`" \
+			"  error occurred in cc-rs: command did not execute successfully: \"clang\" \"-O3\" \"--target=$2\"" >build.log
+	}
+	failed_build_log pg_query aarch64-pc-windows-msvc
+	run skip_reason build.log
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"pg_query"*"release-platforms.yml"* ]]
+	failed_build_log pg_query x86_64-pc-windows-msvc
+	run skip_reason build.log
+	[ "$status" -eq 1 ]
+	[ -z "$output" ]
+	failed_build_log ring aarch64-pc-windows-msvc
+	run skip_reason build.log
+	[ "$status" -eq 1 ]
+	[ -z "$output" ]
+}
+
 @test "a failed log shows the compiler errors first, even when the tail has lost them" {
 	{
 		printf '   Compiling ownpg-core\n'
