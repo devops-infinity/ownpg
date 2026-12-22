@@ -103,17 +103,22 @@ It ends with `released X.Y.Z`.
 
 ### Release from Linux
 
-Linux cannot build every target. `dist` refuses the two macOS ones there, and the C code of `pg_query` builds for Windows ARM64 only on Windows. Set `OWNPG_ALLOW_PARTIAL=1` for `scripts/rehearse.sh` and for both `cut` commands, and send the targets that did build. Then let the workflow build all eight on their own systems, fill both GitHub releases, sign the new checksums, and push the Homebrew formula again:
+Linux cannot build every target. `dist` refuses the two macOS ones there, and the C code of `pg_query` builds for Windows ARM64 only on Windows. Set `OWNPG_ALLOW_PARTIAL=1` for `scripts/rehearse.sh`. Set it for both `cut` commands too, together with `OWNPG_SKIP_TAP=1` and `OWNPG_SKIP_NPM=1`, so that Homebrew and npm keep the earlier version until every file exists. Then let the workflow build all eight on their own systems, fill both GitHub releases, sign the new checksums, and push the Homebrew formula:
 
 ```bash
 gh workflow run release-platforms.yml --repo devops-infinity/ownpg -f version=X.Y.Z -f tag=vX.Y.Z
 ```
 
-Start it right after `cut` ends. Until it is done, the installers offer files that the release does not have yet. It replaces the files of the release, so for the next step download `server.json` from the release instead of the one in `target/distrib`:
+Start it right after `cut` ends. Until it is done, the installers offer files that the release does not have yet. It replaces the files of the release, so take the npm package and `server.json` from the release, not from `target/distrib`. The npm package names the oldest glibc its Linux binaries run on, and only the one from the release fits the binaries that users download. Check the package against the signed checksums, then publish it:
 
 ```bash
-gh release download vX.Y.Z --repo devops-infinity/ownpg --pattern server.json --dir target/registry
+gh release download vX.Y.Z --repo devops-infinity/ownpg --dir target/registry
+minisign -V -p minisign.pub -m target/registry/sha256.sum -x target/registry/sha256.sum.minisig
+(cd target/registry && sha256sum -c sha256.sum)
+npm publish target/registry/ownpg-npm-package.tar.gz --access public
 ```
+
+Do step 4 in `target/registry` instead of `target/distrib`. Linux has no `pbpaste`, so read the token with `read -rs TOKEN`, log in with `--token "$TOKEN"`, and run `unset TOKEN` at the end.
 
 ### 4. Publish to the MCP Registry
 
