@@ -2,7 +2,7 @@
 
 OwnPG 2.0.0 is the supported baseline. Releases before 2.0.0 are retired: they receive no security fixes and have no supported upgrade path.
 
-## From 4.0.0 to the next release
+## From 4.0.0 to 5.0.0
 
 An entry without `--mode` can now change data, because a plain `ownpg serve --database NAME` runs read-write with every tool; add `--mode read-only` to each entry that must only read (or `OWNPG_MODE=read-only`, or `mode = "read-only"` in its profile).
 
@@ -80,7 +80,7 @@ Agent skill:
 
 Install 4.0.0 with one of the methods in [README.md](README.md#install). The profile file, the data directory, `masking.json`, `callers.json`, and the audit logs stay in use. `ownpg config path` prints where they are. OwnPG adds the new `checksum` column to the `ownpg_approvals` table on its next use.
 
-These points hold for 4.0.0 itself; the part above lists what the next release takes back. Go through them before you switch a shared server. [CHANGELOG.md](CHANGELOG.md) lists every change.
+These points hold for 4.0.0 itself; the part above lists what 5.0.0 takes back. Go through them before you switch a shared server. [CHANGELOG.md](CHANGELOG.md) lists every change.
 
 Scripts:
 

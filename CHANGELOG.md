@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-23
+
 An entry without `--mode` can now change data: a plain `ownpg serve --database NAME` runs read-write with every tool. Add `--mode read-only` to each entry that must only read. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) has the rest of the way from 4.0.0.
 
 ### Added
@@ -451,7 +453,8 @@ An entry without `--mode` can now change data: a plain `ownpg serve --database N
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v4.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v5.0.0...HEAD
+[5.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v5.0.0
 [4.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v4.0.0
 [3.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v3.0.0
 [2.0.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v2.0.1
