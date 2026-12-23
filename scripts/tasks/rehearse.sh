@@ -232,7 +232,7 @@ chmod 700 "$WORK/migrations"
 printf 'SELECT 1;\n' >"$WORK/migrations/0001_smoke.sql"
 curl -fsS -X POST "$BASE/v1/tools/pg_dump" \
 	-H 'content-type: application/json' \
-	-d '{"file":"rehearse.dump","format":"custom"}' >"$WORK/dump.json" ||
+	-d '{"file":"rehearse.dump","format":"custom","schema":"public"}' >"$WORK/dump.json" ||
 	die "the backup rehearsal could not take a dump"
 curl -fsS -X POST "$BASE/v1/tools/pg_backup_list" \
 	-H 'content-type: application/json' \
