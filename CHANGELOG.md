@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [7.0.1] - 2026-12-24
+
 Check your masking rules first when one of them names a table, such as `app.people.email`, or stands in quotes. Until now such a rule masked nothing, while `pg_masking_rules_set` said that it counts, so the real values were shown to every caller. It masks from the start of this version. Call `pg_masking_rules`: it names each rule that fits no column of the database.
 
 ### Security
@@ -607,7 +609,8 @@ An entry without `--mode` can now change data: a plain `ownpg serve --database N
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v7.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v7.0.1...HEAD
+[7.0.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v7.0.1
 [7.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v7.0.0
 [6.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v6.0.0
 [5.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v5.0.0

@@ -2,7 +2,7 @@
 
 OwnPG 2.0.0 is the supported baseline. Releases before 2.0.0 are retired: they receive no security fixes and have no supported upgrade path.
 
-## From 7.0.0 to the next release
+## From 7.0.0 to 7.0.1
 
 Nothing has to be set, and no file has to be moved.
 
