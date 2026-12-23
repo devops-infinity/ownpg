@@ -130,7 +130,8 @@ const EXPECTED: [&str; 10] = [
 
 fn section_of(name: &str) -> &'static str {
     match name {
-        "profile_file" | "settings" | "access" | "problems" | "runtime" | "audit" => SETUP,
+        "profile_file" | "settings" | "settings_upkeep" | "access" | "problems" | "runtime"
+        | "audit" => SETUP,
         "connection" | "tls" | "server_version" | "search_path" => CONNECTION,
         "role" | "public_schema" => PERMISSIONS,
         _ if name.starts_with("skill_") => AGENT_SKILL,
@@ -336,6 +337,8 @@ fn problem_checks(problems: &[StoredProblem]) -> Vec<Check> {
     )]
 }
 
+const START_FAILED: &str = "server.start_failed";
+
 fn problem_check(problem: &StoredProblem) -> Check {
     let mut found = check("problems", CheckStatus::Warning, false, problem.line()).valued(format!(
         "{} ({})",
@@ -350,6 +353,12 @@ fn problem_check(problem: &StoredProblem) -> Check {
         ),
         format!("Effect: {}", problem.effect),
     ];
+    if problem.code == START_FAILED && !problem.is_open {
+        found.problem.causes.push(
+            "That process has ended since, so a later start may have worked. This line goes after 7 days."
+                .to_owned(),
+        );
+    }
     found
         .problem
         .causes
@@ -375,6 +384,11 @@ fn settings_warning(message: &str) -> Check {
 fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> Verdict {
     let mut checks = vec![profile_file_check(&process.paths.config_file)];
     push_skill_checks(process, &mut checks);
+    checks.extend(
+        ownpg_core::config::upkeep::changes(&process.paths.data_dir)
+            .into_iter()
+            .map(|change| check("settings_upkeep", CheckStatus::Ok, false, change)),
+    );
 
     let flag_layer = match context::flag_layer(&args.connection, global, None) {
         Ok(flag_layer) => flag_layer,

@@ -2,7 +2,7 @@
 
 OwnPG serves a PostgreSQL server, with one default database and one default schema. A plain `ownpg serve --database NAME` loads every tool. `--mode read-only` and `--mode write-only` load only what the mode allows, and `--tools` loads fewer groups.
 
-The tool list that a client loads holds a short text per tool, every argument, and no output schema. The full guide of one tool, with the shape of its answer, is the resource `ownpg://tools/{name}` over MCP and `GET /v1/tools/{name}` over REST.
+The tool list that a client loads holds a short text per tool, every argument with its type and its choices, and no output schema. Only the everyday tools explain their arguments there. `pg_guide` gives the full guide of any tool by its name, and the plan of a whole job. The resource `ownpg://tools/{name}` over MCP and `GET /v1/tools/{name}` over REST hold the same guide with the shape of the answer.
 
 Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `skills` and `resources` surfaces carry guidance for the client.
 
@@ -38,7 +38,7 @@ A call asks only when it drops or destroys something, when nobody can see before
 - `pg_replication_slot` with `advance`: the reader of the slot never gets what is passed over.
 - `pg_run_write` with DO or CALL: nobody can see what the body changes. Inside an open `transaction` it runs at once, because you can look and roll back.
 - `pg_migration_apply` and `pg_migration_undo`: only when the file holds one of the statements above. The dry run says which one.
-- `pg_backup_run`: only when the policy makes this run delete older backups, and it names them.
+- `pg_backup_run`: only when this run deletes older backups beyond the kept count of the policy, and it names them.
 - `pg_restore` with `clean: true`, and `pg_copy_objects` with `clean: true`: they drop the objects first. `pg_restore` of a plain SQL dump into a database that is there: only its text says what it changes. A restore into a new database does not ask.
 - `pg_upgrade` with `operation: run` and the method `link` or `swap`: the old server cannot be used again.
 - `pg_backend` with `terminate`: the session ends, and its open transaction is lost.
@@ -90,7 +90,8 @@ What stays open:
 - `pg_explain`: show a statement's plan. `sql` is the statement, alone or with EXPLAIN and its options in front; those options are used, and the arguments add to them. With `analyze`, a statement that writes runs in a transaction, is measured, and is rolled back, and the answer carries `rolled_back: true`. That needs a mode and a token that allow the write, and no confirmation. The statement runs for real before the rollback: triggers fire, locks are held, and a sequence keeps the numbers it gave out. A trigger or function that writes a file, uses `dblink`, or runs in an untrusted language keeps its effect. The tool keeps its read-only hint, because the rows end as they were. On PostgreSQL 19, `io: true` adds the asynchronous reads and writes to a measured plan.
 - `pg_masking_rules`: read the column masking rules in `masking.json`. It loads in every mode and takes no argument.
 - `pg_health`: summarize server health as a list of checks.
-- `pg_doctor`: report the connection, TLS, role, and resolved settings.
+- `pg_doctor`: report the connection, TLS, the role, each setting of OwnPG that is not on its default with where it comes from, and what fails in OwnPG. `ownpg config show` lists every setting.
+- `pg_guide`: read the full guide of a tool, the plan of a whole job such as `restore_after_loss`, or the agent skill, by its name.
 
 ## Write tools
 
@@ -136,9 +137,9 @@ What stays open:
 ## Role tools
 
 - `pg_role`: create, change, rename, and drop roles, their memberships, and their default settings. A password is hashed before it leaves OwnPG. The undo of a dropped role brings its attributes and memberships back, and not its password, settings, or grants.
-- `pg_grant`: grant and revoke privileges on objects, a schema, the database, and server parameters (PostgreSQL 15 and later), and set default privileges.
+- `pg_grant`: grant and revoke privileges on objects, a schema, the database, and server parameters (PostgreSQL 15 and later), and set default privileges. `columns` keeps a grant or a revoke on a table to single columns, with SELECT, INSERT, UPDATE, REFERENCES, or ALL. A revoke on the whole table also takes the rights on its columns; the answer names them, and its undo gives them back when they were all there was.
 - `pg_policy`: manage row-level security policies. `disable_rls`, `no_force_rls`, and `drop` ask for a confirmation.
-- `pg_privileges`: list the grants on an object, what a role can do, and the default privileges, and apply a least-privilege template.
+- `pg_privileges`: list the grants on an object, what a role can do, and the default privileges, and apply a least-privilege template. A right on single columns shows as `SELECT (id, name)`.
 
 ## Maintenance tools
 
@@ -152,7 +153,7 @@ What stays open:
 
 ## Monitoring tools
 
-- `pg_activity`: list running sessions.
+- `pg_activity`: list the running sessions of every database, each with the name of its database.
 - `pg_locks`: list lock waits and their blockers.
 - `pg_top_queries`: list the most expensive statements from `pg_stat_statements`.
 - `pg_vacuum_needs`: report tables that need a vacuum, on PostgreSQL 19 with the score that decides which one autovacuum takes next.
@@ -160,7 +161,7 @@ What stays open:
 - `pg_indexes_health`: find invalid, duplicate, and unused indexes.
 - `pg_replication`: report standby and slot state.
 - `pg_wal`: report WAL and checkpoint activity.
-- `pg_settings`: list server settings.
+- `pg_settings`: list the server settings that differ from their default, with that default. `pattern` finds others by name, such as `autovacuum%`, and `%` lists every one.
 - `pg_pool_status`: report PgBouncer pool status when OwnPG connects through PgBouncer. The database, client, and server reports show only the database this server serves; the pool, statistics, list, and version reports describe the whole instance.
 - `pg_topology`: report the cluster role, the current WAL position, each standby with its state and replay lag, each replication slot, and one verdict on whether a failover target exists and whether it is synchronous.
 - `pg_alerts`: evaluate the rules in `alerts.json` over replication lag, active connections, idle transactions, and the longest transaction, and report the firing and clear rules.
@@ -172,7 +173,7 @@ Statement text from the monitoring tools has every string and number literal rep
 
 ## Host tools
 
-- `pg_dump`: write a dump of one schema, of named `tables`, or with `whole_database: true` of every schema and extension. It is not loaded in write-only mode, and its `readOnlyHint` is false because it writes a file.
+- `pg_dump`: write a dump of the whole database, with every schema and extension, or of one schema with `schema`, or of named `tables`. Without `format` it is a custom archive, which `pg_restore` reads whole or in parts, and plain SQL when the file name ends in `.sql`. It is not loaded in write-only mode, and its `readOnlyHint` is false because it writes a file.
 - `pg_dumpall_globals`: dump roles and tablespaces with `pg_dumpall`. It is not loaded in write-only mode, and it writes a file.
 - `pg_restore`: load a dump, also a plain SQL one, which goes through `psql`. It needs a write mode.
   - The `ownpg_approvals` table never comes back. An archive is restored without it, and `notes` says so. A plain SQL dump that holds it goes into a new database with `new_database`, where OwnPG drops that table before it answers.
@@ -183,9 +184,9 @@ Statement text from the monitoring tools has every string and number literal rep
   - A restore into an existing database that names `ownpg_approvals` in `tables` is refused, so name the other tables there.
   - A plain dump is read before it runs. A `psql` command in it other than the ones `pg_dump` writes is refused, because such a command can run a program on the host.
   - A restore that started and ended without a clear answer reports `commit.outcome_unknown` and keeps its `run_once_key`, because part of it may be committed.
-- `pg_basebackup`: take a physical base backup. The role needs the `REPLICATION` attribute. It is not loaded in write-only mode, and it writes files.
+- `pg_basebackup`: take a physical base backup. It asks for a fast checkpoint, so the copy starts at once, and a busy server feels some seconds of writes; `checkpoint: spread` is gentle and can wait for minutes. The role needs the `REPLICATION` attribute. It is not loaded in write-only mode, and it writes files.
 - `pg_upgrade_check`: run `pg_upgrade --check` against two data directories. It writes log files, so its `readOnlyHint` is false.
-- `pg_upgrade`: move the server to a new major version. It never starts or stops a server.
+- `pg_upgrade`: move the server to a new major version. It never starts or stops a server. `transfer` gives the stored password only to a server that proves who it is, by SCRAM or by a certificate that `sslmode verify-full` checked; a server that asks for it in clear text or as MD5 gets nothing, and the answer says what to change.
   - `plan` checks the server and gives two worked ways with the typed call or the command of each step. `done_by` says who does a step: a `tool` of OwnPG, or the `user` on the host.
   - `prepare` makes the new data folder. The operating system user that runs OwnPG may sign in there over the local socket.
   - `run` runs `pg_upgrade` with both servers stopped. The methods `link` and `swap` give up the old folder and ask for a confirmation.
@@ -198,12 +199,12 @@ Statement text from the monitoring tools has every string and number literal rep
   - An archive with files that end in `.gz`, `.lz4`, or `.zst` gets a restore command that unpacks them. `restore_command` sets another one.
   - `prepare` copies a base backup into a new folder, sets it up to stop at `target_time`, `target_name`, `target_lsn`, or `target_xid`, lets PostgreSQL read the settings back as a check, and gives the start command.
   - With `target_action: pause`, the default, the new server answers reads at the target, so you can look before you open it for writes.
-- `pg_backup_list`: list the backups in the configured output directory with their kind, size, and age, newest first. With a stored backup policy, a note says when the newest one is older than the policy allows; without one, no tool speaks about a missing backup.
+- `pg_backup_list`: list the backups in the configured output directory with their kind, size, age, and what OwnPG put into them, newest first. With a stored backup policy, a note says when the newest one is older than the policy allows; without one, no tool speaks about a missing backup.
 - `pg_backup_check`: prove that an archive inside the output directory is readable with `pg_restore --list`, and report the object count by type. A plain SQL dump cannot be listed and is reported as unreadable by this check; `pg_restore` with `new_database` brings it back.
-- `pg_backup_policy_set`: record the backup policy (how often, how many to keep, and the dump format) in the data directory, where `pg_backup_status` reads it.
-- `pg_backup_status`: report the policy, the newest backup and its age, the WAL archive state, and whether a backup is due. Only a dump or a base backup counts as a backup, not every file in the folder.
-- `pg_backup_run`: take a dump under the policy, under a UTC epoch name, and report its size and sha256. `timeout_seconds` is an hour by default. `dry_run: true` checks the setup and returns the planned file without running `pg_dump`. A run removes the oldest of its own dumps (`ownpg-backup-<digits>.dump`) beyond the policy's kept count and no other file, and asks for a confirmation when there is one to remove. It is not loaded in write-only mode.
-- `pg_restore_rehearsal`: restore a named archive into a scratch database, compare the table count with the source, and drop the scratch database. A dump of the whole database is restored as a whole. `dry_run: true` returns the scratch database name without creating it. The role has to be able to create databases.
+- `pg_backup_policy_set`: record the backup policy (how often, how many to keep, the dump format, and one `schema` when the whole database is not wanted) in the data directory, where `pg_backup_status` reads it.
+- `pg_backup_status`: report the policy, the newest backup and its age, the WAL archive state, and whether a backup is due. Only a dump or a base backup counts as a backup, not every file in the folder, and a dump that OwnPG wrote counts only when it holds what the policy asks for.
+- `pg_backup_run`: save the whole database, or with `schema` one schema, under a UTC epoch name, and report what the file holds, its size, and its sha256. A server that is limited to one schema saves that schema. `timeout_seconds` is an hour by default. `dry_run: true` checks the setup and returns the planned file without running `pg_dump`. The kept count of the policy counts per database and content: a run removes one of its own dumps (`ownpg-backup-<digits>.dump`) only when that many newer ones hold the same or more, with at least as many tables, and asks for a confirmation when there is one to remove. A backup without a table, while the database has some, is the problem `backup.empty` and removes nothing. It is not loaded in write-only mode.
+- `pg_restore_rehearsal`: restore a named archive into a scratch database, compare the table count with the source, and drop the scratch database. A dump of the whole database is restored and compared as a whole. `dry_run: true` returns the scratch database name without creating it. The role has to be able to create databases.
 
 These tools need the PostgreSQL programs on the host at the server's major version or newer. They load without them, and the call then answers `host_binary.missing` with what works in its place. Files go into a folder per database under the data directory, or into the output directory the operator set, readable by their owner only. While masking rules exist, `notes` says that the file holds the real values. OwnPG takes no backup by itself, and no tool asks for one first. A client that declares the MCP tasks extension runs `pg_dump`, `pg_dumpall_globals`, `pg_restore`, `pg_basebackup`, `pg_upgrade_check`, `pg_upgrade`, `pg_copy_objects`, and `pg_vacuum` as tasks and polls `tasks/get` for the result. The other host tools answer in the call itself.
 
@@ -228,7 +229,7 @@ These tools need the PostgreSQL programs on the host at the server's major versi
 - `postgres://{database}/{schema}` lists the objects in the schema.
 - `postgres://{database}/{schema}/{table}` describes one table.
 - `skill://ownpg/SKILL.md` is the agent skill: the tool choice by job, the safety rules, and what to do when a call fails.
-- `ownpg://tools/{name}` is the full guide of one tool.
+- `ownpg://tools/{name}` is the full guide of one tool. `pg_guide` answers the same to a client that reads no resources.
 - `start_project_database`, `change_schema_safely`, `restore_after_loss`, `tune_slow_database`, `move_to_new_version`, and `retire_database` are prompts for a whole job. Each one is a numbered plan with the typed calls to send, and leaves out the steps whose tools are not loaded. They speak about a backup only when a backup policy is stored.
 - `diagnose_slow_query`, `review_indexes`, and `plan_column_change` are prompts for one question. Their arguments complete from the catalog.
 - The [caller policy](configuration.md#caller-policy) rules the resources and the prompts as it rules the tools.

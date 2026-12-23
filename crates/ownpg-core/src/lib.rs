@@ -15,6 +15,7 @@ pub mod secrets;
 pub mod server;
 pub mod shape;
 pub mod skill;
+pub mod tied_programs;
 pub mod tool_specs;
 pub mod tool_summaries;
 pub mod tools;

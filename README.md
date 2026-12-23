@@ -2,7 +2,7 @@
 
 OwnPG serves PostgreSQL DBA tools to AI clients over the Model Context Protocol, for the full life of a database
 
-OwnPG is an MCP server. Connect an AI assistant such as Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, or ChatGPT, and it gets 85 tools for a PostgreSQL server. It's built for developers and database administrators who want an assistant to work on a real database, and to show what it did.
+OwnPG is an MCP server. Connect an AI assistant such as Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, or ChatGPT, and it gets 86 tools for a PostgreSQL server. It's built for developers and database administrators who want an assistant to work on a real database, and to show what it did.
 
 [Install](#install) it, then follow [Quick start](#quick-start).
 
@@ -260,7 +260,7 @@ ChatGPT, Claude custom connectors, and any client that cannot start a local proc
 - `--auth bearer`: the client sends `Authorization: Bearer <token>`.
 - `--auth oauth`: the client sends a JSON Web Token (JWT) from an OAuth authorization server, checked against that server's JSON Web Key Set.
 
-The same listener serves a REST view of the tools beside `/mcp`: `GET /v1/tools` lists them, `GET /v1/tools/{name}` describes one, `POST /v1/tools/{name}` calls one with a JSON object body, and `GET /v1/openapi.json`, `GET /v1/capabilities`, and `GET /v1/skill` publish the schema, the version, and the agent skill. A failed call is an RFC 9457 problem body with the same code and remedy the MCP surface returns. The token and the scope rules apply to both surfaces.
+The same listener serves a REST view of the tools beside `/mcp`: `GET /v1/tools` lists them, `GET /v1/tools/{name}` describes one, `POST /v1/tools/{name}` calls one with a JSON object body, and `GET /v1/openapi.json`, `GET /v1/capabilities`, `GET /v1/skill`, and `GET /v1/prompts/{name}` publish the schema, the version, the agent skill, and the worked plan of a whole job. A failed call is an RFC 9457 problem body with the same code and remedy the MCP surface returns. The token and the scope rules apply to both surfaces.
 
 Serve with bearer tokens from a file:
 
@@ -373,7 +373,7 @@ Every group the access mode allows loads on its own. `--tools` (or `OWNPG_TOOLS`
 
 Most tools take `database` and `schema`, so one server covers every database of the PostgreSQL server.
 
-- Read: `pg_list_objects`, `pg_describe`, `pg_triage`, `pg_run_query`, `pg_count`, `pg_explain`, `pg_health`, `pg_doctor`, and `pg_masking_rules`. The health and doctor tools report the server and the connection, `pg_masking_rules` shows the column masking rules, and the rest read the catalog or run one bounded statement.
+- Read: `pg_list_objects`, `pg_describe`, `pg_triage`, `pg_run_query`, `pg_count`, `pg_explain`, `pg_health`, `pg_doctor`, `pg_guide`, and `pg_masking_rules`. The health and doctor tools report the server and the connection, `pg_masking_rules` shows the column masking rules, and the rest read the catalog or run one bounded statement.
 - Write and transactions: `pg_insert`, `pg_update`, `pg_delete`, `pg_merge`, `pg_run_write`, `pg_copy`, `pg_approval`, `pg_transaction`, and `pg_masking_rules_set`. A role password is hashed before it leaves OwnPG. In a write mode, `pg_explain` with `analyze: true` also measures a statement that changes data, and rolls it back.
 - DDL: `pg_database`, `pg_schema`, `pg_table`, `pg_column`, `pg_constraint`, `pg_index`, `pg_view`, `pg_sequence`, `pg_routine`, `pg_trigger`, `pg_type`, `pg_extension`, `pg_publication`, `pg_subscription`, `pg_replication_slot`, `pg_foreign_server`, `pg_user_mapping`, `pg_foreign_table`, `pg_tablespace`, `pg_statistics`, `pg_comment`, `pg_migration_apply`, and `pg_migration_undo`.
 - Roles: `pg_role`, `pg_grant`, `pg_policy`, and `pg_privileges`. `pg_privileges` also applies a least-privilege template.
@@ -381,7 +381,7 @@ Most tools take `database` and `schema`, so one server covers every database of 
 - Monitoring: `pg_activity`, `pg_locks`, `pg_top_queries`, `pg_vacuum_needs`, `pg_bloat`, `pg_indexes_health`, `pg_replication`, `pg_wal`, `pg_settings`, `pg_pool_status`, `pg_topology`, `pg_alerts`, `pg_sample`, `pg_capacity`, and `pg_compliance_report`. In the statement text they show, every string and number literal appears as `?`, and a statement that mentions a password, secret, or credential is withheld.
 - Host: `pg_dump`, `pg_dumpall_globals`, `pg_restore`, `pg_basebackup`, `pg_recovery`, `pg_upgrade`, `pg_upgrade_check`, `pg_copy_objects`, `pg_backup_list`, `pg_backup_check`, `pg_backup_policy_set`, `pg_backup_status`, `pg_backup_run`, `pg_restore_rehearsal`, `pg_migration_create`, `pg_migration_status`, `pg_migration_plan`, and `pg_migration_drift`. The tools that name a PostgreSQL program run it on the host; the rest read or write backup and migration state. `pg_basebackup` needs the `REPLICATION` attribute, `pg_restore` needs a write mode, and `pg_dump`, `pg_dumpall_globals`, `pg_basebackup`, and `pg_backup_run` are not loaded in write-only mode. While masking rules exist, a dump still holds the real values, and the answer says so. `pg_migration_apply` runs a whole file and its registry row in one transaction, `pg_migration_undo` goes back with the `VERSION.down.sql` file beside it, and OwnPG never takes a backup by itself.
 
-The list a client loads is short, about 96 KB for all 85 tools, so it leaves room for the work. The full guide of one tool, with its input and output schema, is the resource `ownpg://tools/{name}` over MCP and `GET /v1/tools/{name}` over REST. `docs/tools.md` describes every tool and how a call behaves.
+The list a client loads is short, about 68 KB for all 86 tools, so it leaves room for the work. `pg_guide` gives the full guide of one tool by its name, and so do the resource `ownpg://tools/{name}` over MCP and `GET /v1/tools/{name}` over REST, which add the output schema. `docs/tools.md` describes every tool and how a call behaves.
 
 The server also offers the resource templates `postgres://{database}/{schema}` and `postgres://{database}/{schema}/{table}`, and nine prompts. Six hold a whole job, step by step, with the typed call of each step: `start_project_database`, `change_schema_safely`, `restore_after_loss`, `tune_slow_database`, `move_to_new_version`, and `retire_database`. Three look at one thing: `diagnose_slow_query`, `review_indexes`, and `plan_column_change`. A prompt is listed only when the tools it needs are loaded. The agent skill at `skill://ownpg/SKILL.md` is served as a resource and through the MCP `skills/list` and `skills/get` methods, and `ownpg skill` prints it on the command line.
 
@@ -425,7 +425,7 @@ The `serve` options, grouped:
 - What to serve: `--database` (required), `--schema` (default `public`; when you set it, the server stays inside it), `--mode` (default `read-write`), `--tools` (default: every group the mode allows).
 - Where the server is: `--host`, `--port` (default 5432), `--user`, `OWNPG_PASSWORD`, or a whole libpq connection string in `OWNPG_DSN`.
 - TLS: `--sslmode` (default `prefer`, with the libpq meaning of each value) and `--sslrootcert`, which takes a file or `system` for the platform trust store. A loopback address or Unix socket logs no TLS warning; a remote host does.
-- SSH: `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion host, with the built-in client or the system `ssh` command (`--ssh-transport`; the system command needs macOS or Linux). The built-in client signs in with Ed25519 and ECDSA keys, and an RSA key goes through the system `ssh` command on its own. A host on a local address has its key recorded on first use, and `--ssh-trust-new-host` does the same for a public host. A key that changed is always refused.
+- SSH: `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion host, with the built-in client or the system `ssh` command (`--ssh-transport`; the system command needs macOS or Linux). The built-in client signs in with Ed25519 and ECDSA keys and with RSA keys of 2048 to 4096 bits; an RSA key of another size goes through the system `ssh` command on its own. A host on a local address has its key recorded on first use, and `--ssh-trust-new-host` does the same for a public host. A key that changed is always refused.
 - Profiles: `--profile` picks a named profile, and `--config` points at a profile file other than the default.
 - Host programs: `--pg-bindir` names the folder holding `pg_dump` and the other programs, when they are not on `PATH`, and `--output-dir` is where their files go (default: a folder per database in the data directory).
 - Audit log: `--no-audit` and `--audit-path`.

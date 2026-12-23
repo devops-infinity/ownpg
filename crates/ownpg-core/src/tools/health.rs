@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::catalog;
 use super::monitoring;
 use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
+use crate::config::Origin;
 use crate::config::describe::{SettingLine, describe};
 use crate::engine::Engine;
 use crate::error::{Error, Result};
@@ -16,7 +17,7 @@ use crate::tool_specs;
 
 const HEALTH_DESCRIPTION: &str = "Summarize the health of the connected server and database: connection use against max_connections, the buffer cache hit ratio, the transaction ID age of the database against autovacuum_freeze_max_age, the longest running transaction, sessions idle in a transaction, invalid and unused indexes in the schema of the call, estimated bloat in the schema of the call, replication lag and inactive slots, and the database size. Each check carries a status of ok, warning, or critical with the measured value and a short explanation. Checks are listed in that fixed order.";
 
-const DOCTOR_DESCRIPTION: &str = "Report how this server is connected and configured: the target and transport, TLS state, server version, connected role and its attributes, database, schema, access mode, loaded tool groups, effective limits, the audit log path and a warning when an entry could not be written, problems: what fails, was damaged, lost, or cut off, and what works again, each with its code, level, effect, count, first and last time, who can fix it, and the remedy, open cursor handles, the feature map for this server version, and the absolute path and version of each PostgreSQL host program (pg_dump, pg_dumpall, pg_restore, pg_basebackup, pg_upgrade) or that it was not found. Secrets are never included. It answers from memory while the database is away. Problem codes: alert_rules.unreadable, audit_log.gone, audit_log.unwritten, audit_log.upkeep, backup.due, backup.folder_unreadable, backup_policy.damaged, caller_policy.unknown_tool, caller_policy.unreadable, database.unreachable, files.left_behind, http.unaccepted, internal.error, key_set.unreachable, lock.caller_gone, lock.lost, log_file.unwritten, login.warned, masking_rules.unreadable, metrics.unsent, problems.damaged, problems.unwritten, program.replaced, run_once.damaged, run_once.unwritten, saved_tables.old_form, server.start_failed, sessions.unreleased, settings.ignored, shutdown.unfinished, skill.not_installed, ssh.host_key_unrecorded, token_list.line_ignored, token_list.unreadable, traces.unsent, work.interrupted.";
+const DOCTOR_DESCRIPTION: &str = "Report how this server is connected and configured: the target and transport, TLS state, server version, connected role and its attributes, database, schema, access mode, loaded tool groups, each setting of OwnPG that is not on its default with where it comes from, the audit log path and a warning when an entry could not be written, problems: what fails, was damaged, lost, or cut off, and what works again, each with its code, level, effect, count, first and last time, who can fix it, and the remedy, open cursor handles, the feature map for this server version, and the absolute path and version of each PostgreSQL host program (pg_dump, pg_dumpall, pg_restore, pg_basebackup, pg_upgrade) or that it was not found. Secrets are never included. It answers from memory while the database is away. Problem codes: alert_rules.unreadable, audit_log.gone, audit_log.unwritten, audit_log.upkeep, backup.due, backup.empty, backup.folder_unreadable, backup_policy.damaged, caller_policy.unknown_tool, caller_policy.unreadable, database.unreachable, files.left_behind, http.unaccepted, internal.error, key_set.unreachable, lock.caller_gone, lock.lost, log_file.unwritten, login.warned, masking_rules.unreadable, metrics.unsent, problems.damaged, problems.unwritten, program.replaced, run_once.damaged, run_once.unwritten, saved_tables.old_form, server.start_failed, sessions.unreleased, settings.access_ignored, settings.ignored, settings.updated, shutdown.unfinished, skill.not_installed, ssh.host_key_unrecorded, token_list.line_ignored, token_list.unreadable, traces.unsent, work.interrupted.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -490,6 +491,7 @@ pub struct DoctorReport {
     pub loaded_groups: Vec<String>,
     pub tools: Vec<String>,
     pub settings: Vec<SettingLine>,
+    pub settings_on_default: usize,
     pub attempts: Vec<AttemptLine>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_path: Option<String>,
@@ -535,7 +537,9 @@ pub async fn doctor_report(
     for membership in &role.memberships {
         attributes.push(format!("member of {membership}"));
     }
-    let setting_lines = describe(settings);
+    let (on_default, setting_lines): (Vec<SettingLine>, Vec<SettingLine>) = describe(settings)
+        .into_iter()
+        .partition(|line| line.origin == Origin::Preset.label());
     let attempts = details
         .attempts
         .iter()
@@ -578,6 +582,7 @@ pub async fn doctor_report(
             .map(|tool| tool.name.to_owned())
             .collect(),
         settings: setting_lines,
+        settings_on_default: on_default.len(),
         attempts,
         audit_path: audit_path.map(|path| path.display().to_string()),
         audit_warning,
@@ -686,13 +691,17 @@ pub fn render_doctor(report: &DoctorReport) -> String {
             report.loaded_groups.join(", ")
         }
     ));
-    text.push_str(&format!("tools: {}\n", report.tools.join(", ")));
+    text.push_str(&format!("tools: {} loaded\n", report.tools.len()));
     for setting in &report.settings {
         text.push_str(&format!(
             "setting {} = {} (from {})\n",
             setting.name, setting.text, setting.origin
         ));
     }
+    text.push_str(&format!(
+        "settings on their default: {}; `ownpg config show` lists them\n",
+        report.settings_on_default
+    ));
     for attempt in &report.attempts {
         text.push_str(&format!(
             "attempt {} as {}: {}\n",
@@ -793,6 +802,7 @@ mod tests {
             loaded_groups: Vec::new(),
             tools: Vec::new(),
             settings: Vec::new(),
+            settings_on_default: 0,
             attempts: Vec::new(),
             audit_path: Some("/tmp/audit.jsonl".to_owned()),
             audit_warning,

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::kinds::{Lifetime, ProblemKind, ProblemLevel, WhoCanFix};
+use crate::tied_programs::StartedProgram;
 
 const MAX_TEXT_CHARS: usize = 400;
 pub(super) const PROCESS_ENDED: &str = "its server process ended";
@@ -33,6 +34,20 @@ impl NoticeCall {
             tool: tool.to_owned(),
             arguments: arguments.as_object().cloned().unwrap_or_default(),
             reason: reason.into(),
+        }
+    }
+
+    fn after_a_program_that_went_on(self) -> Self {
+        let new_database = (self.tool == crate::tool_specs::PG_DATABASE.name)
+            .then(|| self.arguments.get("name").cloned())
+            .flatten();
+        match new_database {
+            Some(name) => Self::new(
+                crate::tool_specs::PG_LIST_OBJECTS.name,
+                &serde_json::json!({"database": name}),
+                "shows whether the new database is whole",
+            ),
+            None => self,
         }
     }
 }
@@ -221,8 +236,14 @@ pub(super) struct Record {
     pub(super) run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) caller: Option<String>,
+    #[serde(skip)]
+    pub(super) call: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) program: Option<StartedProgram>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_call: Option<NoticeCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) next_call_when_ended: Option<NoticeCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) audience: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -286,7 +307,10 @@ impl Record {
             ends_with_its_process: report.kind.lifetime == Lifetime::WithItsProcess,
             run: None,
             caller: report.caller,
+            call: None,
+            program: None,
             next_call: report.next_call,
+            next_call_when_ended: None,
             audience: None,
             told: Vec::new(),
             missing: Missing::default(),
@@ -326,10 +350,14 @@ impl Record {
         order(self) > order(other)
     }
 
+    pub(super) fn is_told_in_every_session(&self) -> bool {
+        self.level.is_told_in_every_session() || self.code == super::ACCESS_SETTINGS.code
+    }
+
     pub(super) fn is_open(&self) -> bool {
         match self.state {
             NoticeState::Failing => true,
-            NoticeState::Happened => self.level.is_told_in_every_session(),
+            NoticeState::Happened => self.is_told_in_every_session(),
             NoticeState::Running | NoticeState::Interrupted | NoticeState::Recovered => false,
         }
     }
@@ -389,6 +417,69 @@ impl Record {
         self.last_at_seconds = now;
         self.run = None;
         self.told.clear();
+        if cause == PROCESS_ENDED {
+            self.follow_its_program(now);
+        } else {
+            self.program = None;
+        }
+    }
+
+    pub(super) fn follow_its_program(&mut self, now: u64) -> bool {
+        if self.state != NoticeState::Interrupted {
+            return false;
+        }
+        let Some(program) = &self.program else {
+            return false;
+        };
+        let name = &program.name;
+        if program.is_running() {
+            let cause = if program.is_tied {
+                format!(
+                    "{PROCESS_ENDED}; {name} was told to end with it and still runs as process {}",
+                    program.pid
+                )
+            } else {
+                format!(
+                    "{PROCESS_ENDED}, and {name} still runs by itself as process {}",
+                    program.pid
+                )
+            };
+            if self.cause.as_ref() == Some(&cause) {
+                return false;
+            }
+            self.cause = Some(cause);
+            self.effect = format!("{name} goes on with the work, so its result can change");
+            "wait until it has ended, then look at what is there; do not start the same work beside it"
+                .clone_into(&mut self.remedy);
+            self.next_call_when_ended = self.next_call.replace(NoticeCall::new(
+                crate::tool_specs::PG_ACTIVITY.name,
+                &serde_json::json!({}),
+                format!("shows what {name} does in the database"),
+            ));
+            return true;
+        }
+        if let Some(next_call) = self.next_call_when_ended.take() {
+            self.next_call = Some(next_call);
+            super::WORK.effect.clone_into(&mut self.effect);
+            super::WORK.remedy.clone_into(&mut self.remedy);
+        }
+        if program.is_tied {
+            self.cause = Some(format!("{PROCESS_ENDED}, and {name} was ended with it"));
+        } else {
+            self.cause = Some(format!(
+                "{PROCESS_ENDED}, and {name} went on by itself and has ended since"
+            ));
+            self.effect = format!("{name} can have finished the work, or not");
+            self.next_call = self
+                .next_call
+                .take()
+                .map(NoticeCall::after_a_program_that_went_on);
+        }
+        self.program = None;
+        self.changed_at_seconds = now;
+        self.last_at_seconds = now;
+        self.told.clear();
+        true
     }
 
     pub(super) fn sentence(&self) -> String {
@@ -436,6 +527,67 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cut_off_call_says_what_became_of_its_program() {
+        let cut_off = |pid: u32, is_tied: bool, started_at: Option<&str>| {
+            let mut record = Record::new(
+                super::super::WORK.report("pg_restore (new_database copy)"),
+                NoticeState::Running,
+                1,
+            );
+            record.program = Some(StartedProgram {
+                name: "pg_restore".to_owned(),
+                pid,
+                started_at: started_at.map(str::to_owned),
+                is_tied,
+            });
+            record.next_call = Some(NoticeCall::new(
+                "pg_database",
+                &serde_json::json!({"operation": "drop", "name": "copy"}),
+                "removes the half-filled database",
+            ));
+            record.cut_off(PROCESS_ENDED, 2);
+            record
+        };
+        let tied = cut_off(1, true, None).problem();
+        assert!(tied.message.contains("was ended with it"), "{tied:?}");
+        assert_eq!(tied.next_call.unwrap().tool, "pg_database");
+        let free = cut_off(1, false, None).problem();
+        assert!(free.message.contains("has ended since"), "{free:?}");
+        let look = free.next_call.unwrap();
+        assert_eq!(look.tool, "pg_list_objects");
+        assert_eq!(look.arguments["database"], "copy");
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        let mark = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap();
+        let mut running = cut_off(child.id(), false, Some(mark));
+        let told = running.problem();
+        assert!(
+            told.message.contains(&format!("process {}", child.id())),
+            "{told:?}"
+        );
+        assert_eq!(told.next_call.unwrap().tool, "pg_activity");
+        running.told.push("ana".to_owned());
+        assert!(!running.follow_its_program(3), "nothing changed");
+        assert!(!running.is_untold_to("ana"));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(running.follow_its_program(4));
+        assert!(running.is_untold_to("ana"), "its end is news");
+        assert_eq!(running.problem().next_call.unwrap().tool, "pg_list_objects");
+    }
 
     #[test]
     fn a_remote_caller_reads_the_file_name_and_not_its_folder() {

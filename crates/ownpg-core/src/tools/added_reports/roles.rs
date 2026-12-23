@@ -4,6 +4,7 @@ use super::super::roles::{
     RoleOperation,
 };
 use super::*;
+use crate::tools::catalog::read_column;
 
 const ROLE: &str = tool_specs::PG_ROLE.name;
 const GRANT: &str = tool_specs::PG_GRANT.name;
@@ -326,6 +327,15 @@ pub(crate) fn role(call: &Call, args: &RoleArgs, before: &JsonObject) -> AddedRe
     }
 }
 
+fn column_acl(call: &Call, table: &str, column: &str) -> String {
+    let (schema, name) = crate::render::split_name(table, &call.settings().schema.value);
+    format!(
+        "SELECT t.attacl AS acl, NULL::pg_catalog.aclitem[] AS fallback FROM pg_catalog.pg_attribute t WHERE t.attrelid = {} AND t.attname = {}",
+        relation_oid_sql(&QualifiedName { schema, name }),
+        quote_literal(column.trim())
+    )
+}
+
 fn acl_of(call: &Call, args: &GrantArgs, name: &str) -> Option<String> {
     let qualified = || {
         let (schema, bare) = crate::render::split_name(name, &call.settings().schema.value);
@@ -360,6 +370,157 @@ fn acl_of(call: &Call, args: &GrantArgs, name: &str) -> Option<String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnRight {
+    table: String,
+    role: String,
+    privilege: String,
+    columns: Vec<String>,
+    has_whole_table: bool,
+}
+
+const COLUMN_RIGHTS_SQL: &str = "SELECT c.relname::text, CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(g.grantee)::text END, \
+     g.privilege_type::text, pg_catalog.array_agg(t.attname::text ORDER BY t.attnum), \
+     EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) w WHERE w.grantee = g.grantee AND w.privilege_type = g.privilege_type) \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute t ON t.attrelid = c.oid AND t.attnum > 0 AND NOT t.attisdropped, \
+     pg_catalog.aclexplode(t.attacl) g \
+     WHERE c.relnamespace = (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = $1) \
+     GROUP BY c.oid, c.relname, c.relacl, g.grantee, g.privilege_type ORDER BY 1, 2, 3";
+
+pub(crate) async fn column_rights_before(call: &Call, args: &GrantArgs) -> Vec<ColumnRight> {
+    let is_whole = args.columns.is_empty()
+        && matches!(args.target, GrantTarget::Table | GrantTarget::AllTables)
+        && args.operation == GrantOperation::Revoke
+        && !args.with_grant_option;
+    if !is_whole {
+        return Vec::new();
+    }
+    let schema = &call.settings().schema.value;
+    let rows = match call
+        .engine()
+        .catalog_rows(COLUMN_RIGHTS_SQL, &[schema])
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "the rights on columns could not be read before the change");
+            return Vec::new();
+        }
+    };
+    let is_named = |given: &[String], name: &str| {
+        given.iter().any(|given| {
+            crate::render::split_name(given, schema).1 == name
+                || (name == "PUBLIC" && given.trim().eq_ignore_ascii_case(name))
+        })
+    };
+    rows.iter()
+        .filter_map(|row| {
+            Some(ColumnRight {
+                table: read_column(row, 0).ok()?,
+                role: read_column(row, 1).ok()?,
+                privilege: read_column(row, 2).ok()?,
+                columns: read_column(row, 3).ok()?,
+                has_whole_table: read_column(row, 4).ok()?,
+            })
+        })
+        .filter(|right| {
+            (args.target == GrantTarget::AllTables || is_named(&args.names, &right.table))
+                && is_named(&args.roles, &right.role)
+                && args.privileges.iter().any(|privilege| {
+                    let privilege = privilege.trim().to_ascii_uppercase();
+                    privilege.starts_with("ALL") || privilege == right.privilege
+                })
+        })
+        .collect()
+}
+
+fn lost_columns_note(rights: &[ColumnRight]) -> Option<String> {
+    let listed: Vec<String> = rights
+        .iter()
+        .map(|right| {
+            format!(
+                "{} ({}) on `{}` for `{}`",
+                right.privilege,
+                right.columns.join(", "),
+                right.table,
+                right.role
+            )
+        })
+        .collect();
+    (!listed.is_empty()).then(|| {
+        format!(
+            "PostgreSQL also took the rights on single columns: {}; pg_grant with `columns` gives them back",
+            listed.join("; ")
+        )
+    })
+}
+
+fn columns_to_give_back(args: &GrantArgs, rights: &[ColumnRight]) -> Option<Vec<String>> {
+    let first = rights.first()?;
+    let is_the_whole_story = !rights.iter().any(|right| right.has_whole_table)
+        && rights.iter().all(|right| right.columns == first.columns)
+        && rights.len()
+            == args
+                .names
+                .len()
+                .saturating_mul(args.roles.len())
+                .saturating_mul(args.privileges.len());
+    is_the_whole_story.then(|| first.columns.clone())
+}
+
+async fn still_reachable_note(call: &Call, args: &GrantArgs) -> Option<String> {
+    if args.operation != GrantOperation::Revoke
+        || args.columns.is_empty()
+        || !args.transaction.is_empty()
+    {
+        return None;
+    }
+    let mut left = Vec::new();
+    for role in args
+        .roles
+        .iter()
+        .map(|role| role.trim())
+        .filter(|role| !role.eq_ignore_ascii_case("public"))
+    {
+        for name in &args.names {
+            let (schema, name) = crate::render::split_name(name, &call.settings().schema.value);
+            let relation = QualifiedName { schema, name }.sql();
+            for privilege in args
+                .privileges
+                .iter()
+                .map(|text| text.trim().to_ascii_uppercase())
+            {
+                let privilege = if privilege.starts_with("ALL") {
+                    "SELECT, INSERT, UPDATE, REFERENCES".to_owned()
+                } else {
+                    privilege
+                };
+                let rows = call
+                    .engine()
+                    .catalog_rows(
+                        "SELECT pg_catalog.has_table_privilege($1::text, $2::text, $3::text)",
+                        &[&role, &relation, &privilege],
+                    )
+                    .await
+                    .ok()?;
+                if rows
+                    .first()
+                    .is_some_and(|row| read_column::<bool>(row, 0).unwrap_or_default())
+                {
+                    left.push(format!("`{role}` on {relation}"));
+                    break;
+                }
+            }
+        }
+    }
+    (!left.is_empty()).then(|| {
+        format!(
+            "a right on the whole table, or one through another role, still opens these columns: {}; revoke that one without `columns`, then grant the columns that stay",
+            left.join(", ")
+        )
+    })
+}
+
 fn grant_check(call: &Call, args: &GrantArgs) -> Proof {
     let is_grant = args.operation == GrantOperation::Grant;
     let ended = || known_check(true, "PostgreSQL ended the statement without an error");
@@ -377,7 +538,16 @@ fn grant_check(call: &Call, args: &GrantArgs) -> Proof {
     };
     let Some(sources) = names
         .iter()
-        .map(|name| acl_of(call, args, name))
+        .flat_map(|name| {
+            if args.columns.is_empty() {
+                vec![acl_of(call, args, name)]
+            } else {
+                args.columns
+                    .iter()
+                    .map(|column| Some(column_acl(call, name, column)))
+                    .collect()
+            }
+        })
         .collect::<Option<Vec<String>>>()
     else {
         return ended();
@@ -443,7 +613,11 @@ fn grant_check(call: &Call, args: &GrantArgs) -> Proof {
     )
 }
 
-pub(crate) fn grant(call: &Call, args: &GrantArgs) -> AddedReport {
+pub(crate) async fn grant(
+    call: &Call,
+    args: &GrantArgs,
+    column_rights: &[ColumnRight],
+) -> AddedReport {
     let (undo_fields, verb, way) = match args.operation {
         GrantOperation::Grant => ("revoke", "granted", "to"),
         GrantOperation::Revoke => ("grant", "revoked", "from"),
@@ -454,11 +628,13 @@ pub(crate) fn grant(call: &Call, args: &GrantArgs) -> AddedReport {
         args.operation,
         GrantOperation::DefaultGrant | GrantOperation::DefaultRevoke
     );
+    let given_back = columns_to_give_back(args, column_rights);
     let undo = call_with(
         call,
         GRANT,
         json!({
             "operation": undo_fields, "target": args.target, "names": args.names, "privileges": args.privileges,
+            "columns": given_back.as_ref().unwrap_or(&args.columns),
             "roles": args.roles, "argument_types": args.argument_types, "for_role": args.for_role,
             "with_grant_option": args.with_grant_option,
         }),
@@ -466,16 +642,32 @@ pub(crate) fn grant(call: &Call, args: &GrantArgs) -> AddedReport {
     );
     let added_report = AddedReport::new(
         format!(
-            "{verb} {} {way} {}",
+            "{verb} {}{} {way} {}",
             args.privileges.join(", "),
+            if args.columns.is_empty() {
+                String::new()
+            } else {
+                format!(" on the column(s) {}", args.columns.join(", "))
+            },
             args.roles.join(", ")
         ),
         grant_check(call, args),
         undo_with(
             undo,
-            "the opposite statement; it also covers what was so before this call",
+            if given_back.is_some() {
+                "gives back the rights on the single columns, which is all there was"
+            } else {
+                "the opposite statement; it also covers what was so before this call"
+            },
         ),
     );
+    let added_report = [
+        lost_columns_note(column_rights),
+        still_reachable_note(call, args).await,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(added_report, AddedReport::note);
     let added_report = if is_default {
         added_report.note("default privileges count for objects made from now on, by the role that sets them or the one in for_role")
             .next(call_with(call, PRIVILEGES, json!({"operation": "list_defaults"}), "see every default"))

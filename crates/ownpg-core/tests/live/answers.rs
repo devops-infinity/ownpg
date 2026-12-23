@@ -591,6 +591,7 @@ async fn a_grant_to_everyone_is_read_back_from_each_kind_of_object() {
     for arguments in [
         json!({"operation": "grant", "target": "table", "names": ["t"], "privileges": ["SELECT", "INSERT"], "roles": ["PUBLIC"]}),
         json!({"operation": "grant", "target": "table", "names": ["t"], "privileges": ["ALL"], "roles": ["PUBLIC"]}),
+        json!({"operation": "grant", "target": "table", "names": ["t"], "columns": ["a"], "privileges": ["SELECT", "UPDATE"], "roles": ["PUBLIC"]}),
         json!({"operation": "grant", "target": "sequence", "names": ["s"], "privileges": ["USAGE"], "roles": ["PUBLIC"]}),
         json!({"operation": "grant", "target": "type", "names": ["mood"], "privileges": ["USAGE"], "roles": ["PUBLIC"]}),
         json!({"operation": "grant", "target": "function", "names": ["f"], "argument_types": ["int"], "privileges": ["EXECUTE"], "roles": ["PUBLIC"]}),

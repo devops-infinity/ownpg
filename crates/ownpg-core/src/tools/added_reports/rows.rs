@@ -51,6 +51,7 @@ pub(crate) fn rows(
     table: Option<&QualifiedName>,
     row_count: u64,
     transaction: &str,
+    does_show_old_rows: bool,
 ) -> AddedReport {
     let table_phrase = table.map_or_else(String::new, |table| {
         format!(" in `{}.{}`", table.schema, table.name)
@@ -63,6 +64,9 @@ pub(crate) fn rows(
     let without = match verb {
         "inserted" | "inserted or found" | "loaded" => {
             "delete the new rows by their key with pg_delete; next time, a pg_transaction handle lets you roll back"
+        }
+        _ if does_show_old_rows => {
+            "each old row is in `old_row` of this answer, so pg_update can set its values again; next time, a pg_transaction handle lets you look first and roll back"
         }
         _ => {
             "the old values are gone; next time, a pg_transaction handle lets you look first and roll back"
@@ -117,7 +121,7 @@ pub(crate) fn free_statement(
         _ => "",
     };
     if !verb.is_empty() {
-        return rows(call, verb, None, row_count, transaction);
+        return rows(call, verb, None, row_count, transaction, false);
     }
     let (what, without) = match kind {
         "DoStmt" => (

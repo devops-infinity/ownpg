@@ -6,6 +6,59 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+Check your backups first when you used `pg_backup_run`. From 2.0.0 to 6.0.0 it saved only one schema, `public` unless the call or the settings named another, so the backup of a project with a schema of its own could hold none of its tables. The kept count then took such a backup for a full one and could delete an older backup that held more. `pg_backup_run` of this version saves the whole database and says what each backup holds. `pg_backup_check` proves that an old one can be read, and `pg_restore_rehearsal` restores it into a scratch database and compares the number of tables.
+
+The first start of this version brings the profile file, `callers.json`, and `backup-policy.json` up to date by itself. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) has every step from 6.0.0.
+
+### Changed
+
+- **Breaking:** `pg_backup_run` saves the whole database, with every schema and extension. It saved only the schema of the call, which is `public` unless something else is named, so the backup of a project with a schema of its own could hold no table. Name `schema` for one schema. A server that the operator limited to one schema saves that schema.
+- **Breaking:** `pg_dump` writes the whole database when neither `schema` nor `tables` is named, and the argument `whole_database` is gone. Without `format` it writes a custom archive, which `pg_restore` reads whole or in parts, and plain SQL when the file name ends in `.sql`. It was plain SQL of one schema.
+- **Breaking:** the kept count of the backup policy counts per database and content. A backup is deleted only when that many newer ones hold the same or more, with at least as many tables. A backup without a table, while the database has some, is the problem `backup.empty` and deletes nothing. A stored policy covers the whole database, also one of an earlier version, unless it is stored with the new `schema`.
+- **Breaking:** `pg_basebackup` asks for a fast checkpoint, so the copy starts at once. The spread checkpoint waited for minutes, 97 seconds for 49 MB in a trial. The answer says what the fast one means for a busy server; `checkpoint: spread` brings the gentle one back.
+- **Breaking:** `pg_settings` without `pattern` lists the settings that differ from their default, with that default. `pattern: "%"` lists every one.
+- **Breaking:** `pg_doctor` lists only the settings of OwnPG that are not on their default, and `settings_on_default` counts the others. `ownpg config show` lists every one.
+- **Breaking:** the tool list is 68 KB for 86 tools; it was 97 KB for 85. It keeps every argument with its type, its choices, and what is required. The texts of the arguments stay for the everyday tools, `pg_guide` has the others, and the titles and the hints that only repeat a default are left out.
+- **Breaking:** in `ownpg-core`, `BackupPolicy` and `PolicySetArgs` have `schema`, `BackupRun` has `holds` and `table_count`, `BackupEntry` has `holds`, `DumpArgs` lost `whole_database`, `DumpFormat` has `Unset`, `GrantArgs` has `columns`, `DoctorReport` has `settings_on_default`, and the default of `Checkpoint` changed.
+- When OwnPG ends hard, the `pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, and `psql` that it started end with it on Linux. The notice about the cut-off call says what is true: the program was ended too, still runs, with its process id, or went on by itself and has ended since.
+- `pg_upgrade` with `operation: verify` names the PostgreSQL programs of OwnPG that are older than the new server, and `run` names `pg_hba.conf` and `pg_ident.conf` among the things to carry over. The move from PostgreSQL 18 to 19 was tried with `pg_upgrade` and with a transfer.
+- `pg_activity` names the database of each session in the new column `database`, so the sessions of one database can be told from the others.
+- `pg_triage` on a healthy server offers `pg_top_queries`, so a slow page is followed further. On a table that was never analyzed it says so, and offers `pg_analyze`. The cache of a server that has just started, or read little, is no longer called critical.
+- A dump or a backup of one schema names the other schemas that hold tables.
+- `pg_recovery` with `operation: prepare` says when the WAL archive may end before the target, and offers `SELECT pg_switch_wal()`. Without that, the prepared server stopped at the start. The prompt `restore_after_loss` has the step too, and it copies rows back also into a table with a `GENERATED ALWAYS` identity column.
+- A server over stdio that could not start tries again at the next call after a tenth of a second, so the first call after PostgreSQL is back works. It answered with the old fault for a second.
+- The skill leads to `pg_guide` for the plans and the rarer tools, names `columns` for a part of the columns, and no longer asks for `pg_doctor` at the start of each job.
+
+### Security
+
+- `pg_upgrade` with `operation: transfer` never hands the stored password to a new server that has not proven who it is. It signs in by SCRAM, which proves both sides, or with a certificate that `sslmode verify-full` checked. A server that asks for the password in clear text or as MD5 gets nothing, and the answer says what to change there.
+- A misspelled or unknown `OWNPG_` variable is told by its name, with the nearest right name and never with its value. One about access, such as `OWNPG_MOD` or `OWNPG_READ_ONLY`, is the problem `settings.access_ignored`, told in every new session until it is corrected. It did nothing before, without a word, so a server that was meant to be read-only could write.
+
+### Added
+
+- `pg_grant` has `columns` for rights on single columns of a table, for grant and revoke. `pg_privileges` shows them as `SELECT (id, name)`, for a role and for an object. A revoke on the whole table names the column rights that PostgreSQL takes with it, and its undo gives them back when they were all there was. A revoke that changes nothing, because a right on the whole table is left, says so.
+- `pg_guide` reads the full guide of a tool, the plan of a whole job such as `restore_after_loss`, or the agent skill, by its name. It works in every client, also in one that reads no resources and fetches no prompts.
+- The plan of a whole job is also the resource `ownpg://prompts/NAME` and `GET /v1/prompts/NAME`.
+- Settings files keep themselves up to date. The first start of a new version removes a key that is gone, gives a renamed key its new name, removes a value that only wrote down an earlier default, and takes a tool that is gone out of the lists of `callers.json`. Every other line and comment stays, a setting about access is never removed or widened, the old file is kept for 30 days, and the next answer and `ownpg doctor` say what changed and why.
+- An RSA key of 2048 to 4096 bits signs in through the built-in SSH client, with or without a passphrase, also on Windows. The program `ssh` is needed only for another size.
+- `pg_backup_list`, `pg_backup_run`, and the reminder of a due backup know what a backup holds: the database, the schema or the whole database, and the number of tables.
+
+### Fixed
+
+- `pg_recovery` finds a base backup from every database, and its status no longer promises a point in time without a base backup or an archived WAL file.
+- A backup that was just taken with `pg_basebackup` or `pg_dump` ends the reminder of a due backup in the same answer.
+- A wrong argument is named with every argument the tool takes, also `database`, `schema`, and `run_once_key`, and a value of the wrong type names its argument.
+- `pg_backend` with `cancel` on a session that runs no statement says that nothing was stopped, and offers to end the session when it holds a transaction open. It said that the statement was rolled back.
+- `pg_update` with `returning_old_new` says that the old values are in the answer. It said that they are gone.
+- The remedy for a role that still owns objects names `set_owner`, `pg_grant`, and a migration file with `REASSIGN OWNED`, not a `cascade` that `pg_role` does not have. A statement that no tool takes is led to a migration file.
+- The remedies for a damaged `callers.json`, for bearer mode without a token file, for a value sent to an identity column, and for a message that masking withholds name a way that works.
+- A connection error of a foreign server names its cause, such as a wrong password. A state file that cannot be written names the reason too.
+- The message about a damaged `masking.json` names the file once, and says that reads are refused while no rules were read.
+- `pg_upgrade` with `operation: verify` no longer says that a move is complete on a server that nothing was moved to.
+- `pg_database` says that open sessions stay connected when `allow_connections` is turned off, and `pg_database` and `pg_schema` no longer offer a grant to a role that nobody named.
+- Reads no longer fill `pg_stat_statements` with one entry per cursor name.
+- The tests of the command line run in a home of their own. Two of them wrote start faults into the real data folder.
+
 ## [6.0.0] - 2026-12-23
 
 The first start of this version removes the audit logs that are older than 7 days. Copy them first, or set `audit_keep_days` to 366, when you need them. OwnPG also no longer limits requests over HTTP, a call that changes data runs while the audit log cannot be written, and the example `docker-compose.yml` moves to PostgreSQL 19 on a new volume. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) has every step from 5.0.0.

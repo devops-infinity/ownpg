@@ -131,6 +131,9 @@ pub const PG_DOCTOR: ToolSpec = read_tool(
     "Report the connection and its settings",
     ALL_MODES,
 );
+pub const PG_GUIDE: ToolSpec =
+    read_tool("pg_guide", "Read the guide of a tool or a plan", ALL_MODES)
+        .at_level(TargetLevel::Server);
 pub const PG_MASKING_RULES: ToolSpec = read_tool(
     "pg_masking_rules",
     "Read the column masking rules",
@@ -638,6 +641,7 @@ pub const TOOLS: &[ToolSpec] = &[
     PG_EXPLAIN,
     PG_HEALTH,
     PG_DOCTOR,
+    PG_GUIDE,
     PG_MASKING_RULES,
     PG_TRIAGE,
     PG_INSERT,
@@ -969,8 +973,8 @@ mod snapshots {
     use crate::config::{AppPaths, Environment, FlagLayer, Sources, resolve};
     use crate::tools::all_routes;
 
-    const READ_ONLY_LIST_BYTES: usize = 27_000;
-    const FULL_LIST_BYTES: usize = 97_000;
+    const READ_ONLY_LIST_BYTES: usize = 19_000;
+    const FULL_LIST_BYTES: usize = 69_000;
 
     fn settings_for(mode: Mode, tools: &str) -> Settings {
         let directory = tempfile::tempdir().unwrap();

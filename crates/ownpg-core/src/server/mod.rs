@@ -49,7 +49,8 @@ use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::identity::{Principal, PrincipalKind};
 use crate::notices::{
-    AUDIT_LOG, DATABASE, NoticeBoard, Problem, RunningWork, SETTINGS, SHUTDOWN, SKILL_INSTALL,
+    ACCESS_SETTINGS, AUDIT_LOG, DATABASE, NoticeBoard, Problem, RunningWork, SETTINGS,
+    SETTINGS_UPDATED, SHUTDOWN, SKILL_INSTALL,
 };
 use crate::tool_specs::{self, TargetLevel};
 use crate::tools::run_once::Admission;
@@ -327,7 +328,35 @@ impl Server {
         }
     }
 
+    pub fn note_updated_settings(&self) {
+        let data_dir = &self.context.settings().paths.data_dir;
+        for update in crate::config::upkeep::take_untold(data_dir) {
+            self.notices().happened(
+                SETTINGS_UPDATED
+                    .report(&update.message)
+                    .at_place(&update.file),
+            );
+        }
+    }
+
     pub fn note_settings(&self, warnings: &[crate::config::Warning]) {
+        let without_access: Vec<&str> = warnings
+            .iter()
+            .filter(|warning| warning.is_about_ignored_access())
+            .map(|warning| warning.message.as_str())
+            .collect();
+        if without_access.is_empty() {
+            self.notices().recovered(
+                &ACCESS_SETTINGS,
+                "every variable about access has a known name",
+            );
+        } else {
+            self.notices().failing(
+                ACCESS_SETTINGS
+                    .report("a variable about access does not count")
+                    .because(&without_access.join("; ")),
+            );
+        }
         let ignored: Vec<&str> = warnings
             .iter()
             .filter(|warning| warning.is_about_an_ignored_setting())
@@ -1036,12 +1065,12 @@ impl Server {
             &principal,
             &settings,
         );
+        if outcome.is_ok() {
+            self.look_at_the_backups_after(name).await;
+        }
         let outcome = self
             .add_remarks(outcome, is_recorded, call_id, &principal)
             .await;
-        if outcome.is_ok() {
-            self.look_at_the_backups_after(name);
-        }
         if route.spec.group == Some(ToolGroup::Transactions) {
             self.writer.follow_transaction(&outcome, principal.kind);
         }
@@ -1102,7 +1131,7 @@ impl Server {
                     if let Some(work) = planned.take() {
                         let (notices, caller) = (Arc::clone(self.notices()), caller.to_owned());
                         running = tools::off_the_runtime(move || {
-                            notices.started(&caller, &work.text, work.next_call)
+                            notices.started_by_call(call_id, &caller, &work.text, work.next_call)
                         })
                         .await
                         .ok();
@@ -1176,17 +1205,23 @@ impl Server {
         }
     }
 
-    fn look_at_the_backups_after(&self, tool: &str) {
-        if !matches!(tool, "pg_backup_run" | "pg_backup_policy_set") {
+    async fn look_at_the_backups_after(&self, tool: &str) {
+        if !matches!(
+            tool,
+            "pg_backup_run" | "pg_backup_policy_set" | "pg_dump" | "pg_basebackup"
+        ) {
             return;
         }
         let (settings, notices) = (
             Arc::clone(self.context.settings()),
             Arc::clone(self.notices()),
         );
-        drop(tokio::task::spawn_blocking(move || {
+        let looked = tools::off_the_runtime(move || {
             tools::backup_lifecycle::remind_of_a_backup(&settings, &notices);
-        }));
+        });
+        if let Err(error) = looked.await {
+            tracing::debug!(%error, "the backups could not be looked at");
+        }
     }
 
     async fn announce(
@@ -1403,7 +1438,10 @@ impl WatchedFiles {
         tools::off_the_runtime(move || {
             let data_dir = &settings.paths.data_dir;
             Ok(Self {
-                policy: policy::Policy::load(&data_dir.join("callers.json"), Arc::clone(&notices))?,
+                policy: policy::Policy::load(
+                    &data_dir.join(crate::error::CALLERS_FILE),
+                    Arc::clone(&notices),
+                )?,
                 masking: tools::masking::watch_rules(data_dir, Arc::clone(&notices))?,
                 alert_rules: tools::alerts::watch_rules(data_dir, notices)?,
             })
@@ -1778,6 +1816,15 @@ impl ServerHandler for Server {
                 self.require_policy(
                     &principal,
                     &[route.spec.name],
+                    "resources/read",
+                    &request_id,
+                    started,
+                )?;
+            }
+            if let Some(prompt) = resources::named_prompt(&request.uri) {
+                self.require_policy(
+                    &principal,
+                    prompts::required_tools(prompt),
                     "resources/read",
                     &request_id,
                     started,

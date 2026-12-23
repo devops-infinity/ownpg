@@ -5,77 +5,146 @@ use serde_json::Value;
 
 use crate::tool_specs::ToolSpec;
 
-const RUN_ONCE_TEXT: &str = "Same key, same answer: makes a retry safe.";
+const EXPLAINED_TOOLS: [&str; 29] = [
+    "pg_backup_run",
+    "pg_column",
+    "pg_constraint",
+    "pg_count",
+    "pg_database",
+    "pg_delete",
+    "pg_describe",
+    "pg_dump",
+    "pg_explain",
+    "pg_grant",
+    "pg_guide",
+    "pg_index",
+    "pg_insert",
+    "pg_list_objects",
+    "pg_migration_apply",
+    "pg_migration_create",
+    "pg_migration_plan",
+    "pg_migration_status",
+    "pg_migration_undo",
+    "pg_privileges",
+    "pg_restore",
+    "pg_role",
+    "pg_run_query",
+    "pg_run_write",
+    "pg_settings",
+    "pg_table",
+    "pg_transaction",
+    "pg_triage",
+    "pg_update",
+];
+const PLAIN_ARGUMENTS: [&str; 22] = [
+    super::run_once::ARGUMENT,
+    super::DATABASE_ARGUMENT,
+    super::SCHEMA_ARGUMENT,
+    "transaction",
+    "dry_run",
+    "confirm",
+    "timeout_seconds",
+    "row_cap",
+    "cursor",
+    "owner",
+    "if_exists",
+    "if_not_exists",
+    "jobs",
+    "compress",
+    "locale",
+    "encoding",
+    "tablespace",
+    "savepoint",
+    "handle",
+    "format",
+    "sql",
+    "buffers",
+];
 const UNSET: &str = "unset";
 
 pub(super) fn brief(spec: &ToolSpec, full: &Tool) -> Tool {
     Tool::new(
         spec.name,
         crate::tool_summaries::summary(spec.name),
-        Arc::new(short_input_schema(&full.input_schema)),
+        Arc::new(short_input_schema(
+            &full.input_schema,
+            EXPLAINED_TOOLS.contains(&spec.name),
+        )),
     )
-    .with_title(spec.title)
     .with_annotations(annotations(spec))
 }
 
 fn annotations(spec: &ToolSpec) -> ToolAnnotations {
-    let hints = ToolAnnotations::new()
-        .read_only(spec.is_read_only)
-        .open_world(false);
+    let mut hints = ToolAnnotations::new().open_world(false);
     if spec.is_read_only {
-        return hints;
+        return hints.read_only(true);
     }
-    let hints = hints.destructive(spec.is_destructive);
+    if !spec.is_destructive {
+        hints = hints.destructive(false);
+    }
     if spec.is_repeat_safe {
-        hints.idempotent(true)
-    } else {
-        hints
+        hints = hints.idempotent(true);
     }
+    hints
 }
 
-fn short_input_schema(full: &JsonObject) -> JsonObject {
+fn short_input_schema(full: &JsonObject, is_explained: bool) -> JsonObject {
     let no_definitions = JsonObject::new();
     let definitions = full
         .get("$defs")
         .and_then(Value::as_object)
         .unwrap_or(&no_definitions);
     let mut schema = shortened(full, definitions);
-    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        for (name, text) in [
-            (super::run_once::ARGUMENT, Some(RUN_ONCE_TEXT)),
-            (super::DATABASE_ARGUMENT, None),
-            (super::SCHEMA_ARGUMENT, None),
-            ("transaction", None),
-            ("dry_run", None),
-            ("confirm", None),
-            ("timeout_seconds", None),
-        ] {
-            let Some(property) = properties.get_mut(name).and_then(Value::as_object_mut) else {
-                continue;
-            };
-            match text {
-                Some(text) => {
-                    property.insert("description".to_owned(), Value::from(text));
-                }
-                None => {
-                    property.remove("description");
-                }
-            }
-        }
-    }
-    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        for property in properties.values_mut().filter_map(Value::as_object_mut) {
-            let repeats_the_name = property
-                .get("description")
-                .and_then(Value::as_str)
-                .is_some_and(repeats_the_name);
-            if repeats_the_name {
+    let properties = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flatten();
+    for (name, property) in properties {
+        if !is_explained {
+            remove_texts(property);
+        } else if let Some(property) = property.as_object_mut() {
+            let is_plain = PLAIN_ARGUMENTS.contains(&name.as_str())
+                || property
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(repeats_the_name);
+            if is_plain {
                 property.remove("description");
             }
         }
     }
-    schema.insert("additionalProperties".to_owned(), Value::Bool(false));
     schema
+}
+
+fn remove_texts(node: &mut Value) {
+    let Value::Object(schema) = node else {
+        return;
+    };
+    schema.remove("description");
+    for inner in schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flat_map(|properties| properties.values_mut())
+    {
+        remove_texts(inner);
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(inner) = schema.get_mut(key) {
+            remove_texts(inner);
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        for choice in schema
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            remove_texts(choice);
+        }
+    }
 }
 
 fn repeats_the_name(text: &str) -> bool {
@@ -203,10 +272,9 @@ mod tests {
             "required": ["columns"]
         });
         assert_eq!(
-            Value::Object(short_input_schema(full.as_object().unwrap())),
+            Value::Object(short_input_schema(full.as_object().unwrap(), true)),
             json!({
                 "type": "object",
-                "additionalProperties": false,
                 "required": ["columns"],
                 "properties": {
                     "columns": {"type": "array", "items": {"type": "object", "properties": {
@@ -217,6 +285,27 @@ mod tests {
                 }
             })
         );
+        let bare = Value::Object(short_input_schema(full.as_object().unwrap(), false));
+        assert_eq!(
+            bare["properties"]["cascade"],
+            json!({"enum": ["on", "off"]})
+        );
+    }
+
+    #[test]
+    fn an_explained_tool_exists_and_the_others_name_no_argument_text() {
+        let routes = all_routes().unwrap();
+        for name in EXPLAINED_TOOLS {
+            assert!(routes.iter().any(|route| route.spec.name == name), "{name}");
+        }
+        for route in &routes {
+            let texts = Value::Object((*route.brief.input_schema).clone())
+                .to_string()
+                .matches("\"description\":\"")
+                .count();
+            let is_explained = EXPLAINED_TOOLS.contains(&route.spec.name);
+            assert!(is_explained || texts == 0, "{}", route.spec.name);
+        }
     }
 
     #[test]
@@ -246,14 +335,14 @@ mod tests {
             assert!(summary.ends_with('.'), "{name}");
             let hints = route.brief.annotations.as_ref().unwrap();
             assert_eq!(
-                hints.read_only_hint,
-                Some(route.spec.is_read_only),
+                hints.read_only_hint.unwrap_or(false),
+                route.spec.is_read_only,
                 "{name}"
             );
             assert_eq!(hints.open_world_hint, Some(false), "{name}");
             assert_eq!(
-                hints.destructive_hint,
-                (!route.spec.is_read_only).then_some(route.spec.is_destructive),
+                !route.spec.is_read_only && hints.destructive_hint.unwrap_or(true),
+                !route.spec.is_read_only && route.spec.is_destructive,
                 "{name}"
             );
             assert!(route.brief.output_schema.is_none(), "{name}");

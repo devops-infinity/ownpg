@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::broadcast;
 
 use crate::config::{DEFAULT_AUDIT_KEEP_DAYS, Settings};
+use crate::tied_programs::StartedProgram;
 use crate::tools::run_once::unix_seconds;
 
 pub use kinds::*;
@@ -21,6 +22,7 @@ pub use outside::{
 };
 pub use record::{Missing, NoticeCall, Problem, Report, RunningCall};
 use record::{NoticeState, PROCESS_ENDED, Record};
+pub(crate) use store::private_file;
 pub use store::{MovedAside, file_name_of, move_aside};
 use store::{Store, Stored};
 
@@ -55,6 +57,7 @@ pub struct NoticeBoard {
     run: String,
     records: Mutex<Vec<Record>>,
     repeated: Mutex<Repeated>,
+    programs: Mutex<HashMap<u64, StartedProgram>>,
     saved_at_seconds: AtomicU64,
     has_unsaved_counts: AtomicBool,
     hears_the_process: AtomicBool,
@@ -69,6 +72,7 @@ impl NoticeBoard {
             run,
             records: Mutex::default(),
             repeated: Mutex::default(),
+            programs: Mutex::default(),
             saved_at_seconds: AtomicU64::new(0),
             has_unsaved_counts: AtomicBool::new(false),
             hears_the_process: AtomicBool::new(false),
@@ -127,7 +131,7 @@ impl NoticeBoard {
     fn announce(&self, record: &Record) {
         let problem = record.problem();
         if problem.level == ProblemLevel::Recovered {
-            tracing::info!(code = problem.code, "{}", problem.message);
+            tracing::info!(recovered = problem.code, "{}", problem.message);
         } else {
             tracing::warn!(
                 code = problem.code,
@@ -194,6 +198,9 @@ impl NoticeBoard {
                 }
                 record.close_after_its_process();
                 record.run = None;
+            }
+            if record.follow_its_program(now) {
+                self.announce(record);
             }
         }
     }
@@ -421,17 +428,69 @@ impl NoticeBoard {
         what: &str,
         next_call: Option<NoticeCall>,
     ) -> RunningWork {
-        self.note_running(&WORK, caller, what, next_call)
+        self.note_running(&WORK, None, caller, what, next_call)
+    }
+
+    #[must_use]
+    pub fn started_by_call(
+        self: &Arc<Self>,
+        call: u64,
+        caller: &str,
+        what: &str,
+        next_call: Option<NoticeCall>,
+    ) -> RunningWork {
+        self.note_running(&WORK, Some(call), caller, what, next_call)
+    }
+
+    fn programs(&self) -> MutexGuard<'_, HashMap<u64, StartedProgram>> {
+        self.programs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note_the_program_of(&self, call: u64) {
+        let program = self.programs().get(&call).cloned();
+        let mut held = self.held();
+        let Some(record) = held
+            .iter_mut()
+            .find(|record| record.call == Some(call) && record.state == NoticeState::Running)
+        else {
+            return;
+        };
+        record.program = program;
+        self.save(&mut held);
+    }
+
+    pub(crate) fn program_started(
+        self: &Arc<Self>,
+        call: u64,
+        program: StartedProgram,
+    ) -> NotedProgram {
+        self.programs().insert(call, program);
+        self.off_the_runtime(move |board| board.note_the_program_of(call));
+        NotedProgram {
+            board: Arc::clone(self),
+            call,
+        }
+    }
+
+    fn off_the_runtime(self: &Arc<Self>, work: impl FnOnce(&Self) + Send + 'static) {
+        let board = Arc::clone(self);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || work(&board));
+            }
+            Err(_) => work(&board),
+        }
     }
 
     #[must_use]
     pub fn holding(self: &Arc<Self>, caller: &str, what: &str) -> RunningWork {
-        self.note_running(&LOCK_LOST, caller, what, None)
+        self.note_running(&LOCK_LOST, None, caller, what, None)
     }
 
     fn note_running(
         self: &Arc<Self>,
         kind: &'static ProblemKind,
+        call: Option<u64>,
         caller: &str,
         what: &str,
         next_call: Option<NoticeCall>,
@@ -441,7 +500,9 @@ impl NoticeBoard {
         let mut record = Record::new(report, NoticeState::Running, unix_seconds());
         record.run = Some(self.run.clone());
         record.next_call = next_call;
+        record.call = call;
         let mut held = self.held();
+        record.program = call.and_then(|call| self.programs().get(&call).cloned());
         held.push(record);
         self.save(&mut held);
         RunningWork {
@@ -481,7 +542,7 @@ impl NoticeBoard {
         let held = self.held();
         self.repeated().extend(
             held.iter()
-                .filter(|record| record.is_open() && record.level.is_told_in_every_session())
+                .filter(|record| record.is_open() && record.is_told_in_every_session())
                 .map(|record| repeated_key(record, caller)),
         );
     }
@@ -682,6 +743,7 @@ fn stored_records(store: &Store) -> Vec<Record> {
                 }
                 record.close_after_its_process();
             }
+            record.follow_its_program(now);
             Some(record)
         })
         .collect()
@@ -703,6 +765,21 @@ impl RunningWork {
     pub fn cut_off(mut self, cause: &str) {
         self.is_done = true;
         self.board.end_work(&self.topic, Some(cause));
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct NotedProgram {
+    board: Arc<NoticeBoard>,
+    call: u64,
+}
+
+impl Drop for NotedProgram {
+    fn drop(&mut self) {
+        let call = self.call;
+        self.board.programs().remove(&call);
+        self.board
+            .off_the_runtime(move |board| board.note_the_program_of(call));
     }
 }
 
@@ -755,6 +832,19 @@ mod tests {
     fn kill(board: &NoticeBoard) {
         let store = board.store.as_ref().unwrap();
         std::fs::remove_file(store.live_path(&board.run)).unwrap();
+    }
+
+    #[test]
+    fn a_misspelt_variable_about_access_is_told_in_every_session() {
+        let board = NoticeBoard::in_memory();
+        board.failing(ACCESS_SETTINGS.report("a variable about access does not count"));
+        for _ in 0..2 {
+            board.begin_session("ana");
+            let told = board.take_news_for("ana", &[]);
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert_eq!(told[0].level, ProblemLevel::Failed);
+            assert!(board.take_news_for("ana", &[]).is_empty());
+        }
     }
 
     #[test]
@@ -995,7 +1085,8 @@ mod tests {
             assert!(kind.code.split_once('.').is_some(), "{}", kind.code);
             assert!(!kind.effect.is_empty(), "{}", kind.code);
             assert!(!kind.remedy.is_empty(), "{}", kind.code);
-            assert_ne!(kind.level, ProblemLevel::Recovered, "{}", kind.code);
+            let is_good_news = kind.level == ProblemLevel::Recovered;
+            assert_eq!(is_good_news, kind == &SETTINGS_UPDATED, "{}", kind.code);
         }
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/troubleshooting.md");
         let docs = std::fs::read_to_string(path).unwrap();

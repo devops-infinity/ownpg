@@ -252,6 +252,7 @@ async fn maintenance_tools_vacuum_analyze_reindex_and_refresh_with_progress() {
 
     let activity = rig.ok("pg_activity", json!({"include_idle": true})).await;
     assert!(activity["columns"].as_array().unwrap().len() >= 10);
+    assert_eq!(activity["columns"][2]["name"], "database");
     rig.ok("pg_locks", json!({})).await;
     let replication = rig.ok("pg_replication", json!({})).await;
     assert_eq!(replication["rows"][0][1], "in_recovery");
@@ -259,6 +260,17 @@ async fn maintenance_tools_vacuum_analyze_reindex_and_refresh_with_progress() {
     assert!(wal["row_count"].as_u64().unwrap() >= 5);
     let settings = rig.ok("pg_settings", json!({"pattern": "work_mem"})).await;
     assert_eq!(settings["rows"][0][0], "work_mem");
+    let every = rig.ok("pg_settings", json!({"pattern": "%"})).await;
+    let changed = rig.ok("pg_settings", json!({})).await;
+    assert_eq!(changed["columns"][3]["name"], "default_setting");
+    assert!(
+        changed["row_count"].as_u64().unwrap() < every["row_count"].as_u64().unwrap(),
+        "{changed}"
+    );
+    assert!(
+        changed["notes"].to_string().contains("`pattern`"),
+        "{changed}"
+    );
     let top = rig.call("pg_top_queries", json!({})).await;
     let body = top.structured_content.unwrap();
     assert!(
@@ -297,7 +309,7 @@ async fn monitoring_loads_in_read_only_mode_and_maintenance_does_not() {
     let names: Vec<&str> = listed.tools.iter().map(|tool| tool.name.as_ref()).collect();
     assert!(names.contains(&"pg_activity"));
     assert!(!names.contains(&"pg_vacuum"));
-    let settings = rig.ok("pg_settings", json!({"changed_only": true})).await;
+    let settings = rig.ok("pg_settings", json!({})).await;
     assert!(settings["row_count"].is_number());
     rig.finish().await;
 }

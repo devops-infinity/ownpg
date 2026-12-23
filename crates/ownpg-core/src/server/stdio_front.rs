@@ -30,7 +30,7 @@ use crate::notices::{DATABASE, NoticeBoard, Problem, START, listen_to_the_proces
 use crate::tools::{self, Remark, Route, ToolFailure, off_the_runtime};
 
 const OPENING_WAIT: Duration = Duration::from_secs(4);
-const TRY_AGAIN_AFTER: Duration = Duration::from_secs(1);
+const TRY_AGAIN_AFTER: Duration = Duration::from_millis(100);
 const RETRY_NOTE: &str = "No restart is needed for a change of a file or of the database: the next tool call tries again. A change of the flags or variables of this server needs a reconnect (/mcp in Claude Code).";
 const STILL_STARTING: &str =
     "OwnPG is still connecting. A tool call waits for it and answers when it is ready.";
@@ -218,6 +218,7 @@ impl Starter {
         server.bind_self();
         server.note_skill_install(&self.plan.skill_problems);
         server.note_settings(warnings);
+        server.note_updated_settings();
         if let Some(program) = &self.plan.program {
             server.follow_the_program(program.clone());
         }

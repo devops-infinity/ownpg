@@ -647,6 +647,11 @@ impl Error {
                     path.display()
                 )
             }
+            Self::ConfigMalformed { path, .. }
+                if path.file_name().is_some_and(|name| name == CALLERS_FILE) =>
+            {
+                "Correct the file at the place named above, or write {\"callers\": {}} into it, which sets no limit for anybody.".to_owned()
+            }
             Self::ConfigMalformed { .. } => {
                 "Fix the line named above; `ownpg config init` writes a fresh example.".to_owned()
             }
@@ -655,7 +660,7 @@ impl Error {
             }
             Self::ConfigInvalid { setting, .. } => config_invalid_remedy(setting),
             Self::ConfigUnwritable { .. } => {
-                "Check that the directory exists and that you can write to it.".to_owned()
+                "Check that the directory exists, that you can write to it, and that its disk has free space.".to_owned()
             }
             Self::ProfileUnknown { known_names, .. } => {
                 if known_names.is_empty() {
@@ -833,8 +838,12 @@ impl Error {
     }
 }
 
+pub const CALLERS_FILE: &str = "callers.json";
+
 pub const END_THE_SESSIONS: &str =
     "End these sessions with pg_backend, or wait until they are gone, then send the call again.";
+
+pub const MESSAGE_WITHHELD: &str = "the server's message is withheld";
 
 fn names_an_older_program(status: &str) -> bool {
     status.contains("server version: ")
@@ -844,6 +853,15 @@ fn names_an_older_program(status: &str) -> bool {
 
 fn sql_remedy(sqlstate: Option<&str>, message: &str) -> &'static str {
     match sqlstate {
+        _ if message.contains(MESSAGE_WITHHELD) => {
+            "The SQLSTATE code names the failure class, such as 23505 for a duplicate key. Compare the values you sent with the constraints that pg_describe shows."
+        }
+        Some("428C9") => {
+            "The column makes its own value, so leave it out. To keep given numbers in an identity column, write OVERRIDING SYSTEM VALUE before VALUES or SELECT."
+        }
+        Some("2BP01") if message.starts_with("role ") => {
+            "Hand over what it owns with `set_owner` of pg_table and the other object tools, and take back its rights with pg_grant (revoke, and default_revoke with for_role), in each database; or run REASSIGN OWNED and DROP OWNED from a migration file. pg_role alter with `can_login: off` locks it out at once."
+        }
         Some("0A000") if message.contains("extension") && message.contains("not available") => {
             "Its package has to be installed on the database host first. pg_extension list_available shows what is there."
         }
@@ -956,6 +974,9 @@ fn config_invalid_remedy(setting: &str) -> String {
         "config" => ("--config", "OWNPG_CONFIG", "config"),
         "masking" => {
             return "pg_masking_rules_set writes the rules anew, over the damaged file; or fix the JSON file named in the message by hand.".to_owned();
+        }
+        "http.tokens_file" => {
+            return "Write a file with one token per line, each as `TOKEN GRANT NAME`, for example a line that ends in `read-write agent`, and name it in OWNPG_BEARER_TOKENS_FILE or in the `tokens_file` key under `http` in the profile file.".to_owned();
         }
         "backup-policy" => {
             return "pg_backup_policy_set writes the policy anew, over the damaged file; or fix the JSON file named in the message by hand.".to_owned();
@@ -1406,6 +1427,38 @@ mod tests {
         );
         assert!(tools.remedy().contains("--tools"));
         assert!(tools.remedy().contains("OWNPG_TOOLS"));
+    }
+
+    #[test]
+    fn a_remedy_names_a_way_that_is_there() {
+        let malformed = |name: &str| Error::ConfigMalformed {
+            path: PathBuf::from("/data").join(name),
+            line: None,
+            detail: "EOF".to_owned(),
+        };
+        assert!(!malformed(CALLERS_FILE).remedy().contains("config init"));
+        assert!(malformed("profiles.toml").remedy().contains("config init"));
+        let failed = |state: &str, message: &str| {
+            Error::SqlFailed {
+                sqlstate: Some(state.to_owned()),
+                message: message.to_owned(),
+            }
+            .remedy()
+        };
+        let role = failed("2BP01", "role \"x\" cannot be dropped");
+        assert!(
+            role.contains("set_owner") && !role.contains("cascade"),
+            "{role}"
+        );
+        assert!(failed("2BP01", "cannot drop table t").contains("cascade"));
+        let hidden = failed("23505", &format!("{MESSAGE_WITHHELD}, because"));
+        assert!(!hidden.contains("message above"), "{hidden}");
+        let tokens = Error::ConfigInvalid {
+            setting: "http.tokens_file".to_owned(),
+            value: String::new(),
+            detail: "bearer mode needs a file of tokens".to_owned(),
+        };
+        assert!(tokens.remedy().contains("OWNPG_BEARER_TOKENS_FILE"));
     }
 
     #[test]

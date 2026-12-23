@@ -1,0 +1,241 @@
+use super::environment::{Environment, REMOVED_REQUEST_LIMIT_VARIABLE};
+use super::resolve::Warning;
+
+const PREFIX: &str = "OWNPG_";
+
+pub const VARIABLES: [&str; 61] = [
+    "OWNPG_ALLOWED_HOSTS",
+    "OWNPG_ALLOWED_ORIGINS",
+    "OWNPG_ALLOW_MASKING_CHANGES",
+    "OWNPG_AUDIT",
+    "OWNPG_AUDIT_KEEP_DAYS",
+    "OWNPG_AUDIT_KEEP_FILES",
+    "OWNPG_AUDIT_MAX_BYTES",
+    "OWNPG_AUDIT_ON_FAILURE",
+    "OWNPG_AUDIT_PATH",
+    "OWNPG_AUTH",
+    "OWNPG_BEARER_TOKENS",
+    "OWNPG_BEARER_TOKENS_FILE",
+    "OWNPG_BIND",
+    "OWNPG_BODY_CAP_BYTES",
+    "OWNPG_BYTE_CAP",
+    "OWNPG_CONFIG",
+    "OWNPG_CONNECT_TIMEOUT",
+    "OWNPG_CURSOR_EXPIRY",
+    "OWNPG_DATABASE",
+    "OWNPG_DSN",
+    "OWNPG_HANDLE_EXPIRY",
+    "OWNPG_HOST",
+    "OWNPG_KEYCHAIN_SCOPE",
+    "OWNPG_LOCK_TIMEOUT",
+    "OWNPG_MAX_CONNECTIONS",
+    "OWNPG_MODE",
+    "OWNPG_NO_INPUT",
+    "OWNPG_OAUTH_AUDIENCE",
+    "OWNPG_OAUTH_ISSUER",
+    "OWNPG_OAUTH_JWKS_URL",
+    "OWNPG_OLDER_CLIENT_SESSIONS",
+    "OWNPG_OUTPUT_DIR",
+    "OWNPG_PASSWORD",
+    "OWNPG_PATRONI_TOKEN",
+    "OWNPG_PATRONI_URL",
+    "OWNPG_PG_BINDIR",
+    "OWNPG_POOLED",
+    "OWNPG_POOL_SIZE",
+    "OWNPG_PORT",
+    "OWNPG_PROFILE",
+    "OWNPG_PUBLIC_URL",
+    "OWNPG_REQUIRE_MIGRATION_APPROVAL",
+    "OWNPG_RESULT_TEXT",
+    "OWNPG_ROW_CAP",
+    "OWNPG_SCHEMA",
+    "OWNPG_SHUTDOWN_SECONDS",
+    "OWNPG_SKILL_AUTO_INSTALL",
+    "OWNPG_SSH",
+    "OWNPG_SSH_TRANSPORT",
+    "OWNPG_SSH_TRUST_NEW_HOST",
+    "OWNPG_SSLCERT",
+    "OWNPG_SSLKEY",
+    "OWNPG_SSLMODE",
+    "OWNPG_SSLROOTCERT",
+    "OWNPG_STATEMENT_TIMEOUT",
+    "OWNPG_STATE_KEY_FILE",
+    "OWNPG_STRICT_ROLE",
+    "OWNPG_TOOLS",
+    "OWNPG_TRANSACTION_TIMEOUT",
+    "OWNPG_TRUSTED_PROXIES",
+    "OWNPG_USER",
+];
+
+const ACCESS_VARIABLES: [&str; 24] = [
+    "OWNPG_ALLOWED_HOSTS",
+    "OWNPG_ALLOWED_ORIGINS",
+    "OWNPG_ALLOW_MASKING_CHANGES",
+    "OWNPG_AUDIT",
+    "OWNPG_AUDIT_ON_FAILURE",
+    "OWNPG_AUTH",
+    "OWNPG_BEARER_TOKENS",
+    "OWNPG_BEARER_TOKENS_FILE",
+    "OWNPG_BIND",
+    "OWNPG_CONFIG",
+    "OWNPG_DATABASE",
+    "OWNPG_DSN",
+    "OWNPG_MODE",
+    "OWNPG_OAUTH_AUDIENCE",
+    "OWNPG_OAUTH_ISSUER",
+    "OWNPG_OAUTH_JWKS_URL",
+    "OWNPG_PROFILE",
+    "OWNPG_REQUIRE_MIGRATION_APPROVAL",
+    "OWNPG_SCHEMA",
+    "OWNPG_SSLMODE",
+    "OWNPG_STRICT_ROLE",
+    "OWNPG_TOOLS",
+    "OWNPG_TRUSTED_PROXIES",
+    "OWNPG_USER",
+];
+
+const OTHER_WORDS: [(&str, &str); 13] = [
+    ("READ_ONLY", "OWNPG_MODE"),
+    ("READONLY", "OWNPG_MODE"),
+    ("READ_WRITE", "OWNPG_MODE"),
+    ("WRITE", "OWNPG_MODE"),
+    ("ACCESS", "OWNPG_MODE"),
+    ("DATABASE_URL", "OWNPG_DSN"),
+    ("CONNECTION", "OWNPG_DSN"),
+    ("TOKEN", "OWNPG_BEARER_TOKENS_FILE"),
+    ("ROLE", "OWNPG_USER"),
+    ("MASKING", "OWNPG_ALLOW_MASKING_CHANGES"),
+    ("APPROVAL", "OWNPG_REQUIRE_MIGRATION_APPROVAL"),
+    ("PROXY", "OWNPG_TRUSTED_PROXIES"),
+    ("ORIGIN", "OWNPG_ALLOWED_ORIGINS"),
+];
+
+const SCRIPT_PREFIXES: [&str; 7] = [
+    "OWNPG_TEST_",
+    "OWNPG_SKIP_",
+    "OWNPG_BUILD_",
+    "OWNPG_REHEARSE_",
+    "OWNPG_MINISIGN_",
+    "OWNPG_WINDOWS_SIGN_",
+    "OWNPG_NOTARY_",
+];
+
+const SCRIPT_VARIABLES: [&str; 8] = [
+    "OWNPG_ALLOW_PARTIAL",
+    "OWNPG_BASH_REEXEC",
+    "OWNPG_CODESIGN_IDENTITY",
+    "OWNPG_HOMEBREW_TAP",
+    "OWNPG_INSTALL_DIR",
+    "OWNPG_PROTOCOL_VERSION",
+    "OWNPG_STALE_DAYS",
+    "OWNPG_VERSION",
+];
+
+pub(super) const UNKNOWN_VARIABLE: &str = "variable_unknown";
+pub(super) const UNKNOWN_ACCESS_VARIABLE: &str = "access_variable_unknown";
+
+fn is_known(name: &str) -> bool {
+    VARIABLES.contains(&name)
+        || name == REMOVED_REQUEST_LIMIT_VARIABLE
+        || SCRIPT_VARIABLES.contains(&name)
+        || SCRIPT_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn nearest(name: &str) -> Option<&'static str> {
+    let wanted = name.to_ascii_uppercase();
+    let word = wanted.strip_prefix(PREFIX).unwrap_or(&wanted);
+    let allowed = match word.len() {
+        0..=4 => 1,
+        5..=8 => 2,
+        _ => 3,
+    };
+    VARIABLES
+        .into_iter()
+        .map(|known| (strsim::damerau_levenshtein(known, &wanted), known))
+        .min()
+        .filter(|(distance, _)| *distance <= allowed)
+        .map(|(_, known)| known)
+        .or_else(|| {
+            OTHER_WORDS
+                .into_iter()
+                .find(|(part, _)| word.contains(part))
+                .map(|(_, known)| known)
+        })
+}
+
+pub(super) fn unknown_variables(env: &Environment) -> Vec<Warning> {
+    env.names_with_prefix(PREFIX)
+        .filter(|name| !is_known(name))
+        .map(|name| {
+            let meant = nearest(name);
+            let is_about_access = meant.is_some_and(|known| ACCESS_VARIABLES.contains(&known));
+            Warning {
+                code: if is_about_access {
+                    UNKNOWN_ACCESS_VARIABLE
+                } else {
+                    UNKNOWN_VARIABLE
+                },
+                message: match meant {
+                    Some(known) => format!(
+                        "the variable {name} is no setting of OwnPG and does nothing; did you mean {known}?"
+                    ),
+                    None => format!(
+                        "the variable {name} is no setting of OwnPG and does nothing; `ownpg man` lists every variable"
+                    ),
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_misspelt_variable_is_named_with_the_right_one_and_never_with_its_value() {
+        for (name, meant, code) in [
+            ("OWNPG_MOD", "OWNPG_MODE?", UNKNOWN_ACCESS_VARIABLE),
+            ("OWNPG_READ_ONLY", "OWNPG_MODE?", UNKNOWN_ACCESS_VARIABLE),
+            ("ownpg_mode", "OWNPG_MODE?", UNKNOWN_ACCESS_VARIABLE),
+            ("OWNPG_SHCEMA", "OWNPG_SCHEMA?", UNKNOWN_ACCESS_VARIABLE),
+            (
+                "OWNPG_AUTH_TOKEN",
+                "OWNPG_BEARER_TOKENS_FILE?",
+                UNKNOWN_ACCESS_VARIABLE,
+            ),
+            ("OWNPG_ROWCAP", "OWNPG_ROW_CAP?", UNKNOWN_VARIABLE),
+            ("OWNPG_COLOUR", "`ownpg man`", UNKNOWN_VARIABLE),
+        ] {
+            let env = Environment::default().with_var(name, "hunter2");
+            let warnings = unknown_variables(&env);
+            assert_eq!(warnings.len(), 1, "{name}");
+            assert_eq!(warnings[0].code, code, "{name}");
+            let message = &warnings[0].message;
+            assert!(
+                message.contains(name) && message.contains(meant),
+                "{message}"
+            );
+            assert!(!message.contains("hunter2"), "{message}");
+        }
+    }
+
+    #[test]
+    fn known_empty_and_foreign_variables_are_quiet() {
+        let mut env = Environment::default()
+            .with_var("OWNPG_TEST_DSN", "x")
+            .with_var("OWNPG_SKIP_NPM", "1")
+            .with_var("OWNPG_INSTALL_DIR", "/x")
+            .with_var("OWNPG_MODEL", " ")
+            .with_var("PGMODE", "x")
+            .with_var(REMOVED_REQUEST_LIMIT_VARIABLE, "5");
+        for name in VARIABLES {
+            env = env.with_var(name, "x");
+        }
+        assert_eq!(unknown_variables(&env), Vec::new());
+        assert!(ACCESS_VARIABLES.iter().all(|name| VARIABLES.contains(name)));
+        assert!(OTHER_WORDS.iter().all(|(_, name)| VARIABLES.contains(name)));
+    }
+}

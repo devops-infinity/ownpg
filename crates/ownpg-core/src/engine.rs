@@ -520,7 +520,7 @@ pub fn is_cleaning_up() -> bool {
     current_call() == Some(CLEANUP_CALL)
 }
 
-fn current_call() -> Option<u64> {
+pub(crate) fn current_call() -> Option<u64> {
     CALL_ID.try_with(|id| *id).ok()
 }
 
@@ -2490,6 +2490,7 @@ async fn rollback_savepoint(client: &tokio_postgres::Client) {
 
 async fn rollback_all(lane: &mut Lane) -> Result<()> {
     lane.cursors.clear();
+    lane.next_cursor = 0;
     if lane.is_in_read_transaction {
         lane.is_in_read_transaction = false;
         lane.connection

@@ -1,4 +1,5 @@
 pub mod role;
+mod rsa_signer;
 pub mod ssh;
 pub mod tls;
 
@@ -1053,6 +1054,7 @@ impl SessionDetails {
 }
 
 const DEPENDENT_OBJECTS_STATE: &str = "2BP01";
+const CONNECTION_CLASS: &str = "08";
 const ABSENT_DATABASE_STATE: &str = "3D000";
 
 fn is_absent_database(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
@@ -1069,11 +1071,16 @@ pub fn names_no_database(error: &Error) -> bool {
 
 fn with_dependents(db: &tokio_postgres::error::DbError) -> String {
     match db.detail() {
-        Some(detail) if db.code().code() == DEPENDENT_OBJECTS_STATE => format!(
-            "{}: {}",
-            db.message(),
-            detail.lines().collect::<Vec<_>>().join("; ")
-        ),
+        Some(detail)
+            if db.code().code() == DEPENDENT_OBJECTS_STATE
+                || db.code().code().starts_with(CONNECTION_CLASS) =>
+        {
+            format!(
+                "{}: {}",
+                db.message(),
+                detail.lines().collect::<Vec<_>>().join("; ")
+            )
+        }
         _ => db.message().to_owned(),
     }
 }

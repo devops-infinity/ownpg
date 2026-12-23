@@ -49,7 +49,9 @@ pub fn suggestions(
             json!({ "sql": "SELECT datname FROM pg_catalog.pg_database WHERE datallowconn ORDER BY 1" }),
             "see the databases of this server",
         ),
-        Error::ArgumentInvalid { argument, .. } if argument == SCHEMA_ARGUMENT => {
+        Error::ArgumentInvalid { argument, .. }
+            if argument == SCHEMA_ARGUMENT && tool.target_level == TargetLevel::Schema =>
+        {
             let mut offered = json!({ "object_types": ["schema"] });
             offers.carry(&mut offered, DATABASE_ARGUMENT);
             offers.server(
@@ -295,6 +297,13 @@ mod tests {
         assert_eq!(offered(&named("database"))[0]["tool"], "pg_run_query");
         assert_eq!(offered(&named("schema"))[0]["tool"], "pg_list_objects");
         assert!(offered(&named("table")).is_empty());
+        let without_schema = suggestions(
+            &tool_specs::PG_LOCKS,
+            &named("schema"),
+            &JsonObject::new(),
+            local(),
+        );
+        assert!(without_schema.is_empty(), "{without_schema:?}");
         let refused = Error::SqlFailed {
             message: String::new(),
             sqlstate: Some("42501".to_owned()),

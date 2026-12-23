@@ -375,7 +375,7 @@ async fn create_privilege(
     Ok(createdb_privilege(&role))
 }
 
-fn first_steps(call: &Call, name: &str) -> Vec<Option<TypedCall>> {
+fn first_steps(call: &Call, name: &str, owner: &str) -> Vec<Option<TypedCall>> {
     vec![
         next_call(
             call,
@@ -392,9 +392,10 @@ fn first_steps(call: &Call, name: &str) -> Vec<Option<TypedCall>> {
         next_call(
             call,
             tool_specs::PG_GRANT.name,
-            json!({"operation": "grant", "target": "database", "privileges": ["CONNECT"], "roles": ["app"], "database": name}),
+            json!({"operation": "grant", "target": "database", "privileges": ["CONNECT"], "roles": ["ROLE"], "database": name}),
             "let the role of the application connect",
-        ),
+        )
+        .filter(|_| owner.is_empty()),
     ]
 }
 
@@ -707,7 +708,7 @@ async fn create(call: &Call, args: &DatabaseArgs) -> Outcome {
             ),
             "drop the new database",
         ),
-        next_calls: first_steps(call, name),
+        next_calls: first_steps(call, name, args.owner.trim()),
         notes: Vec::new(),
         details: JsonObject::new(),
     };
@@ -1085,7 +1086,10 @@ async fn alter(call: &Call, args: &DatabaseArgs) -> Outcome {
             "set the old values again",
         ),
         next_calls: Vec::new(),
-        notes: Vec::new(),
+        notes: (before.allow_connections && !after.allow_connections)
+            .then(|| "the sessions that are open now stay connected until they leave; pg_activity with `include_idle: true` shows them".to_owned())
+            .into_iter()
+            .collect(),
         details,
     };
     match change::run(

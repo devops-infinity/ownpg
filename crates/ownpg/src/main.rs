@@ -21,7 +21,21 @@ use std::process::ExitCode;
 use crate::cli::Cli;
 use crate::ui::Problem;
 
+#[cfg(target_os = "linux")]
+const PROGRAM_NOT_STARTED: u8 = 127;
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = ownpg_core::tied_programs::become_the_program(std::env::args_os()) {
+        output::tell(|page| {
+            page.error(&Problem {
+                what: reason,
+                ..Problem::default()
+            });
+        });
+        return ExitCode::from(PROGRAM_NOT_STARTED);
+    }
+    ownpg_core::tied_programs::this_program_is_a_starter();
     install_panic_hook();
     let args = match Cli::parse_args() {
         Ok(args) => args,

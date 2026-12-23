@@ -1847,7 +1847,16 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
         };
         answer.fingerprint = run_step(&call, &schema, &step, &guard, &record_statements)
             .await
-            .map_err(|failure| failure.with_facts(facts.clone()))?;
+            .map_err(|failure| {
+                let failure = failure.with_facts(facts.clone());
+                if is_in_transaction && failure.sqlstate().is_some() && failure.changed_nothing() {
+                    failure.with_note(format!(
+                        "`{version}` ran in one transaction, so nothing of it took effect; correct the file, then apply it again."
+                    ))
+                } else {
+                    failure
+                }
+            })?;
         answer.is_applied = true;
         answer.changed = Some(format!(
             "applied the migration {version} with {} statement(s)",
@@ -2450,7 +2459,7 @@ pub fn migration_create(call: Call, args: CreateArgs) -> BoxFuture<'static, Outc
                 &call,
                 tool_specs::PG_MIGRATION_APPLY.name,
                 serde_json::json!({"directory": shown_directory, "version": version, "dry_run": true}),
-                "check the file against the database before it is applied",
+                "see its statements, its undo file, and its approval; nothing runs, so a name that does not exist shows only when it is applied",
             )
             .into_iter()
             .collect(),

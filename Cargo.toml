@@ -38,6 +38,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 rustls-native-certs = "0.8.5"
 webpki-roots = "1.0.12"
 russh = { version = "0.67.1", default-features = false, features = ["flate2", "key-ecdsa", "key-encryption", "ring"] }
+rustix = { version = "1.1.7", default-features = false, features = ["process", "std"] }
 russh-config = "0.67.0"
 tracing = "0.1.45"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
@@ -53,6 +54,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
 base64 = "0.23.1"
 ring = "0.17.14"
+crypto-bigint = { version = "0.7.12", default-features = false, features = ["alloc"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics", "rt-tokio"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client", "internal-logs", "trace"] }
@@ -62,6 +64,7 @@ hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"
 tower-http = { version = "0.7.1", default-features = false, features = ["cors", "timeout"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 subtle = "2.6.1"
+strsim = "0.11.1"
 http = "1.6.0"
 url = "2.5.9"
 http-body-util = "0.1.5"

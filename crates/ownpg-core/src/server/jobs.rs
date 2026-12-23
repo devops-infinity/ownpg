@@ -317,11 +317,14 @@ fn restore_steps(context: &JobContext, target_time: &str) -> Vec<Step> {
             ],
         ),
         step(
-            "With a base backup and the archive: build a second server that stops just before the loss. Nothing touches the running one. Run the start command of the answer yourself or give it to the user, and look at the rows with the command under `look`.",
-            vec![(
-                "pg_recovery",
-                json!({"operation": "prepare", "backup": "BASE_BACKUP", "data_directory": "/ABSOLUTE/PATH/OF/A/NEW/FOLDER", "target_time": time}),
-            )],
+            "With a base backup and the archive: put the newest WAL into the archive, then build a second server that stops just before the loss. Nothing touches the running one. Run the start command of the answer yourself or give it to the user, and look at the rows with the command under `look`.",
+            vec![
+                ("pg_run_write", json!({"sql": "SELECT pg_switch_wal()"})),
+                (
+                    "pg_recovery",
+                    json!({"operation": "prepare", "backup": "BASE_BACKUP", "data_directory": "/ABSOLUTE/PATH/OF/A/NEW/FOLDER", "target_time": time}),
+                ),
+            ],
         ),
         step(
             "Bring lost rows over from that second server through a foreign table.",
@@ -344,7 +347,7 @@ fn restore_steps(context: &JobContext, target_time: &str) -> Vec<Step> {
                 ),
                 (
                     "pg_run_write",
-                    json!({"sql": "INSERT INTO TABLE SELECT * FROM recovered.TABLE ON CONFLICT DO NOTHING"}),
+                    json!({"sql": "INSERT INTO TABLE OVERRIDING SYSTEM VALUE SELECT * FROM recovered.TABLE ON CONFLICT DO NOTHING"}),
                 ),
             ],
         ),
@@ -502,7 +505,7 @@ fn upgrade_steps(context: &JobContext, new_bindir: &str) -> Vec<Step> {
 fn retire_steps(context: &JobContext, name: &str) -> Vec<Step> {
     let mut steps = vec![step(
         format!(
-            "Find out who still uses `{name}`: sessions, subscriptions, and slots. Show the user what you find."
+            "Find out who still uses `{name}`: its sessions (pg_activity lists those of every database, with the name in `database`), subscriptions, and slots. Show the user what you find."
         ),
         vec![
             ("pg_database", json!({"operation": "list"})),
@@ -526,7 +529,7 @@ fn retire_steps(context: &JobContext, name: &str) -> Vec<Step> {
             "This server has a stored backup policy, so keep a last copy of the whole database.",
             vec![(
                 "pg_dump",
-                json!({"file": format!("{name}-last.dump"), "format": "custom", "whole_database": true, "database": name}),
+                json!({"file": format!("{name}-last.dump"), "database": name}),
             )],
         ));
     }

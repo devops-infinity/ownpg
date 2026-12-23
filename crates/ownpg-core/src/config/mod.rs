@@ -7,6 +7,8 @@ pub mod presets;
 pub mod profile;
 pub mod programs;
 mod resolve;
+pub mod upkeep;
+pub mod variables;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -721,17 +723,22 @@ impl Settings {
     }
 
     #[must_use]
-    pub fn own_output_dir(&self) -> PathBuf {
+    pub fn server_label(&self) -> String {
         let connection = &self.connection;
         let host = connection
             .host
             .as_ref()
             .or(connection.hostaddr.as_ref())
             .map_or("local", |host| host.value.as_str());
+        format!("{}_{}", folder_name(host), connection.port.value)
+    }
+
+    #[must_use]
+    pub fn own_output_dir(&self) -> PathBuf {
         self.paths
             .data_dir
             .join(OUTPUT_FOLDER)
-            .join(format!("{}_{}", folder_name(host), connection.port.value))
+            .join(self.server_label())
             .join(folder_name(&self.database.value))
     }
 

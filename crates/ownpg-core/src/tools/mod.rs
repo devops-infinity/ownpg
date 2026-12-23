@@ -2,6 +2,7 @@ mod added_reports;
 pub mod alerts;
 pub mod approvals;
 pub mod backup;
+mod backup_contents;
 pub mod backup_lifecycle;
 mod brief;
 pub mod capacity;
@@ -17,6 +18,7 @@ pub mod database;
 pub mod ddl;
 mod folder_permissions;
 pub mod foreign;
+pub mod guide;
 pub mod health;
 pub(crate) mod held_locks;
 pub mod host;
@@ -497,7 +499,7 @@ impl ToolFailure {
             .and_then(serde_json::Value::as_str);
         let name = route.spec.name;
         self.0.guide = Some(format!(
-            "{}The full guide of {name} is the resource ownpg://tools/{name}, or GET /v1/tools/{name}.",
+            "{}pg_guide with the name {name} gives the full guide, and so does GET /v1/tools/{name}.",
             text.map(|text| format!("`{argument}` is: {text} "))
                 .unwrap_or_default()
         ));
@@ -632,7 +634,10 @@ impl ToolFailure {
     #[must_use]
     pub fn into_call_result(self) -> CallToolResult {
         let code = self.0.error.id().as_str();
-        let message = crate::shape::sanitize(&self.0.error.to_string());
+        let message = crate::shape::sanitize(&match &self.0.error {
+            Error::ConfigUnwritable { source, .. } => format!("{}: {source}", self.0.error),
+            error => error.to_string(),
+        });
         let remedy = self.remedy();
         let mut structured = serde_json::Map::new();
         structured.insert(
@@ -754,6 +759,43 @@ fn describe_schema_error(detail: &str) -> (String, String) {
     ("arguments".to_owned(), detail.to_owned())
 }
 
+fn describe_wrong_arguments<P: DeserializeOwned>(
+    arguments: &JsonObject,
+    shared: &[(&str, &str)],
+    detail: &str,
+) -> (String, String) {
+    let (argument, described) = describe_schema_error(detail);
+    if detail.starts_with("unknown field `") && arguments.contains_key(&argument) {
+        let own = described
+            .strip_prefix("expected one of ")
+            .or_else(|| described.strip_prefix("expected "))
+            .unwrap_or_default()
+            .replace(" or ", ", ");
+        let names: Vec<String> = Some(own)
+            .filter(|own| !own.is_empty() && own.starts_with('`'))
+            .into_iter()
+            .chain(shared.iter().rev().map(|(name, _)| format!("`{name}`")))
+            .collect();
+        if names.is_empty() {
+            return (argument, "this tool takes no argument".to_owned());
+        }
+        return (
+            argument,
+            format!("this tool does not take it; it takes {}", names.join(", ")),
+        );
+    }
+    if argument != "arguments" || arguments.contains_key(&argument) {
+        return (argument, described);
+    }
+    let culprit = arguments.keys().find(|name| {
+        let mut others = arguments.clone();
+        others.remove(*name);
+        serde_json::from_value::<P>(serde_json::Value::Object(others))
+            .map_or_else(|error| error.to_string() != detail, |_| true)
+    });
+    (culprit.cloned().unwrap_or(argument), described)
+}
+
 pub const DATABASE_ARGUMENT: &str = "database";
 pub const SCHEMA_ARGUMENT: &str = "schema";
 
@@ -855,15 +897,17 @@ where
         let handler = Arc::clone(&handler);
         Box::pin(async move {
             let mut arguments = call.arguments.clone();
-            for (name, _) in shared_arguments(spec) {
-                arguments.remove(name);
+            let shared = shared_arguments(spec);
+            for (name, _) in &shared {
+                arguments.remove(*name);
             }
             if !does_ask {
                 arguments.remove(confirm::REQUEST_KEY);
             }
-            let parsed: P =
-                serde_json::from_value(serde_json::Value::Object(arguments)).map_err(|error| {
-                    let (argument, detail) = describe_schema_error(&error.to_string());
+            let parsed: P = serde_json::from_value(serde_json::Value::Object(arguments.clone()))
+                .map_err(|error| {
+                    let (argument, detail) =
+                        describe_wrong_arguments::<P>(&arguments, &shared, &error.to_string());
                     ToolFailure::from(Error::ArgumentInvalid { argument, detail })
                 })?;
             handler(call, parsed).await
@@ -879,6 +923,7 @@ where
 
 pub fn all_routes() -> Result<Vec<Route>, Error> {
     let mut routes = objects::routes()?;
+    routes.extend(guide::routes()?);
     routes.extend(read::routes()?);
     routes.extend(health::routes()?);
     routes.extend(write::routes()?);
@@ -1168,6 +1213,41 @@ mod tests {
         let (argument, detail) = describe_schema_error(&unknown);
         assert_eq!(argument, "dry_run");
         assert!(detail.contains("expected"), "{detail}");
+    }
+
+    #[test]
+    fn a_wrong_argument_is_named_with_all_that_the_tool_takes() {
+        let described = |spec: &ToolSpec, given: serde_json::Value| {
+            let arguments = given.as_object().unwrap().clone();
+            let detail = serde_json::from_value::<write::UpdateArgs>(given)
+                .unwrap_err()
+                .to_string();
+            describe_wrong_arguments::<write::UpdateArgs>(
+                &arguments,
+                &shared_arguments(spec),
+                &detail,
+            )
+        };
+        let (argument, detail) = described(
+            &crate::tool_specs::PG_UPDATE,
+            serde_json::json!({"table": "orders", "set": {"a": 1}, "where": "id = 1"}),
+        );
+        assert_eq!(argument, "where");
+        for name in ["`filter`", "`schema`", "`database`", "`run_once_key`"] {
+            assert!(detail.contains(name), "{detail}");
+        }
+        let (argument, detail) = described(
+            &crate::tool_specs::PG_UPDATE,
+            serde_json::json!({"table": "orders", "set": {"a": 1}, "filter": {"id": 1}}),
+        );
+        assert_eq!(argument, "filter");
+        assert!(detail.contains("expected a string"), "{detail}");
+        let (_, detail) = described(
+            &crate::tool_specs::PG_LOCKS,
+            serde_json::json!({"table": "orders", "set": {"a": 1}, "schema": "app"}),
+        );
+        assert!(!detail.contains("`schema`"), "{detail}");
+        assert!(detail.contains("`database`"), "{detail}");
     }
 
     #[test]

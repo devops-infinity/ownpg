@@ -20,11 +20,11 @@ use crate::tool_specs;
 
 const ROLE_DESCRIPTION: &str = "Create, alter, rename, or drop a role, grant or revoke membership in another role, and set or reset a configuration parameter for a role. Attributes cover login, createdb, createrole, inherit, replication, bypassrls, superuser, connection limit, password, and validity. A password is hashed on this side with SCRAM-SHA-256 before it is sent, so the clear text never reaches the server, its logs, or the audit trail; a value that is already a SCRAM-SHA-256 hash is stored as given. drop is destructive and needs confirm: true or the confirmation prompt.";
 
-const GRANT_DESCRIPTION: &str = "Grant or revoke privileges on tables, sequences, routines, the schema of the call, the served database, or configuration parameters, including every table or sequence in the schema of the call, and set default privileges for objects created later. revoke can cascade to dependent grants.";
+const GRANT_DESCRIPTION: &str = "Grant or revoke privileges on tables, sequences, routines, the schema of the call, the served database, or configuration parameters, including every table or sequence in the schema of the call, on single columns of a table with `columns`, and set default privileges for objects created later. revoke can cascade to dependent grants.";
 
 const POLICY_DESCRIPTION: &str = "Manage row-level security on a table in the schema of the call: create, alter, rename, or drop a policy, and enable, disable, force, or unforce row-level security on the table. A policy names the command it covers, the roles it applies to, whether it is permissive or restrictive, and its USING and WITH CHECK expressions. disable_rls and no_force_rls need confirm, because every role with a privilege on the table, or its owner, then sees every row.";
 
-const PRIVILEGES_DESCRIPTION: &str = "List privileges, or apply a least-privilege template. object lists the grants on one table, view, or sequence; role lists what a role can do on every table in the schema of the call and which roles it belongs to; defaults lists the default privileges that apply to new objects in the schema of the call, including those set for every schema, optionally for one creating role named in name; template applies the read_only, write_only, or read_write set to a role in one statement (schema usage, table and sequence privileges, default privileges, and the read-only session default), with dry_run showing the statements first.";
+const PRIVILEGES_DESCRIPTION: &str = "List privileges, or apply a least-privilege template. object lists the grants on one table, view, or sequence, and on its single columns; role lists what a role can do on every table in the schema of the call, with rights on single columns as `SELECT (id, name)`, and which roles it belongs to; defaults lists the default privileges that apply to new objects in the schema of the call, including those set for every schema, optionally for one creating role named in name; template applies the read_only, write_only, or read_write set to a role in one statement (schema usage, table and sequence privileges, default privileges, and the read-only session default), with dry_run showing the statements first.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -368,6 +368,11 @@ pub struct GrantArgs {
     pub names: Vec<String>,
     #[schemars(description = "Privileges such as SELECT, INSERT, USAGE, EXECUTE, or ALL.")]
     pub privileges: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "table: only these columns, with SELECT, INSERT, UPDATE, REFERENCES, or ALL. Empty means the whole table."
+    )]
+    pub columns: Vec<String>,
     #[schemars(description = "Roles that receive or lose the privileges; PUBLIC is accepted.")]
     pub roles: Vec<String>,
     #[serde(default)]
@@ -424,7 +429,13 @@ fn privilege_list(privileges: &[String], is_maintain_available: bool) -> Result<
         if !allowed.contains(&upper.as_str()) {
             return Err(Error::ArgumentInvalid {
                 argument: "privileges".to_owned(),
-                detail: format!("`{privilege}` is not a privilege name"),
+                detail: if upper.contains('(') {
+                    format!(
+                        "`{privilege}` names columns; send only the privilege here, and the names in `columns`"
+                    )
+                } else {
+                    format!("`{privilege}` is not a privilege name")
+                },
             });
         }
         if upper == "MAINTAIN" && !is_maintain_available {
@@ -436,6 +447,44 @@ fn privilege_list(privileges: &[String], is_maintain_available: bool) -> Result<
         buffer.push(upper);
     }
     Ok(buffer.join(", "))
+}
+
+const COLUMN_PRIVILEGES: [&str; 6] = [
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "REFERENCES",
+    "ALL",
+    "ALL PRIVILEGES",
+];
+
+fn privileges_on_columns(args: &GrantArgs) -> Result<String> {
+    if args.target != GrantTarget::Table
+        || !matches!(
+            args.operation,
+            GrantOperation::Grant | GrantOperation::Revoke
+        )
+    {
+        return Err(Error::ArgumentInvalid {
+            argument: "columns".to_owned(),
+            detail: "columns go with grant and revoke on the target table".to_owned(),
+        });
+    }
+    let columns = identifier_list("columns", &args.columns)?;
+    let mut parts = Vec::new();
+    for privilege in &args.privileges {
+        let upper = privilege.trim().to_ascii_uppercase();
+        if !COLUMN_PRIVILEGES.contains(&upper.as_str()) {
+            return Err(Error::ArgumentInvalid {
+                argument: "privileges".to_owned(),
+                detail: format!(
+                    "PostgreSQL has no {upper} on single columns, only SELECT, INSERT, UPDATE, and REFERENCES; send {upper} in a call without `columns`"
+                ),
+            });
+        }
+        parts.push(format!("{upper} ({columns})"));
+    }
+    Ok(parts.join(", "))
 }
 
 fn role_list(roles: &[String]) -> Result<String> {
@@ -619,10 +668,13 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let scoped = call.settings().schema.value.clone();
         let schema = quote_identifier(&scoped);
-        let privileges_sql = privilege_list(
+        let mut privileges_sql = privilege_list(
             &args.privileges,
             call.engine().features().supports_maintain_privilege(),
         )?;
+        if !args.columns.is_empty() {
+            privileges_sql = privileges_on_columns(&args)?;
+        }
         let roles_sql = role_list(&args.roles)?;
         let has_object = matches!(
             args.operation,
@@ -647,6 +699,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
                 default_revoke_statement(&args, &privileges_sql, &roles_sql, &schema)?
             }
         };
+        let column_rights = added_reports::roles::column_rights_before(&call, &args).await;
         let outcome = run_ddl(
             &call,
             "pg_grant",
@@ -660,7 +713,9 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
         if !change::is_done(&outcome) {
             return outcome;
         }
-        let added_report = added_reports::roles::grant(&call, &args).ran(&sql);
+        let added_report = added_reports::roles::grant(&call, &args, &column_rights)
+            .await
+            .ran(&sql);
         change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
@@ -1065,6 +1120,12 @@ pub fn privileges(call: Call, args: PrivilegesArgs) -> BoxFuture<'static, Outcom
                         "SELECT c.relname::text, \
                          ARRAY(SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p \
                                WHERE pg_catalog.has_table_privilege($1, c.oid, p)) \
+                         || ARRAY(SELECT p || ' (' || string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY a.attnum) || ')' \
+                                  FROM unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) AS p \
+                                  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+                                  WHERE NOT pg_catalog.has_table_privilege($1, c.oid, p) \
+                                    AND pg_catalog.has_column_privilege($1, c.oid, a.attnum, p) \
+                                  GROUP BY p ORDER BY p) \
                          FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                          WHERE n.nspname = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY c.relname",
                         &[&role, &scoped],

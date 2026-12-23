@@ -23,6 +23,7 @@ pub const TOOL_PATH: &str = "/v1/tools/{name}";
 pub const OPENAPI_PATH: &str = "/v1/openapi.json";
 pub const CAPABILITIES_PATH: &str = "/v1/capabilities";
 pub const SKILL_PATH: &str = "/v1/skill";
+pub const PROMPT_PATH: &str = "/v1/prompts/{name}";
 
 const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
 const MARKDOWN_CONTENT_TYPE: &str = "text/markdown; charset=utf-8";
@@ -183,6 +184,35 @@ pub async fn skill() -> Response {
         .into_response()
 }
 
+pub async fn prompt(
+    State(gatekeeper): State<Arc<Gatekeeper>>,
+    Extension(principal): Extension<Principal>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let server = &gatekeeper.server;
+    let may_read = principal.allows(crate::tool_specs::SCOPE_READ)
+        && crate::server::prompts::required_tools(&name)
+            .iter()
+            .all(|tool| server.policy_permits(&principal.name, tool));
+    if !may_read {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "scope.insufficient",
+            format!("this caller may not use every tool that the prompt {name} needs"),
+            "Ask the operator for the grant; do not retry the same request".to_owned(),
+        );
+    }
+    match server.prompt_with_blanks(&name) {
+        Some(text) => ([(header::CONTENT_TYPE, MARKDOWN_CONTENT_TYPE)], text).into_response(),
+        None => problem(
+            StatusCode::NOT_FOUND,
+            "prompt.not_found",
+            format!("no prompt is named {name}"),
+            format!("GET {SKILL_PATH} names the prompts of this server"),
+        ),
+    }
+}
+
 const DEFINITIONS: &str = "$defs";
 const LOCAL_REFERENCE: &str = "#/$defs/";
 const SHARED_REFERENCE: &str = "#/components/schemas/";
@@ -316,6 +346,14 @@ fn document<'a>(routes: impl Iterator<Item = &'a Route>, requires_token: bool) -
         "The agent skill",
         json!({ "description": "Markdown guidance", "content": { MARKDOWN_CONTENT_TYPE: { "schema": { "type": "string" } } } }),
     );
+    for prompt in crate::server::prompts::prompts() {
+        get(
+            &PROMPT_PATH.replace("{name}", &prompt.name),
+            &format!("read_{}", prompt.name),
+            prompt.title.as_deref().unwrap_or(&prompt.name),
+            json!({ "description": "Markdown plan with every call", "content": { MARKDOWN_CONTENT_TYPE: { "schema": { "type": "string" } } } }),
+        );
+    }
     get(
         CAPABILITIES_PATH,
         "readCapabilities",

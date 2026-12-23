@@ -134,7 +134,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_SSH, OWNPG_SSH_TRANSPORT, OWNPG_SSH_TRUST_NEW_HOST",
-        "the SSH bastion route; the built-in client signs in with Ed25519 and ECDSA keys, and an RSA key goes through the ssh program of the system",
+        "the SSH bastion route; the built-in client signs in with Ed25519 and ECDSA keys and with RSA keys of 2048 to 4096 bits; an RSA key of another size goes through the ssh program of the system",
     ),
     (
         "OWNPG_BIND, OWNPG_PUBLIC_URL, OWNPG_ALLOWED_HOSTS, OWNPG_ALLOWED_ORIGINS, OWNPG_TRUSTED_PROXIES",
@@ -325,6 +325,19 @@ mod tests {
                 class.code()
             );
         }
+    }
+
+    #[test]
+    fn the_manual_and_the_check_of_unknown_variables_know_the_same_names() {
+        let mut listed: Vec<&str> = ENVIRONMENT
+            .iter()
+            .flat_map(|(names, _)| names.split(", "))
+            .filter(|name| name.starts_with("OWNPG_"))
+            .collect();
+        listed.sort_unstable();
+        let mut known = ownpg_core::config::variables::VARIABLES;
+        known.sort_unstable();
+        assert_eq!(listed, known);
     }
 
     #[test]

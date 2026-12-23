@@ -9,7 +9,7 @@ use crate::render::{quote_literal, verify};
 use crate::shape::ResultSet;
 use crate::tool_specs;
 
-const ACTIVITY_DESCRIPTION: &str = "List client backends from pg_stat_activity: pid, role, application, client address, state, wait event, how long the transaction and the current statement have run, and the statement text. Idle sessions are left out unless include_idle is true; min_duration_seconds keeps only statements running at least that long. Sorted by transaction start, oldest first, then pid.";
+const ACTIVITY_DESCRIPTION: &str = "List the client backends of every database from pg_stat_activity: pid, role, database, application, client address, state, wait event, how long the transaction and the current statement have run, and the statement text. Idle sessions are left out unless include_idle is true; min_duration_seconds keeps only statements running at least that long. Sorted by transaction start, oldest first, then pid.";
 
 const LOCKS_DESCRIPTION: &str = "List lock waits and the blocking chain behind them: for every backend waiting on a lock, the pids blocking it (pg_blocking_pids), the lock type, the relation, the mode, how long it has waited, and the statements on both sides. Sorted by wait duration, longest first, then pid. notes names the advisory locks this caller itself holds beyond a call, with the statement that releases each one.";
 
@@ -21,7 +21,7 @@ const INDEXES_HEALTH_DESCRIPTION: &str = "Find indexes in the schema of the call
 
 const BLOAT_DESCRIPTION: &str = "Estimate table and B-tree index bloat in the schema of the call from pg_class and pg_stats without scanning the data. is_na marks rows the estimator cannot judge (no statistics or unsupported types). Name exact_table to scan one table and its B-tree indexes with pgstattuple for exact numbers; that needs the extension installed and fails with extension.missing otherwise. Sorted by wasted bytes, largest first, then name.";
 
-const SETTINGS_DESCRIPTION: &str = "List server settings from pg_settings with value, unit, source, and whether a restart is pending. pattern filters names with LIKE; changed_only keeps settings that differ from their default. Sorted by name.";
+const SETTINGS_DESCRIPTION: &str = "List server settings from pg_settings with value, unit, source, and whether a restart is pending, sorted by name. Without pattern it lists the settings that differ from their default, with that default. pattern filters names with LIKE and adds the description, and `%` lists every setting; changed_only then keeps those that differ from their default.";
 
 const TOP_QUERIES_DESCRIPTION: &str = "List the statements with the highest cost from pg_stat_statements: calls, total and mean execution time, rows, shared block hits and reads, and the normalized statement. order_by picks the ranking column. The extension must be installed in this database; the tool says so when it is absent. Sorted by the chosen column, largest first, then queryid.";
 
@@ -65,7 +65,7 @@ fn activity_sql(args: &ActivityArgs) -> String {
         " AND state IS DISTINCT FROM 'idle'"
     };
     format!(
-        "SELECT pid, usename::text AS role, application_name, client_addr::text AS client, backend_type, state, \
+        "SELECT pid, usename::text AS role, datname::text AS database, application_name, client_addr::text AS client, backend_type, state, \
              wait_event_type, wait_event, \
              EXTRACT(EPOCH FROM (now() - xact_start))::int8 AS transaction_seconds, \
              EXTRACT(EPOCH FROM (now() - query_start))::int8 AS statement_seconds, \
@@ -491,10 +491,14 @@ pub fn bloat(call: Call, args: BloatArgs) -> BoxFuture<'static, Outcome> {
 #[serde(deny_unknown_fields)]
 pub struct SettingsArgs {
     #[serde(default)]
-    #[schemars(description = "LIKE pattern on the setting name; empty means every setting.")]
+    #[schemars(
+        description = "LIKE pattern on the setting name, such as `autovacuum%`; `%` is every setting, and empty is those that differ from their default."
+    )]
     pub pattern: String,
     #[serde(default)]
-    #[schemars(description = "Keep only settings whose value differs from the default.")]
+    #[schemars(
+        description = "With pattern: keep only settings whose value differs from the default."
+    )]
     pub changed_only: bool,
     #[serde(default)]
     #[schemars(
@@ -504,28 +508,37 @@ pub struct SettingsArgs {
 }
 
 fn settings_sql(args: &SettingsArgs) -> String {
-    let mut filters = Vec::new();
-    if !args.pattern.trim().is_empty() {
-        filters.push(format!("name LIKE {}", quote_literal(args.pattern.trim())));
+    let pattern = args.pattern.trim();
+    if pattern.is_empty() {
+        return "SELECT name, setting, unit, boot_val AS default_setting, source, pending_restart \
+                FROM pg_catalog.pg_settings WHERE setting IS DISTINCT FROM boot_val ORDER BY name"
+            .to_owned();
     }
-    if args.changed_only {
-        filters.push("setting IS DISTINCT FROM boot_val".to_owned());
-    }
-    let where_clause = if filters.is_empty() {
-        String::new()
+    let changed = if args.changed_only {
+        " AND setting IS DISTINCT FROM boot_val"
     } else {
-        format!(" WHERE {}", filters.join(" AND "))
+        ""
     };
     format!(
         "SELECT name, setting, unit, source, pending_restart, category, short_desc \
-             FROM pg_catalog.pg_settings{where_clause} ORDER BY name"
+         FROM pg_catalog.pg_settings WHERE name LIKE {}{changed} ORDER BY name",
+        quote_literal(pattern)
     )
 }
 
 pub fn settings(call: Call, args: SettingsArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let sql = settings_sql(&args);
-        run_catalog(&call, "settings", &sql, args.row_cap).await
+        let outcome = run_catalog(&call, "settings", &sql, args.row_cap).await?;
+        let super::Reply::Output(mut output) = outcome else {
+            return Ok(outcome);
+        };
+        if args.pattern.trim().is_empty() {
+            output.remarks.push(super::Remark::new(
+                "these settings differ from their default; `pattern`, such as `autovacuum%`, shows the others by name, and `%` shows every one",
+            ));
+        }
+        Ok(super::Reply::Output(output))
     })
 }
 
@@ -671,7 +684,13 @@ mod tests {
             changed_only: true,
             row_cap: 0,
         });
-        assert!(changed.contains("name LIKE 'work_%'"));
+        assert!(changed.contains("name LIKE 'work_%' AND setting IS DISTINCT"));
+        let overview = settings_sql(&SettingsArgs {
+            pattern: " ".to_owned(),
+            changed_only: false,
+            row_cap: 0,
+        });
+        assert!(overview.contains("boot_val AS default_setting"));
         let older_server = wal_sql(crate::engine::Features::from_version(150_000));
         let new = wal_sql(crate::engine::Features::from_version(180_000));
         assert!(older_server.contains("pg_stat_bgwriter"));
@@ -680,6 +699,7 @@ mod tests {
         for statement in [
             activity,
             changed,
+            overview,
             older_server,
             new,
             locks_sql(),

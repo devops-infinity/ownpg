@@ -46,4 +46,5 @@ This repository enforces its conventions locally, not in a hosted CI service. Ru
 - Don't write a code comment anywhere, in any file, for any reason. `scripts/verify.sh` refuses one in every Rust file and in the shell, TOML, YAML, and Dockerfile paths it scans.
 - Don't add `anyhow`, `openssl`, `openssl-sys`, `native-tls`, `atty`, `ansi_term`, `structopt`, `backoff`, `lazy_static`, or `exitcode` as a dependency. `deny.toml` bans each one by name.
 - Don't add a hosted CI workflow. This repository verifies itself locally, on the machine making the change. The one exception is `.github/workflows/release-platforms.yml`, which a person starts by hand to build the release binaries on their own systems.
+- Don't change a default, rename a key, or remove one without its entry in `crates/ownpg-core/src/config/upkeep/table.rs`, and don't ask the user in `UPGRADING.md` to edit a settings file by hand where that table can do it.
 - Don't restate installation or usage instructions beyond the commands above. `README.md` covers them.

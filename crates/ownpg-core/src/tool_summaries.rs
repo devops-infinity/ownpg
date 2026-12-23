@@ -20,6 +20,9 @@ pub fn summary(tool: &str) -> &'static str {
         "pg_doctor" => {
             "Report how OwnPG is connected and set up: role, TLS, version, mode, limits, server features, and the host programs it found."
         }
+        "pg_guide" => {
+            "Read the full guide of a tool, with every argument, or the plan of a whole job. The list explains the arguments of the everyday tools only."
+        }
         "pg_masking_rules" => "Read the column masking rules.",
         "pg_triage" => {
             "Find out what is wrong: a bounded set of read-only checks, one verdict, and the calls that go deeper. Start here for a slow or sick database. focus lifecycle names the step that is missing in the life of the database."
@@ -71,7 +74,7 @@ pub fn summary(tool: &str) -> &'static str {
             "Create, change, rename, or drop a role, its memberships, and its default settings. A password is hashed before it is sent."
         }
         "pg_grant" => {
-            "Grant or revoke privileges on objects, a schema, the database, or a server parameter, and set the default privileges of future objects."
+            "Grant or revoke privileges on objects, single columns, a schema, the database, or a server parameter, and set the default privileges of future objects."
         }
         "pg_policy" => {
             "Turn row level security on or off for a table, and create, change, or drop its policies. disable_rls, no_force_rls, and drop need confirm."
@@ -107,7 +110,7 @@ pub fn summary(tool: &str) -> &'static str {
             "Report the pools of PgBouncer from its admin console, when OwnPG connects through one."
         }
         "pg_dump" => {
-            "Write a dump of the schema, of named tables, or of the whole database into the backup folder. It holds the real values, also of masked columns."
+            "Write a dump into the backup folder: the whole database, or with schema or tables a part of it. It holds the real values, also of masked columns."
         }
         "pg_dumpall_globals" => {
             "Write the roles and tablespaces of the server into a file in the backup folder."
@@ -134,7 +137,7 @@ pub fn summary(tool: &str) -> &'static str {
         }
         "pg_backup_status" => "Report the backup policy, the newest backup, and the WAL archive.",
         "pg_backup_run" => {
-            "Take a dump under the policy and remove the oldest of its own dumps beyond the kept count."
+            "Save the whole database under the policy, or with schema one schema, and remove older backups of the same content beyond the kept count."
         }
         "pg_restore_rehearsal" => {
             "Prove that a dump restores: load it into a scratch database, compare the tables, and drop it."
