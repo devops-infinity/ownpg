@@ -139,7 +139,7 @@ FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extna
 UNION ALL \
 SELECT ''::text, p.pubname::text, p.oid::int8, 'publication', p.pubowner, 'pg_publication', NULL::int8, \
 pg_catalog.concat_ws('; ', pg_catalog.concat_ws(', ', CASE WHEN p.pubinsert THEN 'insert' END, CASE WHEN p.pubupdate THEN 'update' END, \
-CASE WHEN p.pubdelete THEN 'delete' END, CASE WHEN p.pubtruncate THEN 'truncate' END), CASE WHEN p.puballtables THEN 'all tables' END) \
+CASE WHEN p.pubdelete THEN 'delete' END, CASE WHEN p.pubtruncate THEN 'truncate' END), CASE WHEN p.puballtables THEN 'all tables' END, CASE WHEN (pg_catalog.to_jsonb(p) ->> 'puballsequences')::bool THEN 'all sequences' END) \
 FROM pg_catalog.pg_publication p \
 UNION ALL \
 SELECT ''::text, e.evtname::text, e.oid::int8, 'event_trigger', e.evtowner, 'pg_event_trigger', NULL::int8, \

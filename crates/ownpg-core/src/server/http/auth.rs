@@ -11,9 +11,11 @@ use crate::config::{AuthSettings, Mode, OauthSettings, Settings};
 use crate::error::{Error, Result};
 use crate::identity::Principal;
 use crate::identity::PrincipalKind;
+use crate::notices::{NoticeBoard, TOKEN_LINES, TOKEN_LIST, file_name_of};
 use crate::tool_specs::{
     SCOPE_DDL, SCOPE_HOST, SCOPE_MAINTENANCE, SCOPE_READ, SCOPE_ROLES, SCOPE_WRITE,
 };
+use crate::watched_file::WatchedFile;
 
 pub const ALL_SCOPES: [&str; 6] = [
     SCOPE_READ,
@@ -26,6 +28,7 @@ pub const ALL_SCOPES: [&str; 6] = [
 pub const LEEWAY_SECONDS: u64 = 30;
 pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 const DEFAULT_NAME_HEX_CHARS: usize = 8;
+const LEFT_OUT: &str = "the line was left out";
 
 #[must_use]
 pub fn scopes_for_mode(mode: Mode) -> Vec<String> {
@@ -197,6 +200,14 @@ impl BearerTokens {
     }
 
     fn parse_labeled(text: &str, source: &str, label: &str) -> Result<Self> {
+        let tokens = Self::read_lines(text, label);
+        if tokens.is_empty() {
+            return Err(tokens.without_a_token(source));
+        }
+        Ok(tokens)
+    }
+
+    fn read_lines(text: &str, label: &str) -> Self {
         let mut tokens = Self::default();
         for (index, line) in text.lines().enumerate() {
             let line = line.trim();
@@ -213,27 +224,25 @@ impl BearerTokens {
                 }
                 Err(problem) => tokens
                     .notes
-                    .push(format!("{line_label}: {problem}; the line was left out")),
+                    .push(format!("{line_label}: {problem}; {LEFT_OUT}")),
             }
         }
-        if tokens.is_empty() {
-            return Err(Error::ConfigInvalid {
-                setting: source.to_owned(),
-                value: String::new(),
-                detail: format!(
-                    "no bearer token was found; one token per line as `<token> <mode> [name]`{}",
-                    if tokens.notes.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", tokens.notes.join("; "))
-                    }
-                ),
-            });
+        tokens
+    }
+
+    fn without_a_token(&self, source: &str) -> Error {
+        Error::ConfigInvalid {
+            setting: source.to_owned(),
+            value: String::new(),
+            detail: format!(
+                "no bearer token was found; one token per line as `<token> <mode> [name]`{}",
+                if self.notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", self.notes.join("; "))
+                }
+            ),
         }
-        for note in &tokens.notes {
-            tracing::warn!(source, "bearer tokens, {note}");
-        }
-        Ok(tokens)
     }
 
     fn add(&mut self, mut token: BearerToken, line_label: &str) {
@@ -246,8 +255,7 @@ impl BearerTokens {
         if self.tokens.iter().any(|known| known.name == token.name) {
             let name = format!("{}-{}", token.name, short_name(&token.digest));
             self.notes.push(format!(
-                "{line_label}: the name {} is taken by another token, so this one is called {name}",
-                token.name
+                "{line_label}: its name is taken by another token, so a part of its fingerprint was added to it"
             ));
             token.name = name;
         }
@@ -255,24 +263,57 @@ impl BearerTokens {
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
-        let file = crate::config::profile::open_file(path)?;
-        if let Some(mode) = crate::config::profile::handle_permissions(&file, path)? {
-            tracing::warn!(
-                path = %path.display(),
-                "other users of this machine can reach the bearer token file (mode {mode:o}); chmod 600 closes it"
-            );
-        }
-        let text = crate::config::profile::read_capped_handle(file, path)?;
+        let text = Self::file_text(path)?;
         Self::parse_labeled(&text, &path.display().to_string(), "file")
     }
 
+    fn from_changed_file(path: &Path) -> Result<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let source = path.display().to_string();
+        let mut tokens = Self::read_lines(&Self::file_text(path)?, "file");
+        let has_left_out = tokens.notes.iter().any(|note| note.ends_with(LEFT_OUT));
+        if tokens.is_empty() && has_left_out {
+            return Err(tokens.without_a_token(&source));
+        }
+        if let Some(mode) = crate::config::profile::open_permissions(path)? {
+            tokens.notes.push(format!(
+                "other users of this machine can reach the file (mode {mode:o}); chmod 600 closes it"
+            ));
+        }
+        Ok(Some(tokens))
+    }
+
+    fn follow_the_notes(&self, notices: &NoticeBoard) {
+        if self.notes.is_empty() {
+            notices.recovered(
+                &TOKEN_LINES,
+                "every line of the token list counts as written again",
+            );
+        } else {
+            notices.failing(
+                TOKEN_LINES
+                    .report("a part of the token list does not count as written")
+                    .because(&self.notes.join("; ")),
+            );
+        }
+    }
+
+    fn file_text(path: &Path) -> Result<String> {
+        let file = crate::config::profile::open_file(path)?;
+        crate::config::profile::read_capped_handle(file, path)
+    }
+
     fn merge(&mut self, other: Self, source: &str) {
-        let known = self.notes.len();
+        self.notes.extend(
+            other
+                .notes
+                .into_iter()
+                .map(|note| format!("{source}: {note}")),
+        );
         for token in other.tokens {
             self.add(token, source);
-        }
-        for note in self.notes.iter().skip(known) {
-            tracing::warn!("bearer tokens, {note}");
         }
     }
 
@@ -295,6 +336,61 @@ impl BearerTokens {
             }
         }
         found
+    }
+}
+
+#[derive(Debug)]
+pub struct TokenList(WatchedFile<BearerTokens>);
+
+const ENVIRONMENT_TOKENS: &str = "OWNPG_BEARER_TOKENS";
+
+fn environment_tokens(text: &str) -> Result<BearerTokens> {
+    BearerTokens::parse_labeled(&text.replace(';', "\n"), ENVIRONMENT_TOKENS, "env")
+}
+
+impl TokenList {
+    fn open(
+        file: Option<&Path>,
+        environment_token_text: Option<&str>,
+        notices: &Arc<NoticeBoard>,
+    ) -> Result<Self> {
+        if let Some(file) = file {
+            BearerTokens::from_file(file)?;
+        }
+        if let Some(text) = environment_token_text {
+            environment_tokens(text)?;
+        }
+        let environment_token_text = environment_token_text.map(str::to_owned);
+        let has_file = file.is_some();
+        let board = Arc::clone(notices);
+        let read = move |path: &Path| {
+            let mut tokens = BearerTokens::default();
+            if has_file {
+                let Some(from_file) = BearerTokens::from_changed_file(path)? else {
+                    return Ok(None);
+                };
+                tokens.merge(from_file, &file_name_of(path));
+            }
+            if let Some(text) = &environment_token_text {
+                tokens.merge(environment_tokens(text)?, ENVIRONMENT_TOKENS);
+            }
+            tokens.follow_the_notes(&board);
+            Ok(Some(tokens))
+        };
+        WatchedFile::open(
+            file.map(Path::to_path_buf).unwrap_or_default(),
+            &TOKEN_LIST,
+            "the token list",
+            Arc::clone(notices),
+            read,
+            None,
+        )
+        .map(Self)
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Arc<BearerTokens> {
+        self.0.current()
     }
 }
 
@@ -527,33 +623,28 @@ impl Oauth {
 #[derive(Debug)]
 pub enum Authenticator {
     None,
-    Bearer(BearerTokens),
+    Bearer(TokenList),
     Oauth(Oauth),
 }
 
 impl Authenticator {
-    pub fn build(settings: &Settings, environment_token_text: Option<&str>) -> Result<Self> {
+    pub fn build(
+        settings: &Settings,
+        environment_token_text: Option<&str>,
+        notices: &Arc<NoticeBoard>,
+    ) -> Result<Self> {
         match &settings.http.auth {
             AuthSettings::None => Ok(Self::None),
             AuthSettings::Bearer {
                 tokens_file,
                 has_environment_tokens,
             } => {
-                let mut tokens = BearerTokens::default();
-                if let Some(file) = tokens_file {
-                    tokens.merge(
-                        BearerTokens::from_file(&file.value)?,
-                        &file.value.display().to_string(),
-                    );
-                }
-                if *has_environment_tokens && let Some(text) = environment_token_text {
-                    let normalized = text.replace(';', "\n");
-                    tokens.merge(
-                        BearerTokens::parse_labeled(&normalized, "OWNPG_BEARER_TOKENS", "env")?,
-                        "OWNPG_BEARER_TOKENS",
-                    );
-                }
-                if tokens.is_empty() {
+                let tokens = TokenList::open(
+                    tokens_file.as_ref().map(|file| file.value.as_path()),
+                    environment_token_text.filter(|_| *has_environment_tokens),
+                    notices,
+                )?;
+                if tokens.current().is_empty() {
                     return Err(Error::ConfigInvalid {
                         setting: "auth".to_owned(),
                         value: "bearer".to_owned(),
@@ -563,18 +654,29 @@ impl Authenticator {
                 Ok(Self::Bearer(tokens))
             }
             AuthSettings::Oauth(oauth) => {
-                let jwks = JwksClient::new(oauth.jwks_url.value.clone()).map_err(|error| {
-                    Error::ConfigInvalid {
+                let jwks = JwksClient::new(oauth.jwks_url.value.clone(), Arc::clone(notices))
+                    .map_err(|error| Error::ConfigInvalid {
                         setting: "http.oauth_jwks_url".to_owned(),
                         value: oauth.jwks_url.value.clone(),
                         detail: error.to_string(),
-                    }
-                })?;
+                    })?;
                 Ok(Self::Oauth(Oauth {
                     settings: oauth.clone(),
                     jwks: Arc::new(jwks),
                 }))
             }
+        }
+    }
+
+    #[must_use]
+    pub fn still_knows(&self, caller: &str) -> bool {
+        match self {
+            Self::Bearer(tokens) => tokens
+                .current()
+                .tokens
+                .iter()
+                .any(|token| token.name == caller),
+            Self::None | Self::Oauth(_) => true,
         }
     }
 
@@ -603,7 +705,8 @@ impl Authenticator {
                 if token.len() > MAX_TOKEN_BYTES {
                     return Err(Rejection::unauthorized("the token is too long"));
                 }
-                let Some(found) = tokens.lookup(token.as_bytes()) else {
+                let known_tokens = tokens.current();
+                let Some(found) = known_tokens.lookup(token.as_bytes()) else {
                     return Err(Rejection::unauthorized("the token is not known"));
                 };
                 Ok(Principal::from_token(
@@ -732,6 +835,46 @@ mod tests {
                 "{told} {refused}"
             );
         }
+    }
+
+    #[test]
+    fn a_removed_token_stops_at_once_and_a_broken_list_opens_nothing_new() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tokens");
+        let (first, second) = ("abcdefghijklmnop0123", "zyxwvutsrqponmlk9876");
+        std::fs::write(
+            &path,
+            format!("{first} read-only ana\n{second} read-only ben\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let notices = Arc::new(NoticeBoard::in_memory());
+        let list = TokenList::open(Some(&path), None, &notices).unwrap();
+        let opens = |token: &str| list.current().lookup(token.as_bytes()).is_some();
+        assert!(opens(first) && opens(second));
+        std::fs::write(&path, format!("{second} read-only ben\n")).unwrap();
+        assert!(!opens(first), "a removed token stops at its next request");
+        assert!(opens(second));
+        std::fs::write(&path, "short read-only\n").unwrap();
+        assert!(opens(second), "the last good list stays in force");
+        assert!(!opens(first));
+        let told = notices.take_news_for("ben", &[]);
+        assert!(told[0].message.contains("last good version"), "{told:?}");
+        assert!(!told[0].message.contains(second), "{told:?}");
+        std::fs::write(&path, format!("{first} read-only ana\nshort read-only\n")).unwrap();
+        assert!(opens(first) && !opens(second));
+        assert!(notices.is_failing(&TOKEN_LINES));
+        let told = format!("{:?}", notices.take_news_for("ben", &[]));
+        assert!(told.contains("line 2") && !told.contains(first), "{told}");
+        std::fs::write(&path, "# nobody\n").unwrap();
+        assert!(
+            !opens(first) && !opens(second),
+            "an empty list lets nobody in"
+        );
     }
 
     #[cfg(unix)]

@@ -24,19 +24,19 @@
 ## Authentication
 
 - `--auth none` is allowed only while the bind address stays on the loopback interface.
-- `--auth bearer` needs a token from `OWNPG_BEARER_TOKENS_FILE` or `OWNPG_BEARER_TOKENS`. Each line holds the token, the grant, and an optional name. A line that cannot be used is left out, and a file that other users can read still serves; the log names both, never with the token itself. Run `chmod 600` on the file.
+- `--auth bearer` needs a token from `OWNPG_BEARER_TOKENS_FILE` or `OWNPG_BEARER_TOKENS`. Each line holds the token, the grant, and an optional name. A line that cannot be used is left out, and a file that other users can read still serves; the log names both, never with the token itself. Run `chmod 600` on the file. The file is read again when it changes: a new token works and a removed one stops at the next request, without a restart. A file that cannot be read, or that is gone, leaves the last good list in force.
 - `--auth oauth` checks a JSON Web Token against the issuer's key set from `OWNPG_OAUTH_JWKS_URL` and the audience in `OWNPG_OAUTH_AUDIENCE`.
 - A tool whose scope the token does not grant is refused before it runs. Over REST every refusal is a problem body with its own code: 401 `token.missing` or `token.invalid`, 403 `scope.insufficient`, 413 `request.too_large`, 415 `request.media_type`, and 429 `rate.limited`.
 
 ## Limits that protect the listener
 
-- The per-caller rate limit is 300 requests a minute by default. `OWNPG_RATE_LIMIT_PER_MINUTE=0` turns it off.
+- OwnPG does not limit how many requests a caller sends. Set such a limit in the reverse proxy, such as Caddy, when the server is public.
 - The request body cap is 1 MiB. `OWNPG_BODY_CAP_BYTES` sets another value.
 - `/mcp` admits the bind address, the public URL, and every local address or name, and refuses a public `Host` or `Origin` that is not listed, which blocks DNS-rebinding requests. `/v1` and `/metrics` admit any `Host` and `Origin` by default. `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS` admit only the named values, on all of these routes; REST then refuses with a 403 and the code `source.refused`. The health routes answer any host.
 - With `--auth none`, set `OWNPG_ALLOWED_HOSTS=localhost,127.0.0.1` when a browser on this machine opens pages you do not trust: a page that points its own host name at `127.0.0.1` can otherwise call `/v1`. A bearer token closes that way too.
 - `OWNPG_TRUSTED_PROXIES` names the proxies whose forwarded client address is trusted.
-- `OWNPG_MAX_CONNECTIONS` caps concurrent connections.
-- Failed authentication is rate limited per address, so a token guess cannot run at full speed.
+- `OWNPG_MAX_CONNECTIONS` caps concurrent connections at 256 by default. A connection beyond the cap waits until another one ends; it is not refused.
+- Failed sign-ins are limited to 300 a minute per address, so a token guess cannot run at full speed. A good token from that address still works.
 
 ## Long-running tasks
 
@@ -63,10 +63,53 @@ The REST routes answer CORS for a local origin, or for the origins named in `OWN
 - The log lives in the data directory that `ownpg config path` prints, unless `--audit-path` names a file. `--no-audit` turns it off.
 - Each line chains to the line before it. `ownpg audit verify FILE` checks the chain and names the first line that breaks it.
 - Beside the open log, a hidden `.audit.jsonl.head` file holds the hash of its last line, so a removed tail is caught as well. A log with no head file verifies its links only.
-- A closed file is removed 366 days after it closes, and `audit_keep_file_count` keeps at most 30 closed files per profile by default. `audit_keep_days` sets another number of days and `audit_keep_file_count` sets another cap; `0` turns each limit off.
-- While the log cannot be written, OwnPG refuses the tools that can change the database and keeps reads working. `audit_on_failure` set to `refuse-all` or `continue` changes that.
+- The open file is closed once its first line is a day old, and a closed file is removed after 7 days, so no line gets much older than 8 days. Both happen at the start and once an hour, also without a call and also on a full disk. `audit_keep_file_count` keeps at most 30 closed files per profile by default. `audit_keep_days` sets another number of days and `audit_keep_file_count` sets another cap; `0` turns each limit off, and without a limit in days a file closes by size only.
+- While the log cannot be written, every tool keeps working. Each answer that changed something says in `notes` that the change is not in the audit log, and why. Once a line can be written again, a gap line counts what is missing: `dropped` lines, of which `dropped_changes` changed something. The chain verifies with it.
+- `audit_on_failure` set to `refuse-writes` refuses the tools that can change something while the log cannot be written, and `refuse-all` refuses every tool. With either, a server without a writable log refuses every tool over stdio and does not start over HTTP.
 - The log holds statement hashes and decisions, not row values.
 - `ownpg audit export --file LOG [--since T] [--until T] [--out FILE]` writes the records inside an RFC 3339 range, with both bounds parsed as instants.
+
+## Failures and interruptions
+
+OwnPG says when something of its own fails, was damaged, was lost, or was cut off. This covers what nobody waits for:
+
+- A part of the server works in a reduced way, such as an audit log that cannot be written, an edited file that cannot be read, a damaged file that was moved aside, or traces that do not reach their collector. When it works again, one line says so to everybody who heard of the failure.
+- The start failed, or the database went away while the server ran.
+- OwnPG itself had an internal error. The place in the code and the version are kept, never the message, because it could hold a value of yours.
+- A backup is due under the stored policy.
+- A call was cut off, because the server was killed, the machine went down, or the client left: the tool, its file or table, when it started, and the call that goes on from there. Only the caller who sent it hears of it. This covers dumps, restores, copies, upgrades, migrations, and every other change that ran longer than two seconds.
+- An advisory lock was lost because its connection ended.
+- Over HTTP, a lock is still held by a caller who sent no call for 15 minutes. Nobody releases it for him. The caller and the operator see since when it is held and which statement releases it.
+- The program file was replaced by another version while a server runs. The server goes on with its own version, and a reconnect of the client (`/mcp` in Claude Code) loads the new one.
+
+Every problem has the same fields: `code`, `level`, `area`, `message`, `effect`, `is_open`, `first_at`, `last_at`, `count`, `who_can_fix`, `remedy`, `version`, and sometimes `place` and `nextCall`. The levels are `data_lost`, `damaged`, `failed`, `reduced`, and `recovered`. "Problems of OwnPG itself" in [troubleshooting.md](troubleshooting.md#problems-of-ownpg-itself) lists the codes.
+
+They are told in these places:
+
+- The next answer of any tool: one line in `notes`, all fields in `problems`, and a call that helps in `nextCalls`. Each caller hears of a change once. An open problem of the level `data_lost` or `damaged` is told once in each new session.
+- The `instructions` of the MCP `initialize` answer: the two worst open problems and the number of the others.
+- `notifications/message`, at once, for clients with an `initialize` session. `logging/setLevel` sets the lowest level they get.
+- `pg_doctor`, under `problems`, with the solved ones of the last 7 days. `ownpg doctor` shows them for every caller, also in `--format json`.
+- `/healthz/ready`, which lists the codes of the open ones.
+- The log.
+
+A note reads like this:
+
+```text
+note: pg_dump (file nightly.dump) in the database app, started at 2026-12-23T10:02:11Z, was cut off: its server process ended (failed: work.interrupted, since 2026-12-23T10:02:11Z). Effect: the work may be done in part. Fix (agent): look at what is there, then go on from it.
+next: pg_dump {"file":"nightly.dump"} (runs it again; a file it left half-written is removed on its own)
+```
+
+They are kept for 7 days in `notices/` in the data directory, also over a restart. A caller sees nothing about the calls of another one, and a caller over HTTP sees file names without their folders. No message leaves the machine.
+
+## A start with a fault
+
+`ownpg serve` over stdio always answers its client. With a wrong setting or flag, a damaged file, a missing password, or a database that does not answer, it starts, names the fault and the fix in `instructions` and in the answer of every tool, and tries again at the next tool call. A corrected file or a database that is back needs no restart. Flags and environment variables belong to the client entry, so a change there needs a reconnect.
+
+- A mistake in `callers.json` or `masking.json` opens nothing. With a damaged `callers.json` at the start every tool is refused, and with damaged masking rules every tool that could show a value is, until the file is correct.
+- A database that needs longer than 4 seconds does not hold up the client: `initialize` answers, and the first tool call waits for the connection.
+- In a terminal, the command prints the fault and exits as before, also when its input closes before a client spoke.
+- `ownpg serve --http` still stops at a fault of its start, prints it, and keeps it for `ownpg doctor`.
 
 ## Backups and upgrades
 
@@ -96,11 +139,15 @@ OwnPG runs on the machine that holds the backup and the archive, because it copi
 - By `pg_upgrade`: fast, on the same host, with both servers stopped. `copy` and `clone` leave the old folder as it was. `link` and `swap` do not.
 - By dump and restore: `transfer` fills a second, running server and compares the row counts. The old server stays untouched. Rows that applications write during the copy are missing on the new side, so stop the writes first.
 
-You stop and start the servers. This release was tested by moving PostgreSQL 18 to PostgreSQL 18, both ways. The step from an older major version follows the documentation of `pg_upgrade` and was not run.
+You stop and start the servers. This release was tested by moving PostgreSQL 18 to PostgreSQL 18 both ways, and to PostgreSQL 19 by dump and restore. The step from an older major version with `pg_upgrade` follows its documentation and was not run.
+
+PostgreSQL 19 no longer takes a few things: an index with the `inet` or `cidr` class of `btree_gist`, a database in the encoding `MULE_INTERNAL`, and a line break in the name of a database, a role, or a tablespace. `plan` names each one it finds. After the move, rebuild the indexes over full text search, `pg_trgm`, and `fuzzystrmatch` in a database whose locale comes from ICU or from PostgreSQL itself. PostgreSQL 19 also turns JIT off by default; set `jit` to `on` with `pg_configure` where large reports need it.
+
+The database of `docker-compose.yml` moves with the steps in [UPGRADING.md](../UPGRADING.md#the-database-of-docker-composeyml).
 
 ## Replication and other servers
 
-- A subscription needs `wal_level = logical` on the publisher, and the tables on the receiving side. `pg_copy_objects` or `pg_dump` with `schema_only: true` brings them.
+- A subscription needs `wal_level = logical` on the publisher (from PostgreSQL 19 on, `replica` is enough), and the tables on the receiving side. `pg_copy_objects` or `pg_dump` with `schema_only: true` brings them.
 - `pg_subscription` with `operation: list` shows each table with its state, and the errors. A disabled subscription keeps its slot, and the slot keeps WAL on the publisher.
 - `pg_replication_slot` with `operation: list` shows the WAL that each slot holds back. Drop a slot that nothing reads, because it fills the disk.
 - `pg_foreign_server`, `pg_user_mapping`, and `pg_foreign_table` make tables of another PostgreSQL server readable and writable here.
@@ -124,7 +171,7 @@ A password for another server is stored by PostgreSQL. OwnPG shows it in no answ
 
 ## Automation files
 
-`backup-policy.json`, `alerts.json`, and `masking.json` live in the data directory that `ownpg config path` prints. `pg_backup_policy_set` writes the first. The operator writes `alerts.json`. `pg_masking_rules_set` writes `masking.json` unless the operator sets `allow_masking_changes` to off. Each is plain JSON and is read on the call that needs it. Every caller can read the rules with `pg_masking_rules`.
+`backup-policy.json`, `alerts.json`, and `masking.json` live in the data directory that `ownpg config path` prints. `pg_backup_policy_set` writes the first. The operator writes `alerts.json`. `pg_masking_rules_set` writes `masking.json` unless the operator sets `allow_masking_changes` to off. Each is plain JSON, and an edit counts at the next call. While `alerts.json` or `masking.json` cannot be read, or is gone, its last good version stays in force; write an empty list to clear the rules. A damaged `backup-policy.json` is moved aside, and no policy counts until a new one is stored. Every caller can read the rules with `pg_masking_rules`.
 
 Masking helps an honest client avoid seeing values. The only firm boundary is a database role without SELECT on the column. Take the table privilege away and grant the other columns:
 

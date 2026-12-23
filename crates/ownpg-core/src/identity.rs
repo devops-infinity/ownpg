@@ -14,6 +14,7 @@ pub struct Principal {
     pub name: String,
     pub kind: PrincipalKind,
     pub scopes: Option<Vec<String>>,
+    pub session: Option<String>,
 }
 
 impl Principal {
@@ -24,11 +25,13 @@ impl Principal {
                 name: user.to_owned(),
                 kind: PrincipalKind::OsUser,
                 scopes: None,
+                session: None,
             },
             _ => Self {
                 name: "local".to_owned(),
                 kind: PrincipalKind::Local,
                 scopes: None,
+                session: None,
             },
         }
     }
@@ -39,6 +42,7 @@ impl Principal {
             name,
             kind,
             scopes: Some(scopes),
+            session: None,
         }
     }
 

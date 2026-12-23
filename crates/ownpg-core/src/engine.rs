@@ -1,4 +1,5 @@
 mod lanes;
+mod session_locks;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -21,7 +22,12 @@ use crate::connect::{
 use crate::error::{Error, HandleTrouble, Result};
 use crate::shape::{Caps, Collector, Column, ResultSet};
 use lanes::{
-    HandleRegistry, HeldLane, OpenHandle, SharedLane, lock, owned_by_another, unknown_cursor,
+    BUSY_AFTER, HandleRegistry, HeldLane, OpenHandle, SharedLane, lock, owned_by_another,
+    unknown_cursor,
+};
+
+pub use session_locks::{
+    CALLER_SESSION, LockChange, LockNews, LockOwner, SessionLock, name_locks, release_statement,
 };
 
 pub const CURSOR_CAP: usize = 8;
@@ -68,7 +74,7 @@ pub struct Features {
     pub server_version_num: i32,
 }
 
-pub const SUPPORTED_MAJORS: std::ops::RangeInclusive<i32> = 14..=18;
+pub const SUPPORTED_MAJORS: std::ops::RangeInclusive<i32> = 14..=19;
 
 impl Features {
     #[must_use]
@@ -173,6 +179,21 @@ impl Features {
     }
 
     #[must_use]
+    pub const fn supports_repack(self) -> bool {
+        self.server_version_num >= 190_000
+    }
+
+    #[must_use]
+    pub const fn supports_publication_of_all_sequences(self) -> bool {
+        self.server_version_num >= 190_000
+    }
+
+    #[must_use]
+    pub const fn supports_autovacuum_scores(self) -> bool {
+        self.server_version_num >= 190_000
+    }
+
+    #[must_use]
     pub fn as_map(self) -> BTreeMap<&'static str, bool> {
         BTreeMap::from([
             ("pg_stat_io", self.supports_stat_io()),
@@ -192,6 +213,11 @@ impl Features {
             ("nulls_not_distinct", self.supports_nulls_not_distinct()),
             ("without_overlaps", self.supports_without_overlaps()),
             ("maintain_privilege", self.supports_maintain_privilege()),
+            ("repack", self.supports_repack()),
+            (
+                "publication_of_all_sequences",
+                self.supports_publication_of_all_sequences(),
+            ),
         ])
     }
 }
@@ -276,6 +302,7 @@ const ENDED_HANDLE_CAP: usize = 256;
 struct WriteHandle {
     id: String,
     principal: String,
+    session: Option<String>,
     is_opened_by_tool: bool,
     savepoints: Vec<String>,
     statement_count: u64,
@@ -285,6 +312,13 @@ struct WriteHandle {
 }
 
 impl WriteHandle {
+    fn lock_owner(&self) -> LockOwner {
+        LockOwner {
+            principal: self.principal.clone(),
+            session: self.session.clone(),
+        }
+    }
+
     fn describe(&self) -> HandleStatus {
         HandleStatus {
             id: self.id.clone(),
@@ -436,6 +470,7 @@ struct Lane {
     cursors: BTreeMap<String, Cursor>,
     next_cursor: u64,
     generation: u64,
+    keeps_locks: bool,
 }
 
 impl Lane {
@@ -450,6 +485,7 @@ impl Lane {
             is_in_read_transaction: false,
             cursors: BTreeMap::new(),
             next_cursor: 0,
+            keeps_locks: false,
         }
     }
 
@@ -535,6 +571,7 @@ struct Shared {
     handle_registry: std::sync::Mutex<HandleRegistry>,
     running: Arc<std::sync::Mutex<Running>>,
     ended: std::sync::Mutex<VecDeque<EndedHandle>>,
+    lock_news: std::sync::Mutex<VecDeque<LockNews>>,
     role: tokio::sync::OnceCell<RoleProfile>,
 }
 
@@ -690,6 +727,7 @@ impl Engine {
             handle_registry: std::sync::Mutex::new(HandleRegistry::default()),
             running,
             ended: std::sync::Mutex::new(VecDeque::new()),
+            lock_news: std::sync::Mutex::new(VecDeque::new()),
             role,
         };
         let engine = Self {
@@ -930,9 +968,7 @@ impl Engine {
         let session = lane.connection.session();
         let tracked = self.track(session)?;
         if lane.is_idle() {
-            session
-                .clean_up(self.timeout_plan(None).transaction_timeout)
-                .await?;
+            self.clean_session(lane).await?;
         }
         session.use_schema(&self.settings.schema.value).await?;
         Ok(tracked)
@@ -948,16 +984,27 @@ impl Engine {
         self.clean_up_lane(lane).await;
     }
 
+    async fn leave_write(&self, held: &mut HeldLane<'_>, owner: &LockOwner, sql: &str) {
+        if let Ok(lane) = held.view() {
+            lane.connection.session().expect_a_block();
+        }
+        self.settle_locks(held, owner, Some(sql)).await;
+    }
+
+    async fn clean_session(&self, lane: &Lane) -> Result<()> {
+        let session = lane.connection.session();
+        let timeout = self.timeout_plan(None).transaction_timeout;
+        if lane.keeps_locks {
+            return session.clean_up_and_list_locks(timeout).await.map(drop);
+        }
+        session.clean_up(timeout).await
+    }
+
     async fn clean_up_lane(&self, lane: &Lane) {
         if !lane.is_idle() {
             return;
         }
-        let cleaned = lane
-            .connection
-            .session()
-            .clean_up(self.timeout_plan(None).transaction_timeout)
-            .await;
-        if let Err(error) = cleaned {
+        if let Err(error) = self.clean_session(lane).await {
             tracing::debug!(%error, "the connection is cleaned before its next use");
         }
     }
@@ -1027,6 +1074,7 @@ impl Engine {
                 continue;
             };
             if held.is_lost() {
+                self.lose_locks(&mut held);
                 continue;
             }
             let lane = held.lane()?;
@@ -1096,7 +1144,9 @@ impl Engine {
     #[must_use]
     pub fn is_idle(&self) -> bool {
         let handle_registry = self.handle_registry();
-        handle_registry.open.is_empty() && handle_registry.cursors.is_empty()
+        handle_registry.open.is_empty()
+            && handle_registry.cursors.is_empty()
+            && handle_registry.lock_lanes.is_empty()
     }
 
     pub async fn close_cursor(&self, id: &str, principal: &str) -> Result<()> {
@@ -1249,12 +1299,13 @@ impl Engine {
 
     async fn begin(&self, principal: &str, is_opened_by_tool: bool) -> Result<HandleStatus> {
         self.room_for_a_handle(principal, is_opened_by_tool).await?;
-        let held = self.unbound_lane().await?;
+        let owner = LockOwner::of_the_call(principal);
+        let held = self.handle_lane_to_open(&owner).await?;
         let _tracked = self.enter(held.view()?).await?;
         if let Some(refusal) = self.handle_refusal(principal, is_opened_by_tool) {
             return Err(refusal);
         }
-        let handle = self.new_write_handle(principal, is_opened_by_tool);
+        let handle = self.new_write_handle(owner, is_opened_by_tool);
         let handle_status = handle.describe();
         self.handle_registry().open.insert(
             handle.id.clone(),
@@ -1282,13 +1333,14 @@ impl Engine {
         Ok(handle_status)
     }
 
-    fn new_write_handle(&self, principal: &str, is_opened_by_tool: bool) -> WriteHandle {
+    fn new_write_handle(&self, owner: LockOwner, is_opened_by_tool: bool) -> WriteHandle {
         let now = Instant::now();
         let lifetime = Some(self.settings.limits.transaction_timeout.value)
             .filter(|lifetime| !lifetime.is_zero());
         WriteHandle {
             id: new_handle_id(),
-            principal: principal.to_owned(),
+            principal: owner.principal,
+            session: owner.session,
             is_opened_by_tool,
             savepoints: Vec::new(),
             statement_count: 0,
@@ -1309,20 +1361,28 @@ impl Engine {
     }
 
     pub async fn commit(&self, id: &str, principal: &str) -> Result<HandleStatus> {
-        let held = self.handle_lane(id, principal).await?;
+        let mut held = self.handle_lane(id, principal).await?;
+        let owner = self.owner_of_handle(id, principal)?;
         let session = held.session()?;
         let tracked = self.track(session)?;
         let outcome = commit_block(session, self.commit_probe(), id).await;
         drop(tracked);
-        self.clean_up_lane(held.view()?).await;
+        self.settle_locks(&mut held, &owner, None).await;
         self.finish_handle(held, id, principal, HandleState::Committed, outcome)
     }
 
     pub async fn rollback(&self, id: &str, principal: &str) -> Result<HandleStatus> {
-        let held = self.handle_lane(id, principal).await?;
+        let mut held = self.handle_lane(id, principal).await?;
+        let owner = self.owner_of_handle(id, principal)?;
         let outcome = end_block(held.session()?).await;
-        self.clean_up_lane(held.view()?).await;
+        self.settle_locks(&mut held, &owner, None).await;
         self.finish_handle(held, id, principal, HandleState::RolledBack, outcome)
+    }
+
+    fn owner_of_handle(&self, id: &str, principal: &str) -> Result<LockOwner> {
+        self.handle_registry()
+            .open_for(id, principal)
+            .map(|open| open.handle.lock_owner())
     }
 
     fn finish_handle(
@@ -1448,10 +1508,11 @@ impl Engine {
         let _tracked = self.enter_write(held.view()?, sql, true).await?;
         report_backend_pid(&session.client, backend_pid).await;
         let call = timeout.map(|per_call| (Instant::now(), per_call));
-        let statement = timed(session, self.timeout_plan(timeout), true, || {
+        let mut statement = timed(session, self.timeout_plan(timeout), true, || {
             guarded_statement(&session.client, sql, caps)
         })
         .await;
+        self.note_session_locks(session, sql, &mut statement).await;
         self.note_statement(&held, id, principal, statement.is_ok(), call);
         statement
     }
@@ -1496,7 +1557,8 @@ impl Engine {
                 .run_in_handle(id, principal, sql, caps, timeout, backend_pid)
                 .await;
         }
-        let held = self.write_lane().await?;
+        let owner = LockOwner::of_the_call(principal);
+        let mut held = self.write_lane(&owner, sql).await?;
         let session = held.session()?;
         let _tracked = self.enter_write(held.view()?, sql, false).await?;
         report_backend_pid(&session.client, backend_pid).await;
@@ -1510,7 +1572,7 @@ impl Engine {
             caps,
         )
         .await;
-        self.leave(&held, sql).await;
+        self.leave_write(&mut held, &owner, sql).await;
         outcome
     }
 
@@ -1522,9 +1584,10 @@ impl Engine {
         handle: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<u64> {
-        let held = match handle {
+        let owner = LockOwner::of_the_call(principal);
+        let mut held = match handle {
             Some(id) => self.handle_lane(id, principal).await?,
-            None => self.write_lane().await?,
+            None => self.write_lane(&owner, sql).await?,
         };
         let session = held.session()?;
         let _tracked = self
@@ -1546,7 +1609,7 @@ impl Engine {
         .await;
         match handle {
             Some(id) => self.note_statement(&held, id, principal, copied_rows.is_ok(), call),
-            None => self.leave(&held, sql).await,
+            None => self.leave_write(&mut held, &owner, sql).await,
         }
         copied_rows
     }
@@ -1622,7 +1685,12 @@ impl Engine {
             lane.forget_state();
             return Ok(());
         }
-        rollback_all(lane).await
+        let keeps_locks = lane.keeps_locks;
+        let rolled_back = rollback_all(lane).await;
+        if keeps_locks {
+            held.close();
+        }
+        rolled_back
     }
 }
 
@@ -2803,7 +2871,21 @@ mod tests {
         assert!(eighteen.supports_returning_old_new());
         assert!(eighteen.supports_not_enforced_constraints());
         assert!(eighteen.supports_without_overlaps());
-        assert_eq!(eighteen.as_map().len(), 11);
+        assert!(!eighteen.supports_repack());
+        assert!(Features::from_version(190_000).supports_repack());
+        assert_eq!(eighteen.as_map().len(), 13);
+        for tested in SUPPORTED_MAJORS {
+            assert!(
+                Features::from_version(tested * 10_000)
+                    .version_warning("x")
+                    .is_none()
+            );
+        }
+        assert!(
+            Features::from_version(200_000)
+                .version_warning("20.0")
+                .is_some()
+        );
         assert!(Features::from_version(130_000).reports_commit_status());
         assert!(!Features::from_version(120_022).reports_commit_status());
     }
@@ -3031,6 +3113,7 @@ mod tests {
         WriteHandle {
             id: "h".to_owned(),
             principal: "p".to_owned(),
+            session: None,
             is_opened_by_tool: false,
             savepoints: Vec::new(),
             statement_count: 0,

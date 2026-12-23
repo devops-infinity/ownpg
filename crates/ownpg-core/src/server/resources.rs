@@ -287,14 +287,7 @@ impl Server {
                 Some(serde_json::json!({"uri": uri})),
             )
         })?;
-        let text = serde_json::to_string(&route.tool).map_err(|error| {
-            ErrorData::internal_error(format!("the guide could not be written: {error}"), None)
-        })?;
-        Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(text, uri.to_owned()).with_mime_type(MIME_TYPE),
-        ])
-        .with_ttl_ms(LIST_TTL_MS)
-        .with_cache_scope(CacheScope::Private))
+        guide_of(route, uri)
     }
 
     pub async fn read_resource_item(
@@ -361,6 +354,20 @@ impl Server {
         .with_ttl_ms(LIST_TTL_MS)
         .with_cache_scope(CacheScope::Private))
     }
+}
+
+pub(super) fn guide_of(
+    route: &crate::tools::Route,
+    uri: &str,
+) -> Result<ReadResourceResult, ErrorData> {
+    let text = serde_json::to_string(&route.tool).map_err(|error| {
+        ErrorData::internal_error(format!("the guide could not be written: {error}"), None)
+    })?;
+    Ok(ReadResourceResult::new(vec![
+        ResourceContents::text(text, uri.to_owned()).with_mime_type(MIME_TYPE),
+    ])
+    .with_ttl_ms(LIST_TTL_MS)
+    .with_cache_scope(CacheScope::Private))
 }
 
 fn resource_error(error: Error) -> ErrorData {

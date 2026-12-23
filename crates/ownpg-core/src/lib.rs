@@ -8,6 +8,8 @@ pub mod error;
 pub mod hash;
 pub mod identity;
 pub mod local_network;
+mod newer_syntax;
+pub mod notices;
 pub mod render;
 pub mod secrets;
 pub mod server;
@@ -16,6 +18,7 @@ pub mod skill;
 pub mod tool_specs;
 pub mod tool_summaries;
 pub mod tools;
+pub mod watched_file;
 
 pub use classify::statement_count;
 pub use config::{Environment, Mode, Settings};

@@ -10,12 +10,13 @@ use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
 use crate::config::describe::{SettingLine, describe};
 use crate::engine::Engine;
 use crate::error::{Error, Result};
+use crate::notices::{Problem, RunningCall, StoredNotices};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
 const HEALTH_DESCRIPTION: &str = "Summarize the health of the connected server and database: connection use against max_connections, the buffer cache hit ratio, the transaction ID age of the database against autovacuum_freeze_max_age, the longest running transaction, sessions idle in a transaction, invalid and unused indexes in the schema of the call, estimated bloat in the schema of the call, replication lag and inactive slots, and the database size. Each check carries a status of ok, warning, or critical with the measured value and a short explanation. Checks are listed in that fixed order.";
 
-const DOCTOR_DESCRIPTION: &str = "Report how this server is connected and configured: the target and transport, TLS state, server version, connected role and its attributes, database, schema, access mode, loaded tool groups, effective limits, the audit log path and a warning when an entry could not be written, open cursor handles, the feature map for this server version, and the absolute path and version of each PostgreSQL host program (pg_dump, pg_dumpall, pg_restore, pg_basebackup, pg_upgrade) or that it was not found. Secrets are never included.";
+const DOCTOR_DESCRIPTION: &str = "Report how this server is connected and configured: the target and transport, TLS state, server version, connected role and its attributes, database, schema, access mode, loaded tool groups, effective limits, the audit log path and a warning when an entry could not be written, problems: what fails, was damaged, lost, or cut off, and what works again, each with its code, level, effect, count, first and last time, who can fix it, and the remedy, open cursor handles, the feature map for this server version, and the absolute path and version of each PostgreSQL host program (pg_dump, pg_dumpall, pg_restore, pg_basebackup, pg_upgrade) or that it was not found. Secrets are never included. It answers from memory while the database is away. Problem codes: alert_rules.unreadable, audit_log.gone, audit_log.unwritten, audit_log.upkeep, backup.due, backup.folder_unreadable, backup_policy.damaged, caller_policy.unknown_tool, caller_policy.unreadable, database.unreachable, files.left_behind, http.unaccepted, internal.error, key_set.unreachable, lock.caller_gone, lock.lost, log_file.unwritten, login.warned, masking_rules.unreadable, metrics.unsent, problems.damaged, problems.unwritten, program.replaced, run_once.damaged, run_once.unwritten, saved_tables.old_form, server.start_failed, sessions.unreleased, settings.ignored, shutdown.unfinished, skill.not_installed, ssh.host_key_unrecorded, token_list.line_ignored, token_list.unreadable, traces.unsent, work.interrupted.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -494,6 +495,9 @@ pub struct DoctorReport {
     pub audit_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_warning: Option<String>,
+    pub problems: Vec<Problem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub running_calls: Vec<RunningCall>,
     pub open_cursor_count: usize,
     pub features: BTreeMap<String, bool>,
     pub host_programs: Vec<super::host::HostProgram>,
@@ -504,6 +508,7 @@ pub async fn doctor_report(
     engine: &Engine,
     audit_path: Option<&std::path::Path>,
     audit_warning: Option<String>,
+    notices: StoredNotices,
 ) -> Result<DoctorReport> {
     let details = engine.details();
     let settings = engine.settings();
@@ -576,6 +581,8 @@ pub async fn doctor_report(
         attempts,
         audit_path: audit_path.map(|path| path.display().to_string()),
         audit_warning,
+        problems: notices.problems,
+        running_calls: notices.running_calls,
         open_cursor_count: engine.open_cursors().len(),
         features: engine
             .features()
@@ -583,7 +590,7 @@ pub async fn doctor_report(
             .into_iter()
             .map(|(name, enabled)| (name.to_owned(), enabled))
             .collect(),
-        host_programs: super::host::program_report(settings).await,
+        host_programs: super::host::program_report(settings, engine.features().major()).await,
         version: crate::VERSION.to_owned(),
     })
 }
@@ -607,6 +614,9 @@ fn hide_local_paths(report: &mut DoctorReport) {
             program.path = Some(hidden.to_owned());
         }
     }
+    for problem in &mut report.problems {
+        problem.hide_local_folders();
+    }
 }
 
 pub fn doctor(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
@@ -616,6 +626,10 @@ pub fn doctor(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
             &context.engine,
             context.audit.path(),
             context.audit.warning(),
+            StoredNotices {
+                problems: context.notices.problems_for(&call.principal),
+                running_calls: context.notices.running_calls_of(&call.principal),
+            },
         )
         .await?;
         if context.transport == crate::audit::Transport::Http {
@@ -692,6 +706,26 @@ pub fn render_doctor(report: &DoctorReport) -> String {
     if let Some(warning) = &report.audit_warning {
         text.push_str(&format!("warning: {warning}\n"));
     }
+    if report.problems.is_empty() {
+        text.push_str("problems: none\n");
+    }
+    for problem in &report.problems {
+        text.push_str(&format!(
+            "{}: {}\n",
+            if problem.is_open {
+                "open problem"
+            } else {
+                "earlier problem"
+            },
+            problem.line()
+        ));
+    }
+    for running in &report.running_calls {
+        text.push_str(&format!(
+            "running since {}: {}\n",
+            running.since, running.what
+        ));
+    }
     text.push_str(&format!("open cursors: {}\n", report.open_cursor_count));
     let features: Vec<String> = report
         .features
@@ -702,7 +736,11 @@ pub fn render_doctor(report: &DoctorReport) -> String {
     for program in &report.host_programs {
         match (&program.path, &program.version) {
             (Some(path), Some(version)) => {
-                text.push_str(&format!("{}: {path} ({version})\n", program.name));
+                let note = program
+                    .note
+                    .as_ref()
+                    .map_or_else(String::new, |note| format!(", {note}"));
+                text.push_str(&format!("{}: {path} ({version}{note})\n", program.name));
             }
             (Some(path), None) => {
                 text.push_str(&format!(
@@ -758,10 +796,19 @@ mod tests {
             attempts: Vec::new(),
             audit_path: Some("/tmp/audit.jsonl".to_owned()),
             audit_warning,
+            problems: Vec::new(),
+            running_calls: Vec::new(),
             open_cursor_count: 0,
             features: BTreeMap::new(),
             host_programs: Vec::new(),
             version: "0.1.0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_guide_of_the_doctor_names_every_problem_code() {
+        for kind in crate::notices::KINDS {
+            assert!(DOCTOR_DESCRIPTION.contains(kind.code), "{}", kind.code);
         }
     }
 
@@ -784,6 +831,7 @@ mod tests {
             name: "pg_dump".to_owned(),
             path: Some("/opt/pg/bin/pg_dump".to_owned()),
             version: Some("18.6".to_owned()),
+            note: None,
         }];
         hide_local_paths(&mut shown);
         assert_eq!(shown.settings[0].text, "set");

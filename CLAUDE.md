@@ -18,7 +18,7 @@ This repository enforces its conventions locally, not in a hosted CI service. Ru
 
 ## Conventions this repository enforces
 
-- `scripts/install.sh`: build the release profile and install `ownpg` under `~/.local/bin`.
+- `scripts/install.sh`: build the release profile and install `ownpg` under `~/.local/bin`, with the agent skill, the shell completions, and the manual page. Without Rust, a C compiler, or libclang it installs the released file. It stops no running server and names each one that still runs the old program. `-- --gate` runs the gate first, and `-- --check` changes nothing.
 - `ownpg serve --database app --user app_reader`: run the MCP server over stdio; add `--http` for Streamable HTTP.
 - `cargo fmt --all -- --check`: formatting.
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: lint, denying every warning.

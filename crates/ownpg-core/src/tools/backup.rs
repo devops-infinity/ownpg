@@ -108,24 +108,30 @@ impl BackupCheck {
     }
 }
 
-fn recursive_size(path: &Path, depth: u32) -> u64 {
+fn recursive_size(path: &Path, depth: u32, unread: &mut usize) -> u64 {
     if depth > DIRECTORY_WALK_DEPTH {
+        *unread += 1;
         return 0;
     }
     let Ok(directory_entries) = std::fs::read_dir(path) else {
+        *unread += 1;
         return 0;
     };
     let mut total_bytes = 0_u64;
     for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
         let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
+            *unread += 1;
             continue;
         };
         if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {
-            total_bytes =
-                total_bytes.saturating_add(recursive_size(&directory_entry.path(), depth + 1));
+            total_bytes = total_bytes.saturating_add(recursive_size(
+                &directory_entry.path(),
+                depth + 1,
+                unread,
+            ));
         } else {
             total_bytes = total_bytes.saturating_add(metadata.len());
         }
@@ -175,19 +181,28 @@ pub(crate) fn list_backups(
         })?;
     let mut backup_entries = Vec::new();
     let mut total_bytes = 0_u64;
-    for directory_entry in directory_entries.filter_map(std::result::Result::ok) {
+    let mut unread = 0;
+    for directory_entry in directory_entries {
+        let Ok(directory_entry) = directory_entry else {
+            unread += 1;
+            continue;
+        };
         let name = directory_entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name.ends_with(super::host::PARTIAL_SUFFIX) {
             continue;
         }
         let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
+            unread += 1;
             continue;
         };
         if metadata.file_type().is_symlink() {
             continue;
         }
         let (kind, size) = if metadata.is_dir() {
-            ("directory", recursive_size(&directory_entry.path(), 0))
+            (
+                "directory",
+                recursive_size(&directory_entry.path(), 0, &mut unread),
+            )
         } else {
             ("file", metadata.len())
         };
@@ -225,6 +240,18 @@ pub(crate) fn list_backups(
         format!("{skipped} more item(s) are in output_dir and not shown")
     } else {
         String::new()
+    };
+    let note = if unread > 0 {
+        let missing = format!(
+            "{unread} item(s) could not be read, so they are missing in the list or in the sizes"
+        );
+        if note.is_empty() {
+            missing
+        } else {
+            format!("{note}; {missing}")
+        }
+    } else {
+        note
     };
     Ok(BackupListing {
         directory: directory.display().to_string(),
@@ -326,8 +353,11 @@ fn physical_backup(path: &Path) -> BackupCheck {
 pub fn backup_list(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = super::host::output_dir(&call)?;
-        let due_after = super::backup_lifecycle::read_policy(&call.settings().paths.data_dir)?
-            .map(|policy| policy.due_after_seconds());
+        let due_after = super::backup_lifecycle::read_policy(
+            &call.settings().paths.data_dir,
+            &call.context.notices,
+        )?
+        .map(|policy| policy.due_after_seconds());
         let listing =
             super::off_the_runtime(move || list_backups(&directory, LIST_CAP, due_after)).await??;
         let text = listing.render();

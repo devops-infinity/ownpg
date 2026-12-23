@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -11,11 +12,16 @@ use serde_json::json;
 use super::change::{self, AddedReport, WithChange, next_call};
 use super::host::connect_to;
 use super::new_database::drop_after_failure;
+use super::run_once::unix_seconds;
 use super::{
     AuditFacts, Call, DIRECTORY_WALK_DEPTH, Outcome, Route, ToolOutput, route, tail_lines,
     write_private_json,
 };
-use crate::error::{Error, Result};
+use crate::config::Settings;
+use crate::error::{Error, Result, cause_chain};
+use crate::notices::{
+    BACKUP, BACKUP_FOLDER, BACKUP_POLICY, MovedAside, NoticeBoard, NoticeCall, move_aside,
+};
 use crate::render::{append_indented_lines, quote_identifier, quote_literal};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
@@ -249,24 +255,112 @@ fn policy_path(data_dir: &Path) -> PathBuf {
     data_dir.join(POLICY_FILE)
 }
 
-pub(crate) fn has_policy(data_dir: &Path) -> bool {
-    !matches!(read_policy(data_dir), Ok(None))
+pub(crate) fn has_policy(data_dir: &Path, notices: &NoticeBoard) -> bool {
+    !matches!(read_policy(data_dir, notices), Ok(None))
 }
 
-pub(super) fn read_policy(data_dir: &Path) -> Result<Option<BackupPolicy>> {
+pub(super) fn read_policy(data_dir: &Path, notices: &NoticeBoard) -> Result<Option<BackupPolicy>> {
     let path = policy_path(data_dir);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(Error::ConfigUnreadable { path, source }),
     };
-    let policy =
-        serde_json::from_slice::<BackupPolicy>(&bytes).map_err(|error| Error::ConfigInvalid {
-            setting: "backup-policy".to_owned(),
-            value: path.display().to_string(),
-            detail: error.to_string(),
-        })?;
-    Ok(Some(policy))
+    match serde_json::from_slice::<BackupPolicy>(&bytes) {
+        Ok(policy) => {
+            notices.recovered(&BACKUP_POLICY, "a backup policy that can be read is stored");
+            Ok(Some(policy))
+        }
+        Err(error) => {
+            let moved = move_aside(&path, unix_seconds());
+            if moved != MovedAside::Gone {
+                notices.happened(
+                    BACKUP_POLICY
+                        .report(&format!(
+                            "the backup policy was damaged ({error}) and {}; no policy counts until a new one is stored",
+                            moved.describe(&path)
+                        ))
+                        .offering(NoticeCall::new(
+                            tool_specs::PG_BACKUP_POLICY_SET.name,
+                            &json!({"schedule_hours": 24, "keep": 7, "format": "custom"}),
+                            "writes the policy anew; put your own numbers in",
+                        )),
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn remind_of_a_backup(settings: &Settings, notices: &NoticeBoard) {
+    let unreadable = |what: &str, cause: &str| {
+        notices.failing(BACKUP_FOLDER.report(what).because(cause));
+    };
+    let policy = match read_policy(&settings.paths.data_dir, notices) {
+        Ok(Some(policy)) => policy,
+        Ok(None) => {
+            notices.recovered(
+                &BACKUP,
+                "no backup policy is stored any more, so nothing is due",
+            );
+            notices.recovered(&BACKUP_FOLDER, "no backup policy is stored any more");
+            return;
+        }
+        Err(error) => {
+            unreadable(
+                "the stored backup policy cannot be read",
+                &cause_chain(&error).join(": "),
+            );
+            return;
+        }
+    };
+    let Some(directory) = settings.output_dir.as_ref().map(|folder| &folder.value) else {
+        return;
+    };
+    let database = &settings.database.value;
+    let newest = match super::backup::list_backups(directory, super::LIST_CAP, None) {
+        Ok(listing) => listing.newest_seconds_ago,
+        Err(_) if !directory.exists() => None,
+        Err(error) => {
+            unreadable(
+                "the backup folder cannot be read",
+                &cause_chain(&error).join(": "),
+            );
+            return;
+        }
+    };
+    notices.recovered(
+        &BACKUP_FOLDER,
+        "the backup policy and its folder can be read again",
+    );
+    let cause = match newest {
+        Some(age) if age < policy.due_after_seconds() => {
+            notices.recovered(
+                &BACKUP,
+                &format!("the database {database} has a fresh backup"),
+            );
+            return;
+        }
+        Some(age) => format!(
+            "the newest backup is {} hours old, and the policy wants one every {}",
+            age.div_euclid(3_600),
+            policy.schedule_hours
+        ),
+        None => format!(
+            "there is no backup yet, and the policy wants one every {} hours",
+            policy.schedule_hours
+        ),
+    };
+    notices.failing(
+        BACKUP
+            .report(&format!("a backup of the database {database} is due"))
+            .because(&cause)
+            .offering(NoticeCall::new(
+                tool_specs::PG_BACKUP_RUN.name,
+                &json!({}),
+                "takes the backup under the stored policy",
+            )),
+    );
 }
 
 fn backup_file_name(epoch: u128) -> String {
@@ -422,15 +516,16 @@ pub fn policy(call: Call, args: PolicySetArgs) -> BoxFuture<'static, Outcome> {
             }
         })?;
         let path = policy_path(&data_dir);
-        let old_policy = read_policy(&data_dir).ok().flatten();
+        let notices = Arc::clone(&call.context.notices);
+        let old_policy = read_policy(&data_dir, &notices).ok().flatten();
         write_private_json(&path, &backup_policy, "backup policy")?;
         let payload = PolicySet {
             file: path.display().to_string(),
             policy: backup_policy,
         };
         let text = payload.render();
-        let is_stored =
-            read_policy(&data_dir).is_ok_and(|stored| stored.as_ref() == Some(&payload.policy));
+        let is_stored = read_policy(&data_dir, &notices)
+            .is_ok_and(|stored| stored.as_ref() == Some(&payload.policy));
         let outcome = Ok(ToolOutput::structured(&payload, text)?
             .with_facts(AuditFacts {
                 operation: Some("policy_set".to_owned()),
@@ -474,7 +569,7 @@ pub fn status(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Ou
             super::backup::list_backups(&directory, super::LIST_CAP, None)
         })
         .await??;
-        let policy = read_policy(&call.settings().paths.data_dir)?;
+        let policy = read_policy(&call.settings().paths.data_dir, &call.context.notices)?;
         let due = policy
             .as_ref()
             .is_some_and(|policy| match listing.newest_seconds_ago {
@@ -518,7 +613,7 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let mut notes = super::masking::file_notes(&call);
         let directory = super::host::output_dir(&call)?;
-        let policy = read_policy(&call.settings().paths.data_dir)?;
+        let policy = read_policy(&call.settings().paths.data_dir, &call.context.notices)?;
         let format = match &policy {
             Some(policy) => policy.format.clone(),
             None => DEFAULT_FORMAT.to_owned(),
@@ -928,7 +1023,7 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
             Err(error) => return Err(drop_after_failure(&call, &scratch, error.into()).await),
         };
         let dropped = drop_scratch(&call, &scratch).await;
-        let is_withheld = super::masking::may_hide_something(&call.settings().paths.data_dir);
+        let is_withheld = super::masking::may_hide_something(&call);
         let payload = Rehearsal {
             file: path.display().to_string(),
             scratch_database: scratch,
@@ -1016,11 +1111,13 @@ pub fn routes() -> Result<Vec<Route>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notices::ProblemLevel;
 
     #[test]
     fn a_policy_round_trips_through_the_data_dir() {
         let directory = tempfile::tempdir().unwrap();
-        assert_eq!(read_policy(directory.path()).unwrap(), None);
+        let notices = NoticeBoard::in_memory();
+        assert_eq!(read_policy(directory.path(), &notices).unwrap(), None);
         let policy = BackupPolicy {
             schedule_hours: 6,
             keep: 14,
@@ -1028,16 +1125,71 @@ mod tests {
         };
         let path = policy_path(directory.path());
         write_private_json(&path, &policy, "backup policy").unwrap();
-        assert_eq!(read_policy(directory.path()).unwrap(), Some(policy));
+        assert_eq!(
+            read_policy(directory.path(), &notices).unwrap(),
+            Some(policy)
+        );
     }
 
     #[test]
-    fn a_malformed_policy_is_a_config_invalid_error() {
+    fn a_damaged_policy_is_set_aside_and_told_and_none_counts() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(policy_path(directory.path()), b"{ not json").unwrap();
-        let error = read_policy(directory.path()).unwrap_err();
-        assert_eq!(error.id(), crate::error::ErrorId::ConfigInvalid);
-        assert!(error.to_string().contains("backup-policy"));
+        let notices = NoticeBoard::in_memory();
+        assert_eq!(read_policy(directory.path(), &notices).unwrap(), None);
+        assert!(!policy_path(directory.path()).exists());
+        let told = notices.take_news_for("ana", &[]);
+        assert!(
+            told[0].message.contains("backup-policy.damaged-"),
+            "{told:?}"
+        );
+        write_policy(directory.path());
+        assert!(read_policy(directory.path(), &notices).unwrap().is_some());
+        assert_eq!(
+            notices.take_news_for("ana", &[])[0].level,
+            ProblemLevel::Recovered
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    fn write_policy(data_dir: &Path) {
+        std::fs::write(
+            policy_path(data_dir),
+            r#"{"schedule_hours": 24, "keep": 2, "format": "custom"}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_is_a_problem_and_never_the_end_of_a_due_backup() {
+        let folder = tempfile::tempdir().unwrap();
+        let env = crate::config::Environment::default().with_var("OWNPG_DATABASE", "app");
+        let paths = crate::config::AppPaths::from_base(
+            folder.path().join("config"),
+            folder.path().join("data"),
+        );
+        let sources = crate::config::Sources {
+            env: &env,
+            paths,
+            keychain: None,
+        };
+        let (settings, _) =
+            crate::config::resolve(crate::config::FlagLayer::default(), sources).unwrap();
+        let data_dir = &settings.paths.data_dir;
+        std::fs::create_dir_all(data_dir).unwrap();
+        write_policy(data_dir);
+        let notices = NoticeBoard::in_memory();
+        remind_of_a_backup(&settings, &notices);
+        assert!(notices.is_failing(&BACKUP));
+        std::fs::remove_file(policy_path(data_dir)).unwrap();
+        std::fs::create_dir(policy_path(data_dir)).unwrap();
+        remind_of_a_backup(&settings, &notices);
+        assert!(notices.is_failing(&BACKUP), "the backup is still due");
+        assert!(notices.is_failing(&BACKUP_FOLDER));
+        std::fs::remove_dir(policy_path(data_dir)).unwrap();
+        write_policy(data_dir);
+        remind_of_a_backup(&settings, &notices);
+        assert!(!notices.is_failing(&BACKUP_FOLDER));
     }
 
     #[test]

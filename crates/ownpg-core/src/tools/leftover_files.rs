@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::DIRECTORY_WALK_DEPTH;
 use crate::config::Settings;
+use crate::notices::file_name_of;
 
 pub(crate) const PASSWORD_PREFIX: &str = "ownpg-pgpass-";
 pub(crate) const RESTORE_PREFIX: &str = "ownpg-restore-";
@@ -67,10 +68,8 @@ pub(crate) fn is_abandoned(path: &Path) -> bool {
     is_older_than(path, MIN_QUIET_TIME) && has_no_owner(path)
 }
 
-pub(crate) fn remove(path: &Path) {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return;
-    };
+pub(crate) fn remove(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
     let removed = if metadata.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
@@ -80,7 +79,9 @@ pub(crate) fn remove(path: &Path) {
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::warn!(%error, path = %path.display(), "a file of an earlier run could not be removed");
+        return Some(format!("{}: {error}", file_name_of(path)));
     }
+    None
 }
 
 fn leftovers_in(directory: &Path, is_ours: impl Fn(&str) -> bool) -> Vec<PathBuf> {
@@ -98,7 +99,7 @@ fn leftovers_in(directory: &Path, is_ours: impl Fn(&str) -> bool) -> Vec<PathBuf
         .collect()
 }
 
-pub(crate) fn sweep_secrets(directory: &Path) {
+pub(crate) fn sweep_secrets(directory: &Path) -> Vec<String> {
     let is_ours = |name: &str| {
         [
             PASSWORD_PREFIX,
@@ -110,26 +111,33 @@ pub(crate) fn sweep_secrets(directory: &Path) {
         .iter()
         .any(|prefix| name.starts_with(prefix))
     };
-    for path in leftovers_in(directory, is_ours) {
-        tracing::info!(path = %path.display(), "removing a temporary file that an earlier run left behind");
-        remove(&path);
-    }
+    leftovers_in(directory, is_ours)
+        .iter()
+        .filter_map(|path| {
+            tracing::info!(path = %path.display(), "removing a temporary file that an earlier run left behind");
+            remove(path)
+        })
+        .collect()
 }
 
-pub(crate) fn sweep_partials(directory: &Path) {
+pub(crate) fn sweep_partials(directory: &Path) -> Vec<String> {
     let is_partial = |name: &str| name.ends_with(super::host::PARTIAL_SUFFIX);
-    for path in leftovers_in(directory, is_partial) {
-        tracing::info!(path = %path.display(), "removing a partial output left by an earlier run");
-        remove(&path);
-    }
+    leftovers_in(directory, is_partial)
+        .iter()
+        .filter_map(|path| {
+            tracing::info!(path = %path.display(), "removing a partial output left by an earlier run");
+            remove(path)
+        })
+        .collect()
 }
 
-pub(crate) fn sweep_everything(settings: &Settings) {
-    sweep_secrets(&settings.paths.data_dir);
+pub(crate) fn sweep_everything(settings: &Settings) -> Vec<String> {
+    let mut left = sweep_secrets(&settings.paths.data_dir);
     if let Some(output) = &settings.output_dir {
-        sweep_secrets(&output.value);
-        sweep_partials(&output.value);
+        left.extend(sweep_secrets(&output.value));
+        left.extend(sweep_partials(&output.value));
     }
+    left
 }
 
 #[cfg(test)]

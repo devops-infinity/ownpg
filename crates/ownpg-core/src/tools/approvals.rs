@@ -17,7 +17,7 @@ const DESCRIPTION: &str = "Request, decide, or list an approval in the schema's 
 pub(super) const APPROVALS_TABLE: &str = "ownpg_approvals";
 const ROW_COLUMNS: &str = "id::text, subject::text, state::text, note::text, requested_by::text, decided_by::text, requested_at::text, decided_at::text, checksum::text";
 const SHA256_HEX_CHARS: usize = 64;
-const LIST_LIMIT: u32 = 200;
+const LIST_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +67,8 @@ pub struct ApprovalResult {
     pub requested_at: Option<String>,
     pub decided_at: Option<String>,
     pub approvals: Vec<ApprovalRow>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 impl ApprovalResult {
@@ -97,6 +99,11 @@ impl ApprovalResult {
                 row.requested_at.as_deref().unwrap_or(""),
                 row.decided_at.as_deref().unwrap_or(""),
                 row.checksum
+            ));
+        }
+        if self.truncated {
+            text.push_str(&format!(
+                "only the newest {LIST_LIMIT} approvals are shown; older ones are in {APPROVALS_TABLE}\n"
             ));
         }
         text
@@ -240,6 +247,7 @@ fn row_answer(operation: &str, row: ApprovalRow) -> Outcome {
         requested_at: row.requested_at,
         decided_at: row.decided_at,
         approvals: Vec::new(),
+        truncated: false,
     };
     let text = answer.render();
     Ok(ToolOutput::structured(&answer, text)?
@@ -478,12 +486,14 @@ async fn list_approvals(call: &Call, qualified: Option<&str>) -> Outcome {
     let mut approvals = Vec::new();
     if let Some(qualified) = qualified {
         let sql = format!(
-            "SELECT {ROW_COLUMNS} FROM {qualified} ORDER BY requested_at DESC LIMIT {LIST_LIMIT}"
+            "SELECT {ROW_COLUMNS} FROM {qualified} ORDER BY requested_at DESC LIMIT {LIST_LIMIT} + 1"
         );
         for row in call.engine().catalog_rows(&sql, &[]).await? {
             approvals.push(read_row(&row)?);
         }
     }
+    let truncated = approvals.len() > LIST_LIMIT;
+    approvals.truncate(LIST_LIMIT);
     let answer = ApprovalResult {
         id: String::new(),
         subject: String::new(),
@@ -492,6 +502,7 @@ async fn list_approvals(call: &Call, qualified: Option<&str>) -> Outcome {
         requested_at: None,
         decided_at: None,
         approvals,
+        truncated,
     };
     let text = answer.render();
     Ok(ToolOutput::structured(&answer, text)?.into())
@@ -734,6 +745,7 @@ mod tests {
             requested_at: row.requested_at.clone(),
             decided_at: row.decided_at.clone(),
             approvals: Vec::new(),
+            truncated: false,
         };
         let text = single.render();
         assert!(text.contains("a1\t0001_init\tapproved"), "{text}");
@@ -746,6 +758,7 @@ mod tests {
             requested_at: None,
             decided_at: None,
             approvals: vec![row],
+            truncated: false,
         };
         let text = listing.render();
         assert!(text.contains("1 approvals"), "{text}");

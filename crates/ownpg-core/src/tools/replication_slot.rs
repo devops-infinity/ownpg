@@ -101,6 +101,9 @@ fn list_sql(major: i32) -> String {
             "s.inactive_since::text",
         ]);
     }
+    if major >= 19 {
+        columns.push("s.slotsync_skip_reason");
+    }
     format!(
         "SELECT {} FROM pg_catalog.pg_replication_slots s WHERE $1 = '' OR s.slot_name = $1 ORDER BY s.slot_name",
         columns.join(", ")
@@ -170,14 +173,11 @@ pub(super) async fn create_logical_slot(
     }
 }
 
-pub(super) async fn try_drop_slot(call: &Call, name: &str) {
-    if let Err(error) = call
-        .engine()
+pub(super) async fn try_drop_slot(call: &Call, name: &str) -> Result<()> {
+    call.engine()
         .run_write(&drop_sql(name), call.caps(1), &call.principal, None, false)
         .await
-    {
-        tracing::warn!(%error, slot = name, "the slot of a failed subscription is still there");
-    }
+        .map(drop)
 }
 
 async fn replication_privilege(call: &Call) -> RequiredPrivilege {

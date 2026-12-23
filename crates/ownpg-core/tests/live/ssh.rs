@@ -80,11 +80,10 @@ struct RunningBastion {
 async fn start_bastion(client_key: PublicKey) -> RunningBastion {
     let host_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
     let host_public_key = host_key.public_key().clone();
-    let config = Arc::new(server::Config {
-        keys: vec![host_key],
-        auth_rejection_time: std::time::Duration::from_millis(10),
-        ..server::Config::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![host_key];
+    config.auth_rejection_time = std::time::Duration::from_millis(10);
+    let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
@@ -595,4 +594,190 @@ async fn a_statement_running_through_a_tunnel_can_be_cancelled() {
         Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[cfg(unix)]
+struct RealServer {
+    port: u16,
+    known_hosts: PathBuf,
+    client_config: PathBuf,
+    process: std::process::Child,
+}
+
+#[cfg(unix)]
+impl Drop for RealServer {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[cfg(unix)]
+fn make_key(path: &std::path::Path, kind: &str, bits: &str, passphrase: &str) {
+    let made = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", kind, "-b", bits, "-N", passphrase, "-f"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success(), "{kind} {bits}");
+}
+
+#[cfg(unix)]
+async fn start_real_server(folder: &std::path::Path, keys: &[PathBuf]) -> Option<RealServer> {
+    let program = [
+        "/usr/sbin/sshd",
+        "/usr/local/sbin/sshd",
+        "/opt/homebrew/sbin/sshd",
+    ]
+    .into_iter()
+    .find(|program| std::path::Path::new(program).is_file())?;
+    let host_key = folder.join("host_key");
+    make_key(&host_key, "ed25519", "256", "");
+    let public_key = |path: &PathBuf| std::fs::read_to_string(path.with_extension("pub")).unwrap();
+    let authorized: String = keys.iter().map(public_key).collect();
+    std::fs::write(folder.join("authorized"), authorized).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = folder.join("sshd_config");
+    std::fs::write(
+        &config,
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile none\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAllowTcpForwarding yes\n",
+            host_key.display(),
+            folder.join("authorized").display()
+        ),
+    )
+    .unwrap();
+    let process = std::process::Command::new(program)
+        .args(["-D", "-e", "-f"])
+        .arg(&config)
+        .stderr(std::fs::File::create(folder.join("sshd.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let known_hosts = folder.join("known_hosts");
+    std::fs::write(
+        &known_hosts,
+        format!("[127.0.0.1]:{port} {}", public_key(&host_key)),
+    )
+    .unwrap();
+    let client_config = folder.join("client_config");
+    std::fs::write(&client_config, "Host *\n  IdentitiesOnly yes\n").unwrap();
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Some(RealServer {
+        port,
+        known_hosts,
+        client_config,
+        process,
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ecdsa_keys_sign_in_on_their_own_and_rsa_keys_through_the_ssh_program() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let Ok(user) = std::env::var("USER") else {
+        return;
+    };
+    if !support::requires_tcp_host(&scratch.host) {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let kinds = [
+        ("ecdsa", "256", ""),
+        ("ecdsa", "384", ""),
+        ("ecdsa", "521", "a phrase"),
+        ("rsa", "3072", ""),
+        ("rsa", "3072", "a phrase"),
+    ];
+    let keys: Vec<PathBuf> = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, (kind, bits, passphrase))| {
+            let path = folder.path().join(format!("key{index}"));
+            make_key(&path, kind, bits, passphrase);
+            path
+        })
+        .collect();
+    let Some(server) = start_real_server(folder.path(), &keys).await else {
+        eprintln!("sshd is not installed; the test of the key types is skipped");
+        return;
+    };
+    for ((kind, bits, passphrase), key) in kinds.iter().zip(&keys) {
+        let mut file = ProfileFile::default();
+        file.profiles.insert(
+            "tunnel".to_owned(),
+            ProfileEntry {
+                database: Some(scratch.database.clone()),
+                host: Some(scratch.host.clone()),
+                port: Some(scratch.port),
+                user: Some(scratch.user.clone()),
+                ssh: Some(SshEntry {
+                    host: "127.0.0.1".to_owned(),
+                    port: Some(server.port),
+                    user: Some(user.clone()),
+                    key_file: Some(key.clone()),
+                    agent: Some(false),
+                    known_hosts: Some(server.known_hosts.clone()),
+                    config_file: Some(server.client_config.clone()),
+                    password_env: (!passphrase.is_empty()).then(|| "KEY_PHRASE".to_owned()),
+                    ..SshEntry::default()
+                }),
+                ..ProfileEntry::default()
+            },
+        );
+        file.save(&scratch.paths.config_file).unwrap();
+        let env = Environment::new(
+            BTreeMap::from([("KEY_PHRASE".to_owned(), (*passphrase).to_owned())]),
+            None,
+            Some(user.clone()),
+        );
+        let settings = resolve(
+            FlagLayer {
+                profile: Some("tunnel".to_owned()),
+                ..FlagLayer::default()
+            },
+            Sources {
+                env: &env,
+                paths: scratch.paths.clone(),
+                keychain: None,
+            },
+        )
+        .unwrap()
+        .0;
+        let what = format!("{kind} {bits}, passphrase {}", !passphrase.is_empty());
+        let session = Connector::new(Arc::new(settings))
+            .connect()
+            .await
+            .unwrap_or_else(|error| {
+                let log = std::fs::read_to_string(folder.path().join("sshd.log"));
+                panic!("{what}: {error}\n{}", log.unwrap_or_default())
+            });
+        let target = &session.details.target;
+        assert_eq!(
+            target.contains("(system ssh)"),
+            *kind == "rsa",
+            "{what}: {target}"
+        );
+        let one: i32 = session
+            .client
+            .query_one("SELECT 1", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(one, 1, "{what}");
+        session.canceller().cancel().await.unwrap();
+    }
 }

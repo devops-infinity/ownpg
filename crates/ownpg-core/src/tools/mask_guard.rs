@@ -82,8 +82,8 @@ fn is_star(column: &Value) -> bool {
 }
 
 pub(super) fn parse(sql: &str) -> Option<Value> {
-    let parsed = pg_query::parse(sql, 0).ok()?;
-    serde_json::to_value(&parsed.protobuf).ok()
+    let parsed = crate::newer_syntax::parse(sql).ok()?;
+    serde_json::to_value(&parsed.result.protobuf).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

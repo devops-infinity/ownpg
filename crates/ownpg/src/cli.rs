@@ -1,5 +1,7 @@
 use std::ffi::OsString;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
@@ -708,7 +710,7 @@ const fn usage_code(kind: ErrorKind) -> &'static str {
     }
 }
 
-fn stop(error: &clap::Error) -> ! {
+fn stop(error: &clap::Error, arguments: &[OsString]) -> ExitCode {
     let is_help = matches!(
         error.kind(),
         ErrorKind::DisplayHelp
@@ -721,20 +723,36 @@ fn stop(error: &clap::Error) -> ! {
         let mut page = ui::Page::new(ui::width(Stream::Stderr));
         page.error(&ui::usage_problem(error, usage_code(error.kind())));
         ui::note(&page.finish());
+        if was_started_by_a_client(arguments) {
+            crate::serve::answer_a_wrong_command_line(&ui::usage_problem(
+                error,
+                usage_code(error.kind()),
+            ));
+        }
     }
-    std::process::exit(error.exit_code())
+    u8::try_from(error.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
+fn was_started_by_a_client(arguments: &[OsString]) -> bool {
+    let words = || arguments.iter().skip(1);
+    let is_serve = words().next().is_none_or(|first| {
+        first == "serve" || first.to_str().is_some_and(|word| word.starts_with('-'))
+    });
+    is_serve
+        && !words().any(|word| word == "--http")
+        && !std::io::stdin().is_terminal()
+        && !std::io::stdout().is_terminal()
 }
 
 impl Cli {
-    #[must_use]
-    pub(crate) fn parse_args() -> Self {
+    pub(crate) fn parse_args() -> Result<Self, ExitCode> {
         let arguments: Vec<OsString> = std::env::args_os().collect();
         let requested = ui::requested_color(&arguments);
         ui::choose_color(requested, |name| std::env::var(name).ok()).write_global();
         command(ui::width(Stream::Stdout))
-            .try_get_matches_from(arguments)
+            .try_get_matches_from(&arguments)
             .and_then(|matches| Self::from_typed(&matches))
-            .unwrap_or_else(|error| stop(&error))
+            .map_err(|error| stop(&error, &arguments))
     }
 
     fn from_typed(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {

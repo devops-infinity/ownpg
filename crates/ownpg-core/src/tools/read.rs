@@ -395,6 +395,9 @@ pub struct ExplainArgs {
     #[schemars(description = "Add planner memory use (PostgreSQL 17 and later).")]
     pub memory: bool,
     #[serde(default)]
+    #[schemars(description = "Add asynchronous I/O (PostgreSQL 19 and later, needs analyze).")]
+    pub io: bool,
+    #[serde(default)]
     #[schemars(
         description = "Measure output serialization (PostgreSQL 17 and later, needs analyze)."
     )]
@@ -456,6 +459,10 @@ fn explain_options(args: &ExplainArgs, server_version_num: i32) -> Result<String
     if args.memory {
         needs("memory", 170_000, "MEMORY", 17)?;
         options.push("MEMORY".to_owned());
+    }
+    if args.io {
+        needs("io", 190_000, "IO", 19)?;
+        options.push("IO".to_owned());
     }
     match args.serialize {
         SerializeMode::None => {}
@@ -630,6 +637,7 @@ fn with_written_options(
             "wal" => &mut args.wal,
             "generic_plan" => &mut args.generic_plan,
             "memory" => &mut args.memory,
+            "io" => &mut args.io,
             "serialize" => {
                 args.serialize = match option_text.map(str::to_lowercase).as_deref() {
                     None | Some("text") => SerializeMode::Text,

@@ -23,13 +23,26 @@ use crate::ui::Problem;
 
 fn main() -> ExitCode {
     install_panic_hook();
-    let args = Cli::parse_args();
-    ExitCode::from(app::run(args).code())
+    let args = match Cli::parse_args() {
+        Ok(args) => args,
+        Err(exit_code) => return exit_code,
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app::run(args))) {
+        Ok(class) => ExitCode::from(class.code()),
+        Err(panic) => {
+            ownpg_core::notices::save_what_waits();
+            std::panic::resume_unwind(panic)
+        }
+    }
 }
 
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_details| {
+        let place = panic_details.location().map_or_else(String::new, |place| {
+            format!("{}:{}", place.file(), place.line())
+        });
+        ownpg_core::notices::note_internal_error(&place);
         let has_backtrace = backtrace_requested();
         tracing::error!(panic = %panic_details, "ownpg stopped unexpectedly; this is a bug");
         output::tell(|page| page.error(&panic_problem(panic_details, has_backtrace)));

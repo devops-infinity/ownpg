@@ -329,12 +329,14 @@ async fn rows_and_upkeep_tell_what_happened_and_what_comes_next() {
     )
     .await;
     assert_eq!(loaded["rows_loaded"], 1, "{loaded}");
-    forward(
-        &rig,
-        "pg_merge",
-        json!({"table": "t", "rows": [{"id": 3, "a": 9}], "match_on": ["id"]}),
-    )
-    .await;
+    if scratch.major().await >= 15 {
+        forward(
+            &rig,
+            "pg_merge",
+            json!({"table": "t", "rows": [{"id": 3, "a": 9}], "match_on": ["id"]}),
+        )
+        .await;
+    }
     let handle = forward(&rig, "pg_transaction", json!({"operation": "begin"})).await;
     let handle = handle["handle"]["id"].as_str().unwrap().to_owned();
     let deleted = forward(

@@ -6,12 +6,16 @@ use std::time::Duration;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, MeterProvider as _};
 use opentelemetry_otlp::{Protocol, WithExportConfig};
-use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::metrics::data::ResourceMetrics;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use serde::Serialize;
 
 use crate::audit::{Decision, Sink};
 use crate::engine::Engine;
 use crate::error::{Error, Result};
+use crate::notices::{METRICS_EXPORT, NoticeBoard};
 
 pub const EXPORT_INTERVAL: Duration = Duration::from_secs(30);
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,6 +27,40 @@ pub struct Metrics {
     http_rejections: Counter<u64>,
     duration: Histogram<f64>,
     open_handles: Arc<AtomicU64>,
+}
+
+struct NotedExporter {
+    exporter: opentelemetry_otlp::MetricExporter,
+    notices: Arc<NoticeBoard>,
+}
+
+impl PushMetricExporter for NotedExporter {
+    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        let sent = self.exporter.export(metrics).await;
+        match &sent {
+            Ok(()) => self
+                .notices
+                .recovered(&METRICS_EXPORT, "the metrics reach their collector again"),
+            Err(error) => self.notices.failing(
+                METRICS_EXPORT
+                    .report("the metrics do not reach their collector")
+                    .because(&error.to_string()),
+            ),
+        }
+        sent
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.exporter.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.exporter.shutdown_with_timeout(timeout)
+    }
+
+    fn temporality(&self) -> Temporality {
+        self.exporter.temporality()
+    }
 }
 
 impl std::fmt::Debug for Metrics {
@@ -42,7 +80,12 @@ impl Metrics {
         }
     }
 
-    pub fn start(endpoint: &str, audit: Arc<Sink>, engine: Arc<Engine>) -> Result<Self> {
+    pub fn start(
+        endpoint: &str,
+        audit: Arc<Sink>,
+        engine: Arc<Engine>,
+        notices: Arc<NoticeBoard>,
+    ) -> Result<Self> {
         crate::connect::tls::ensure_tls_provider();
         super::http::announce_proxy("metrics export");
         let exporter = opentelemetry_otlp::MetricExporter::builder()
@@ -56,7 +99,7 @@ impl Metrics {
                 value: endpoint.to_owned(),
                 detail: format!("the metrics exporter could not be built: {error}"),
             })?;
-        let reader = PeriodicReader::builder(exporter)
+        let reader = PeriodicReader::builder(NotedExporter { exporter, notices })
             .with_interval(EXPORT_INTERVAL)
             .build();
         let resource = opentelemetry_sdk::Resource::builder()
@@ -286,6 +329,15 @@ pub struct Counters {
     history: Mutex<VecDeque<HistorySample>>,
 }
 
+#[derive(Debug)]
+pub struct InFlight<'a>(&'a AtomicU64);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Counters {
     pub fn record_call(&self, was_refused: bool, did_fail: bool) {
         let calls = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
@@ -322,12 +374,9 @@ impl Counters {
         self.http_rejections.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn begin(&self) {
+    pub fn begin(&self) -> InFlight<'_> {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn end(&self) {
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        InFlight(&self.in_flight)
     }
 
     #[must_use]
@@ -401,11 +450,11 @@ mod counter_tests {
     #[test]
     fn counters_track_calls_errors_refusals_and_in_flight() {
         let counters = Counters::default();
-        counters.begin();
+        let in_flight = counters.begin();
         counters.record_call(false, false);
         counters.record_call(true, true);
         counters.record_http_rejection();
-        counters.end();
+        drop(in_flight);
         let snapshot = counters.snapshot();
         assert_eq!(snapshot["calls"], 2);
         assert_eq!(snapshot["errors"], 1);
@@ -449,7 +498,7 @@ mod counter_tests {
     fn the_prometheus_rendering_carries_a_type_line_and_the_value_for_every_counter() {
         let counters = Counters::default();
         counters.record_call(true, true);
-        counters.begin();
+        let _in_flight = counters.begin();
         let text = counters.prometheus();
         assert!(text.contains("# TYPE ownpg_calls_total counter"));
         assert!(text.contains("ownpg_calls_total 1\n"));

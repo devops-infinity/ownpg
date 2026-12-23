@@ -1,10 +1,14 @@
 use std::io;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig as _;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use ownpg_core::config::AppPaths;
+use ownpg_core::notices::{LOG_FILE, TRACE_EXPORT, failing_outside, recovered_outside};
 use ownpg_core::{Error, Result};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -118,6 +122,100 @@ fn escape_controls(text: &str) -> String {
     out
 }
 
+struct NotedLogFile<W> {
+    appender: W,
+    has_failed: bool,
+}
+
+impl<W> NotedLogFile<W> {
+    fn follow<T>(&mut self, written: io::Result<T>) -> io::Result<T> {
+        match &written {
+            Ok(_) if self.has_failed => {
+                self.has_failed = false;
+                recovered_outside(&LOG_FILE, "the log file is written again");
+            }
+            Err(error) if !self.has_failed => {
+                self.has_failed = true;
+                failing_outside(
+                    LOG_FILE
+                        .report("the log file cannot be written")
+                        .because(&error.to_string()),
+                );
+            }
+            _ => {}
+        }
+        written
+    }
+}
+
+impl<W: io::Write> io::Write for NotedLogFile<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.appender.write(bytes);
+        self.follow(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let flushed = self.appender.flush();
+        self.follow(flushed)
+    }
+}
+
+#[derive(Debug)]
+struct NotedSpanExporter {
+    exporter: opentelemetry_otlp::SpanExporter,
+}
+
+impl SpanExporter for NotedSpanExporter {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        let sent = self.exporter.export(batch).await;
+        match &sent {
+            Ok(()) => recovered_outside(&TRACE_EXPORT, "the traces reach their collector again"),
+            Err(error) => failing_outside(
+                TRACE_EXPORT
+                    .report("the traces do not reach their collector")
+                    .because(&error.to_string()),
+            ),
+        }
+        sent
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.exporter.shutdown_with_timeout(timeout)
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.exporter.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &opentelemetry_sdk::Resource) {
+        self.exporter.set_resource(resource);
+    }
+}
+
+fn open_log_file(
+    target: &Path,
+) -> Result<(tracing_appender::rolling::RollingFileAppender, PathBuf)> {
+    let directory = target.parent().unwrap_or(Path::new("."));
+    let unwritable = |source: io::Error| Error::OutputUnwritable {
+        target: directory.display().to_string(),
+        source,
+    };
+    let (prefix, suffix) = rolled_file_name(target);
+    ownpg_core::config::profile::create_private_directory(directory).map_err(unwritable)?;
+    let builder = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .max_log_files(MAX_LOG_FILES)
+        .filename_prefix(prefix);
+    let builder = match suffix {
+        Some(suffix) => builder.filename_suffix(suffix),
+        None => builder,
+    };
+    let appender = builder
+        .build(directory)
+        .map_err(|error| unwritable(io::Error::other(error.to_string())))?;
+    Ok((appender, directory.to_path_buf()))
+}
+
 pub(crate) fn init(
     global: &GlobalArgs,
     paths: &AppPaths,
@@ -139,32 +237,27 @@ pub(crate) fn init(
         (LogFormatOption::Text, false) => stderr_layer.fmt_fields(EscapedFields::default()).boxed(),
         (LogFormatOption::Json, _) => stderr_layer.json().flatten_event(true).boxed(),
     };
-    let (file_layer, worker) = match &global.log_file {
-        Some(path) => {
-            let target = resolve_log_path(path, paths);
-            let directory = target.parent().unwrap_or(Path::new("."));
-            let (prefix, suffix) = rolled_file_name(&target);
-            ownpg_core::config::profile::create_private_directory(directory).map_err(|source| {
-                Error::OutputUnwritable {
-                    target: directory.display().to_string(),
-                    source,
-                }
-            })?;
-            let builder = tracing_appender::rolling::RollingFileAppender::builder()
-                .rotation(tracing_appender::rolling::Rotation::DAILY)
-                .max_log_files(MAX_LOG_FILES)
-                .filename_prefix(prefix);
-            let builder = match suffix {
-                Some(suffix) => builder.filename_suffix(suffix),
-                None => builder,
-            };
-            let appender = builder
-                .build(directory)
-                .map_err(|error| Error::OutputUnwritable {
-                    target: directory.display().to_string(),
-                    source: std::io::Error::other(error.to_string()),
-                })?;
-            let (writer, guard) = tracing_appender::non_blocking(appender);
+    let opened = match &global.log_file {
+        Some(path) => match open_log_file(&resolve_log_path(path, paths)) {
+            Ok(opened) => Some(opened),
+            Err(error) if is_human_output => return Err(error),
+            Err(error) => {
+                failing_outside(
+                    LOG_FILE
+                        .report(&format!("the log file cannot be opened: {error}"))
+                        .because(&ownpg_core::error::cause_chain(&error).join(": ")),
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let (file_layer, worker) = match opened {
+        Some((appender, directory)) => {
+            let (writer, guard) = tracing_appender::non_blocking(NotedLogFile {
+                appender,
+                has_failed: false,
+            });
             let layer = tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(writer);
@@ -172,7 +265,7 @@ pub(crate) fn init(
                 LogFormatOption::Text => layer.fmt_fields(EscapedFields::default()).boxed(),
                 LogFormatOption::Json => layer.json().flatten_event(true).boxed(),
             };
-            (Some((layer, directory.to_path_buf())), Some(guard))
+            (Some((layer, directory)), Some(guard))
         }
         None => (None, None),
     };
@@ -193,17 +286,24 @@ pub(crate) fn init(
             {
                 Ok(exporter) => {
                     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-                        .with_batch_exporter(exporter)
+                        .with_batch_exporter(NotedSpanExporter { exporter })
                         .build();
                     let layer =
                         tracing_opentelemetry::layer().with_tracer(provider.tracer("ownpg"));
                     (Some(layer), Some(provider))
                 }
                 Err(error) => {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "ownpg: the trace exporter could not be built: {error}"
+                    failing_outside(
+                        TRACE_EXPORT
+                            .report("the traces are off, because their exporter could not be built")
+                            .because(&error.to_string()),
                     );
+                    if is_human_output {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "ownpg: the trace exporter could not be built: {error}"
+                        );
+                    }
                     (None, None)
                 }
             }
@@ -426,5 +526,53 @@ mod trace_tests {
             trace_url("http://127.0.0.1:4318/v1/traces"),
             "http://127.0.0.1:4318/v1/traces"
         );
+    }
+
+    fn outside_news() -> Vec<String> {
+        let board = std::sync::Arc::new(ownpg_core::notices::NoticeBoard::in_memory());
+        ownpg_core::notices::listen_to_the_process(&board);
+        board
+            .problems_for("ana")
+            .into_iter()
+            .map(|problem| format!("{} {}", problem.code, problem.is_open))
+            .collect()
+    }
+
+    #[test]
+    fn a_log_file_and_a_trace_collector_that_fail_are_problems_and_not_only_lines() {
+        struct Full;
+        impl io::Write for Full {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut file = NotedLogFile {
+            appender: Full,
+            has_failed: false,
+        };
+        assert!(file.write(b"x").is_err());
+        assert!(file.write(b"x").is_err());
+        ownpg_core::connect::tls::ensure_tls_provider();
+        let exporter = NotedSpanExporter {
+            exporter: opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_endpoint("http://127.0.0.1:1/v1/traces")
+                .build()
+                .unwrap(),
+        };
+        let mut sending = std::pin::pin!(exporter.export(Vec::new()));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let sent = loop {
+            if let std::task::Poll::Ready(sent) = sending.as_mut().poll(&mut context) {
+                break sent;
+            }
+        };
+        assert!(sent.is_err());
+        let mut news = outside_news();
+        news.sort();
+        assert_eq!(news, ["log_file.unwritten true", "traces.unsent true"]);
     }
 }

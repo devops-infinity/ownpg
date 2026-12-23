@@ -118,7 +118,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_AUDIT_KEEP_DAYS, OWNPG_AUDIT_KEEP_FILES",
-        "how long closed audit files of this profile are kept: files older than keep_days (366 by default) are removed, and keep_file_count (30 by default) caps how many closed files of this profile are kept; 0 turns each limit off, and every removal is recorded in the chain",
+        "how long closed audit files of this profile are kept: the open file is closed after a day, files older than keep_days (7 by default) are removed, and keep_file_count (30 by default) caps how many closed files of this profile are kept; 0 turns each limit off, and every removal is recorded in the chain",
     ),
     (
         "OWNPG_SKILL_AUTO_INSTALL",
@@ -126,7 +126,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_AUDIT_ON_FAILURE",
-        "what happens while the audit log cannot be written: refuse-writes (the default) refuses every tool that can change the database, refuse-all refuses every tool, and continue keeps running and only warns",
+        "what happens while the audit log cannot be written: continue (the default) keeps every tool working and says in each answer that changed something that the change was not recorded, refuse-writes refuses every tool that can change the database, and refuse-all refuses every tool",
     ),
     (
         "OWNPG_PG_BINDIR, OWNPG_OUTPUT_DIR",
@@ -134,7 +134,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     (
         "OWNPG_SSH, OWNPG_SSH_TRANSPORT, OWNPG_SSH_TRUST_NEW_HOST",
-        "the SSH bastion route",
+        "the SSH bastion route; the built-in client signs in with Ed25519 and ECDSA keys, and an RSA key goes through the ssh program of the system",
     ),
     (
         "OWNPG_BIND, OWNPG_PUBLIC_URL, OWNPG_ALLOWED_HOSTS, OWNPG_ALLOWED_ORIGINS, OWNPG_TRUSTED_PROXIES",
@@ -145,7 +145,7 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
         "HTTP authentication",
     ),
     (
-        "OWNPG_BODY_CAP_BYTES, OWNPG_RATE_LIMIT_PER_MINUTE, OWNPG_MAX_CONNECTIONS, OWNPG_POOL_SIZE, OWNPG_SHUTDOWN_SECONDS, OWNPG_OLDER_CLIENT_SESSIONS",
+        "OWNPG_BODY_CAP_BYTES, OWNPG_MAX_CONNECTIONS, OWNPG_POOL_SIZE, OWNPG_SHUTDOWN_SECONDS, OWNPG_OLDER_CLIENT_SESSIONS",
         "HTTP limits",
     ),
     (

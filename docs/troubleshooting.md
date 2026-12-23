@@ -2,6 +2,8 @@
 
 Every failure carries a stable code and a remedy, and sometimes `nextCalls`, typed follow-up calls with `tool`, `arguments`, `reason`, and an optional `afterSecs`. MCP puts all of it in `structuredContent`; REST returns an RFC 9457 problem body with `application/problem+json`; the command line prints the message and the remedy on stderr and exits with a class: 0 success, 1 runtime failure, 2 usage or configuration error, 4 refused by policy, 5 external failure, 130 interrupted, 101 a bug.
 
+A server over stdio that cannot work yet still answers: every tool returns the code of the fault, such as `connect.failed` or `config.invalid`, with the fix.
+
 Start with `ownpg doctor` when the fault is about the connection, the role, or a setting. It ends with the problems, the fix for each one, and one result line. `ownpg config show` names the source of each setting.
 
 ## Statements
@@ -20,7 +22,7 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 
 - `config.unreadable`: the profile file could not be read. Check the path and its permissions.
 - `config.too_large`: the profile file is past its size limit. Remove the stale content.
-- `config.permissions`: the profile file or a key file is readable by others. Run `chmod 600` on it. A bearer token file with an open mode only gives a warning in the log.
+- `config.permissions`: the profile file or a key file is readable by others. Run `chmod 600` on it. A bearer token file with an open mode still counts, and `token_list.line_ignored` names it.
 - `config.malformed`: the profile file is not valid TOML. The error names the line.
 - `config.format`: the profile `format` number is unknown or newer than this build. Upgrade OwnPG, or lower the format.
 - `config.invalid`: a setting is out of range or missing. The error names the setting, the value, and the range, and the remedy names the flag and environment variable that set it.
@@ -35,7 +37,7 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 - `connect.failed`: PostgreSQL refused the connection or could not be reached. Read the `detail`, check the host, port, and server state.
 - `connect.tls`: the TLS handshake failed. Check `--sslmode` and `--sslrootcert`.
 - `role.refused`: `--strict-role` refused the role because it is a superuser, an `rds_superuser` member, or has `BYPASSRLS`. Connect as a narrower role.
-- `ssh.failed`: the SSH tunnel failed. Read the cause, then check the bastion, the key, and the user.
+- `ssh.failed`: the SSH tunnel failed. Read the cause, then check the bastion, the key, and the user. An RSA key needs the program `ssh` on this machine; an Ed25519 or ECDSA key does not.
 - `ssh.host_key_unknown`: the key of a host on a public address is not known; a host on a local address is recorded on first use. Compare the fingerprint, then pass `--ssh-trust-new-host` on first use.
 - `pool.exhausted`: every pooled connection is busy. Wait and retry, or raise `OWNPG_POOL_SIZE`.
 - `server.not_ready`: the HTTP server is not ready. Wait and retry once, then read `/healthz/ready` and `ownpg doctor`.
@@ -72,8 +74,50 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 ## Audit
 
 - `audit.tampered`: the audit chain does not verify. Treat every line from the named one onward as unverified.
-- `audit.unwritable`: the audit log cannot be written. Writes are refused on purpose.
-- `audit.degraded`: the audit log is failing and `audit_on_failure` decided how to continue. Check the path and the disk.
+- `audit.unwritable`: the audit log cannot be written. A start fails with this code only under `audit_on_failure = refuse-writes` or `refuse-all`.
+- `audit.degraded`: the audit log cannot be written, and `audit_on_failure = refuse-writes` or `refuse-all` refuses the call. Check the path and the disk.
+- "this change is not in the audit log" in `notes`: the change was made, and its audit line was not. The text after the colon is the cause, such as a full disk. Nothing has to be restarted once it is fixed.
+
+## Problems of OwnPG itself
+
+An answer lists these under `problems`, and so do `pg_doctor` and `ownpg doctor`. The words in brackets are the level and who can fix it: `agent`, `operator`, `tool_itself` (it solves it alone), or `developer`. "Failures and interruptions" in [operations.md](operations.md#failures-and-interruptions) says when each one is told.
+
+- `alert_rules.unreadable` (damaged, operator): `alerts.json` is damaged or gone. Effect: pg_alerts does not see the newest rules. Fix: correct the file named here; the next call reads it again.
+- `audit_log.gone` (data_lost, operator): somebody removed or moved the audit file while the server wrote to it. Effect: the lines written before are no longer there; a new file goes on from the last one. Fix: find out who removed or moved the file, and bring it back from a copy when its lines are needed.
+- `audit_log.unwritten` (reduced, operator): the audit log cannot be written. Effect: the log misses the calls made until then, and a line in it will count them. Fix: make the folder of the audit log writable, or free space on its disk; writing resumes on its own.
+- `audit_log.upkeep` (reduced, operator): an old log cannot be removed, or the checkpoint beside the log cannot be written. Effect: calls are recorded, but the care of the log files does not work, so old files can stay. Fix: check the owner and the permissions of the folder of the audit log.
+- `backup.due` (reduced, agent): the stored policy asks for a backup. Effect: a loss now would cost everything since the last backup. Fix: run the backup that the stored policy asks for.
+- `backup.folder_unreadable` (reduced, operator): the backup folder or the stored policy cannot be read. Effect: nobody can tell whether a backup is due. Fix: make the output folder readable for the user that runs OwnPG.
+- `backup_policy.damaged` (damaged, agent): `backup-policy.json` was damaged and was moved aside. Effect: no policy counts, so nothing reminds of a backup. Fix: store the policy again with pg_backup_policy_set, with the numbers the user wants.
+- `caller_policy.unknown_tool` (reduced, operator): `callers.json` names a tool that does not exist. Effect: the unknown name allows nothing, and the rest of the list counts. Fix: write the tool name as tools/list shows it.
+- `caller_policy.unreadable` (damaged, operator): an edit of `callers.json` cannot be read. Effect: nobody gets more access than before the edit. Fix: correct the file named here; the next call reads it again.
+- `database.unreachable` (failed, operator): PostgreSQL, its bastion, or TLS does not answer, or the sign-in fails. Effect: no call that needs the database works. Fix: start PostgreSQL, or correct the address, the role, or the password; the next call connects on its own.
+- `files.left_behind` (reduced, operator): a temporary file cannot be removed. Effect: files of ended runs stay on the disk, and some can hold rows. Fix: check the permissions of the files named here, or remove them.
+- `http.unaccepted` (reduced, operator): the HTTP listener cannot take a new connection. Effect: new clients can wait or fail to connect. Fix: raise the number of open files the process may have, or stop clients that hold connections.
+- `internal.error` (failed, developer): a bug in OwnPG. Effect: the call that hit it did not do its work to the end; other calls go on. Fix: report it with the code, the version, the time, the count, and the place.
+- `key_set.unreachable` (reduced, operator): the OAuth keys cannot be fetched. Effect: the known keys count for up to 30 minutes; after that no token is accepted. Fix: check that the key endpoint answers.
+- `lock.caller_gone` (reduced, operator): a caller over HTTP holds an advisory lock and sent no call for 15 minutes. Effect: every session that wants this lock waits for it. Fix: the caller releases it with the statement named here; without him, remove his token or restart the server.
+- `lock.lost` (failed, agent): the connection that held an advisory lock ended. Effect: the lock no longer protects the work it was taken for. Fix: take the lock again before that work goes on.
+- `log_file.unwritten` (reduced, operator): the file of `--log-file` cannot be opened or written. Effect: log lines reach stderr only. Fix: make the log folder writable, or free space on its disk.
+- `login.warned` (reduced, operator): PostgreSQL gave a warning when OwnPG signed in. PostgreSQL 19 warns of a password that ends within seven days and of one stored as MD5, and 15 and later warn of a changed collation version. Effect: calls work now, and what the warning names can stop or mislead them later. Fix: set a new password for the role, stored as SCRAM, and give it to OwnPG; for a changed collation version, rebuild the indexes over text and run `ALTER DATABASE ... REFRESH COLLATION VERSION`.
+- `masking_rules.unreadable` (damaged, operator): `masking.json` is damaged or gone. Effect: no column is shown that was masked before. Fix: correct the file named here, or write the rules anew with pg_masking_rules_set.
+- `metrics.unsent` (reduced, operator): the metrics do not reach their collector. Effect: the collector misses the numbers of this time. Fix: check that the collector answers at the address of the setting.
+- `problems.damaged` (damaged, tool_itself): the record of the problems was damaged and was moved aside. Effect: problems and cut-off calls from before are no longer listed. Fix: nothing has to be done; the damaged file is kept for a look.
+- `problems.unwritten` (reduced, operator): the record of the problems cannot be kept on the disk. Effect: problems are told now, and forgotten at the next start. Fix: make the data folder writable, or free space on its disk.
+- `program.replaced` (reduced, operator): another version was installed while this server runs. Effect: this session goes on with the older version. Fix: reconnect the server to load the new one (/mcp in Claude Code).
+- `run_once.damaged` (damaged, agent): the file of the `run_once_key` values was damaged and was moved aside. Effect: a key from before may no longer be known, so a repeated call could run twice. Fix: look whether the work is done before you repeat a call from before.
+- `run_once.unwritten` (reduced, operator): the `run_once_key` values cannot be kept on the disk. Effect: a run_once_key protects a call only until this server stops. Fix: make the data folder writable, or free space on its disk.
+- `saved_tables.old_form` (failed, operator): a table that an earlier release made could not be moved to the new form. Effect: the migration and approval tools that write these tables can fail. Fix: let the owner of the tables start OwnPG once with a mode that writes.
+- `server.start_failed` (failed, operator): a setting, a flag, or a file keeps the server from working. Effect: no tool works until this is solved. Fix: do what the message says; the next call tries again.
+- `sessions.unreleased` (reduced, tool_itself): an expired cursor or transaction could not be released. Effect: an expired cursor or transaction can hold its locks a little longer. Fix: nothing has to be done; the next sweep tries again.
+- `settings.ignored` (reduced, operator): a setting or a password file does not count. Effect: OwnPG works without the settings named here. Fix: correct or remove them, then reconnect.
+- `shutdown.unfinished` (failed, tool_itself): the last stop of the server ran out of time. Effect: PostgreSQL rolled back what was open; the audit log can miss the last lines. Fix: look at the last change of that session before you build on it.
+- `skill.not_installed` (reduced, operator): a copy of the agent skill could not be written. Effect: an agent can read an older skill file; the resource skill://ownpg/SKILL.md is current. Fix: do what the message says, then run `ownpg skill install`.
+- `ssh.host_key_unrecorded` (reduced, operator): the key of a new bastion was accepted and could not be written down. Effect: the next connection cannot notice when the bastion shows another key. Fix: make the known hosts file writable, or connect once with ssh.
+- `token_list.line_ignored` (reduced, operator): a line of the token list does not count as written, or others can read the file. Effect: the other tokens work as before. Fix: correct the lines named here; the next request reads the file again.
+- `token_list.unreadable` (damaged, operator): an edit of the token file cannot be read. Effect: no new token is accepted, and a removed one still opens its access. Fix: correct the file named here; the next call reads it again.
+- `traces.unsent` (reduced, operator): the traces do not reach their collector. Effect: the collector misses the traces of this time. Fix: check that the collector answers at the address of the setting.
+- `work.interrupted` (failed, agent): a call was cut off. Effect: the work may be done in part. Fix: look at what is there, then go on from it.
 
 ## Tools, arguments, and scopes
 
@@ -85,10 +129,10 @@ Start with `ownpg doctor` when the fault is about the connection, the role, or a
 - `policy.refused`: the caller policy for this token does not allow the tool, the resource, or the prompt, its minute or day budget is spent, or the operator requires an approval for a migration. Ask the operator to widen `callers.json`, wait for the window to reset, or request the approval that the message names.
 - `sql.failed` with a withheld message: masking rules exist, and the statement touches a table with a masked column. The SQLSTATE names the failure class; ask the operator to look up the message in the PostgreSQL log.
 - `token.missing`, `token.invalid`, and `token.unchecked` (REST only): no token came, the token is unknown or expired, or the key server could not be asked. The last one is worth a retry after the seconds in `Retry-After`.
-- `rate.limited` (REST only): the calls of this minute are used up. `Retry-After` holds the seconds to wait.
+- `rate.limited` (REST only): too many wrong sign-ins came from this address. `Retry-After` holds the seconds to wait.
 - `request.too_large` and `request.media_type` (REST only): the body is over `OWNPG_BODY_CAP_BYTES`, or it is not sent as `application/json`.
 - `tool.not_found` (REST only): no tool has that name. `GET /v1/tools` lists the tools this server answers.
-- `protocol.failed`: the protocol layer failed. This is a server fault; report it with the log line.
+- `protocol.failed`: the protocol layer failed, or OwnPG had an internal error. With `internal.error` under `problems` it is a bug: report it with the version and the place named there.
 
 ## Masked answers
 

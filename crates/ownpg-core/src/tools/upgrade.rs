@@ -157,7 +157,7 @@ fn or_placeholder<'a>(text: &'a str, placeholder: &'a str) -> &'a str {
     }
 }
 
-fn major_of(version_line: &str) -> Option<i32> {
+pub(super) fn major_of(version_line: &str) -> Option<i32> {
     version_line
         .split_whitespace()
         .find_map(|word| {
@@ -229,6 +229,11 @@ const SERVER_SQL: &str = "SELECT pg_catalog.current_setting('server_version') AS
      (SELECT coalesce(sum(CASE WHEN pg_catalog.has_database_privilege(d.oid, 'CONNECT') THEN pg_catalog.pg_database_size(d.oid) END), 0)::bigint FROM pg_catalog.pg_database d) AS bytes, \
      (SELECT count(*) FROM pg_catalog.pg_tablespace t WHERE t.spcname NOT LIKE 'pg\\_%') AS tablespaces, \
      (SELECT coalesce(pg_catalog.jsonb_agg(d.datname::text ORDER BY d.datname), '[]') FROM pg_catalog.pg_database d WHERE d.datallowconn AND NOT d.datistemplate) AS databases, \
+     (SELECT coalesce(pg_catalog.jsonb_agg(b.name ORDER BY b.name), '[]') FROM ( \
+       SELECT 'the encoding MULE_INTERNAL of the database ' || pg_catalog.quote_ident(d.datname) AS name FROM pg_catalog.pg_database d WHERE pg_catalog.pg_encoding_to_char(d.encoding) = 'MULE_INTERNAL' \
+       UNION ALL SELECT 'the line break in the name of the database ' || pg_catalog.quote_literal(d.datname) FROM pg_catalog.pg_database d WHERE d.datname ~ E'[\\r\\n]' \
+       UNION ALL SELECT 'the line break in the name of the role ' || pg_catalog.quote_literal(r.rolname) FROM pg_catalog.pg_roles r WHERE r.rolname ~ E'[\\r\\n]' \
+       UNION ALL SELECT 'the line break in the name of the tablespace ' || pg_catalog.quote_literal(t.spcname) FROM pg_catalog.pg_tablespace t WHERE t.spcname ~ E'[\\r\\n]') b) AS blocked_from_19, \
      (SELECT pg_catalog.to_jsonb(d) - 'datacl' FROM pg_catalog.pg_database d WHERE d.datname = 'template0') AS template, \
      (SELECT pg_catalog.pg_encoding_to_char(d.encoding)::text FROM pg_catalog.pg_database d WHERE d.datname = 'template0') AS encoding";
 
@@ -318,6 +323,9 @@ const DATABASE_SQL: &str = "SELECT (SELECT coalesce(pg_catalog.jsonb_agg(e.extna
       WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'm', 'i') AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
       AND t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace \
       AND t.typname IN ('regcollation', 'regconfig', 'regdictionary', 'regnamespace', 'regoper', 'regoperator', 'regproc', 'regprocedure')) AS columns, \
+     (SELECT coalesce(pg_catalog.jsonb_agg(DISTINCT x.indexrelid::pg_catalog.regclass::text), '[]') FROM pg_catalog.pg_index x \
+      CROSS JOIN LATERAL pg_catalog.unnest(x.indclass::pg_catalog.oid[]) AS k(class) JOIN pg_catalog.pg_opclass o ON o.oid = k.class \
+      WHERE o.opcname IN ('gist_inet_ops', 'gist_cidr_ops')) AS address_indexes, \
      (SELECT coalesce(pg_catalog.jsonb_agg(s.subname::text ORDER BY s.subname), '[]') FROM pg_catalog.pg_subscription s \
       JOIN pg_catalog.pg_database d ON d.oid = s.subdbid WHERE d.datname = pg_catalog.current_database()) AS subscriptions";
 
@@ -355,6 +363,7 @@ async fn checks_before(
     let mut columns: Vec<String> = Vec::new();
     let mut unread_databases: Vec<String> = Vec::new();
     let mut subscriptions: Vec<String> = Vec::new();
+    let mut blocked_from_19 = text_list(&old_server.row, "blocked_from_19");
     for database in &old_server.databases {
         let rows = match call_in_database(call, database).await {
             Ok(database_call) => read_objects(&database_call, DATABASE_SQL, &[]).await,
@@ -368,6 +377,11 @@ async fn checks_before(
             text_list(&row, "subscriptions")
                 .into_iter()
                 .map(|name| format!("{database}: {name}")),
+        );
+        blocked_from_19.extend(
+            text_list(&row, "address_indexes")
+                .into_iter()
+                .map(|index| format!("the index {index} in {database}, whose inet or cidr class of btree_gist misses rows")),
         );
         extensions.extend(text_list(&row, "extensions"));
         columns.extend(
@@ -436,6 +450,18 @@ async fn checks_before(
         },
         None,
     ));
+    if old_server.major < 19 && matches!(&new, Ok((_, major)) if *major >= 19) {
+        checks.push(checked(
+            "what PostgreSQL 19 no longer takes",
+            blocked_from_19.is_empty(),
+            if blocked_from_19.is_empty() {
+                "nothing here uses it; after the move, rebuild the indexes over full text search, pg_trgm, and fuzzystrmatch in each database whose locale comes from ICU or from PostgreSQL itself".to_owned()
+            } else {
+                format!("change these first: {}", blocked_from_19.join("; "))
+            },
+            None,
+        ));
+    }
     let slots = old_server.count_of("logical_slots");
     let are_slots_kept = slots == 0 || old_server.major >= 17;
     checks.push(checked(
@@ -989,7 +1015,16 @@ fn allow_os_user(
         .collect();
     std::fs::write(&hba, text).map_err(unwritable(&hba))?;
     let ident_path = data_folder.join("pg_ident.conf");
-    let mut ident_text = std::fs::read_to_string(&ident_path).unwrap_or_default();
+    let mut ident_text = match std::fs::read_to_string(&ident_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return Err(Error::ConfigUnreadable {
+                path: ident_path,
+                source,
+            });
+        }
+    };
     ident_text.push_str(&format!(
         "ownpg {} {}\nownpg /^(.*)$ \\1\n",
         quoted(os_user),
@@ -1187,16 +1222,28 @@ fn servers_still_running(paths: [(&Path, &str); 2]) -> Option<String> {
     })
 }
 
-fn own_settings(folder: &Path) -> Vec<String> {
-    let mut names: Vec<String> = ["postgresql.conf", "postgresql.auto.conf"]
-        .iter()
-        .filter_map(|name| std::fs::read_to_string(folder.join(name)).ok())
-        .flat_map(|text| text.lines().filter_map(setting_name).collect::<Vec<_>>())
-        .filter(|name| !SETTINGS_OF_THE_NEW_SERVER.contains(&name.as_str()))
-        .collect();
+fn own_settings(folder: &Path) -> (Vec<String>, Option<String>) {
+    let mut names: Vec<String> = Vec::new();
+    let mut unread = Vec::new();
+    for file in ["postgresql.conf", "postgresql.auto.conf"] {
+        match std::fs::read_to_string(folder.join(file)) {
+            Ok(text) => names.extend(
+                text.lines()
+                    .filter_map(setting_name)
+                    .filter(|name| !SETTINGS_OF_THE_NEW_SERVER.contains(&name.as_str())),
+            ),
+            Err(error) => unread.push(format!("{file} ({error})")),
+        }
+    }
     names.sort();
     names.dedup();
-    names
+    let note = (!unread.is_empty()).then(|| {
+        format!(
+            "details.settings_of_the_old_server is not complete, because the old folder gave no {}; carry over the settings of the real file by hand",
+            unread.join(" and no ")
+        )
+    });
+    (names, note)
 }
 
 fn upgrade_undo(method: TransferMethod, old_folder: &str) -> Undo {
@@ -1353,6 +1400,7 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
         .map(|directory_entry| directory_entry.path().display().to_string())
         .collect();
     scripts.sort();
+    let (old_settings, unread_settings) = own_settings(&old_folder);
     let data_folder = shell_word(&new_folder.display().to_string());
     let pg_ctl = shell_word(&format!("{new_bindir}/pg_ctl"));
     finished_reply(
@@ -1374,17 +1422,20 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
                 json!({"operation": "verify"}),
                 "check the new server once you started it",
             )],
-            notes: vec![
+            notes: [
                 "nothing was started: carry your settings over, then start the new server with details.commands.start, or its service".to_owned(),
                 "run each .sql file of details.files with psql on the new server; delete_old_cluster.sh removes the old one when all is well".to_owned(),
-            ],
+            ]
+            .into_iter()
+            .chain(unread_settings)
+            .collect(),
             details: json!({
                 "commands": {
                     "start": format!("{pg_ctl} -D {data_folder} -l {data_folder}/server.log -w start"),
                     "stop": format!("{pg_ctl} -D {data_folder} -m fast -w stop"),
                 },
                 "files": scripts,
-                "settings_of_the_old_server": own_settings(&old_folder),
+                "settings_of_the_old_server": old_settings,
                 "output": lines,
             }),
         },
@@ -1546,8 +1597,10 @@ fn restore_arguments(is_maintenance: bool, folder: &Path, jobs: i64) -> Vec<Stri
     arguments
 }
 
+const SHOWN_ROLE_ERRORS: usize = 20;
+
 fn unexpected_role_errors(stderr: &str) -> Vec<String> {
-    stderr
+    let mut errors: Vec<String> = stderr
         .lines()
         .filter(|line| line.contains("ERROR:") && !line.contains("already exists"))
         .map(|line| {
@@ -1556,8 +1609,13 @@ fn unexpected_role_errors(stderr: &str) -> Vec<String> {
                 .trim()
                 .to_owned()
         })
-        .take(20)
-        .collect()
+        .collect();
+    let hidden = errors.len().saturating_sub(SHOWN_ROLE_ERRORS);
+    if hidden > 0 {
+        errors.truncate(SHOWN_ROLE_ERRORS);
+        errors.push(format!("{hidden} more error(s) of this kind"));
+    }
+    errors
 }
 
 async fn copy_roles(new: &NewServer<'_>, folder: &Path) -> Result<Vec<String>> {
@@ -1615,12 +1673,26 @@ async fn compare_row_counts(new: &NewServer<'_>, database: &str) -> Result<Value
     }))
 }
 
+struct UnmovedDatabase {
+    error: Error,
+    left: String,
+}
+
+impl From<Error> for UnmovedDatabase {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            left: "nothing of it was left on the new server".to_owned(),
+        }
+    }
+}
+
 async fn move_database(
     new: &NewServer<'_>,
     database: &str,
     folder: &Path,
     jobs: i64,
-) -> Result<Value> {
+) -> std::result::Result<Value, UnmovedDatabase> {
     let dump_folder = folder.join("database");
     let is_maintenance = database == "postgres";
     new.succeeds(
@@ -1636,22 +1708,33 @@ async fn move_database(
             true,
         )
         .await;
+    let shown_folder = dump_folder.display().to_string();
     let removed = super::off_the_runtime(move || std::fs::remove_dir_all(&dump_folder)).await?;
     if let Err(error) = removed {
-        tracing::warn!(%error, "a temporary dump could not be removed");
+        crate::notices::failing_outside(
+            crate::notices::FILE_SWEEP
+                .report("a temporary dump with the rows of a moved database could not be removed")
+                .because(&format!("{shown_folder}: {error}")),
+        );
     }
     if let Err(error) = restored {
-        if !is_maintenance {
-            let sql = format!("DROP DATABASE IF EXISTS {}", quote_identifier(database));
-            let dropped = crate::engine::outside_the_call(new.sql("postgres", &sql)).await;
-            if let Err(error) = dropped {
-                tracing::warn!(%error, "a half restored database is still on the new server");
-            }
+        if is_maintenance {
+            return Err(error.into());
         }
-        return Err(error);
+        let sql = format!("DROP DATABASE IF EXISTS {}", quote_identifier(database));
+        let dropped = crate::engine::outside_the_call(new.sql("postgres", &sql)).await;
+        return Err(match dropped {
+            Ok(_) => error.into(),
+            Err(drop_error) => UnmovedDatabase {
+                error,
+                left: format!(
+                    "a half filled database `{database}` is still on the new server, because it could not be dropped ({drop_error}), so drop it there first"
+                ),
+            },
+        });
     }
     new.sql(database, "ANALYZE").await?;
-    compare_row_counts(new, database).await
+    Ok(compare_row_counts(new, database).await?)
 }
 
 async fn databases_to_move(
@@ -1823,7 +1906,7 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
         })?;
     let _in_use = super::leftover_files::mark_in_use(folder.path());
     let mut notes = copy_roles(&new, folder.path()).await.map_err(failed)?;
-    if super::masking::may_hide_something(&call.settings().paths.data_dir) {
+    if super::masking::may_hide_something(call) {
         notes.push("masking rules are set; the new server holds the real values, and the rules of this OwnPG cover the same columns there".to_owned());
     }
     if !already_moved.is_empty() {
@@ -1840,7 +1923,7 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
     for database in &databases {
         match move_database(&new, database, folder.path(), jobs).await {
             Ok(counts) => moved_databases.push(counts),
-            Err(error) => {
+            Err(UnmovedDatabase { error, left }) => {
                 let names: Vec<&str> = moved_databases
                     .iter()
                     .filter_map(|row| row["database"].as_str())
@@ -1848,7 +1931,7 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
                 let failure = failed(Error::SubprocessFailed {
                     program: "transfer".to_owned(),
                     status: format!(
-                        "the database `{database}` did not come over: {error}; {}; nothing of it was left on the new server, and the old server is unchanged, so fix the reason and send the same call again; what is over already is left alone",
+                        "the database `{database}` did not come over: {error}; {}; {left}, and the old server is unchanged, so fix the reason and send the same call again; what is over already is left alone",
                         if names.is_empty() {
                             "no database is over yet".to_owned()
                         } else {
@@ -2359,8 +2442,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            own_settings(folder.path()),
+            own_settings(folder.path()).0,
             ["primary_conninfo", "work_mem"]
         );
+        let (_, note) = own_settings(folder.path());
+        assert!(note.unwrap().contains("postgresql.auto.conf"));
     }
 }

@@ -41,7 +41,7 @@ pub const DEFAULT_HANDLE_EXPIRY: Duration = Duration::from_secs(60);
 pub const DEFAULT_CURSOR_EXPIRY: Duration = Duration::from_secs(30);
 
 pub const DEFAULT_AUDIT_MAX_BYTES: u64 = 52_428_800;
-pub const DEFAULT_AUDIT_KEEP_DAYS: u32 = 366;
+pub const DEFAULT_AUDIT_KEEP_DAYS: u32 = 7;
 pub const DEFAULT_AUDIT_KEEP_FILE_COUNT: u32 = 30;
 pub const EXPIRY_HEADROOM: Duration = Duration::from_secs(5);
 

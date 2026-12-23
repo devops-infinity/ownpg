@@ -329,8 +329,9 @@ async fn triage_returns_a_bounded_verdict_and_a_next_step() {
     let focused = rig
         .ok("pg_triage", json!({"focus": "locks", "table": "events"}))
         .await;
-    assert_eq!(focused["checks"].as_array().map(Vec::len), Some(3));
-    assert_eq!(focused["checks"][2]["name"], "table");
+    assert_eq!(focused["checks"].as_array().map(Vec::len), Some(4));
+    assert_eq!(focused["checks"][1]["name"], "held_locks");
+    assert_eq!(focused["checks"][3]["name"], "table");
 
     let life = rig.ok("pg_triage", json!({"focus": "lifecycle"})).await;
     let names: Vec<&str> = life["checks"]

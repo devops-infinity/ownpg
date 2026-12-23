@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub const REMOVED_REQUEST_LIMIT_VARIABLE: &str = "OWNPG_RATE_LIMIT_PER_MINUTE";
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Environment {
     vars: BTreeMap<String, String>,
     home: Option<PathBuf>,
     os_user: Option<String>,
+    unreadable_variables: Vec<String>,
 }
 
 const SECRET_NAME_ENDINGS: &[&str] = &[
@@ -51,7 +54,19 @@ impl Environment {
             vars,
             home,
             os_user,
+            unreadable_variables: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_unreadable_variables(mut self, names: Vec<String>) -> Self {
+        self.unreadable_variables = names;
+        self
+    }
+
+    #[must_use]
+    pub fn unreadable_variables(&self) -> &[String] {
+        &self.unreadable_variables
     }
 
     #[must_use]

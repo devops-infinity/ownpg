@@ -11,16 +11,19 @@ use super::catalog;
 use super::change::{self, AddedReport, WithChange};
 use super::confirm::{Verdict, ask};
 use super::ddl::{Toggle, parse_integer, scoped_name};
+use super::listing::needs_version;
 use super::read::facts_for;
 use super::write::dry_run_reply;
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route, text_rows};
 use crate::audit::Decision;
 use crate::error::{Error, Result};
-use crate::render::{QualifiedName, identifier_list, quote_identifier, quote_literal, verify};
+use crate::render::{
+    QualifiedName, identifier_list, quote_identifier, quote_literal, validate_identifier, verify,
+};
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
-const VACUUM_DESCRIPTION: &str = "Run VACUUM on tables of the schema of the call (every table when none is named), with full, freeze, analyze, disable_page_skipping, skip_locked, index_cleanup, truncate, parallel workers, and a buffer usage limit, or run CHECKPOINT with operation checkpoint. VACUUM runs outside any transaction under its own statement timeout and reports progress from pg_stat_progress_vacuum when the client sent a progress token. full rewrites the table under an exclusive lock, so nobody reads or writes it until the end.";
+const VACUUM_DESCRIPTION: &str = "Run VACUUM on tables of the schema of the call (every table when none is named), with full, freeze, analyze, disable_page_skipping, skip_locked, index_cleanup, truncate, parallel workers, and a buffer usage limit, or run CHECKPOINT with operation checkpoint. operation repack (PostgreSQL 19 and later) rewrites one table without its dead space, in the order of index when one is named; concurrently keeps it readable and writable until a short swap at the end, and needs a primary key or an index as its replica identity. VACUUM runs outside any transaction under its own statement timeout and reports progress when the client sent a progress token. full rewrites the table under an exclusive lock, so nobody reads or writes it until the end.";
 
 const ANALYZE_DESCRIPTION: &str = "Run ANALYZE on tables of the schema of the call (every table when none is named), optionally on named columns of one table, with skip_locked and its own statement timeout.";
 
@@ -28,7 +31,7 @@ const REINDEX_DESCRIPTION: &str = "Rebuild one index, every index of a table, or
 
 const REFRESH_DESCRIPTION: &str = "Refresh a materialized view in the schema of the call, concurrently when a unique index allows it, with or without data, under its own statement timeout.";
 
-const VACUUM_NEEDS_DESCRIPTION: &str = "Report which tables in the schema of the call need a vacuum or an analyze, using the autovacuum threshold formula (threshold + scale factor times live rows) with per-table reloptions applied, alongside dead and live row counts and the last vacuum and analyze times. Sorted by dead rows, largest first, then name.";
+const VACUUM_NEEDS_DESCRIPTION: &str = "Report which tables in the schema of the call need a vacuum or an analyze, using the autovacuum threshold formula (threshold + scale factor times live rows) with per-table reloptions applied, alongside dead and live row counts and the last vacuum and analyze times. On PostgreSQL 19 and later, autovacuum_score is the rank autovacuum gives the table: the highest is next. Sorted by dead rows, largest first, then name.";
 
 const BACKEND_DESCRIPTION: &str = "Cancel the running statement of a backend with pg_cancel_backend, or terminate the backend with pg_terminate_backend. Termination drops that session's connection and needs confirm: true or the confirmation prompt. Both work through pg_signal_backend rules: the target must belong to the same role or the connected role must be a member of pg_signal_backend.";
 
@@ -41,6 +44,7 @@ fn default_statement_timeout() -> u64 {
 pub enum VacuumOperation {
     #[default]
     Vacuum,
+    Repack,
     Checkpoint,
 }
 
@@ -60,9 +64,15 @@ pub struct VacuumArgs {
     pub operation: VacuumOperation,
     #[serde(default)]
     #[schemars(
-        description = "Tables to vacuum; empty means every table in the schema of the call."
+        description = "Tables to vacuum; empty means every table in the schema of the call. repack: exactly one."
     )]
     pub tables: Vec<String>,
+    #[serde(default)]
+    #[schemars(description = "repack: order the rows by this index.")]
+    pub index: String,
+    #[serde(default)]
+    #[schemars(description = "repack: leave the table open to others.")]
+    pub concurrently: bool,
     #[serde(default)]
     pub full: bool,
     #[serde(default)]
@@ -252,7 +262,8 @@ async fn run_maintenance(call: &Call, job: Job) -> Outcome {
     let principal = call.principal.clone();
     let caps = call.caps(0);
     let statement = sql.clone();
-    let outside = classification.runs_outside_transaction;
+    let outside = classification.runs_outside_transaction
+        || REPACK_KINDS.contains(&classification.kind.as_str());
     let backend_pid = Arc::new(AtomicI32::new(0));
     let pid_report = Arc::clone(&backend_pid);
     let work = async move {
@@ -317,6 +328,76 @@ async fn run_maintenance(call: &Call, job: Job) -> Outcome {
 const VACUUM_PROGRESS_SQL: &str = "SELECT phase::text || ' ' || relid::regclass::text, heap_blks_scanned::float8, heap_blks_total::float8 \
                                    FROM pg_catalog.pg_stat_progress_vacuum WHERE pid = $1";
 
+const REWRITE_PROGRESS_SQL: &str = "SELECT phase::text || ' ' || relid::regclass::text, heap_blks_scanned::float8, heap_blks_total::float8 \
+                                    FROM pg_catalog.pg_stat_progress_cluster WHERE pid = $1";
+
+const REPACK_KINDS: [&str; 1] = ["ClusterStmt"];
+
+async fn repack(call: &Call, args: &VacuumArgs) -> Outcome {
+    needs_version(call, "operation", "repack", 19)?;
+    let has_vacuum_options = args.full
+        || args.freeze
+        || args.disable_page_skipping
+        || args.skip_locked
+        || args.index_cleanup != IndexCleanup::Auto
+        || args.truncate.as_bool().is_some()
+        || !args.parallel.trim().is_empty()
+        || !args.buffer_usage_limit.trim().is_empty();
+    if has_vacuum_options {
+        return Err(Error::ArgumentInvalid {
+            argument: "operation".to_owned(),
+            detail: "repack takes one table, index, concurrently, and analyze; the other options belong to vacuum".to_owned(),
+        }
+        .into());
+    }
+    let [table] = args.tables.as_slice() else {
+        return Err(Error::ArgumentInvalid {
+            argument: "tables".to_owned(),
+            detail: "repack takes exactly one table".to_owned(),
+        }
+        .into());
+    };
+    let table = scoped_name(call, "tables", table)?;
+    skipped_tables(call, std::slice::from_ref(&table), args.dry_run).await?;
+    let options: Vec<&str> = [
+        (args.analyze, "ANALYZE"),
+        (args.concurrently, "CONCURRENTLY"),
+    ]
+    .into_iter()
+    .filter_map(|(is_chosen, option)| is_chosen.then_some(option))
+    .collect();
+    let option_sql = if options.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", options.join(", "))
+    };
+    let index = args.index.trim();
+    let order_sql = if index.is_empty() {
+        String::new()
+    } else {
+        validate_identifier("index", index)?;
+        format!(" USING INDEX {}", quote_identifier(index))
+    };
+    let outcome = run_maintenance(
+        call,
+        Job {
+            sql: format!("REPACK{option_sql} {}{order_sql}", table.sql()),
+            kinds: &REPACK_KINDS,
+            dry_run: args.dry_run,
+            timeout_seconds: args.timeout_seconds,
+            progress_sql: Some(REWRITE_PROGRESS_SQL),
+        },
+    )
+    .await;
+    add_upkeep_report(
+        call,
+        outcome,
+        "pg_vacuum",
+        format!("rewrote `{}` without its dead space", table.display()),
+    )
+    .await
+}
+
 pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         if args.operation == VacuumOperation::Checkpoint {
@@ -333,6 +414,9 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
             .await;
             let what = "wrote every changed page to disk".to_owned();
             return add_upkeep_report(&call, outcome, "checkpoint", what).await;
+        }
+        if args.operation == VacuumOperation::Repack {
+            return repack(&call, &args).await;
         }
         let tables = table_list(&call, &args.tables).await?;
         if tables.is_empty() {
@@ -404,7 +488,11 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
                 kinds: &["VacuumStmt"],
                 dry_run: args.dry_run,
                 timeout_seconds: args.timeout_seconds,
-                progress_sql: Some(VACUUM_PROGRESS_SQL),
+                progress_sql: Some(if args.full {
+                    REWRITE_PROGRESS_SQL
+                } else {
+                    VACUUM_PROGRESS_SQL
+                }),
             },
         )
         .await;
@@ -622,7 +710,7 @@ pub fn refresh(call: Call, args: RefreshArgs) -> BoxFuture<'static, Outcome> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct VacuumNeed {
     pub table: String,
     pub live_rows: i64,
@@ -637,6 +725,8 @@ pub struct VacuumNeed {
     pub needs_vacuum: bool,
     pub needs_analyze: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub autovacuum_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_vacuum: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_autovacuum: Option<String>,
@@ -646,7 +736,7 @@ pub struct VacuumNeed {
     pub last_autoanalyze: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct VacuumNeeds {
     pub rows: Vec<VacuumNeed>,
     pub row_count: usize,
@@ -668,6 +758,14 @@ fn vacuum_needs_sql(features: crate::engine::Features) -> String {
         "CASE WHEN c.relpages > 0 THEN GREATEST(1 - c.relallfrozen::float8 / c.relpages, 0) ELSE 1 END"
     } else {
         "1"
+    };
+    let (score, scores) = if features.supports_autovacuum_scores() {
+        (
+            "sc.score",
+            "LEFT JOIN pg_catalog.pg_stat_autovacuum_scores sc ON sc.relid = l.oid ",
+        )
+    } else {
+        ("NULL::float8", "")
     };
     format!(
         "WITH settings AS ( \
@@ -693,9 +791,9 @@ l.vacuum_limit::int8, l.analyze_limit::int8, \
 COALESCE(st.n_dead_tup, 0) > l.vacuum_limit OR COALESCE(st.n_ins_since_vacuum, 0) > l.insert_limit IS TRUE OR l.xid_age > l.fma, \
 COALESCE(st.n_mod_since_analyze, 0) > l.analyze_limit, \
 st.last_vacuum::text, st.last_autovacuum::text, st.last_analyze::text, st.last_autoanalyze::text, \
-COALESCE(st.n_ins_since_vacuum, 0)::int8, l.insert_limit::int8, l.xid_age \
+COALESCE(st.n_ins_since_vacuum, 0)::int8, l.insert_limit::int8, l.xid_age, {score} \
 FROM limits l LEFT JOIN pg_catalog.pg_stat_user_tables st ON st.relid = l.oid \
-ORDER BY COALESCE(st.n_dead_tup, 0) DESC, l.name LIMIT {limit}",
+{scores}ORDER BY COALESCE(st.n_dead_tup, 0) DESC, l.name LIMIT {limit}",
         limit = VACUUM_NEEDS_CAP + 1,
         vt = reloption("autovacuum_vacuum_threshold", "s.vt"),
         vs = reloption("autovacuum_vacuum_scale_factor", "s.vs"),
@@ -734,6 +832,7 @@ pub fn vacuum_needs(call: Call, _args: super::health::NoArgs) -> BoxFuture<'stat
                 inserted_since_vacuum: catalog::read_column(row, 12)?,
                 insert_threshold: catalog::read_column(row, 13)?,
                 transaction_id_age: catalog::read_column(row, 14)?,
+                autovacuum_score: catalog::read_column(row, 15)?,
             });
         }
         let text = text_rows(

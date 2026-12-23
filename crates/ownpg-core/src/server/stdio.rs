@@ -7,7 +7,7 @@ use rmcp::service::QuitReason;
 use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
-use super::Server;
+use super::stdio_front::StdioFront;
 use crate::error::{Error, ExitClass, Result};
 
 pub const TERMINAL_NOTICE: &str =
@@ -58,7 +58,7 @@ async fn shutdown_signal() -> StopReason {
     }
 }
 
-pub async fn serve<R, W>(server: Arc<Server>, stdin: R, stdout: W) -> Result<ExitClass>
+pub async fn serve<R, W>(front: Arc<StdioFront>, stdin: R, stdout: W) -> Result<ExitClass>
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
@@ -66,21 +66,22 @@ where
     let cancel = CancellationToken::new();
     let mut signal = std::pin::pin!(shutdown_signal());
     let running = match tokio::select! {
-        result = Arc::clone(&server).serve_with_ct((stdin, stdout), cancel.clone()) => result,
+        result = Arc::clone(&front).serve_with_ct((stdin, stdout), cancel.clone()) => result,
         reason = &mut signal => {
             cancel.cancel();
-            tear_down(server.shutdown(), LAST_TEARDOWN, shutdown_signal()).await;
+            tear_down(front.shutdown(), LAST_TEARDOWN, shutdown_signal()).await;
             return Ok(exit_for(reason));
         }
     } {
         Ok(running) => running,
         Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => {
             tracing::info!("stdin closed before the first request");
-            tear_down(server.shutdown(), LAST_TEARDOWN, signal).await;
+            tear_down(front.shutdown(), LAST_TEARDOWN, signal).await;
             return Ok(ExitClass::Success);
         }
         Err(error) => {
-            tear_down(server.shutdown(), LAST_TEARDOWN, signal).await;
+            front.note_a_broken_handshake(&error.to_string());
+            tear_down(front.shutdown(), LAST_TEARDOWN, signal).await;
             return Err(Error::ProtocolFailed {
                 detail: error.to_string(),
             });
@@ -115,7 +116,7 @@ where
             }
         }
     };
-    tear_down(server.shutdown(), LAST_TEARDOWN, shutdown_signal()).await;
+    tear_down(front.shutdown(), LAST_TEARDOWN, shutdown_signal()).await;
     Ok(exit_for(stop))
 }
 

@@ -9,7 +9,7 @@ use crate::render::quote_literal;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const CAPACITY_DESCRIPTION: &str = "Report capacity for the connected database: its on-disk size, the ten largest tables and materialized views in the schema of the call by total relation size, client connections used against max_connections, the temporary bytes this database has written, WAL bytes on disk when the role may read them, and the age of the oldest open transaction. A failed optional read, such as the WAL directory a restricted role cannot list, reports zero instead of failing the call.";
+const CAPACITY_DESCRIPTION: &str = "Report capacity for the connected database: its on-disk size, the ten largest tables and materialized views in the schema of the call by total relation size, client connections used against max_connections, the temporary bytes this database has written, WAL bytes on disk when the role may read them, and the age of the oldest open transaction. When the role cannot list the WAL directory, wal_bytes is null and wal_unread says why.";
 
 const SUMMARY_SQL: &str = "SELECT \
      pg_catalog.current_database()::text, \
@@ -38,7 +38,9 @@ pub struct CapacityReport {
     pub connections_used: i64,
     pub connections_max: i64,
     pub temp_bytes: i64,
-    pub wal_bytes: i64,
+    pub wal_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wal_unread: Option<String>,
     pub oldest_transaction_seconds: i64,
 }
 
@@ -51,7 +53,11 @@ impl CapacityReport {
             self.connections_used,
             self.connections_max,
             self.temp_bytes,
-            self.wal_bytes,
+            match (self.wal_bytes, &self.wal_unread) {
+                (Some(bytes), _) => bytes.to_string(),
+                (None, Some(reason)) => format!("not read ({reason})"),
+                (None, None) => "not read".to_owned(),
+            },
             self.oldest_transaction_seconds
         );
         for table in &self.tables {
@@ -105,13 +111,12 @@ async fn tables(call: &Call) -> Result<Vec<TableSize>> {
     Ok(sizes)
 }
 
-async fn wal_bytes(call: &Call) -> i64 {
-    match call.engine().catalog_rows(WAL_SQL, &[]).await {
-        Ok(rows) => rows
-            .first()
-            .map_or(0, |row| catalog::read_column::<i64>(row, 0).unwrap_or(0)),
-        Err(_) => 0,
-    }
+async fn wal_bytes(call: &Call) -> Result<i64> {
+    let rows = call.engine().catalog_rows(WAL_SQL, &[]).await?;
+    let row = rows.first().ok_or_else(|| Error::ProtocolFailed {
+        detail: "the size of the WAL has no row".to_owned(),
+    })?;
+    catalog::read_column::<i64>(row, 0)
 }
 
 pub fn capacity(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
@@ -125,7 +130,10 @@ pub fn capacity(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, 
             oldest_transaction_seconds,
         ) = summary(&call).await?;
         let tables = tables(&call).await?;
-        let wal_bytes = wal_bytes(&call).await;
+        let (wal_bytes, wal_unread) = match wal_bytes(&call).await {
+            Ok(bytes) => (Some(bytes), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         let payload = CapacityReport {
             database,
             database_bytes,
@@ -134,6 +142,7 @@ pub fn capacity(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, 
             connections_max,
             temp_bytes,
             wal_bytes,
+            wal_unread,
             oldest_transaction_seconds,
         };
         let text = payload.render();

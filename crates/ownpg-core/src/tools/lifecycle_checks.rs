@@ -330,7 +330,10 @@ pub(super) async fn extension_versions(call: &Call) -> Result<Check, String> {
 }
 
 pub(super) async fn backup_age(call: &Call) -> Option<Check> {
-    let policy = match super::backup_lifecycle::read_policy(&call.settings().paths.data_dir) {
+    let policy = match super::backup_lifecycle::read_policy(
+        &call.settings().paths.data_dir,
+        &call.context.notices,
+    ) {
         Ok(policy) => policy?,
         Err(error) => {
             return Some(check(

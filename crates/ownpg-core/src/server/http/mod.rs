@@ -5,6 +5,7 @@ pub mod limit;
 pub mod rest;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ use crate::config::{AuthMode, MCP_PATH, Settings};
 use crate::engine::Readiness;
 use crate::error::{Error, ExitClass, Result};
 use crate::identity::Principal;
+use crate::notices::HTTP_ACCEPT;
 
 pub const LIVE_PATH: &str = "/healthz/live";
 pub const METRICS_PATH: &str = "/metrics";
@@ -79,12 +81,13 @@ pub const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 pub const HEADER_MCP_METHOD: &str = "mcp-method";
 pub const HEADER_MCP_NAME: &str = "mcp-name";
 pub const HEADER_MCP_SESSION: &str = "mcp-session-id";
-const READINESS_CALLS_PER_MINUTE: u32 = 600;
+const READINESS_CALLS_PER_MINUTE: NonZeroU32 = NonZeroU32::MIN.saturating_add(599);
+pub const FAILED_SIGN_INS_PER_MINUTE: NonZeroU32 = NonZeroU32::MIN.saturating_add(299);
 
 pub struct Gatekeeper {
     pub server: Arc<Server>,
     pub authenticator: Authenticator,
-    pub limiter: Limiter,
+    pub failed_sign_ins: Limiter,
     pub readiness_limiter: Limiter,
     pub anonymous: Principal,
     pub allow_older_client_sessions: bool,
@@ -182,18 +185,31 @@ impl Gatekeeper {
     }
 
     async fn bind_session(&self, session: &str, owner: &str) {
-        let live: std::collections::HashSet<String> = self
-            .sessions
+        let live = self.live_sessions().await;
+        if let Ok(mut owners) = self.session_owners.lock() {
+            owners.retain(|id, _| live.contains(id));
+            owners.insert(session.to_owned(), owner.to_owned());
+        }
+    }
+
+    async fn release_locks_of_ended_sessions(&self) {
+        let live_sessions = self.live_sessions().await;
+        self.server
+            .release_locks_of_ended_sessions(&|owner| match &owner.session {
+                Some(session) => !live_sessions.contains(session),
+                None => !self.authenticator.still_knows(&owner.principal),
+            })
+            .await;
+    }
+
+    async fn live_sessions(&self) -> std::collections::HashSet<String> {
+        self.sessions
             .sessions
             .read()
             .await
             .keys()
             .map(ToString::to_string)
-            .collect();
-        if let Ok(mut owners) = self.session_owners.lock() {
-            owners.retain(|id, _| live.contains(id));
-            owners.insert(session.to_owned(), owner.to_owned());
-        }
+            .collect()
     }
 
     fn unbind_session(&self, session: &str) {
@@ -239,7 +255,8 @@ impl Gatekeeper {
                         .to_owned(),
             });
         }
-        let authenticator = Authenticator::build(settings, environment_token_text)?;
+        let authenticator =
+            Authenticator::build(settings, environment_token_text, server.notices())?;
         let authorization_server = match &http.auth {
             crate::config::AuthSettings::Oauth(oauth) => Some(oauth.issuer.value.clone()),
             _ => None,
@@ -247,7 +264,7 @@ impl Gatekeeper {
         Ok(Self {
             server,
             authenticator,
-            limiter: Limiter::new(http.rate_limit_per_minute.value),
+            failed_sign_ins: Limiter::new(FAILED_SIGN_INS_PER_MINUTE),
             readiness_limiter: Limiter::new(READINESS_CALLS_PER_MINUTE),
             anonymous,
             allow_older_client_sessions: http.allow_older_client_sessions.value,
@@ -320,7 +337,7 @@ fn too_many_requests(wait: Duration, is_rest: bool) -> Response {
                 "id": 0,
                 "error": {
                     "code": RATE_LIMITED_CODE,
-                    "message": format!("rate_limited: the limit of calls per minute was reached; retry after {seconds} seconds"),
+                    "message": format!("rate_limited: too many attempts from this address; retry after {seconds} seconds"),
                     "data": {"retry_after_seconds": seconds},
                 },
             })),
@@ -460,7 +477,7 @@ pub async fn guard(
     {
         Ok(found) => found,
         Err(rejection) => {
-            if let Err(wait) = gatekeeper.limiter.check(&format!("auth-fail:{client}")) {
+            if let Err(wait) = gatekeeper.failed_sign_ins.check(&client.to_string()) {
                 return gatekeeper.rate_limited(wait, client, is_rest);
             }
             return gatekeeper.challenge(&rejection, client, is_rest);
@@ -514,14 +531,6 @@ pub async fn guard(
         }
     }
     let owner = principal_key(&principal);
-    let bucket = if gatekeeper.authenticator.requires_token() {
-        format!("principal:{owner}")
-    } else {
-        format!("addr:{client}")
-    };
-    if let Err(wait) = gatekeeper.limiter.check(&bucket) {
-        return gatekeeper.rate_limited(wait, client, is_rest);
-    }
     let session = request
         .headers()
         .get(HEADER_MCP_SESSION)
@@ -537,6 +546,10 @@ pub async fn guard(
         return session_not_found();
     }
     let is_closing = *request.method() == Method::DELETE;
+    let mut principal = principal;
+    if gatekeeper.allow_older_client_sessions && !is_rest {
+        principal.session.clone_from(&session);
+    }
     request.extensions_mut().insert(principal);
     let mut http_response = next.run(request).await;
     if gatekeeper.allow_older_client_sessions && !is_rest {
@@ -552,6 +565,12 @@ pub async fn guard(
             }
             Some(id) if is_closing && http_response.status().is_success() => {
                 gatekeeper.unbind_session(id);
+                gatekeeper
+                    .server
+                    .release_locks_of_ended_sessions(&|owner| {
+                        owner.session.as_deref() == Some(id.as_str())
+                    })
+                    .await;
             }
             Some(_) => {}
         }
@@ -596,10 +615,7 @@ async fn ready(
     headers: axum::http::HeaderMap,
 ) -> Response {
     let client = client_address(peer, &headers, &gatekeeper.trusted_proxies);
-    if let Err(wait) = gatekeeper
-        .readiness_limiter
-        .check(&format!("ready:{client}"))
-    {
+    if let Err(wait) = gatekeeper.readiness_limiter.check(&client.to_string()) {
         return gatekeeper.rate_limited(wait, client, true);
     }
     let readiness_text = match gatekeeper.server.engine().readiness().await {
@@ -634,7 +650,19 @@ async fn ready(
         )
             .into_response();
     }
-    (StatusCode::OK, readiness_text).into_response()
+    let notices = Arc::clone(gatekeeper.server.notices());
+    let open_codes = crate::tools::off_the_runtime(move || notices.open_codes())
+        .await
+        .unwrap_or_default();
+    let text = if open_codes.is_empty() {
+        readiness_text.to_owned()
+    } else {
+        format!(
+            "{readiness_text}; open problems: {}; pg_doctor says more",
+            open_codes.join(", ")
+        )
+    };
+    (StatusCode::OK, text).into_response()
 }
 
 async fn metadata(State(gatekeeper): State<Arc<Gatekeeper>>) -> Response {
@@ -778,22 +806,27 @@ pub async fn serve(
     let limiter_sweeper = {
         let gatekeeper = Arc::clone(&gatekeeper);
         let stop = stop.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tokio::select! {
-                    _ = tick.tick() => {
-                        gatekeeper.limiter.forget_idle();
-                        gatekeeper.readiness_limiter.forget_idle();
-                    },
-                    () = stop.cancelled() => break,
+        tokio::spawn(super::sweeper::supervise("session watch", move || {
+            let (gatekeeper, stop) = (Arc::clone(&gatekeeper), stop.clone());
+            async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            gatekeeper.failed_sign_ins.forget_idle();
+                            gatekeeper.readiness_limiter.forget_idle();
+                            gatekeeper.release_locks_of_ended_sessions().await;
+                        },
+                        () = stop.cancelled() => break,
+                    }
                 }
             }
-        })
+        }))
     };
     tracing::info!(address = %listening.local_addr, "listening for Streamable HTTP");
     let mut shutdown = std::pin::pin!(shutdown);
     let listener = listening.listener;
+    let mut has_failed_to_accept = false;
     let reason = loop {
         let permit = tokio::select! {
             permit = permits.clone().acquire_owned() => match permit {
@@ -807,9 +840,22 @@ pub async fn serve(
             reason = &mut shutdown => break reason,
         };
         let (socket, peer) = match accepted {
-            Ok(accepted) => accepted,
+            Ok(accepted) => {
+                if std::mem::take(&mut has_failed_to_accept) {
+                    gatekeeper
+                        .server
+                        .notices()
+                        .recovered(&HTTP_ACCEPT, "new connections are accepted again");
+                }
+                accepted
+            }
             Err(error) => {
-                tracing::warn!(%error, "a connection could not be accepted");
+                has_failed_to_accept = true;
+                gatekeeper.server.notices().failing(
+                    HTTP_ACCEPT
+                        .report("a new connection could not be accepted")
+                        .because(&error.to_string()),
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }

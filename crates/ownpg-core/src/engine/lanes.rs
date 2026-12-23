@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use super::session_locks::{LockLane, LockOwner};
 use super::{
     CURSOR_CAP, CURSORS, ClosedHandle, Connection, Cursor, EndReason, Engine, HANDLE_UNKNOWN,
     HandleState, HandleStatus, Lane, WriteHandle, finish_if_idle, is_cleaning_up, pool_error,
@@ -13,7 +14,7 @@ use crate::connect::Session;
 use crate::error::{Error, HandleTrouble, Result};
 
 const LANE_CAP: usize = 8;
-const BUSY_AFTER: Duration = Duration::from_millis(50);
+pub(super) const BUSY_AFTER: Duration = Duration::from_millis(50);
 const CHANGE_WAIT: Duration = Duration::from_secs(10);
 const REOPEN_AFTER: Duration = Duration::from_secs(5);
 const LANE_MISSING: &str = "the connection of this call is missing";
@@ -60,10 +61,11 @@ pub(super) struct HandleRegistry {
     pub(super) open: HashMap<String, OpenHandle>,
     pub(super) closed: BTreeMap<String, ClosedHandle>,
     pub(super) cursors: BTreeMap<String, KnownCursor>,
+    pub(super) lock_lanes: Vec<LockLane>,
 }
 
 impl HandleRegistry {
-    fn holder_of(&self, shared_lane: &SharedLane) -> Option<&WriteHandle> {
+    pub(super) fn holder_of(&self, shared_lane: &SharedLane) -> Option<&WriteHandle> {
         self.open
             .values()
             .find(|open| Arc::ptr_eq(&open.shared_lane, shared_lane))
@@ -155,6 +157,16 @@ impl HeldLane<'_> {
 
     pub(super) fn shared_lane(&self) -> SharedLane {
         Arc::clone(&self.shared_lane)
+    }
+
+    pub(super) fn close(&mut self) {
+        *self.guard = None;
+    }
+
+    pub(super) fn leave_the_pool(&mut self) {
+        if let Some(lane) = self.guard.take() {
+            *self.guard = Some(lane.into_owned());
+        }
     }
 
     fn put_back(&mut self) {
@@ -295,6 +307,12 @@ impl Engine {
                     .cursors
                     .values()
                     .map(|cursor| &cursor.shared_lane),
+            )
+            .chain(
+                handle_registry
+                    .lock_lanes
+                    .iter()
+                    .map(|lane| &lane.shared_lane),
             );
         for shared_lane in known {
             if !shared_lanes
@@ -382,8 +400,20 @@ impl Engine {
         self.own_lane(Purpose::Read).await
     }
 
-    pub(super) async fn write_lane(&self) -> Result<HeldLane<'_>> {
+    pub(super) fn list_lane(&self, shared_lane: &SharedLane) -> bool {
+        let mut lanes = lock(&self.shared.lanes);
+        if lanes.len() >= LANE_CAP {
+            return false;
+        }
+        lanes.push(Arc::clone(shared_lane));
+        true
+    }
+
+    pub(super) async fn write_lane(&self, owner: &LockOwner, sql: &str) -> Result<HeldLane<'_>> {
         if self.shared.pool.is_some() {
+            if let Some(held) = self.lock_lane_for(owner, Some(sql)).await? {
+                return Ok(held);
+            }
             return self.checkout().await;
         }
         self.settle_handles().await;
@@ -395,7 +425,17 @@ impl Engine {
                 "pass it as `transaction`, or commit or roll it back first",
             ));
         }
+        if let Some(held) = self.lock_lane_for(owner, Some(sql)).await? {
+            return Ok(held);
+        }
         self.own_lane(Purpose::Write).await
+    }
+
+    pub(super) async fn handle_lane_to_open(&self, owner: &LockOwner) -> Result<HeldLane<'_>> {
+        match self.lock_lane_for(owner, None).await? {
+            Some(held) => Ok(held),
+            None => self.unbound_lane().await,
+        }
     }
 
     pub(super) async fn unbound_lane(&self) -> Result<HeldLane<'_>> {
@@ -424,6 +464,9 @@ impl Engine {
                         search.failure = Some(error);
                     }
                 }
+            }
+            if let Some(held) = self.a_free_lock_lane(&mut search.is_any_busy) {
+                return Ok(held);
             }
             let is_worth_waiting = search.is_any_busy
                 || (search.has_a_running_change && started.elapsed() < CHANGE_WAIT);
@@ -596,12 +639,12 @@ impl Engine {
             .collect();
         let mut ended = 0;
         for (id, shared_lane) in open_handles {
-            let Some(held) = self.try_hold(&shared_lane) else {
+            let Some(mut held) = self.try_hold(&shared_lane) else {
                 continue;
             };
             let is_lost = held.is_lost();
             let now = Instant::now();
-            let reason = {
+            let (reason, owner) = {
                 let mut handle_registry = self.handle_registry();
                 let reason = handle_registry.open.get(&id).and_then(|open| {
                     if open.handle.deadline() <= now {
@@ -609,6 +652,10 @@ impl Engine {
                     }
                     is_lost.then_some(EndReason::ConnectionLost)
                 });
+                let owner = handle_registry
+                    .open
+                    .get(&id)
+                    .map(|open| open.handle.lock_owner());
                 let state = if reason == Some(EndReason::ConnectionLost) {
                     HandleState::Lost
                 } else {
@@ -617,7 +664,7 @@ impl Engine {
                 if let Some(reason) = reason {
                     self.end_handle(&mut handle_registry, &id, state, Some(reason));
                 }
-                reason
+                (reason, owner)
             };
             if reason.is_none() {
                 continue;
@@ -627,6 +674,9 @@ impl Engine {
                 && let Err(error) = super::end_block(session).await
             {
                 tracing::debug!(%error, "an ended transaction was rolled back by the server");
+            }
+            if let Some(owner) = owner {
+                self.settle_locks(&mut held, &owner, None).await;
             }
         }
         ended

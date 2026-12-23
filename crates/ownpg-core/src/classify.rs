@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::config::{Mode, Reach};
 use crate::error::{Error, Result};
+use crate::newer_syntax;
 
 pub const CATALOG_SCHEMAS: [&str; 3] = ["pg_catalog", "information_schema", "pg_temp"];
 
@@ -16,11 +17,6 @@ pub const BYPASS_CORPUS: &[&str] = &[
     "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
     "WITH i AS (INSERT INTO orders VALUES (1) RETURNING id) SELECT id FROM i",
     "SELECT * FROM (SELECT 1) x, LATERAL (UPDATE orders SET a = 1 RETURNING *) y",
-    "SELECT pg_read_file('/etc/passwd')",
-    "SELECT pg_catalog.pg_read_file('/etc/passwd')",
-    "SELECT PG_READ_FILE('/etc/passwd')",
-    "SELECT * FROM pg_ls_dir('/')",
-    "SELECT * FROM pg_read_binary_file('/etc/passwd')",
     "SELECT lo_import('/etc/passwd')",
     "SELECT lo_export(1, '/tmp/x')",
     "SELECT * FROM dblink('host=x', 'select 1') AS t(a int)",
@@ -95,27 +91,13 @@ pub const BYPASS_CORPUS: &[&str] = &[
     "UPDATE pg_settings SET setting = 'other' WHERE name = 'search_path'",
     "SELECT x.pg_terminate_backend FROM unnest(ARRAY[4242]) AS x",
     "SELECT x.pg_cancel_backend FROM unnest(ARRAY[4242]) AS x",
-    "SELECT x.pg_ls_dir FROM unnest(ARRAY['/']) AS x",
-    "SELECT x.pg_read_file FROM unnest(ARRAY['/etc/passwd']) AS x",
-    "SELECT (x).pg_read_file FROM unnest(ARRAY['/etc/passwd']) AS x",
     "SELECT x.lo_import FROM unnest(ARRAY['/etc/passwd']) AS x",
     "SELECT x.dblink_connect FROM unnest(ARRAY['host=x']) AS x",
     "SELECT x.nextval FROM unnest(ARRAY['s'::regclass]) AS x",
     "EXPLAIN (ANALYZE) SELECT x.pg_terminate_backend FROM unnest(ARRAY[4242]) AS x",
 ];
 
-const DENIED_FUNCTIONS: [&str; 25] = [
-    "pg_read_file",
-    "pg_read_binary_file",
-    "pg_ls_dir",
-    "pg_ls_logdir",
-    "pg_ls_waldir",
-    "pg_ls_tmpdir",
-    "pg_ls_archive_statusdir",
-    "pg_ls_logicalsnapdir",
-    "pg_ls_logicalmapdir",
-    "pg_ls_replslotdir",
-    "pg_stat_file",
+const DENIED_FUNCTIONS: [&str; 10] = [
     "lo_import",
     "lo_export",
     "pg_terminate_backend",
@@ -125,10 +107,6 @@ const DENIED_FUNCTIONS: [&str; 25] = [
     "pg_file_write",
     "pg_file_unlink",
     "pg_file_rename",
-    "pg_logdir_ls",
-    "pg_ls_summariesdir",
-    "pg_file_read",
-    "pg_file_length",
     "pg_file_sync",
 ];
 
@@ -159,7 +137,7 @@ const KINDS_THAT_NAME_ANY_SCHEMA: [&str; 7] = [
     "CreateExtensionStmt",
 ];
 
-const SERVER_STATE_FUNCTIONS: [&str; 42] = [
+const SERVER_STATE_FUNCTIONS: [&str; 51] = [
     "nextval",
     "setval",
     "pg_promote",
@@ -187,6 +165,8 @@ const SERVER_STATE_FUNCTIONS: [&str; 42] = [
     "pg_restore_attribute_stats",
     "pg_clear_relation_stats",
     "pg_clear_attribute_stats",
+    "pg_restore_extended_stats",
+    "pg_clear_extended_stats",
     "brin_summarize_new_values",
     "brin_summarize_range",
     "brin_desummarize_range",
@@ -197,6 +177,13 @@ const SERVER_STATE_FUNCTIONS: [&str; 42] = [
     "pg_buffercache_evict",
     "pg_buffercache_evict_relation",
     "pg_buffercache_evict_all",
+    "pg_buffercache_mark_dirty",
+    "pg_buffercache_mark_dirty_relation",
+    "pg_buffercache_mark_dirty_all",
+    "pg_create_advice_stash",
+    "pg_drop_advice_stash",
+    "pg_set_stashed_advice",
+    "pg_start_stash_advice_worker",
     "pg_truncate_visibility_map",
     "heap_force_kill",
     "heap_force_freeze",
@@ -221,7 +208,7 @@ const WRITE_FUNCTIONS: [&str; 14] = [
     "pg_notify",
 ];
 
-const SESSION_LOCK_FUNCTIONS: [&str; 7] = [
+pub(crate) const SESSION_LOCK_FUNCTIONS: [&str; 7] = [
     "pg_advisory_lock",
     "pg_advisory_lock_shared",
     "pg_try_advisory_lock",
@@ -230,6 +217,8 @@ const SESSION_LOCK_FUNCTIONS: [&str; 7] = [
     "pg_advisory_unlock_shared",
     "pg_advisory_unlock_all",
 ];
+
+const SESSION_LOCK_BEHIND_A_POOLER: &str = "a transaction pooler gives each transaction another server session, so a session lock could be neither held nor released through it; pg_advisory_xact_lock inside a pg_transaction handle works, and so does a direct connection to PostgreSQL";
 
 const TRANSACTION_LOCK_FUNCTIONS: [&str; 4] = [
     "pg_advisory_xact_lock",
@@ -332,11 +321,10 @@ pub struct SchemaScope<'a> {
 }
 
 pub fn statement_count(sql: &str) -> Result<usize> {
-    let statements =
-        pg_query::split_with_parser(sql).map_err(|error| Error::StatementUnparsable {
-            file: None,
-            reason: error.to_string(),
-        })?;
+    let statements = newer_syntax::split(sql).map_err(|error| Error::StatementUnparsable {
+        file: None,
+        reason: error.to_string(),
+    })?;
     Ok(statements.len())
 }
 
@@ -374,20 +362,19 @@ fn parse_sql(sql: &str) -> Result<ParsedSql> {
             count: statement_total,
         });
     }
-    let parsed = pg_query::parse(sql, 0).map_err(|error| Error::StatementUnparsable {
+    let parsed = newer_syntax::parse(sql).map_err(|error| Error::StatementUnparsable {
         file: None,
         reason: error.to_string(),
     })?;
-    let tree =
-        serde_json::to_value(&parsed.protobuf).map_err(|error| Error::StatementUnparsable {
+    let tree = serde_json::to_value(&parsed.result.protobuf).map_err(|error| {
+        Error::StatementUnparsable {
             file: None,
             reason: format!("the parse tree could not be read: {error}"),
-        })?;
-    let fingerprint = pg_query::fingerprint(sql, 0, 0)
-        .map(|integer| integer.hex)
-        .unwrap_or_default();
+        }
+    })?;
+    let fingerprint = parsed.fingerprint(sql);
     let sql_sha256 = crate::hash::sha256_hex(sql.trim().as_bytes());
-    let normalized = pg_query::normalize(sql).unwrap_or_default();
+    let normalized = parsed.normalized(sql);
     let (kind, body) = top_statement(&tree)?;
     Ok(ParsedSql {
         tree,
@@ -567,11 +554,8 @@ enum FunctionEffect {
 fn effect_of(name: &str) -> Option<FunctionEffect> {
     if DENIED_FUNCTIONS.contains(&name) {
         Some(FunctionEffect::Refused("reaches outside the database"))
-    } else if SESSION_LOCK_FUNCTIONS.contains(&name) {
-        Some(FunctionEffect::Refused(
-            "takes or gives back an advisory lock that outlives the transaction, which this server does not run; pg_advisory_xact_lock inside a pg_transaction handle does the same job",
-        ))
     } else if STATISTICS_RESET_FUNCTIONS.contains(&name)
+        || SESSION_LOCK_FUNCTIONS.contains(&name)
         || TRANSACTION_LOCK_FUNCTIONS.contains(&name)
         || WRITE_FUNCTIONS.contains(&name)
         || SERVER_STATE_FUNCTIONS.contains(&name)
@@ -629,8 +613,8 @@ fn is_constant_true(node: &Value) -> bool {
 }
 
 fn single_statement(sql: &str) -> Option<Value> {
-    let parsed = pg_query::parse(sql, 0).ok()?;
-    let tree = serde_json::to_value(&parsed.protobuf).ok()?;
+    let parsed = newer_syntax::parse(sql).ok()?;
+    let tree = serde_json::to_value(&parsed.result.protobuf).ok()?;
     (tree.get("stmts").and_then(Value::as_array)?.len() == 1).then_some(tree)
 }
 
@@ -676,11 +660,7 @@ fn apply_function_classes(
     classification: &mut Classification,
 ) -> StatementClass {
     for function in &found.functions {
-        let bare = function
-            .rsplit('.')
-            .next()
-            .unwrap_or(function)
-            .to_ascii_lowercase();
+        let bare = bare_name(function);
         match effect_of(&bare) {
             Some(FunctionEffect::Refused(reason)) => classification
                 .refusals
@@ -731,7 +711,22 @@ fn finish_destructive_reason(classification: &mut Classification, found: &Findin
     }
 }
 
+fn bare_name(function: &str) -> String {
+    function
+        .rsplit('.')
+        .next()
+        .unwrap_or(function)
+        .to_ascii_lowercase()
+}
+
 impl Classification {
+    #[must_use]
+    pub fn names_a_session_lock(&self) -> bool {
+        self.functions
+            .iter()
+            .any(|function| SESSION_LOCK_FUNCTIONS.contains(&bare_name(function).as_str()))
+    }
+
     #[must_use]
     pub fn asks_only_for_its_unseen_body(&self) -> bool {
         self.destructive_reason.as_deref() == Some(UNSEEN_BODY)
@@ -750,6 +745,9 @@ pub fn authorize(
     };
     if let Some(rule) = classification.refusals.first() {
         return Err(refuse(rule.clone()));
+    }
+    if scope.require_qualified_names && classification.names_a_session_lock() {
+        return Err(refuse(SESSION_LOCK_BEHIND_A_POOLER.to_owned()));
     }
     if scope.reach.is_limit && classification.has_dotted_name {
         return Err(refuse(DOTTED_NAME_REFUSAL.to_owned()));
@@ -827,8 +825,8 @@ pub(crate) fn explain_body(sql: &str) -> Option<Value> {
 }
 
 pub(crate) fn select_shape(sql: &str) -> Option<(usize, Value)> {
-    let parsed = pg_query::parse(sql, 0).ok()?;
-    let tree = serde_json::to_value(&parsed.protobuf).ok()?;
+    let parsed = newer_syntax::parse(sql).ok()?;
+    let tree = serde_json::to_value(&parsed.result.protobuf).ok()?;
     if tree.get("stmts").and_then(Value::as_array)?.len() != 1 {
         return None;
     }
@@ -1467,6 +1465,12 @@ fn record_statement_key(key: &str, child: &Value, found: &mut Findings) {
         "PartitionCmd" if child.get("concurrent").and_then(Value::as_bool) == Some(true) => {
             found.is_outside_transaction = true;
         }
+        "ClusterStmt" => {
+            let is_concurrent =
+                option_value(child, "params", "concurrently").is_some_and(|given| !is_off(&given));
+            found.is_outside_transaction |=
+                is_concurrent || child.get("relation").is_none_or(Value::is_null);
+        }
         "AlterDatabaseStmt" => {
             if child
                 .get("options")
@@ -1497,8 +1501,9 @@ fn record_statement_key(key: &str, child: &Value, found: &mut Findings) {
             }
         }
         "CreateSubscriptionStmt" => {
-            let is_off =
-                |name| option_value(child, name).is_some_and(|option_node| is_off(&option_node));
+            let is_off = |name| {
+                option_value(child, "options", name).is_some_and(|option_node| is_off(&option_node))
+            };
             found.is_outside_transaction |= !is_off("connect") && !is_off("create_slot");
         }
         "AlterSubscriptionStmt" => {
@@ -1526,9 +1531,9 @@ fn record_statement_key(key: &str, child: &Value, found: &mut Findings) {
     }
 }
 
-fn option_value(statement: &Value, name: &str) -> Option<Value> {
+fn option_value(statement: &Value, list: &str, name: &str) -> Option<Value> {
     statement
-        .get("options")?
+        .get(list)?
         .as_array()?
         .iter()
         .filter_map(|option| option.pointer("/node/DefElem"))
@@ -1558,10 +1563,11 @@ fn alters_the_publisher(statement: &Value) -> bool {
             Kind::AlterSubscriptionSetPublication
             | Kind::AlterSubscriptionAddPublication
             | Kind::AlterSubscriptionDropPublication,
-        ) => !option_value(statement, "refresh").is_some_and(|option_node| is_off(&option_node)),
+        ) => !option_value(statement, "options", "refresh")
+            .is_some_and(|option_node| is_off(&option_node)),
         Some(Kind::AlterSubscriptionOptions) => {
-            option_value(statement, "failover").is_some()
-                || option_value(statement, "two_phase").is_some()
+            option_value(statement, "options", "failover").is_some()
+                || option_value(statement, "options", "two_phase").is_some()
         }
         _ => false,
     }
@@ -1969,13 +1975,16 @@ mod tests {
     }
 
     #[test]
-    fn row_locks_and_transaction_locks_are_writes_that_still_need_reads() {
+    fn row_locks_and_advisory_locks_are_writes_that_still_need_reads() {
         for sql in [
             "SELECT * FROM orders FOR UPDATE",
             "SELECT * FROM orders FOR SHARE SKIP LOCKED",
             "SELECT * FROM (SELECT * FROM orders FOR NO KEY UPDATE) AS locked",
             "SELECT pg_advisory_xact_lock(1)",
             "SELECT pg_try_advisory_xact_lock_shared(1, 2)",
+            "SELECT pg_advisory_lock(1)",
+            "SELECT PG_CATALOG.PG_TRY_ADVISORY_LOCK(1, 2)",
+            "SELECT pg_advisory_unlock_all()",
         ] {
             refused(sql, Mode::ReadOnly);
             let message = refused(sql, Mode::WriteOnly);
@@ -2023,16 +2032,66 @@ mod tests {
     }
 
     #[test]
-    fn session_lock_functions_are_refused_in_every_mode() {
+    fn a_session_lock_cannot_pass_a_transaction_pooler_and_a_transaction_lock_can() {
+        let pooled = SchemaScope {
+            reach: Reach::limited_to("app"),
+            require_qualified_names: true,
+        };
+        let refused = authorize(
+            &classify_ok("SELECT pg_advisory_lock(1)"),
+            Mode::ReadWrite,
+            &pooled,
+        )
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("transaction pooler"),
+            "{refused}"
+        );
+        authorize(
+            &classify_ok("SELECT pg_advisory_xact_lock(1)"),
+            Mode::ReadWrite,
+            &pooled,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reading_a_server_file_is_a_read_and_writing_one_stays_refused() {
         for sql in [
-            "SELECT pg_advisory_lock(1)",
-            "SELECT PG_CATALOG.PG_TRY_ADVISORY_LOCK(1, 2)",
-            "SELECT pg_advisory_unlock_all()",
+            "SELECT pg_read_file('postgresql.conf')",
+            "SELECT PG_CATALOG.PG_READ_BINARY_FILE('x')",
+            "SELECT * FROM pg_ls_dir('.')",
+            "SELECT * FROM pg_stat_file('x')",
+            "SELECT * FROM pg_ls_logdir()",
+            "SELECT * FROM pg_ls_waldir()",
+            "SELECT * FROM pg_ls_tmpdir()",
+            "SELECT * FROM pg_ls_archive_statusdir()",
+            "SELECT * FROM pg_ls_logicalsnapdir()",
+            "SELECT * FROM pg_ls_logicalmapdir()",
+            "SELECT * FROM pg_ls_replslotdir('s')",
+            "SELECT * FROM pg_ls_summariesdir()",
+            "SELECT pg_file_read('x', 0, 10)",
+            "SELECT pg_file_length('x')",
+            "SELECT * FROM pg_logdir_ls() AS entry(at timestamp, name text)",
+            "SELECT x.pg_read_file FROM unnest(ARRAY['x']) AS x",
+            "EXPLAIN SELECT pg_read_file('x')",
         ] {
-            for mode in [Mode::ReadOnly, Mode::WriteOnly, Mode::ReadWrite] {
-                let message = refused(sql, mode);
-                assert!(message.contains("advisory lock"), "{sql}: {message}");
-            }
+            assert_eq!(
+                allowed(sql, Mode::ReadOnly).class,
+                StatementClass::Read,
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT pg_file_write('x', 'y', false)",
+            "SELECT pg_file_unlink('x')",
+            "SELECT pg_file_rename('x', 'y')",
+            "SELECT pg_file_sync('x')",
+            "SELECT lo_import('/etc/passwd')",
+            "SELECT lo_export(1, '/tmp/x')",
+        ] {
+            let message = refused(sql, Mode::ReadWrite);
+            assert!(message.contains("outside the database"), "{sql}: {message}");
         }
     }
 
@@ -2087,7 +2146,7 @@ mod tests {
             "SET search_path TO other",
             "BEGIN",
             "COPY orders TO PROGRAM 'id'",
-            "SELECT pg_read_file('x')",
+            "SELECT lo_import('x')",
             "SELECT * FROM other.customers",
             "LOCK TABLE orders",
             "PREPARE p AS SELECT 1",
@@ -2424,7 +2483,7 @@ mod tests {
         assert!(analyzed.explain_analyze);
         let off = classify_ok("EXPLAIN (ANALYZE OFF) DELETE FROM orders");
         assert_eq!(off.class, StatementClass::Read);
-        refused("EXPLAIN SELECT pg_read_file('x')", Mode::ReadWrite);
+        refused("EXPLAIN SELECT lo_import('x')", Mode::ReadWrite);
     }
 
     #[test]
@@ -2589,8 +2648,8 @@ mod tests {
                 "outside scoped schema",
             ),
             (
-                "SELECT query_to_xml('SELECT pg_read_file(''/etc/passwd'')', true, false, '')",
-                "pg_read_file",
+                "SELECT query_to_xml('SELECT lo_import(''/etc/passwd'')', true, false, '')",
+                "lo_import",
             ),
         ] {
             let message = refused(sql, Mode::ReadWrite);

@@ -205,6 +205,10 @@ expression: tools
           "description": "Plan with parameters unbound (PostgreSQL 16 and later).",
           "type": "boolean"
         },
+        "io": {
+          "description": "Add asynchronous I/O (PostgreSQL 19 and later, needs analyze).",
+          "type": "boolean"
+        },
         "memory": {
           "description": "Add planner memory use (PostgreSQL 17 and later).",
           "type": "boolean"

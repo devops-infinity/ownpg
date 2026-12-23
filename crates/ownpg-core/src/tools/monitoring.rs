@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::read::facts_for;
-use super::{Call, Outcome, Route, ToolFailure, ToolOutput, route};
+use super::{Call, Outcome, Reply, Route, ToolFailure, ToolOutput, held_locks, route};
 use crate::error::{Error, Result};
 use crate::render::{quote_literal, verify};
 use crate::shape::ResultSet;
@@ -11,7 +11,7 @@ use crate::tool_specs;
 
 const ACTIVITY_DESCRIPTION: &str = "List client backends from pg_stat_activity: pid, role, application, client address, state, wait event, how long the transaction and the current statement have run, and the statement text. Idle sessions are left out unless include_idle is true; min_duration_seconds keeps only statements running at least that long. Sorted by transaction start, oldest first, then pid.";
 
-const LOCKS_DESCRIPTION: &str = "List lock waits and the blocking chain behind them: for every backend waiting on a lock, the pids blocking it (pg_blocking_pids), the lock type, the relation, the mode, how long it has waited, and the statements on both sides. Sorted by wait duration, longest first, then pid.";
+const LOCKS_DESCRIPTION: &str = "List lock waits and the blocking chain behind them: for every backend waiting on a lock, the pids blocking it (pg_blocking_pids), the lock type, the relation, the mode, how long it has waited, and the statements on both sides. Sorted by wait duration, longest first, then pid. notes names the advisory locks this caller itself holds beyond a call, with the statement that releases each one.";
 
 const REPLICATION_DESCRIPTION: &str = "Report replication: whether this server is in recovery, the connected standbys from pg_stat_replication with their state, sync state, and lag in bytes, the replication slots with their type, activity, and the WAL each one holds, and this database's publications with the actions they publish (state) and what they cover (detail): all tables, whole schemas, and the tables in the schema of the call with their column lists and row filters. Rows are sorted by kind, then name.";
 
@@ -144,7 +144,16 @@ fn locks_sql() -> String {
 }
 
 pub fn locks(call: Call, args: LocksArgs) -> BoxFuture<'static, Outcome> {
-    Box::pin(async move { run_catalog(&call, "locks", &locks_sql(), args.row_cap).await })
+    Box::pin(async move {
+        let outcome = run_catalog(&call, "locks", &locks_sql(), args.row_cap).await;
+        match outcome {
+            Ok(Reply::Output(mut output)) => {
+                output.remarks.extend(held_locks::remarks_for(&call));
+                Ok(output.into())
+            }
+            other => other,
+        }
+    })
 }
 
 const REPLICATION_SQL: &str = "SELECT 'server' AS kind, 'in_recovery' AS name, pg_catalog.pg_is_in_recovery()::text AS state, NULL::text AS sync_state, \
@@ -174,6 +183,17 @@ fn publications_sql(features: crate::engine::Features, scoped: &str) -> String {
     } else {
         ("''", "''", "NULL::text")
     };
+    let (listed, whole) = if features.supports_publication_of_all_sequences() {
+        (
+            " AND NOT pr.prexcept",
+            "CASE WHEN p.puballsequences THEN 'all sequences' END, \
+             (SELECT 'except ' || pg_catalog.string_agg(pg_catalog.format('%I.%I', n.nspname, c.relname), ', ' ORDER BY n.nspname, c.relname) \
+              FROM pg_catalog.pg_publication_rel pr JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid \
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE pr.prpubid = p.oid AND pr.prexcept), ",
+        )
+    } else {
+        ("", "")
+    };
     let generated = if features.supports_publication_generated_columns() {
         "CASE p.pubgencols WHEN 's' THEN 'stored generated columns' END"
     } else {
@@ -183,14 +203,14 @@ fn publications_sql(features: crate::engine::Features, scoped: &str) -> String {
         "SELECT 'publication', p.pubname::text, \
          pg_catalog.concat_ws(', ', CASE WHEN p.pubinsert THEN 'insert' END, CASE WHEN p.pubupdate THEN 'update' END, \
          CASE WHEN p.pubdelete THEN 'delete' END, CASE WHEN p.pubtruncate THEN 'truncate' END), NULL::text, NULL::int8, \
-         pg_catalog.concat_ws('; ', CASE WHEN p.puballtables THEN 'all tables' END, {schemas}, \
+         pg_catalog.concat_ws('; ', CASE WHEN p.puballtables THEN 'all tables' END, {whole}{schemas}, \
          (SELECT pg_catalog.string_agg(pg_catalog.format('%I.%I', n.nspname, c.relname) || {columns} || {filter}, '; ' ORDER BY n.nspname, c.relname) \
           FROM pg_catalog.pg_publication_rel pr JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid \
-          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE pr.prpubid = p.oid AND n.nspname = {scoped}), \
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE pr.prpubid = p.oid AND n.nspname = {scoped}{listed}), \
          (SELECT count(*) || CASE WHEN count(*) = 1 THEN ' more table' ELSE ' more tables' END || ' outside the schema of the call' \
           FROM pg_catalog.pg_publication_rel pr \
           JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-          WHERE pr.prpubid = p.oid AND n.nspname <> {scoped} HAVING count(*) > 0), \
+          WHERE pr.prpubid = p.oid AND n.nspname <> {scoped}{listed} HAVING count(*) > 0), \
          CASE WHEN p.pubviaroot THEN 'via the partition root' END, {generated}) \
          FROM pg_catalog.pg_publication p"
     )
@@ -224,6 +244,11 @@ fn wal_sql(features: crate::engine::Features) -> String {
              UNION ALL SELECT 'bgwriter', 'sync time ms', checkpoint_sync_time::text FROM pg_catalog.pg_stat_bgwriter \
              UNION ALL SELECT 'bgwriter', 'buffers written by checkpoints', buffers_checkpoint::text FROM pg_catalog.pg_stat_bgwriter"
     };
+    let image_bytes = if features.server_version_num >= 190_000 {
+        "UNION ALL SELECT 'wal', 'full page image bytes', wal_fpi_bytes::text FROM pg_catalog.pg_stat_wal "
+    } else {
+        ""
+    };
     let io = if features.supports_stat_io() {
         " UNION ALL SELECT 'io', backend_type || ' ' || object || ' ' || context || ' reads', sum(reads)::text FROM pg_catalog.pg_stat_io WHERE reads > 0 GROUP BY backend_type, object, context \
               UNION ALL SELECT 'io', backend_type || ' ' || object || ' ' || context || ' writes', sum(writes)::text FROM pg_catalog.pg_stat_io WHERE writes > 0 GROUP BY backend_type, object, context"
@@ -238,7 +263,7 @@ fn wal_sql(features: crate::engine::Features) -> String {
              UNION ALL SELECT 'wal', 'full page images', wal_fpi::text FROM pg_catalog.pg_stat_wal \
              UNION ALL SELECT 'wal', 'bytes', wal_bytes::text FROM pg_catalog.pg_stat_wal \
              UNION ALL SELECT 'wal', 'buffers full', wal_buffers_full::text FROM pg_catalog.pg_stat_wal \
-             UNION ALL {checkpointer}{io} \
+             {image_bytes}UNION ALL {checkpointer}{io} \
              ) AS metrics ORDER BY source, metric"
     )
 }

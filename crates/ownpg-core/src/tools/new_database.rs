@@ -132,6 +132,14 @@ pub(super) async fn call_in_database(call: &Call, name: &str) -> Result<Call> {
     Ok(target_call)
 }
 
+pub(super) async fn may_drop_public(call: &Call) -> Result<bool> {
+    if call.engine().features().major() >= 15 {
+        return Ok(true);
+    }
+    let sql = "SELECT pg_catalog.pg_has_role(10::pg_catalog.oid, 'USAGE')::text";
+    Ok(super::change::fetch_text(call, sql, "").await?.as_deref() == Some("true"))
+}
+
 pub(super) async fn drop_public(call: &Call, name: &str) -> Result<()> {
     let target_call = call_in_database(call, name).await?;
     target_call

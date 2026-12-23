@@ -20,7 +20,7 @@ use crate::render::{identifier_list, quote_identifier, quote_literal, validate_i
 use crate::secrets::quoted_connection_value;
 use crate::tool_specs;
 
-const DESCRIPTION: &str = "Manage the subscriptions of a database, the receiving side of logical replication. list shows each one with its tables, their sync state, its worker, and its errors. create connects to the publisher with host, port, dbname, user, password, and sslmode, or with connection, makes the slot there, copies the rows, and follows the changes; the tables must exist here first (pg_copy_objects with schema_only makes them). A publisher in this same server gets its slot first, because PostgreSQL hangs otherwise. enable, disable, refresh (after the publication got new tables), set_publications, add_publications, drop_publications, set_connection, alter (options), skip (one failed transaction by lsn), rename, and set_owner change one. drop also removes the slot on the publisher; keep_slot: true drops it when the publisher is gone. A password is used and never shown. pg_publication is the sending side.";
+const DESCRIPTION: &str = "Manage the subscriptions of a database, the receiving side of logical replication. list shows each one with its tables, their sync state, its worker, and its errors. create connects to the publisher with host, port, dbname, user, password, and sslmode, with connection, or with server, a foreign server of PostgreSQL 19 and later, makes the slot there, copies the rows, and follows the changes; the tables must exist here first (pg_copy_objects with schema_only makes them). A publisher in this same server gets its slot first, because PostgreSQL hangs otherwise. enable, disable, refresh (after the publication got new tables), refresh_sequences (PostgreSQL 19 and later: take the sequence values of the publisher again), set_publications, add_publications, drop_publications, set_connection, alter (options), skip (one failed transaction by lsn), rename, and set_owner change one. drop also removes the slot on the publisher; keep_slot: true drops it when the publisher is gone. A password is used and never shown. pg_publication is the sending side.";
 
 const SYNC_CHECKS: usize = 25;
 const SYNC_WAIT: Duration = Duration::from_millis(200);
@@ -33,6 +33,7 @@ pub enum SubscriptionOperation {
     Enable,
     Disable,
     Refresh,
+    RefreshSequences,
     SetPublications,
     AddPublications,
     DropPublications,
@@ -52,6 +53,7 @@ impl SubscriptionOperation {
             Self::Enable => "enable",
             Self::Disable => "disable",
             Self::Refresh => "refresh",
+            Self::RefreshSequences => "refresh_sequences",
             Self::SetPublications => "set_publications",
             Self::AddPublications => "add_publications",
             Self::DropPublications => "drop_publications",
@@ -80,6 +82,9 @@ pub struct SubscriptionArgs {
         description = "create and set_connection: a libpq connection string, in place of or beside the fields below."
     )]
     pub connection: String,
+    #[serde(default)]
+    #[schemars(description = "19 and later: a foreign server that holds the connection.")]
+    pub server: String,
     #[serde(default)]
     pub host: String,
     #[serde(default)]
@@ -136,6 +141,15 @@ pub struct SubscriptionArgs {
     #[schemars(description = "PostgreSQL 17 and later: keep the slot on the standbys.")]
     pub failover: Toggle,
     #[serde(default)]
+    #[schemars(description = "19 and later: find conflicts with deleted rows.")]
+    pub retain_dead_tuples: Toggle,
+    #[serde(default)]
+    #[schemars(description = "Milliseconds for retain_dead_tuples; 0 sets no end.")]
+    pub max_retention_duration: String,
+    #[serde(default)]
+    #[schemars(description = "19 and later: such as 30s; -1 follows the server.")]
+    pub wal_receiver_timeout: String,
+    #[serde(default)]
     #[schemars(description = "skip: the finish LSN from the server log (15 and later), or NONE.")]
     pub lsn: String,
     #[serde(default)]
@@ -183,7 +197,11 @@ fn list_sql(major: i32) -> String {
             "s.subdisableonerr AS disable_on_error",
             "NULLIF(s.subskiplsn, '0/0')::text AS skip_lsn",
             "(SELECT e.apply_error_count FROM pg_catalog.pg_stat_subscription_stats e WHERE e.subid = s.oid) AS apply_error_count",
-            "(SELECT e.sync_error_count FROM pg_catalog.pg_stat_subscription_stats e WHERE e.subid = s.oid) AS sync_error_count",
+            if major >= 19 {
+                "(SELECT e.sync_table_error_count FROM pg_catalog.pg_stat_subscription_stats e WHERE e.subid = s.oid) AS sync_error_count"
+            } else {
+                "(SELECT e.sync_error_count FROM pg_catalog.pg_stat_subscription_stats e WHERE e.subid = s.oid) AS sync_error_count"
+            },
         ]);
     }
     if major >= 16 {
@@ -196,15 +214,38 @@ fn list_sql(major: i32) -> String {
     if major >= 17 {
         columns.push("s.subfailover AS failover");
     }
+    if major >= 19 {
+        columns.extend([
+            "s.subretaindeadtuples AS retain_dead_tuples",
+            "s.submaxretention::text AS max_retention_duration",
+            "s.subwalrcvtimeout AS wal_receiver_timeout",
+            "(SELECT f.srvname::text FROM pg_catalog.pg_foreign_server f WHERE f.oid = s.subserver) AS server",
+            "(SELECT e.sync_seq_error_count FROM pg_catalog.pg_stat_subscription_stats e WHERE e.subid = s.oid) AS sync_sequence_error_count",
+        ]);
+    }
+    let states = |filter: &str| {
+        format!(
+            "(SELECT coalesce(pg_catalog.jsonb_object_agg(r.srrelid::pg_catalog.regclass::text, \
+                CASE r.srsubstate WHEN 'i' THEN 'waiting' WHEN 'd' THEN 'copying' WHEN 'f' THEN 'copied' WHEN 's' THEN 'catching up' WHEN 'r' THEN 'ready' ELSE r.srsubstate::text END), '{{}}') \
+              FROM pg_catalog.pg_subscription_rel r WHERE r.srsubid = s.oid{filter})"
+        )
+    };
+    let (tables, sequences) = if major >= 19 {
+        let of_kind = |comparison: &str| {
+            states(&format!(
+                " AND (SELECT c.relkind FROM pg_catalog.pg_class c WHERE c.oid = r.srrelid) {comparison} 'S'"
+            ))
+        };
+        (of_kind("<>"), format!(", {} AS sequences", of_kind("=")))
+    } else {
+        (states(""), String::new())
+    };
     columns.extend([
         "EXISTS (SELECT 1 FROM pg_catalog.pg_stat_subscription w WHERE w.subid = s.oid AND w.pid IS NOT NULL) AS is_worker_running",
         "(SELECT max(w.latest_end_lsn)::text FROM pg_catalog.pg_stat_subscription w WHERE w.subid = s.oid) AS latest_end_lsn",
-        "(SELECT coalesce(pg_catalog.jsonb_object_agg(r.srrelid::pg_catalog.regclass::text, \
-            CASE r.srsubstate WHEN 'i' THEN 'waiting' WHEN 'd' THEN 'copying' WHEN 'f' THEN 'copied' WHEN 's' THEN 'catching up' WHEN 'r' THEN 'ready' ELSE r.srsubstate::text END), '{}') \
-          FROM pg_catalog.pg_subscription_rel r WHERE r.srsubid = s.oid) AS tables",
     ]);
     format!(
-        "SELECT {} FROM pg_catalog.pg_subscription s WHERE s.subdbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AND ($1 = '' OR s.subname = $1) ORDER BY s.subname",
+        "SELECT {}, {tables} AS tables{sequences} FROM pg_catalog.pg_subscription s WHERE s.subdbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AND ($1 = '' OR s.subname = $1) ORDER BY s.subname",
         columns.join(", ")
     )
 }
@@ -252,6 +293,66 @@ async fn require_subscription(call: &Call, name: &str) -> Result<JsonObject> {
 struct Publisher {
     connection: String,
     shown: String,
+    server: Option<String>,
+}
+
+impl Publisher {
+    fn clause(&self) -> String {
+        self.server.as_ref().map_or_else(
+            || format!("CONNECTION {}", quote_literal(&self.connection)),
+            |server| format!("SERVER {}", quote_identifier(server)),
+        )
+    }
+}
+
+async fn publisher_of(call: &Call, args: &SubscriptionArgs) -> Result<Publisher> {
+    let server = args.server.trim();
+    if server.is_empty() {
+        return connection_string(args);
+    }
+    needs_version(call, "server", "server", 19)?;
+    validate_identifier("server", server)?;
+    let has_a_connection = [
+        &args.connection,
+        &args.host,
+        &args.port,
+        &args.dbname,
+        &args.user,
+        &args.password,
+        &args.sslmode,
+    ]
+    .into_iter()
+    .any(|given| !given.trim().is_empty());
+    if has_a_connection {
+        return Err(Error::ArgumentInvalid {
+            argument: "server".to_owned(),
+            detail: "the foreign server holds the connection, and pg_user_mapping the login; send server alone".to_owned(),
+        });
+    }
+    let address_sql = format!(
+        "SELECT pg_catalog.jsonb_object_agg(o.option_name, o.option_value)::text \
+         FROM pg_catalog.pg_foreign_server f, pg_catalog.pg_options_to_table(f.srvoptions) o \
+         WHERE f.srvname = {} AND o.option_name IN ('host', 'port', 'dbname')",
+        quote_literal(server)
+    );
+    let address: JsonObject = change::fetch_text(call, &address_sql, "")
+        .await?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    Ok(Publisher {
+        connection: address
+            .iter()
+            .filter_map(|(name, value)| {
+                Some(format!(
+                    "{name}={}",
+                    quoted_connection_value(value.as_str()?)
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        shown: format!("the foreign server `{server}`"),
+        server: Some(server.to_owned()),
+    })
 }
 
 fn connection_string(args: &SubscriptionArgs) -> Result<Publisher> {
@@ -291,7 +392,11 @@ fn connection_string(args: &SubscriptionArgs) -> Result<Publisher> {
         .collect::<Vec<_>>()
         .join(" ");
     let shown = crate::secrets::text_without_secrets(&connection);
-    Ok(Publisher { connection, shown })
+    Ok(Publisher {
+        connection,
+        shown,
+        server: None,
+    })
 }
 
 fn publication_list(args: &SubscriptionArgs) -> Result<String> {
@@ -340,6 +445,7 @@ fn lasting_options(call: &Call, args: &SubscriptionArgs) -> Result<Vec<(&'static
         ("password_required", args.password_required, 16),
         ("run_as_owner", args.run_as_owner, 16),
         ("failover", args.failover, 17),
+        ("retain_dead_tuples", args.retain_dead_tuples, 19),
     ] {
         if let Some(is_on) = toggle.as_bool() {
             needs_version(call, name, name, first_major)?;
@@ -367,6 +473,17 @@ fn lasting_options(call: &Call, args: &SubscriptionArgs) -> Result<Vec<(&'static
     if let Some(origin) = word_option("origin", &args.origin, &["any", "none"])? {
         needs_version(call, "origin", "origin", 16)?;
         options.push(("origin", quote_literal(&origin)));
+    }
+    if let Some(milliseconds) =
+        parse_integer("max_retention_duration", &args.max_retention_duration)?
+    {
+        needs_version(call, "max_retention_duration", "max_retention_duration", 19)?;
+        options.push(("max_retention_duration", milliseconds.to_string()));
+    }
+    let timeout = args.wal_receiver_timeout.trim();
+    if !timeout.is_empty() {
+        needs_version(call, "wal_receiver_timeout", "wal_receiver_timeout", 19)?;
+        options.push(("wal_receiver_timeout", quote_literal(timeout)));
     }
     Ok(options)
 }
@@ -489,16 +606,21 @@ fn exists_probe(name: &str, is_there: bool) -> Probe {
     }
 }
 
+fn sync_states(row: &JsonObject) -> Vec<&Value> {
+    ["tables", "sequences"]
+        .iter()
+        .filter_map(|name| row.get(*name).and_then(Value::as_object))
+        .flat_map(serde_json::Map::values)
+        .collect()
+}
+
 async fn wait_for_sync(call: &Call, name: &str) -> Option<JsonObject> {
     let mut last = None;
     for _ in 0..SYNC_CHECKS {
         last = require_subscription(call, name).await.ok();
         let is_ready = last.as_ref().is_some_and(|row| {
-            row.get("tables")
-                .and_then(Value::as_object)
-                .is_some_and(|tables| {
-                    !tables.is_empty() && tables.values().all(|state| state == "ready")
-                })
+            let states = sync_states(row);
+            !states.is_empty() && states.into_iter().all(|state| state == "ready")
         });
         if is_ready {
             break;
@@ -514,18 +636,20 @@ fn sync_details(row: Option<JsonObject>, details: &mut JsonObject, notes: &mut V
     };
     for name in [
         "tables",
+        "sequences",
         "is_worker_running",
         "apply_error_count",
         "sync_error_count",
+        "sync_sequence_error_count",
     ] {
         if let Some(value) = row.get(name) {
             details.insert(name.to_owned(), value.clone());
         }
     }
-    let tables = row.get("tables").and_then(Value::as_object);
-    if tables.is_none_or(serde_json::Map::is_empty) {
+    let states = sync_states(&row);
+    if states.is_empty() {
         notes.push("the publication holds no table yet; add tables there with pg_publication, then send refresh here".to_owned());
-    } else if tables.is_some_and(|tables| tables.values().any(|state| state != "ready")) {
+    } else if states.into_iter().any(|state| state != "ready") {
         notes.push("some tables are still being copied; list shows their state".to_owned());
     }
 }
@@ -554,7 +678,7 @@ async fn create_publisher_slot(
 async fn create(call: &Call, args: &SubscriptionArgs) -> Outcome {
     let name = args.name.trim();
     let publications = publication_list(args)?;
-    let publisher = connection_string(args)?;
+    let publisher = publisher_of(call, args).await?;
     let mut options = Vec::new();
     for (option, toggle) in [
         ("connect", args.connect),
@@ -590,9 +714,9 @@ async fn create(call: &Call, args: &SubscriptionArgs) -> Outcome {
     }
     let required_privilege = create_privilege(call).await;
     let sql = format!(
-        "CREATE SUBSCRIPTION {} CONNECTION {} PUBLICATION {publications}{}",
+        "CREATE SUBSCRIPTION {} {} PUBLICATION {publications}{}",
         quote_identifier(name),
-        quote_literal(&publisher.connection),
+        publisher.clause(),
         with_clause(&options)
     );
     let made_slot = match &publisher_database {
@@ -675,15 +799,24 @@ async fn drop_slot_after_failure(
             "Whether the subscription `{name}` stands could not be read, so its slot `{slot}` in `{database}` was kept. Look with pg_subscription list; when it is not there, pg_replication_slot drop removes the slot, which holds WAL back until then."
         )),
         Ok(false) | Err(_) => {
-            if let Ok(engine) = call.context.databases.open(database).await {
-                let mut target_call = call.clone();
-                target_call.context.engine = engine;
-                crate::engine::outside_the_call(super::replication_slot::try_drop_slot(
-                    &target_call, slot,
-                ))
-                .await;
+            let dropped = match call.context.databases.open(database).await {
+                Ok(engine) => {
+                    let mut target_call = call.clone();
+                    target_call.context.engine = engine;
+                    crate::engine::outside_the_call(super::replication_slot::try_drop_slot(
+                        &target_call,
+                        slot,
+                    ))
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match dropped {
+                Ok(()) => failure,
+                Err(error) => failure.with_changes_left().with_note(format!(
+                    "The slot `{slot}` that this call made in `{database}` could not be dropped ({error}), and it holds WAL back. Look with pg_replication_slot list, and remove it with drop."
+                )),
             }
-            failure
         }
     }
 }
@@ -745,7 +878,7 @@ fn altered_options(
     if options.is_empty() {
         return Err(Error::ArgumentInvalid {
             argument: "operation".to_owned(),
-            detail: "alter needs one of slot_name, binary, streaming, synchronous_commit, two_phase, disable_on_error, password_required, run_as_owner, origin, or failover".to_owned(),
+            detail: "alter needs one of slot_name, binary, streaming, synchronous_commit, two_phase, disable_on_error, password_required, run_as_owner, origin, failover, retain_dead_tuples, max_retention_duration, or wal_receiver_timeout".to_owned(),
         });
     }
     let mut undo_fields = JsonObject::new();
@@ -779,6 +912,9 @@ fn altered_options(
         "password_required" => "s.subpasswordrequired",
         "run_as_owner" => "s.subrunasowner",
         "failover" => "s.subfailover",
+        "retain_dead_tuples" => "s.subretaindeadtuples",
+        "max_retention_duration" => "s.submaxretention",
+        "wal_receiver_timeout" => "s.subwalrcvtimeout",
         "synchronous_commit" => "s.subsynccommit",
         "origin" => "s.suborigin",
         _ => {
@@ -878,6 +1014,17 @@ async fn plan(call: &Call, args: &SubscriptionArgs, row: &JsonObject) -> Result<
             ),
             notes: Vec::new(),
         },
+        Operation::RefreshSequences => {
+            needs_version(call, "operation", "refresh_sequences", 19)?;
+            PlannedChange {
+                sql: format!("ALTER SUBSCRIPTION {quoted} REFRESH SEQUENCES"),
+                kinds: alter_kinds,
+                changed: format!("asked the publisher of `{name}` for its sequence values again"),
+                check: exists_probe(name, true),
+                undo: no_undo("the old sequence values are gone; pg_sequence sets one by hand"),
+                notes: Vec::new(),
+            }
+        }
         Operation::SetPublications | Operation::AddPublications | Operation::DropPublications => {
             let publication_sql = publication_list(args)?;
             let (word, new) = match args.operation {
@@ -916,23 +1063,27 @@ async fn plan(call: &Call, args: &SubscriptionArgs, row: &JsonObject) -> Result<
             }
         }
         Operation::SetConnection => {
-            let publisher = connection_string(args)?;
+            let publisher = publisher_of(call, args).await?;
+            let old_server = field(row, "server");
             let old_connection = connection_of(call, name).await;
             let is_open = old_connection
                 .as_ref()
                 .is_some_and(|text| crate::secrets::secrets_in(text).is_empty());
             PlannedChange {
-                sql: format!(
-                    "ALTER SUBSCRIPTION {quoted} CONNECTION {}",
-                    quote_literal(&publisher.connection)
-                ),
+                sql: format!("ALTER SUBSCRIPTION {quoted} {}", publisher.clause()),
                 kinds: alter_kinds,
                 changed: format!(
                     "the subscription `{name}` now connects with {}",
                     publisher.shown
                 ),
                 check: exists_probe(name, true),
-                undo: if is_open {
+                undo: if !old_server.is_empty() {
+                    change_call(
+                        call,
+                        json!({"operation": "set_connection", "name": name, "server": old_server}),
+                        "connects through the old foreign server again",
+                    )
+                } else if is_open {
                     change_call(
                         call,
                         json!({"operation": "set_connection", "name": name, "connection": old_connection}),
@@ -1046,6 +1197,7 @@ async fn alter(call: &Call, args: &SubscriptionArgs) -> Outcome {
     let follows_tables = matches!(
         args.operation,
         SubscriptionOperation::Refresh
+            | SubscriptionOperation::RefreshSequences
             | SubscriptionOperation::Enable
             | SubscriptionOperation::SetPublications
             | SubscriptionOperation::AddPublications
@@ -1075,6 +1227,13 @@ fn undo_for_drop(call: &Call, name: &str, row: &JsonObject, does_slot_stay: bool
         "operation": "create", "name": name, "publications": text_list(row, "publications"),
         "connection": field(row, "connection"), "copy_data": "off"
     });
+    let server = field(row, "server");
+    if !server.is_empty()
+        && let Some(fields) = again.as_object_mut()
+    {
+        fields.remove("connection");
+        fields.insert("server".to_owned(), json!(server));
+    }
     if does_slot_stay && let Some(fields) = again.as_object_mut() {
         fields.insert("create_slot".to_owned(), json!("off"));
         fields.insert("slot_name".to_owned(), json!(field(row, "slot_name")));
@@ -1252,7 +1411,9 @@ mod tests {
         assert!(list_sql(16).contains("suborigin") && !list_sql(16).contains("subfailover"));
         assert!(list_sql(17).contains("subfailover"));
         assert!(!list_sql(18).contains("subconninfo"));
-        for major in 14..=18 {
+        assert!(!list_sql(18).contains("subserver") && list_sql(19).contains("subserver"));
+        assert!(!list_sql(19).contains("e.sync_error_count"));
+        for major in crate::engine::SUPPORTED_MAJORS {
             let sql = list_sql(major).replace("$1", "''");
             assert_eq!(
                 crate::classify::classify(&sql).unwrap().kind,

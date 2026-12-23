@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::KeychainScope;
-use super::environment::Environment;
+use super::environment::{Environment, REMOVED_REQUEST_LIMIT_VARIABLE};
 use super::keychain::{self, Target};
 use super::libpq::{self, LibpqLayer, PasswordFileOutcome};
 use super::presets;
@@ -46,6 +46,21 @@ pub struct FlagLayer {
 pub struct Warning {
     pub code: &'static str,
     pub message: String,
+}
+
+impl Warning {
+    #[must_use]
+    pub fn is_about_an_ignored_setting(&self) -> bool {
+        matches!(
+            self.code,
+            "hostaddr_ignored"
+                | "keychain_entry_missing"
+                | "libpq_setting_ignored"
+                | "password_file_ignored"
+                | "removed_setting_ignored"
+                | "variable_unreadable"
+        )
+    }
 }
 
 pub type KeychainLookup<'a> = &'a dyn Fn(&str) -> Result<Option<String>>;
@@ -218,9 +233,15 @@ pub struct SshTarget {
 }
 
 pub fn parse_ssh_target(text: &str) -> Result<SshTarget> {
+    let shown = match text.rsplit_once('@') {
+        Some((login, place)) if login.contains(':') => {
+            format!("***@{place}")
+        }
+        _ => text.to_owned(),
+    };
     let invalid = |detail: &str| Error::ConfigInvalid {
         setting: "ssh".to_owned(),
-        value: text.to_owned(),
+        value: shown.clone(),
         detail: detail.to_owned(),
     };
     let text = text.trim();
@@ -541,6 +562,26 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             message: format!("the libpq setting `{keyword}` has no effect in OwnPG and is ignored"),
         });
     }
+    warnings.extend(removed_request_limit(env, &profile));
+    if let (Some(address), Some(host)) = (&hostaddr, &host)
+        && address.value.parse::<std::net::IpAddr>().is_err()
+    {
+        warnings.push(Warning {
+            code: "hostaddr_ignored",
+            message: format!(
+                "hostaddr `{}` is no IP address, so the name `{}` is looked up instead",
+                address.value, host.value
+            ),
+        });
+    }
+    for name in env.unreadable_variables() {
+        warnings.push(Warning {
+            code: "variable_unreadable",
+            message: format!(
+                "the variable {name} holds bytes that are no UTF-8 text, so it does not count"
+            ),
+        });
+    }
     let connect_timeout = Pick::new(
         None,
         seconds(env_u64(env, "OWNPG_CONNECT_TIMEOUT")?),
@@ -618,7 +659,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             message: "file permissions are not checked on Windows; keep the profile and token files under your own user profile directory".to_owned(),
         });
     }
-    let audit = resolve_audit(&flag_layer, env, &profile, &mut warnings)?;
+    let audit = resolve_audit(&flag_layer, env, &profile)?;
 
     let PathValues {
         no_input,
@@ -912,13 +953,32 @@ fn resolve_limits(env: &Environment, profile: &ProfileEntry) -> Result<LimitSett
     Ok(limits)
 }
 
+fn removed_request_limit(env: &Environment, profile: &ProfileEntry) -> Option<Warning> {
+    let place = if env.var(REMOVED_REQUEST_LIMIT_VARIABLE).is_some() {
+        REMOVED_REQUEST_LIMIT_VARIABLE
+    } else if profile
+        .http
+        .as_ref()
+        .is_some_and(|http| http.names_removed_request_limit)
+    {
+        "`rate_limit_per_minute` in the http table of the profile"
+    } else {
+        return None;
+    };
+    Some(Warning {
+        code: "removed_setting_ignored",
+        message: format!(
+            "{place} no longer does anything, because OwnPG does not limit requests; remove it, and set such a limit in the reverse proxy when you need one"
+        ),
+    })
+}
+
 fn resolve_audit(
     flag_layer: &FlagLayer,
     env: &Environment,
     profile: &ProfileEntry,
-    warnings: &mut Vec<Warning>,
 ) -> Result<AuditSettings> {
-    let audit = AuditSettings {
+    Ok(AuditSettings {
         enabled: Pick::new(
             flag_layer.audit,
             env_bool(env, "OWNPG_AUDIT")?,
@@ -959,15 +1019,8 @@ fn resolve_audit(
             )?,
             profile.audit_on_failure,
         )
-        .or_preset(AuditFailure::RefuseWrites),
-    };
-    if audit.enabled.value && audit.on_failure.value == AuditFailure::Continue {
-        warnings.push(Warning {
-            code: "audit_failure_ignored",
-            message: "audit_on_failure = continue: tool calls keep running while the audit log cannot be written, so changes can go unrecorded".to_owned(),
-        });
-    }
-    Ok(audit)
+        .or_preset(AuditFailure::Continue),
+    })
 }
 
 fn resolve_paths(
@@ -1178,6 +1231,58 @@ mod tests {
         assert_eq!(settings.limits.cursor_expiry.value.as_secs(), 30);
         assert_eq!(settings.loaded_groups(), ToolGroup::ALL);
         assert_eq!(settings.result_text.value, ResultText::Full);
+    }
+
+    #[test]
+    fn the_audit_log_is_kept_for_a_week_and_never_stops_a_call_by_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = Environment::default()
+            .with_os_user("sharkar")
+            .with_var("OWNPG_DATABASE", "app");
+        let audit = |env: &Environment| {
+            resolve_with(FlagLayer::default(), env, paths_under(directory.path()))
+                .unwrap()
+                .0
+                .audit
+        };
+        let preset = audit(&env);
+        assert_eq!(preset.keep_days.value, 7);
+        assert_eq!(preset.on_failure.value, AuditFailure::Continue);
+        let chosen = audit(
+            &env.with_var("OWNPG_AUDIT_KEEP_DAYS", "366")
+                .with_var("OWNPG_AUDIT_ON_FAILURE", "refuse-writes"),
+        );
+        assert_eq!(chosen.keep_days.value, 366);
+        assert_eq!(chosen.on_failure.value, AuditFailure::RefuseWrites);
+    }
+
+    #[test]
+    fn the_removed_request_limit_stops_no_start_and_says_that_it_does_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths_under(directory.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let text = "[profiles.app]\ndatabase = \"app\"\n[profiles.app.http]\nrate_limit_per_minute = 60\npool_size = 2\n";
+        crate::config::profile::write_private(&paths.config_file, text.as_bytes()).unwrap();
+        let env = Environment::default().with_os_user("sharkar");
+        let with_variable = env.clone().with_var(REMOVED_REQUEST_LIMIT_VARIABLE, "many");
+        for (profile, env, place) in [
+            (Some("app"), &env, "rate_limit_per_minute"),
+            (None, &with_variable, REMOVED_REQUEST_LIMIT_VARIABLE),
+        ] {
+            let flag_layer = FlagLayer {
+                profile: profile.map(str::to_owned),
+                database: Some("app".to_owned()),
+                ..FlagLayer::default()
+            };
+            let (_, warnings) = resolve_with(flag_layer, env, paths.clone()).unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].code, "removed_setting_ignored");
+            assert!(warnings[0].message.contains(place), "{warnings:?}");
+        }
+        let kept = ProfileFile::load(&paths.config_file).unwrap().unwrap();
+        kept.save(&paths.config_file).unwrap();
+        let saved = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert!(!saved.contains("rate_limit"), "{saved}");
     }
 
     #[test]
@@ -1942,5 +2047,31 @@ mod tests {
         );
         let empty: BTreeMap<String, String> = BTreeMap::new();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_setting_that_does_not_count_is_a_warning_about_an_ignored_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = Environment::default()
+            .with_var("OWNPG_DATABASE", "app")
+            .with_var("PGHOST", "db.example")
+            .with_var("PGHOSTADDR", "not-an-address")
+            .with_unreadable_variables(vec!["OWNPG_PASSWORD".to_owned()]);
+        let (_, warnings) =
+            resolve_with(FlagLayer::default(), &env, paths_under(directory.path())).unwrap();
+        let codes: Vec<&str> = warnings
+            .iter()
+            .filter(|warning| warning.is_about_an_ignored_setting())
+            .map(|warning| warning.code)
+            .collect();
+        assert_eq!(codes, ["hostaddr_ignored", "variable_unreadable"]);
+    }
+
+    #[test]
+    fn a_password_in_an_ssh_target_never_stands_in_the_message() {
+        let refused = parse_ssh_target("sam:hunter2@bastion:none").unwrap_err();
+        let shown = refused.to_string();
+        assert!(shown.contains("***@bastion:none"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 }

@@ -61,7 +61,7 @@ pub(crate) fn rows(
         format!("{row_count} row(s) were {verb}{table_phrase}")
     };
     let without = match verb {
-        "inserted" | "loaded" => {
+        "inserted" | "inserted or found" | "loaded" => {
             "delete the new rows by their key with pg_delete; next time, a pg_transaction handle lets you roll back"
         }
         _ => {

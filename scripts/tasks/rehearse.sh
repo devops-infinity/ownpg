@@ -103,7 +103,7 @@ plan() {
 rehearsal plan
   binary:      $bin
   server:      $BASE, database $DATABASE, role $ROLE, PostgreSQL port $PG_PORT
-  install:     ${BINARY:-scripts/install.sh -- --dir <temporary folder>}$([[ "$SKIP_GATE" -eq 1 ]] && printf ' --skip-gate')
+  install:     ${BINARY:-scripts/install.sh -- --dir <temporary folder> --skip-setup}$([[ "$SKIP_GATE" -eq 1 ]] && printf ' --skip-gate' || printf ' --gate')
   cases:       --version, --help, man, skill, skill install, completions bash, doctor, health, a dump, a backup check, the backup status, the migration status, alerts, capacity, compliance, the Prometheus counters
   smoke:       scripts/smoke.sh -- $BASE
   cleanup:     stop the server and $([[ "$KEEP" -eq 1 ]] && printf 'keep' || printf 'remove') the temporary folder
@@ -163,8 +163,12 @@ export XDG_STATE_HOME="$WORK/state"
 export XDG_CACHE_HOME="$WORK/cache"
 
 if [[ -z "$BINARY" ]]; then
-	INSTALL_ARGS=(--dir "$WORK/bin")
-	[[ "$SKIP_GATE" -eq 0 ]] || INSTALL_ARGS+=(--skip-gate)
+	INSTALL_ARGS=(--dir "$WORK/bin" --skip-setup)
+	if [[ "$SKIP_GATE" -eq 0 ]]; then
+		INSTALL_ARGS+=(--gate)
+	else
+		INSTALL_ARGS+=(--skip-gate)
+	fi
 	"$REPO/scripts/install.sh" -- "${INSTALL_ARGS[@]}"
 	BINARY="$WORK/bin/ownpg"
 fi

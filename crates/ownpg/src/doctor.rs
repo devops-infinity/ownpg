@@ -6,6 +6,7 @@ use ownpg_core::config::{Settings, Sources, resolve};
 use ownpg_core::connect::SessionDetails;
 use ownpg_core::engine::Engine;
 use ownpg_core::error::cause_chain;
+use ownpg_core::notices::{Problem as StoredProblem, ProblemLevel, StoredNotices, stored_notices};
 use ownpg_core::server::audit_probe;
 use ownpg_core::skill::{SkillClient, SkillClientCopy, SkillCopy, SkillSwitch, inspect_clients};
 use ownpg_core::tools::health::{
@@ -75,6 +76,7 @@ pub(crate) struct Verdict {
     pub version: &'static str,
     pub status: CheckStatus,
     pub checks: Vec<Check>,
+    pub problems: Vec<StoredProblem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<DoctorReport>,
 }
@@ -91,6 +93,11 @@ impl Verdict {
         } else {
             CheckStatus::Ok
         }
+    }
+
+    fn with_problems(mut self, problems: Vec<StoredProblem>) -> Self {
+        self.problems = problems;
+        self
     }
 
     pub(crate) fn exit_class(&self) -> ExitClass {
@@ -123,7 +130,7 @@ const EXPECTED: [&str; 10] = [
 
 fn section_of(name: &str) -> &'static str {
     match name {
-        "profile_file" | "settings" | "access" | "runtime" | "audit" => SETUP,
+        "profile_file" | "settings" | "access" | "problems" | "runtime" | "audit" => SETUP,
         "connection" | "tls" | "server_version" | "search_path" => CONNECTION,
         "role" | "public_schema" => PERMISSIONS,
         _ if name.starts_with("skill_") => AGENT_SKILL,
@@ -312,6 +319,55 @@ fn access_check(settings: &Settings) -> Check {
     .valued(format!("{}, {schemas}", settings.mode.value))
 }
 
+fn problem_checks(problems: &[StoredProblem]) -> Vec<Check> {
+    let unsolved: Vec<Check> = problems
+        .iter()
+        .filter(|problem| problem.level != ProblemLevel::Recovered)
+        .map(problem_check)
+        .collect();
+    if !unsolved.is_empty() {
+        return unsolved;
+    }
+    vec![check(
+        "problems",
+        CheckStatus::Ok,
+        false,
+        "nothing is failing, and no call was cut off",
+    )]
+}
+
+fn problem_check(problem: &StoredProblem) -> Check {
+    let mut found = check("problems", CheckStatus::Warning, false, problem.line()).valued(format!(
+        "{} ({})",
+        problem.code,
+        problem.level.as_str()
+    ));
+    found.problem.what.clone_from(&problem.message);
+    found.problem.causes = vec![
+        format!(
+            "{} time(s), first {}, last {}, in version {}",
+            problem.count, problem.first_at, problem.last_at, problem.version
+        ),
+        format!("Effect: {}", problem.effect),
+    ];
+    found
+        .problem
+        .causes
+        .extend(problem.place.iter().map(|place| format!("Place: {place}")));
+    found.problem.code.clone_from(&problem.code);
+    found.problem.fix = match &problem.next_call {
+        Some(call) => format!(
+            "{}. Let the agent call {} {}: it {}.",
+            problem.remedy,
+            call.tool,
+            serde_json::Value::Object(call.arguments.clone()),
+            call.reason
+        ),
+        None => format!("{}.", problem.remedy.trim_end_matches('.')),
+    };
+    found
+}
+
 fn settings_warning(message: &str) -> Check {
     check("settings", CheckStatus::Warning, false, message).valued("see the problem below")
 }
@@ -324,7 +380,7 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
         Ok(flag_layer) => flag_layer,
         Err(error) => {
             checks.push(failed("settings", true, error.to_string(), &error).valued("not usable"));
-            return finish(checks, None);
+            return finish_without_settings(process, checks);
         }
     };
     let lookup = context::keychain_lookup;
@@ -340,7 +396,7 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
         Err(error) => {
             let detail = format!("{error}. {}", error.remedy());
             checks.push(failed("settings", true, detail, &error).valued("not usable"));
-            return finish(checks, None);
+            return finish_without_settings(process, checks);
         }
     };
     let settings = Arc::new(settings);
@@ -354,6 +410,9 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
         ),
     ));
     checks.push(access_check(&settings));
+    let notices = stored_notices(&process.paths.data_dir, Some(&settings));
+    let problems = notices.problems.clone();
+    checks.extend(problem_checks(&problems));
     checks.extend(
         warnings
             .iter()
@@ -370,13 +429,13 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
             checks.push(
                 check("runtime", CheckStatus::Failed, true, detail).valued("could not start"),
             );
-            return finish(checks, None);
+            return finish(checks, None).with_problems(problems);
         }
     };
     let ssh_hints = context::ssh_hints(&process.env);
     let report = runtime.block_on(async {
         match Engine::start(Arc::clone(&settings), ssh_hints).await {
-            Ok(engine) => run_connected_checks(&engine, &settings, &mut checks).await,
+            Ok(engine) => run_connected_checks(&engine, &settings, notices, &mut checks).await,
             Err(error) => {
                 let usual_command = doctor_command(&args.connection, global, Some(USUAL_PORT));
                 checks.push(connection_failure(&error, &settings, usual_command));
@@ -384,7 +443,18 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
             }
         }
     });
-    finish(checks, report)
+    finish(checks, report).with_problems(problems)
+}
+
+fn finish_without_settings(process: &ProcessContext, mut checks: Vec<Check>) -> Verdict {
+    let problems = stored_notices(&process.paths.data_dir, None).problems;
+    if problems
+        .iter()
+        .any(|problem| problem.level != ProblemLevel::Recovered)
+    {
+        checks.extend(problem_checks(&problems));
+    }
+    finish(checks, None).with_problems(problems)
 }
 
 fn connection_failure(error: &Error, settings: &Settings, usual_command: String) -> Check {
@@ -581,6 +651,7 @@ fn skill_copy_check(copy: &SkillClientCopy) -> Check {
 async fn run_connected_checks(
     engine: &Engine,
     settings: &Settings,
+    notices: StoredNotices,
     checks: &mut Vec<Check>,
 ) -> Option<DoctorReport> {
     let details = engine.details();
@@ -589,7 +660,7 @@ async fn run_connected_checks(
     push_search_path_check(&details, checks);
     push_schema_check(engine, checks).await;
     let audit_path = push_audit_check(settings, checks);
-    push_tool_checks(engine, audit_path.as_deref(), checks).await
+    push_tool_checks(engine, audit_path.as_deref(), notices, checks).await
 }
 
 fn push_connection_checks(details: &SessionDetails, checks: &mut Vec<Check>) {
@@ -767,9 +838,10 @@ fn failed_attempts(attempts: &[AttemptLine]) -> Vec<String> {
 async fn push_tool_checks(
     engine: &Engine,
     audit_path: Option<&Path>,
+    notices: StoredNotices,
     checks: &mut Vec<Check>,
 ) -> Option<DoctorReport> {
-    match doctor_report(engine, audit_path, None).await {
+    match doctor_report(engine, audit_path, None, notices).await {
         Ok(report) => {
             let missed = failed_attempts(&report.attempts);
             if !missed.is_empty()
@@ -792,9 +864,24 @@ async fn push_tool_checks(
                     .find(|known| *known == program.name)
                     .unwrap_or("host_program");
                 checks.push(match (&program.path, &program.version) {
-                    (Some(path), Some(version)) => {
-                        check(name, CheckStatus::Ok, false, format!("{path} ({version})"))
-                    }
+                    (Some(path), Some(version)) => program.note.as_ref().map_or_else(
+                        || check(name, CheckStatus::Ok, false, format!("{path} ({version})")),
+                        |note| {
+                            check(
+                                name,
+                                CheckStatus::Warning,
+                                false,
+                                format!("{path} ({version}), {note}"),
+                            )
+                            .explained(Problem {
+                                what: format!("{} is older than the server", program.name),
+                                file: path.clone(),
+                                fix: "Install the PostgreSQL client programs of the server's major version, and name their directory with OWNPG_PG_BINDIR."
+                                    .to_owned(),
+                                ..Problem::default()
+                            })
+                        },
+                    ),
                     (Some(path), None) => check(
                         name,
                         CheckStatus::Warning,
@@ -839,6 +926,7 @@ fn finish(checks: Vec<Check>, report: Option<DoctorReport>) -> Verdict {
         version: crate::build_info::version_line(),
         status: Verdict::overall(&checks),
         checks,
+        problems: Vec::new(),
         report,
     }
 }

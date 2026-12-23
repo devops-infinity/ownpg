@@ -384,6 +384,13 @@ pub enum Error {
     #[error("the server at {url} is not ready: {detail}")]
     ServerNotReady { url: String, detail: String },
 
+    #[error("OwnPG cannot work yet: {message}")]
+    StartFailed {
+        id: ErrorId,
+        message: String,
+        remedy: String,
+    },
+
     #[error("the release check failed: {detail}")]
     UpdateCheckFailed { detail: String },
 
@@ -463,6 +470,7 @@ impl Error {
             Self::PoolExhausted { .. } => ErrorId::PoolExhausted,
             Self::AuditDegraded { .. } => ErrorId::AuditDegraded,
             Self::ServerNotReady { .. } => ErrorId::ServerNotReady,
+            Self::StartFailed { id, .. } => *id,
             Self::UpdateCheckFailed { .. } => ErrorId::UpdateCheckFailed,
             Self::PolicyRefused { .. } => ErrorId::PolicyRefused,
             Self::RunOnceFull { .. } => ErrorId::RunOnceFull,
@@ -498,6 +506,7 @@ impl Error {
             | Self::CommitOutcomeUnknown { .. }
             | Self::RunOnceAnswered { .. }
             | Self::ObjectBusy { .. }
+            | Self::StartFailed { .. }
             | Self::ServerNotReady { .. } => ExitClass::Runtime,
             Self::StatementUnparsable { .. }
             | Self::StatementMultiple { .. }
@@ -560,6 +569,7 @@ impl Error {
             | Self::ExtensionOutdated { .. }
             | Self::CommitOutcomeUnknown { .. }
             | Self::ServerNotReady { .. }
+            | Self::StartFailed { .. }
             | Self::RunOnceFull { .. }
             | Self::RunOnceAnswered { .. }
             | Self::PrivilegeMissing { .. }
@@ -679,7 +689,10 @@ impl Error {
                 } else if tried_addresses.is_empty() {
                     "Run `ownpg doctor` to see what was tried.".to_owned()
                 } else {
-                    format!("Tried: {}. Run `ownpg doctor` for the details.", tried_addresses.join(", "))
+                    format!(
+                        "Start PostgreSQL there, or correct the address, the role, or the password. Tried: {}. `ownpg doctor` shows the details.",
+                        tried_addresses.join(", ")
+                    )
                 }
             }
             Self::TlsFailed { .. } => {
@@ -726,7 +739,7 @@ impl Error {
         match self {
             Self::HandleState { trouble, .. } => trouble.remedy().to_owned(),
             Self::ProtocolFailed { .. } => {
-                "Check the client's protocol version and the request shape.".to_owned()
+                "An `internal.error` under `problems` is a bug of OwnPG: report it with its version and place. Else send the call again, and check the protocol version and the request shape of the client.".to_owned()
             }
             Self::SqlFailed { sqlstate, message } => {
                 sql_remedy(sqlstate.as_deref(), message).to_owned()
@@ -743,6 +756,7 @@ impl Error {
             Self::ServerNotReady { .. } => {
                 "Start `ownpg serve --http`, or point --bind or OWNPG_BIND at the address it listens on; a 503 answer names the part that is not ready.".to_owned()
             }
+            Self::StartFailed { remedy, .. } => remedy.clone(),
             Self::RunOnceFull { wait_seconds, .. } => {
                 format!("Send the call again without `run_once_key`, once and only once, or wait {wait_seconds} seconds until the oldest key expires.")
             }
@@ -778,6 +792,9 @@ impl Error {
                 format!(
                     "Install the PostgreSQL client tools, or set `pg_bindir` to the directory that holds `{name}`.{instead}"
                 )
+            }
+            Self::SubprocessFailed { status, .. } if names_an_older_program(status) => {
+                "The PostgreSQL programs that ran are older than the server or the file. Install the client programs of the newer major version, and name their folder in `pg_bindir`. pg_doctor lists the programs with their versions.".to_owned()
             }
             Self::SubprocessFailed { .. } => "Read the program's own message above.".to_owned(),
             _ => String::new(),
@@ -819,9 +836,18 @@ impl Error {
 pub const END_THE_SESSIONS: &str =
     "End these sessions with pg_backend, or wait until they are gone, then send the call again.";
 
+fn names_an_older_program(status: &str) -> bool {
+    status.contains("server version: ")
+        || status.contains("incompatible server version")
+        || status.contains("unsupported version (")
+}
+
 fn sql_remedy(sqlstate: Option<&str>, message: &str) -> &'static str {
     match sqlstate {
         Some("0A000") if message.contains("extension") && message.contains("not available") => {
+            "Its package has to be installed on the database host first. pg_extension list_available shows what is there."
+        }
+        Some("58P01") if message.contains("extension control file") => {
             "Its package has to be installed on the database host first. pg_extension list_available shows what is there."
         }
         Some("42704") if message.contains("configuration parameter") => {
@@ -1185,6 +1211,11 @@ mod tests {
             (
                 "0A000",
                 "extension \"http\" is not available",
+                "list_available",
+            ),
+            (
+                "58P01",
+                "could not open extension control file \"/x/http.control\": No such file or directory",
                 "list_available",
             ),
             (

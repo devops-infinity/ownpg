@@ -232,10 +232,6 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
     ));
     lines.push(SettingLine::resolved("http.body_cap_bytes", &http.body_cap));
     lines.push(SettingLine::resolved(
-        "http.rate_limit_per_minute",
-        &http.rate_limit_per_minute,
-    ));
-    lines.push(SettingLine::resolved(
         "http.allow_older_client_sessions",
         &http.allow_older_client_sessions,
     ));

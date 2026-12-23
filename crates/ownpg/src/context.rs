@@ -21,24 +21,29 @@ pub(crate) struct ProcessContext {
 }
 
 pub(crate) fn detect(global: &GlobalArgs) -> Result<ProcessContext> {
-    let vars: BTreeMap<String, String> = std::env::vars_os()
-        .filter_map(|(name, value)| {
-            let name = name.into_string().ok()?;
-            match value.into_string() {
-                Ok(value) => Some((name, value)),
-                Err(_) => {
-                    tracing::debug!(variable = %name, "skipping an environment variable that is not valid UTF-8");
-                    None
-                }
+    let mut unreadable_names = Vec::new();
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        let Ok(name) = name.into_string() else {
+            continue;
+        };
+        match value.into_string() {
+            Ok(value) => {
+                vars.insert(name, value);
             }
-        })
-        .collect();
+            Err(_) if name.starts_with("OWNPG_") || name.starts_with("PG") => {
+                unreadable_names.push(name);
+            }
+            Err(_) => {}
+        }
+    }
     let home = etcetera::home_dir().ok();
     let os_user = ["USER", "LOGNAME", "USERNAME"]
         .iter()
         .find_map(|name| vars.get(*name).cloned())
         .filter(|user| !user.trim().is_empty());
-    let env = Environment::new(vars, home.clone(), os_user);
+    let env =
+        Environment::new(vars, home.clone(), os_user).with_unreadable_variables(unreadable_names);
     let strategy = choose_app_strategy(AppStrategyArgs {
         top_level_domain: "bd".to_owned(),
         author: "devops".to_owned(),

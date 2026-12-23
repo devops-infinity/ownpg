@@ -25,7 +25,7 @@ const SKILL_DOCUMENT: &str = include_str!("../../skill/SKILL.md");
 const SKILL_MIME_TYPE: &str = "text/markdown";
 const SKILL_RESOURCE_NAME: &str = "ownpg-skill";
 const SKILL_TITLE: &str = "OwnPG agent skill";
-const SKILL_DESCRIPTION: &str = "How to pick an OwnPG tool by job, follow the mode and confirmation rules, page a result, and recover from every ownpg error code. Read it before the first tool call.";
+const SKILL_DESCRIPTION: &str = "How to pick an OwnPG tool by job, follow the mode and confirmation rules, page a result, recover from a failed call, and act on a problem of OwnPG itself. Read it before the first tool call.";
 
 #[must_use]
 pub fn markdown() -> &'static str {
@@ -76,6 +76,7 @@ mod tests {
     use super::*;
 
     const SKILL_CHARACTER_LIMIT: usize = 5000;
+    const SQL_FUNCTIONS: [&str; 3] = ["pg_read_file", "pg_ls_dir", "pg_advisory_lock"];
 
     #[test]
     fn the_listed_skill_carries_the_digest_and_the_size_of_its_text() {
@@ -105,6 +106,9 @@ mod tests {
             !character.is_ascii_lowercase() && !character.is_ascii_digit() && character != '_'
         }) {
             let name = word.strip_prefix("mcp__ownpg__").unwrap_or(word);
+            if SQL_FUNCTIONS.contains(&name) {
+                continue;
+            }
             if name.starts_with("pg_") {
                 assert!(
                     crate::tool_specs::spec(name).is_some(),
@@ -114,6 +118,118 @@ mod tests {
             }
         }
         assert!(named > 20);
+    }
+
+    fn quoted_words() -> Vec<&'static str> {
+        SKILL_DOCUMENT
+            .lines()
+            .flat_map(|line| line.split('`').skip(1).step_by(2))
+            .collect()
+    }
+
+    #[test]
+    fn every_code_the_skill_names_exists() {
+        use crate::error::ErrorId;
+        let known_errors = [
+            ErrorId::ConfirmationRequired,
+            ErrorId::CommitOutcomeUnknown,
+            ErrorId::PrivilegeMissing,
+            ErrorId::ObjectBusy,
+            ErrorId::ScopeInsufficient,
+            ErrorId::RoleRefused,
+        ]
+        .map(ErrorId::as_str);
+        let mut problem_codes = 0;
+        for word in quoted_words() {
+            let is_code = word.split_once('.').is_some_and(|(area, state)| {
+                [area, state].iter().all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                })
+            });
+            if !is_code || known_errors.contains(&word) {
+                continue;
+            }
+            assert!(
+                crate::notices::KINDS.iter().any(|kind| kind.code == word),
+                "{word} is no code"
+            );
+            problem_codes += 1;
+        }
+        assert!(problem_codes >= 5, "{problem_codes}");
+    }
+
+    #[test]
+    fn every_argument_and_field_the_skill_names_exists() {
+        let routes = crate::tools::all_routes().unwrap();
+        let schemas: String = routes
+            .iter()
+            .map(|route| serde_json::to_string(&route.tool).unwrap())
+            .chain([
+                serde_json::to_string(&schemars::schema_for!(crate::notices::Problem)).unwrap(),
+            ])
+            .collect();
+        for word in [
+            "database",
+            "schema",
+            "focus",
+            "table",
+            "dry_run",
+            "confirm",
+            "new_database",
+            "cursor",
+            "truncated",
+            "run_once_key",
+            "check",
+            "has_passed",
+            "undo",
+            "notes",
+            "problems",
+            "nextCalls",
+            "code",
+            "level",
+            "effect",
+            "who_can_fix",
+            "remedy",
+        ] {
+            assert!(
+                quoted_words().iter().any(|quoted| quoted.starts_with(word)),
+                "the skill no longer names {word}"
+            );
+            assert!(
+                schemas.contains(&format!("\"{word}\"")),
+                "{word} is unknown"
+            );
+        }
+        for word in [
+            "agent",
+            "operator",
+            "tool_itself",
+            "developer",
+            "data_lost",
+            "damaged",
+        ] {
+            assert!(quoted_words().contains(&word), "{word}");
+            assert!(
+                schemas.contains(&format!("\"{word}\"")),
+                "{word} is unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn every_prompt_and_sql_function_the_skill_names_works() {
+        for name in crate::server::jobs::ALL {
+            assert!(quoted_words().contains(&name), "{name}");
+        }
+        for name in SQL_FUNCTIONS {
+            assert!(quoted_words().contains(&name), "{name}");
+            let sql = format!("SELECT {name}('1')");
+            let classified = crate::classify::classify(&sql).unwrap();
+            assert!(classified.refusals.is_empty(), "{sql}");
+        }
     }
 
     #[test]
