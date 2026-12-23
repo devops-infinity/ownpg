@@ -461,5 +461,6 @@ step "container image"
 publish_container_image
 
 FINISHED=1
+clean_build_data "$REPO"
 say HINT "publish to the MCP Registry by hand: cd $DISTRIBUTION_DIR, export MCP_GITHUB_TOKEN with a classic token that has only read:org, run mcp-publisher login github and mcp-publisher publish, then unset it; the browser login grants only your personal namespace"
 say SUCCESS "released $VERSION"

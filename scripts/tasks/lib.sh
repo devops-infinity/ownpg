@@ -196,3 +196,10 @@ set_json_versions() {
 	' "$file" >"$out" || return 1
 	[[ "$(jq -S . "$out" 2>/dev/null)" == "$wanted" ]]
 }
+
+clean_build_data() {
+	local repository="$1"
+	shift
+	python3 "$repository/scripts/tasks/clean-build-data.py" --limit-gb 40 "$@" ||
+		say WARNING "the build data in $repository/target was not cleaned; the run goes on"
+}

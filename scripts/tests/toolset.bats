@@ -143,22 +143,39 @@ setup() {
 	[ "$output" = "skipped" ]
 }
 
-@test "install.sh --prune-only drops stale build folders and keeps the rehearsed release files" {
-	cp "$REPO_ROOT/scripts/tasks/install.sh" "$REPO_ROOT/scripts/tasks/install-lib.sh" scripts/tasks/
+@test "install.sh --prune-only drops old build folders and keeps the rehearsed release files" {
+	cp "$REPO_ROOT"/scripts/tasks/{install,install-lib}.sh "$REPO_ROOT/scripts/tasks/clean-build-data.py" scripts/tasks/
+	touch Cargo.toml
 	mkdir -p target/distrib target/abandoned
-	touch target/distrib/sha256.sum target/abandoned/file
-	touch -t 202001010000 target/distrib/sha256.sum target/abandoned/file target/distrib target/abandoned
-	mkdir -p "$BATS_TEST_TMPDIR/stubs"
-	printf '#!/bin/sh\nexit "${NO_CARGO:-0}"\n' >"$BATS_TEST_TMPDIR/stubs/pgrep"
-	chmod +x "$BATS_TEST_TMPDIR/stubs/pgrep"
-	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" PATH="$BATS_TEST_TMPDIR/stubs:$PATH" bash scripts/tasks/install.sh --prune-only
+	touch -t 202001010000 target/distrib/sha256.sum target/abandoned/file
+	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" bash scripts/tasks/install.sh --prune-only --keep-build
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"a cargo process is running, so the prune is skipped this time"* ]]
+	[[ "$output" == *"leaving target/ alone"* ]]
 	[ -e target/abandoned ]
-	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" PATH="$BATS_TEST_TMPDIR/stubs:$PATH" NO_CARGO=1 bash scripts/tasks/install.sh --prune-only
+	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" bash scripts/tasks/install.sh --prune-only
 	[ "$status" -eq 0 ]
+	[[ "$output" == *"cleaned target/: old builds"* ]]
 	[ -f target/distrib/sha256.sum ]
 	[ ! -e target/abandoned ]
+	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" bash scripts/tasks/install.sh --prune-only --full-clean
+	[ "$status" -eq 0 ]
+	[ -z "$(ls -A target)" ]
+}
+
+@test "a gate that fails removes the raw coverage files and keeps the builds" {
+	cp "$REPO_ROOT/scripts/tasks/verify.sh" "$REPO_ROOT/scripts/tasks/clean-build-data.py" scripts/tasks/
+	touch Cargo.toml
+	mkdir -p target/llvm-cov-target target/abandoned
+	touch target/llvm-cov-target/ownpg-1.profraw
+	touch -t 202001010000 target/abandoned/file
+	printf 'if\n' >scripts/tasks/broken.sh
+	run env -u CARGO_TARGET_DIR bash scripts/tasks/verify.sh
+	[ "$status" -ne 0 ]
+	[ ! -e target/llvm-cov-target/ownpg-1.profraw ]
+	[ -e target/abandoned/file ]
+	run bash scripts/tasks/verify.sh --nope
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"unknown option: --nope"* ]]
 }
 
 install_sandbox() {
