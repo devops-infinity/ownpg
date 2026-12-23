@@ -222,12 +222,16 @@ install_run() {
 
 @test "install.sh builds this checkout, installs it, and adds the skill, the completions, and the manual page" {
 	install_sandbox
+	local version
+	version="$(bash -c 'source scripts/tasks/lib.sh; workspace_version Cargo.toml')"
+	[ -n "$version" ]
+	program "$version" "$PROGRAM"
 	mkdir -p "$HOME/.local/share/ownpg/man" "$HOME/.local/share/ownpg/completions"
 	touch "$HOME/.local/share/ownpg/man/ownpg.1" "$HOME/.local/share/ownpg/completions/_ownpg" "$HOME/.local/share/ownpg/audit"
 	install_run
 	[ "$status" -eq 0 ]
-	[[ "$output" == *"this machine is Linux on x86_64 with glibc 2.43, with Rust 1.100.1; building ownpg "*" from this checkout and installing it in $HOME/.local/bin"* ]]
-	[ "$("$HOME/.local/bin/ownpg" --version)" = "OwnPG 5.0.0 (commit abc)" ]
+	[[ "$output" == *"this machine is Linux on x86_64 with glibc 2.43, with Rust 1.100.1; building ownpg $version from this checkout and installing it in $HOME/.local/bin"* ]]
+	[ "$("$HOME/.local/bin/ownpg" --version)" = "OwnPG $version (commit abc)" ]
 	grep -qx 'cargo build --release --locked --color=never -p ownpg' "$CALLS"
 	grep -qx 'ownpg skill install --to auto' "$CALLS"
 	[ "$(cat "$HOME/.local/share/man/man1/ownpg.1")" = "help for man" ]
