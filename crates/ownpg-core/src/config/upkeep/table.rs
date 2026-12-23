@@ -100,7 +100,8 @@ mod tests {
         let shown: BTreeMap<String, String> = crate::config::describe::describe(&settings)
             .into_iter()
             .map(|line| {
-                let text = line.text.replace(crate::VERSION, "VERSION");
+                let own_name = format!("ownpg/{}", crate::VERSION);
+                let text = line.text.replace(&own_name, "ownpg/VERSION");
                 (line.name, text.replace('\\', "/"))
             })
             .collect();
