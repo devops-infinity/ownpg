@@ -212,9 +212,12 @@ pub fn describe(settings: &Settings) -> Vec<SettingLine> {
         &settings.audit.on_failure,
     ));
     lines.push(SettingLine::path("pg_bindir", settings.pg_bindir.as_ref()));
+    let own_output_dir = settings
+        .has_own_output_dir()
+        .then(|| Resolved::preset(settings.output_dir_of_server("IDENTIFIER")));
     lines.push(SettingLine::path(
         "output_dir",
-        settings.output_dir.as_ref(),
+        own_output_dir.as_ref().or(settings.output_dir.as_ref()),
     ));
     lines.push(SettingLine::resolved("no_input", &settings.no_input));
     let http = &settings.http;

@@ -142,6 +142,7 @@ const fn is_row_statement(kind: &str) -> bool {
             | b"MergeStmt"
             | b"CopyStmt"
             | b"ExplainStmt"
+            | b"sample"
             | b"TruncateStmt"
             | b"CreateTrigStmt"
     )
@@ -167,6 +168,37 @@ async fn schema_privilege(
             &format!("SCHEMA {}", quote_identifier(schema)),
             role,
         )
+    })
+}
+
+async fn column_privilege(
+    call: &Call,
+    kind: &str,
+    oid: &str,
+    quoted: &str,
+    role: &str,
+) -> Option<RequiredPrivilege> {
+    let is_a_read = matches!(kind, "SelectStmt" | "ExplainStmt" | "CopyStmt" | "sample");
+    if !is_a_read {
+        return None;
+    }
+    let columns = fetch_optional_text(
+        call,
+        &format!(
+            "SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a \
+             WHERE a.attrelid = {oid}::oid AND a.attnum > 0 AND NOT a.attisdropped \
+             AND NOT pg_catalog.has_table_privilege(a.attrelid, 'SELECT') AND pg_catalog.has_column_privilege(a.attrelid, a.attnum, 'SELECT')"
+        ),
+    )
+    .await?;
+    Some(RequiredPrivilege {
+        needed: format!(
+            "SELECT on every column that the call reads; of {quoted} the role may read only {columns}, so a query that names just those works"
+        ),
+        statement: format!(
+            "GRANT SELECT (COLUMN) ON TABLE {quoted} TO {}, with the columns it needs",
+            quote_identifier(role)
+        ),
     })
 }
 
@@ -218,7 +250,7 @@ async fn relation_privilege(
                 return Some(grant_privilege(privilege, &format!("TABLE {quoted}"), role));
             }
         }
-        return None;
+        return column_privilege(call, kind, oid, &quoted, role).await;
     }
     let (owner, is_super) = owner_of(
         call,
@@ -602,6 +634,18 @@ async fn program_privilege_error(call: &Call, failure: &ToolFailure) -> Option<E
         return Some(Error::PrivilegeMissing {
             role,
             privilege: required_privilege.needed,
+            statement: required_privilege.statement,
+        });
+    }
+    if status.contains("affected by row-level security policy") {
+        let role = connected_role(call).await;
+        let required_privilege = role_attribute("BYPASSRLS", &role);
+        return Some(Error::PrivilegeMissing {
+            role,
+            privilege: format!(
+                "{}, because a policy of row level security hides rows from it, and a dump must hold every row ({status})",
+                required_privilege.needed
+            ),
             statement: required_privilege.statement,
         });
     }

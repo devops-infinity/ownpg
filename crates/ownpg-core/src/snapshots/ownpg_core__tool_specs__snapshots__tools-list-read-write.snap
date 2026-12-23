@@ -811,9 +811,6 @@ expression: tools
                 "type": "boolean"
               }
             },
-            "required": [
-              "name"
-            ],
             "type": "object"
           },
           "type": "array"
@@ -954,11 +951,11 @@ expression: tools
           "type": "string"
         },
         "default": {
-          "description": "set_default: the default expression.",
+          "description": "add and set_default: the default as an SQL expression, such as 'new' with its quotes, or now().",
           "type": "string"
         },
         "definition": {
-          "description": "add: the full column definition; the name field is ignored in favor of column.",
+          "description": "add: the full column definition, for what the other arguments cannot say; the name is `column`.",
           "properties": {
             "check": {
               "type": "string"
@@ -1027,9 +1024,6 @@ expression: tools
               "type": "boolean"
             }
           },
-          "required": [
-            "name"
-          ],
           "type": "object"
         },
         "dry_run": {
@@ -1037,7 +1031,7 @@ expression: tools
         },
         "identity": {
           "default": "none",
-          "description": "add_identity: always or by_default.",
+          "description": "add and add_identity: always or by_default.",
           "enum": [
             "none",
             "always",

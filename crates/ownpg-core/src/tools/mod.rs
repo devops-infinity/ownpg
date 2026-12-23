@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod backup;
 mod backup_contents;
 pub mod backup_lifecycle;
+pub(crate) mod backup_place;
 mod brief;
 pub mod capacity;
 pub mod cascade;

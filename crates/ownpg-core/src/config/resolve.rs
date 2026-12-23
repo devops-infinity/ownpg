@@ -7,7 +7,10 @@ use super::keychain::{self, Target};
 use super::libpq::{self, LibpqLayer, PasswordFileOutcome};
 use super::presets;
 use super::profile::{ProfileEntry, ProfileFile};
-use super::variables::{UNKNOWN_ACCESS_VARIABLE, UNKNOWN_VARIABLE, unknown_variables};
+use super::variables::{
+    EMPTY_ACCESS_VARIABLE, UNKNOWN_ACCESS_VARIABLE, UNKNOWN_VARIABLE, empty_access_variables,
+    unknown_variables,
+};
 use super::{
     AppPaths, AuditFailure, AuditSettings, ChannelBinding, ConnectionSettings,
     DEFAULT_AUDIT_KEEP_DAYS, DEFAULT_AUDIT_KEEP_FILE_COUNT, DEFAULT_AUDIT_MAX_BYTES,
@@ -66,7 +69,7 @@ impl Warning {
 
     #[must_use]
     pub fn is_about_ignored_access(&self) -> bool {
-        self.code == UNKNOWN_ACCESS_VARIABLE
+        matches!(self.code, UNKNOWN_ACCESS_VARIABLE | EMPTY_ACCESS_VARIABLE)
     }
 }
 
@@ -571,6 +574,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
     }
     warnings.extend(removed_request_limit(env, &profile));
     warnings.extend(unknown_variables(env));
+    warnings.extend(empty_access_variables(env));
     if let (Some(address), Some(host)) = (&hostaddr, &host)
         && address.value.parse::<std::net::IpAddr>().is_err()
     {
@@ -2093,6 +2097,17 @@ mod tests {
             warning.is_about_an_ignored_setting()
                 && warning.message.contains("did you mean OWNPG_POOL_SIZE?")
         }));
+        let empty = Environment::default()
+            .with_var("OWNPG_DATABASE", "app")
+            .with_var("OWNPG_MODE", "");
+        let (settings, warnings) =
+            resolve_with(FlagLayer::default(), &empty, paths_under(directory.path())).unwrap();
+        assert_eq!(settings.mode.value, Mode::ReadWrite, "the default stays");
+        assert_eq!(settings.mode.origin, Origin::Preset);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].is_about_ignored_access());
+        assert!(!warnings[0].is_about_an_ignored_setting());
+        assert!(warnings[0].message.contains("variable OWNPG_MODE is empty"));
     }
 
     #[test]

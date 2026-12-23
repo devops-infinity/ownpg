@@ -10,18 +10,27 @@ use crate::error::Result;
 
 const NAME_END: &str = ".contents.json";
 
+pub(crate) const BACKUP_PREFIX: &str = "ownpg-backup-";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Scope {
     pub(crate) server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) system_identifier: Option<String>,
     pub(crate) database: String,
     pub(crate) schema: Option<String>,
 }
 
 impl Scope {
-    pub(crate) fn of(settings: &Settings, schema: Option<&str>) -> Self {
+    pub(crate) fn of(
+        settings: &Settings,
+        system_identifier: Option<String>,
+        schema: Option<&str>,
+    ) -> Self {
         let reach = settings.reach();
         Self {
             server: settings.server_label(),
+            system_identifier,
             database: settings.database.value.clone(),
             schema: if reach.is_limit {
                 Some(reach.schema.to_owned())
@@ -32,11 +41,29 @@ impl Scope {
     }
 
     pub(crate) fn of_call(call: &Call, otherwise: Option<&str>) -> Self {
-        Self::of(call.settings(), named_schema(call).or(otherwise))
+        Self::of(
+            call.settings(),
+            call.engine().known_identity(),
+            named_schema(call).or(otherwise),
+        )
+    }
+
+    pub(crate) async fn forget_a_server_that_changed(&mut self, call: &Call) {
+        if self.system_identifier != call.engine().server_identity().await {
+            self.system_identifier = None;
+        }
+    }
+
+    pub(crate) fn may_be_of(&self, identity: Option<&str>) -> bool {
+        match (self.system_identifier.as_deref(), identity) {
+            (Some(own), Some(found)) => own == found,
+            _ => true,
+        }
     }
 
     fn covers(&self, other: &Self) -> bool {
         self.server == other.server
+            && self.system_identifier == other.system_identifier
             && self.database == other.database
             && (self.schema.is_none() || self.schema == other.schema)
     }
@@ -61,6 +88,7 @@ fn named_schema(call: &Call) -> Option<&str> {
 pub(crate) struct Contents {
     #[serde(flatten)]
     pub(crate) scope: Scope,
+    #[serde(rename = "base_table_count")]
     pub(crate) table_count: Option<u64>,
     #[serde(default)]
     pub(crate) has_missed_tables: bool,
@@ -73,7 +101,7 @@ impl Contents {
     }
 
     fn replaces(&self, older: &Self) -> bool {
-        !self.is_part && self.scope.covers(&older.scope)
+        !self.is_part && self.scope.system_identifier.is_some() && self.scope.covers(&older.scope)
     }
 
     fn is_as_full_as(&self, older: &Self) -> bool {
@@ -91,7 +119,11 @@ impl Contents {
             Some(count) => format!(", {count} table(s)"),
             None => String::new(),
         };
-        format!("{part}{}{tables}", self.scope.shown())
+        let server = match self.scope.system_identifier {
+            Some(_) => "",
+            None => ", server unknown",
+        };
+        format!("{part}{}{tables}{server}", self.scope.shown())
     }
 }
 
@@ -170,6 +202,7 @@ pub(crate) fn of_an_earlier_archive(listing: &str, server: &str) -> Option<Conte
     Some(Contents {
         scope: Scope {
             server: server.to_owned(),
+            system_identifier: None,
             database,
             schema,
         },
@@ -177,6 +210,18 @@ pub(crate) fn of_an_earlier_archive(listing: &str, server: &str) -> Option<Conte
         has_missed_tables: tables.is_empty(),
         is_part: false,
     })
+}
+
+pub(crate) fn counted_again(listing: &str, mut contents: Contents) -> Contents {
+    contents.table_count = Some(super::host::listed_tables(listing).len() as u64);
+    if contents.scope.schema.is_none()
+        && let Some(relisted) = of_an_earlier_archive(listing, &contents.scope.server)
+    {
+        contents.scope.schema = relisted.scope.schema.filter(|schema| {
+            !schema.is_empty() && !super::backup_lifecycle::holds_more_than(listing, schema)
+        });
+    }
+    contents
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +274,7 @@ mod tests {
             contents: Contents {
                 scope: Scope {
                     server: "local_5432".to_owned(),
+                    system_identifier: Some("7581234567890123456".to_owned()),
                     database: database.to_owned(),
                     schema: schema.map(str::to_owned),
                 },
@@ -293,6 +339,31 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_of_another_or_an_unknown_server_is_never_replaced() {
+        for other in [None, Some("7589999999999999999".to_owned())] {
+            let mut backups = [
+                kept("other", "shop", None, Some(1)),
+                kept("own 1", "shop", None, Some(6)),
+                kept("own 2", "shop", None, Some(6)),
+            ];
+            backups[0]
+                .contents
+                .scope
+                .system_identifier
+                .clone_from(&other);
+            assert_eq!(beyond_the_kept(&backups, 1).replaced, ["own 1"]);
+            for backup in &mut backups {
+                backup.contents.scope.system_identifier.clone_from(&None);
+            }
+            assert_eq!(
+                beyond_the_kept(&backups, 1),
+                Beyond::default(),
+                "a server that does not say who it is replaces nothing"
+            );
+        }
+    }
+
+    #[test]
     fn an_archive_of_an_earlier_version_is_read_from_its_list() {
         let head = ";\n; Archive created at 2026-12-01\n;     dbname: shop\n";
         let read = |rest: &str| of_an_earlier_archive(&format!("{head}{rest}"), "s").unwrap();
@@ -311,6 +382,24 @@ mod tests {
         assert_eq!(whole.scope.schema, None);
         assert!(whole.answers(&one.scope) && !one.answers(&whole.scope));
         assert_eq!(of_an_earlier_archive("1; 1259 1 TABLE a b c\n", "s"), None);
+    }
+
+    #[test]
+    fn a_partition_is_one_table_and_makes_no_second_schema() {
+        let archive = of_an_earlier_archive(
+            "; Archive created\n;     dbname: shop\n1; 1259 1 TABLE app logs boss\n2; 1259 2 TABLE app logs_2026 boss\n3; 0 0 TABLE ATTACH app logs_2026 boss\n",
+            "s",
+        )
+        .unwrap();
+        assert_eq!(archive.scope.schema.as_deref(), Some("app"));
+        assert_eq!(archive.table_count, Some(2));
+    }
+
+    #[test]
+    fn a_description_of_7_0_0_is_counted_again() {
+        let old = r#"{"server": "s", "database": "shop", "schema": null, "table_count": 8, "has_missed_tables": false, "is_part": false}"#;
+        let contents: Contents = serde_json::from_str(old).unwrap();
+        assert_eq!(contents.table_count, None);
     }
 
     #[test]

@@ -573,6 +573,7 @@ struct Shared {
     ended: std::sync::Mutex<VecDeque<EndedHandle>>,
     lock_news: std::sync::Mutex<VecDeque<LockNews>>,
     role: tokio::sync::OnceCell<RoleProfile>,
+    identity: std::sync::Mutex<Option<String>>,
 }
 
 pub struct Engine {
@@ -663,10 +664,11 @@ impl Engine {
         let connector =
             Arc::new(Connector::new(Arc::clone(&settings)).with_ssh_hints(hints.clone()));
         let role = tokio::sync::OnceCell::new();
-        let (session, known) = match Box::pin(connector.connect()).await {
+        let (session, known, identity) = match Box::pin(connector.connect()).await {
             Ok(session) => {
                 let known = session.details.clone();
-                (Some(session), known)
+                let identity = identity_from(&session.client).await;
+                (Some(session), known, identity)
             }
             Err(error) if is_served && names_no_database(&error) => {
                 let Some(fallback_session) =
@@ -681,7 +683,8 @@ impl Engine {
                 let _ = role.set(RoleProfile::load(&fallback_session.client).await?);
                 let mut known = fallback_session.details.clone();
                 known.database.clone_from(&settings.database.value);
-                (None, known)
+                let identity = identity_from(&fallback_session.client).await;
+                (None, known, identity)
             }
             Err(error) => return Err(error),
         };
@@ -729,6 +732,7 @@ impl Engine {
             ended: std::sync::Mutex::new(VecDeque::new()),
             lock_news: std::sync::Mutex::new(VecDeque::new()),
             role,
+            identity: std::sync::Mutex::new(identity),
         };
         let engine = Self {
             settings,
@@ -852,6 +856,27 @@ impl Engine {
                 RoleProfile::load(&held.session()?.client).await
             })
             .await
+    }
+
+    pub(crate) async fn server_identity(&self) -> Option<String> {
+        let asked = self.catalog_rows(IDENTITY_SQL, &[]).await;
+        let mut known = lock(&self.shared.identity);
+        match asked {
+            Ok(rows) => *known = rows.first().and_then(|row| row.try_get(0).ok()),
+            Err(error @ Error::SqlFailed { .. }) => {
+                tracing::debug!(%error, "the server does not say which one it is");
+                *known = None;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "the server could not be asked which one it is");
+            }
+        }
+        known.clone()
+    }
+
+    #[must_use]
+    pub(crate) fn known_identity(&self) -> Option<String> {
+        lock(&self.shared.identity).clone()
     }
 
     #[must_use]
@@ -1712,6 +1737,18 @@ async fn end_block(session: &Session) -> Result<()> {
     }
     session.close();
     Err(describe_sqlstate(&first))
+}
+
+const IDENTITY_SQL: &str = "SELECT system_identifier::text FROM pg_catalog.pg_control_system()";
+
+async fn identity_from(client: &tokio_postgres::Client) -> Option<String> {
+    match client.query_typed(IDENTITY_SQL, &[]).await {
+        Ok(rows) => rows.first()?.try_get(0).ok(),
+        Err(error) => {
+            tracing::debug!(%error, "the server does not say which one it is");
+            None
+        }
+    }
 }
 
 async fn connect_to_fallback_database(settings: &Settings, hints: &Hints) -> Option<Session> {

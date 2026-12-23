@@ -99,19 +99,20 @@ fn leftovers_in(directory: &Path, is_ours: impl Fn(&str) -> bool) -> Vec<PathBuf
         .collect()
 }
 
+pub(crate) fn is_temporary(name: &str) -> bool {
+    [
+        PASSWORD_PREFIX,
+        RESTORE_PREFIX,
+        INITDB_PREFIX,
+        COPY_PREFIX,
+        TRANSFER_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
 pub(crate) fn sweep_secrets(directory: &Path) -> Vec<String> {
-    let is_ours = |name: &str| {
-        [
-            PASSWORD_PREFIX,
-            RESTORE_PREFIX,
-            INITDB_PREFIX,
-            COPY_PREFIX,
-            TRANSFER_PREFIX,
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-    };
-    leftovers_in(directory, is_ours)
+    leftovers_in(directory, is_temporary)
         .iter()
         .filter_map(|path| {
             tracing::info!(path = %path.display(), "removing a temporary file that an earlier run left behind");
@@ -131,11 +132,17 @@ pub(crate) fn sweep_partials(directory: &Path) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn sweep_everything(settings: &Settings) -> Vec<String> {
+pub(crate) fn sweep_everything(settings: &Settings, identity: Option<&str>) -> Vec<String> {
     let mut left = sweep_secrets(&settings.paths.data_dir);
-    if let Some(output) = &settings.output_dir {
-        left.extend(sweep_secrets(&output.value));
-        left.extend(sweep_partials(&output.value));
+    let earlier = settings
+        .output_dir
+        .as_ref()
+        .map(|folder| folder.value.clone());
+    let own = super::backup_place::own_folder(settings, identity);
+    let own = own.filter(|own| Some(own) != earlier.as_ref());
+    for folder in earlier.iter().chain(&own) {
+        left.extend(sweep_secrets(folder));
+        left.extend(sweep_partials(folder));
     }
     left
 }

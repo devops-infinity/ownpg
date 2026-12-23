@@ -3949,6 +3949,7 @@ expression: schemas
               "default": "none"
             },
             "name": {
+              "default": "",
               "type": "string"
             },
             "not_null": {
@@ -3980,9 +3981,6 @@ expression: schemas
               "type": "boolean"
             }
           },
-          "required": [
-            "name"
-          ],
           "type": "object"
         },
         "GeneratedKind": {
@@ -4443,6 +4441,7 @@ expression: schemas
               "default": "none"
             },
             "name": {
+              "default": "",
               "type": "string"
             },
             "not_null": {
@@ -4474,9 +4473,6 @@ expression: schemas
               "type": "boolean"
             }
           },
-          "required": [
-            "name"
-          ],
           "type": "object"
         },
         "GeneratedKind": {
@@ -4548,12 +4544,12 @@ expression: schemas
         },
         "default": {
           "default": "",
-          "description": "set_default: the default expression.",
+          "description": "add and set_default: the default as an SQL expression, such as 'new' with its quotes, or now().",
           "type": "string"
         },
         "definition": {
           "$ref": "#/$defs/ColumnSpec",
-          "description": "add: the full column definition; the name field is ignored in favor of column."
+          "description": "add: the full column definition, for what the other arguments cannot say; the name is `column`."
         },
         "dry_run": {
           "default": false,
@@ -4562,7 +4558,7 @@ expression: schemas
         "identity": {
           "$ref": "#/$defs/Identity",
           "default": "none",
-          "description": "add_identity: always or by_default."
+          "description": "add and add_identity: always or by_default."
         },
         "if_exists": {
           "default": false,

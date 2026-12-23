@@ -15,8 +15,8 @@ services:
       OWNPG_AUTH: bearer
       OWNPG_BEARER_TOKENS_FILE: /run/secrets/ownpg_tokens
       OWNPG_PUBLIC_URL: "${OWNPG_PUBLIC_URL:-http://127.0.0.1:8765/mcp}"
-      OWNPG_ALLOWED_HOSTS: "${OWNPG_ALLOWED_HOSTS:-}"
-      OWNPG_ALLOWED_ORIGINS: "${OWNPG_ALLOWED_ORIGINS:-}"
+      OWNPG_ALLOWED_HOSTS:
+      OWNPG_ALLOWED_ORIGINS:
       PGPASSFILE: /run/secrets/pgpass
     secrets:
       - ownpg_tokens

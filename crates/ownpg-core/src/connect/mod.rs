@@ -1,4 +1,5 @@
 pub mod role;
+mod rsa_key_file;
 mod rsa_signer;
 pub mod ssh;
 pub mod tls;

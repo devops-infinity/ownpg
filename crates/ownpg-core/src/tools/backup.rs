@@ -156,14 +156,17 @@ fn age_seconds(modified_at: Option<std::time::SystemTime>) -> u64 {
 const SQL_DUMP_START: &[u8] = b"-- PostgreSQL database dump\n";
 const PEEK_BYTES: u64 = 512;
 
+fn holds_a_cluster(path: &Path) -> bool {
+    is_physical_backup(path)
+        || ["base.tar", "base.tar.gz", "base.tar.lz4", "base.tar.zst"]
+            .iter()
+            .any(|name| path.join(name).is_file())
+}
+
 fn holds_a_backup(path: &Path, is_directory: bool) -> bool {
     use std::io::Read as _;
     if is_directory {
-        return path.join("toc.dat").is_file()
-            || is_physical_backup(path)
-            || ["base.tar", "base.tar.gz", "base.tar.lz4", "base.tar.zst"]
-                .iter()
-                .any(|name| path.join(name).is_file());
+        return path.join("toc.dat").is_file() || holds_a_cluster(path);
     }
     let mut first_bytes = Vec::new();
     let read = std::fs::File::open(path)
@@ -180,6 +183,7 @@ fn holds_a_backup(path: &Path, is_directory: bool) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct Wanted {
     pub(crate) scope: Scope,
+    pub(crate) takes_foreign_files: bool,
     pub(crate) due_after_seconds: u64,
 }
 
@@ -225,10 +229,12 @@ pub(crate) fn list_backups(
         let is_backup = holds_a_backup(&directory_entry.path(), metadata.is_dir());
         let contents = backup_contents::read(&directory_entry.path());
         let modified_seconds_ago = age_seconds(metadata.modified().ok());
-        let is_wanted = wanted.is_none_or(|wanted| {
-            contents
-                .as_ref()
-                .is_none_or(|contents| contents.answers(&wanted.scope))
+        let is_wanted = wanted.is_none_or(|wanted| match &contents {
+            Some(contents) => contents.answers(&wanted.scope),
+            None if holds_a_cluster(&directory_entry.path()) => wanted.scope.may_be_of(
+                super::backup_place::identity_of_a_base_backup(&directory_entry.path()).as_deref(),
+            ),
+            None => wanted.takes_foreign_files && !name.starts_with(backup_contents::BACKUP_PREFIX),
         });
         if is_backup && is_wanted {
             newest_seconds_ago = Some(
@@ -240,7 +246,19 @@ pub(crate) fn list_backups(
             name,
             kind: kind.to_owned(),
             is_backup,
-            holds: contents.map(|contents| contents.shown()),
+            holds: contents.map(|contents| {
+                let is_of_another = wanted.is_some_and(|wanted| {
+                    !wanted
+                        .scope
+                        .may_be_of(contents.scope.system_identifier.as_deref())
+                });
+                let server = if is_of_another {
+                    ", another server"
+                } else {
+                    ""
+                };
+                format!("{}{server}", contents.shown())
+            }),
             size_bytes: size,
             modified_seconds_ago,
         });
@@ -386,25 +404,27 @@ fn physical_backup(path: &Path) -> BackupCheck {
 
 pub fn backup_list(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let directory = super::host::output_dir(&call)?;
+        let directory = super::host::output_dir(&call).await?;
+        let others = super::backup_place::note_of_others(call.settings(), &directory);
         let wanted = super::backup_lifecycle::read_policy(
             &call.settings().paths.data_dir,
             &call.context.notices,
         )?
-        .map(|policy| policy.wanted(call.settings()));
+        .map(|policy| policy.wanted(call.settings(), call.engine().known_identity()));
         let listing =
             super::off_the_runtime(move || list_backups(&directory, LIST_CAP, wanted.as_ref()))
                 .await??;
         let text = listing.render();
-        Ok(ToolOutput::structured(&listing, text)?.into())
+        let mut output = ToolOutput::structured(&listing, text)?;
+        output.remarks.extend(others.map(super::Remark::new));
+        Ok(output.into())
     })
 }
 
 pub fn backup_check(call: Call, args: CheckArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let directory = super::host::output_dir(&call)?;
         let name = super::host::output_name("file", &args.file)?;
-        let path = super::host::existing_input(&directory, "file", &name)?;
+        let path = super::backup_place::input_of_the_call(&call, "file", &name).await?;
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|source| Error::ConfigUnreadable {
                 path: path.clone(),
@@ -498,9 +518,11 @@ mod tests {
         Wanted {
             scope: Scope {
                 server: "local_5432".to_owned(),
+                system_identifier: Some("7581234567890123456".to_owned()),
                 database: "app".to_owned(),
                 schema: None,
             },
+            takes_foreign_files: true,
             due_after_seconds,
         }
     }
@@ -517,6 +539,15 @@ mod tests {
                 .newest_seconds_ago
         };
         assert!(newest().is_some(), "a file of another program counts");
+        let own_folder = Wanted {
+            takes_foreign_files: false,
+            ..wanted.clone()
+        };
+        let listing = list_backups(directory.path(), LIST_CAP, Some(&own_folder)).unwrap();
+        assert_eq!(
+            listing.newest_seconds_ago, None,
+            "in its own folder OwnPG knows what each backup holds"
+        );
         let mut contents = backup_contents::Contents {
             scope: wanted.scope.clone(),
             table_count: Some(3),
@@ -536,6 +567,15 @@ mod tests {
         assert_eq!(newest(), None);
         contents.has_missed_tables = false;
         contents.table_count = Some(3);
+        for other in [None, Some("7589999999999999999".to_owned())] {
+            contents.scope.system_identifier = other;
+            backup_contents::write(&path, &contents).unwrap();
+            assert_eq!(newest(), None, "a backup of another server");
+        }
+        contents
+            .scope
+            .system_identifier
+            .clone_from(&wanted.scope.system_identifier);
         contents.scope.schema = Some("app".to_owned());
         backup_contents::write(&path, &contents).unwrap();
         let listing = list_backups(directory.path(), LIST_CAP, Some(&wanted)).unwrap();

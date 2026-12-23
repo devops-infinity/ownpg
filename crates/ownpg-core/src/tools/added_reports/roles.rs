@@ -336,7 +336,7 @@ fn column_acl(call: &Call, table: &str, column: &str) -> String {
     )
 }
 
-fn acl_of(call: &Call, args: &GrantArgs, name: &str) -> Option<String> {
+pub(super) fn acl_of(call: &Call, args: &GrantArgs, name: &str) -> Option<String> {
     let qualified = || {
         let (schema, bare) = crate::render::split_name(name, &call.settings().schema.value);
         QualifiedName { schema, name: bare }
@@ -368,104 +368,6 @@ fn acl_of(call: &Call, args: &GrantArgs, name: &str) -> Option<String> {
         | GrantTarget::AllRoutines
         | GrantTarget::Parameter => return None,
     })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ColumnRight {
-    table: String,
-    role: String,
-    privilege: String,
-    columns: Vec<String>,
-    has_whole_table: bool,
-}
-
-const COLUMN_RIGHTS_SQL: &str = "SELECT c.relname::text, CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(g.grantee)::text END, \
-     g.privilege_type::text, pg_catalog.array_agg(t.attname::text ORDER BY t.attnum), \
-     EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) w WHERE w.grantee = g.grantee AND w.privilege_type = g.privilege_type) \
-     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute t ON t.attrelid = c.oid AND t.attnum > 0 AND NOT t.attisdropped, \
-     pg_catalog.aclexplode(t.attacl) g \
-     WHERE c.relnamespace = (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = $1) \
-     GROUP BY c.oid, c.relname, c.relacl, g.grantee, g.privilege_type ORDER BY 1, 2, 3";
-
-pub(crate) async fn column_rights_before(call: &Call, args: &GrantArgs) -> Vec<ColumnRight> {
-    let is_whole = args.columns.is_empty()
-        && matches!(args.target, GrantTarget::Table | GrantTarget::AllTables)
-        && args.operation == GrantOperation::Revoke
-        && !args.with_grant_option;
-    if !is_whole {
-        return Vec::new();
-    }
-    let schema = &call.settings().schema.value;
-    let rows = match call
-        .engine()
-        .catalog_rows(COLUMN_RIGHTS_SQL, &[schema])
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::debug!(%error, "the rights on columns could not be read before the change");
-            return Vec::new();
-        }
-    };
-    let is_named = |given: &[String], name: &str| {
-        given.iter().any(|given| {
-            crate::render::split_name(given, schema).1 == name
-                || (name == "PUBLIC" && given.trim().eq_ignore_ascii_case(name))
-        })
-    };
-    rows.iter()
-        .filter_map(|row| {
-            Some(ColumnRight {
-                table: read_column(row, 0).ok()?,
-                role: read_column(row, 1).ok()?,
-                privilege: read_column(row, 2).ok()?,
-                columns: read_column(row, 3).ok()?,
-                has_whole_table: read_column(row, 4).ok()?,
-            })
-        })
-        .filter(|right| {
-            (args.target == GrantTarget::AllTables || is_named(&args.names, &right.table))
-                && is_named(&args.roles, &right.role)
-                && args.privileges.iter().any(|privilege| {
-                    let privilege = privilege.trim().to_ascii_uppercase();
-                    privilege.starts_with("ALL") || privilege == right.privilege
-                })
-        })
-        .collect()
-}
-
-fn lost_columns_note(rights: &[ColumnRight]) -> Option<String> {
-    let listed: Vec<String> = rights
-        .iter()
-        .map(|right| {
-            format!(
-                "{} ({}) on `{}` for `{}`",
-                right.privilege,
-                right.columns.join(", "),
-                right.table,
-                right.role
-            )
-        })
-        .collect();
-    (!listed.is_empty()).then(|| {
-        format!(
-            "PostgreSQL also took the rights on single columns: {}; pg_grant with `columns` gives them back",
-            listed.join("; ")
-        )
-    })
-}
-
-fn columns_to_give_back(args: &GrantArgs, rights: &[ColumnRight]) -> Option<Vec<String>> {
-    let first = rights.first()?;
-    let is_the_whole_story = !rights.iter().any(|right| right.has_whole_table)
-        && rights.iter().all(|right| right.columns == first.columns)
-        && rights.len()
-            == args
-                .names
-                .len()
-                .saturating_mul(args.roles.len())
-                .saturating_mul(args.privileges.len());
-    is_the_whole_story.then(|| first.columns.clone())
 }
 
 async fn still_reachable_note(call: &Call, args: &GrantArgs) -> Option<String> {
@@ -616,29 +518,17 @@ fn grant_check(call: &Call, args: &GrantArgs) -> Proof {
 pub(crate) async fn grant(
     call: &Call,
     args: &GrantArgs,
-    column_rights: &[ColumnRight],
+    held: &super::rights::Held,
 ) -> AddedReport {
-    let (undo_fields, verb, way) = match args.operation {
-        GrantOperation::Grant => ("revoke", "granted", "to"),
-        GrantOperation::Revoke => ("grant", "revoked", "from"),
-        GrantOperation::DefaultGrant => ("default_revoke", "will grant", "to"),
-        GrantOperation::DefaultRevoke => ("default_grant", "will no longer grant", "to"),
+    let (verb, way) = match args.operation {
+        GrantOperation::Grant => ("granted", "to"),
+        GrantOperation::Revoke => ("revoked", "from"),
+        GrantOperation::DefaultGrant => ("will grant", "to"),
+        GrantOperation::DefaultRevoke => ("will no longer grant", "to"),
     };
     let is_default = matches!(
         args.operation,
         GrantOperation::DefaultGrant | GrantOperation::DefaultRevoke
-    );
-    let given_back = columns_to_give_back(args, column_rights);
-    let undo = call_with(
-        call,
-        GRANT,
-        json!({
-            "operation": undo_fields, "target": args.target, "names": args.names, "privileges": args.privileges,
-            "columns": given_back.as_ref().unwrap_or(&args.columns),
-            "roles": args.roles, "argument_types": args.argument_types, "for_role": args.for_role,
-            "with_grant_option": args.with_grant_option,
-        }),
-        "the opposite statement",
     );
     let added_report = AddedReport::new(
         format!(
@@ -652,17 +542,10 @@ pub(crate) async fn grant(
             args.roles.join(", ")
         ),
         grant_check(call, args),
-        undo_with(
-            undo,
-            if given_back.is_some() {
-                "gives back the rights on the single columns, which is all there was"
-            } else {
-                "the opposite statement; it also covers what was so before this call"
-            },
-        ),
+        super::rights::undo(call, args, held),
     );
     let added_report = [
-        lost_columns_note(column_rights),
+        super::rights::lost_columns_note(args, held),
         still_reachable_note(call, args).await,
     ]
     .into_iter()

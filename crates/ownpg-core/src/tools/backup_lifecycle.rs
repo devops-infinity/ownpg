@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::backup::Wanted;
-use super::backup_contents::{self, Beyond, Contents, Kept, Scope, beyond_the_kept};
+use super::backup_contents::{self, BACKUP_PREFIX, Beyond, Contents, Kept, Scope, beyond_the_kept};
 use super::change::{self, AddedReport, WithChange, next_call};
 use super::host::connect_to;
 use super::new_database::drop_after_failure;
@@ -35,9 +35,8 @@ const STATUS_DESCRIPTION: &str = "Report whether a backup is due: the output_dir
 
 const RUN_DESCRIPTION: &str = "Run pg_dump on the host for the connected database, whole with every schema and extension, into output_dir as ownpg-backup-<unix nanoseconds>.dump, using the stored policy format (custom when no policy exists). Name `schema` to save only that schema; on a server that the operator limited to one schema it saves that schema. dry_run checks the setup and returns the file that would be written without running pg_dump. The kept count of the policy counts per database and content: an older backup goes only when that many newer ones hold the same or more, with at least as many tables. A backup that holds no table while the database has some is a problem and deletes nothing. A run asks for confirm only when it deletes older backups, and it names them. It reports the file, what it holds, byte size, sha256, exit code, and the last stderr lines, and a non-zero exit is an error. While masking rules exist, the file still holds the real values, and the answer says so. The password never reaches the command line.";
 
-const REHEARSAL_DESCRIPTION: &str = "Prove a backup can be restored without touching the live database: create a scratch database named ownpg_rehearsal_<unix seconds>, pg_restore the named archive from output_dir into it with --exit-on-error, compare the table count (of every schema for a backup of the whole database, else of the schema of the call) against the source database, then drop the scratch database in every path. dry_run checks the setup and returns the scratch database name without creating it. restored is true only when the restore succeeded and both table counts match.";
+const REHEARSAL_DESCRIPTION: &str = "Prove a backup can be restored without touching the live database: create a scratch database named ownpg_rehearsal_<unix seconds>, pg_restore the named archive from output_dir into it with --exit-on-error, compare the tables in it with the tables that the backup holds, then drop the scratch database in every path. dry_run checks the setup and returns the scratch database name without creating it. restored is true only when the restore succeeded and every table of the backup is there; the check also says when the source database has another number of tables today.";
 
-const BACKUP_PREFIX: &str = "ownpg-backup-";
 const BACKUP_SUFFIX: &str = ".dump";
 pub(crate) const POLICY_FILE: &str = "backup-policy.json";
 const DEFAULT_FORMAT: &str = "custom";
@@ -64,9 +63,10 @@ pub struct BackupPolicy {
 }
 
 impl BackupPolicy {
-    pub(super) fn wanted(&self, settings: &Settings) -> Wanted {
+    pub(super) fn wanted(&self, settings: &Settings, identity: Option<String>) -> Wanted {
         Wanted {
-            scope: Scope::of(settings, self.schema.as_deref()),
+            scope: Scope::of(settings, identity, self.schema.as_deref()),
+            takes_foreign_files: !settings.has_own_output_dir(),
             due_after_seconds: self.due_after_seconds(),
         }
     }
@@ -323,7 +323,11 @@ pub(super) fn read_policy(data_dir: &Path, notices: &NoticeBoard) -> Result<Opti
     }
 }
 
-pub(crate) fn remind_of_a_backup(settings: &Settings, notices: &NoticeBoard) {
+pub(crate) fn remind_of_a_backup(
+    settings: &Settings,
+    identity: Option<&str>,
+    notices: &NoticeBoard,
+) {
     let unreadable = |what: &str, cause: &str| {
         notices.failing(BACKUP_FOLDER.report(what).because(cause));
     };
@@ -345,12 +349,12 @@ pub(crate) fn remind_of_a_backup(settings: &Settings, notices: &NoticeBoard) {
             return;
         }
     };
-    let Some(directory) = settings.output_dir.as_ref().map(|folder| &folder.value) else {
+    let Some(directory) = super::backup_place::own_folder(settings, identity) else {
         return;
     };
     let database = &settings.database.value;
-    let wanted = policy.wanted(settings);
-    let newest = match super::backup::list_backups(directory, super::LIST_CAP, Some(&wanted)) {
+    let wanted = policy.wanted(settings, identity.map(str::to_owned));
+    let newest = match super::backup::list_backups(&directory, super::LIST_CAP, Some(&wanted)) {
         Ok(listing) => listing.newest_seconds_ago,
         Err(_) if !directory.exists() => None,
         Err(error) => {
@@ -443,7 +447,7 @@ fn restore_arguments(scratch: &str, schema: Option<&str>, path: &Path) -> Vec<St
     arguments
 }
 
-fn holds_more_than(listing: &str, schema: &str) -> bool {
+pub(super) fn holds_more_than(listing: &str, schema: &str) -> bool {
     listing
         .lines()
         .filter(|line| !line.starts_with(';'))
@@ -456,6 +460,17 @@ fn holds_more_than(listing: &str, schema: &str) -> bool {
                 _ => false,
             }
         })
+}
+
+fn tables_of(listing: &str, schema: Option<&str>) -> Option<i64> {
+    if schema.is_some_and(|schema| schema.contains(char::is_whitespace)) {
+        return None;
+    }
+    let count = super::host::listed_tables(listing)
+        .iter()
+        .filter(|(there, _)| schema.is_none_or(|schema| schema == there))
+        .count();
+    i64::try_from(count).ok()
 }
 
 fn psql_arguments(database: &str, sql: String) -> Vec<String> {
@@ -623,9 +638,11 @@ pub fn policy(call: Call, args: PolicySetArgs) -> BoxFuture<'static, Outcome> {
 
 pub fn status(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let directory = super::host::output_dir(&call)?;
+        let directory = super::host::output_dir(&call).await?;
         let policy = read_policy(&call.settings().paths.data_dir, &call.context.notices)?;
-        let wanted = policy.as_ref().map(|policy| policy.wanted(call.settings()));
+        let wanted = policy
+            .as_ref()
+            .map(|policy| policy.wanted(call.settings(), call.engine().known_identity()));
         let listing = super::off_the_runtime(move || {
             super::backup::list_backups(&directory, super::LIST_CAP, wanted.as_ref())
         })
@@ -672,7 +689,7 @@ pub struct RunArgs {
 pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let mut notes = super::masking::file_notes(&call);
-        let directory = super::host::output_dir(&call)?;
+        let directory = super::host::output_dir(&call).await?;
         let policy = read_policy(&call.settings().paths.data_dir, &call.context.notices)?;
         let scope = Scope::of_call(
             &call,
@@ -694,11 +711,22 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
             has_missed_tables: false,
             is_part: false,
         };
-        let earlier = if keep > 0 {
+        let (earlier, unknown) = if keep > 0 {
             earlier_backups(&call, &directory).await?
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
+        if keep > 0 && contents.scope.system_identifier.is_none() {
+            notes.push(format!(
+                "the server does not tell this role which server it is, so the kept count deletes nothing; `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {}` changes that",
+                quote_identifier(&call.settings().connection.user.value)
+            ));
+        } else if !unknown.is_empty() {
+            notes.push(format!(
+                "nobody can tell which server these older backups are of, or what they hold, so the kept count leaves them where they are: {}; delete them in the backup folder once nobody needs them",
+                unknown.join(", ")
+            ));
+        }
         let Beyond {
             replaced: doomed, ..
         } = beyond_the_kept(&with_the_new(&earlier, &name, &contents), keep);
@@ -781,6 +809,7 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
         let written = path.clone();
         let (bytes, sha256) = super::off_the_runtime(move || digest(&written)).await??;
         contents.table_count = super::host::table_count_of(&call, &path, format == "plain").await;
+        contents.scope.forget_a_server_that_changed(&call).await;
         contents.has_missed_tables = tell_an_empty_backup(&call, &name, &contents).await;
         let is_empty = contents.has_missed_tables;
         if let Err(error) = backup_contents::write(&path, &contents) {
@@ -841,20 +870,28 @@ pub fn run(call: Call, args: RunArgs) -> BoxFuture<'static, Outcome> {
             change::no_undo(
                 "it changed nothing in the database; the backups the policy removed are gone",
             ),
-        )
-        .next(next_call(
-            &call,
-            tool_specs::PG_BACKUP_CHECK.name,
-            json!({"file": name}),
-            "prove that the archive can be read",
-        ));
-        if payload.format != "plain" {
+        );
+        if payload.format == "plain" {
             added_report = added_report.next(next_call(
                 &call,
-                tool_specs::PG_RESTORE_REHEARSAL.name,
-                json!({"file": name}),
-                "prove that it can be restored",
+                tool_specs::PG_RESTORE.name,
+                json!({"file": name, "new_database": "NEW_DATABASE"}),
+                "prove that it can be restored, into a new database of its own; drop that one afterwards",
             ));
+        } else {
+            added_report = added_report
+                .next(next_call(
+                    &call,
+                    tool_specs::PG_BACKUP_CHECK.name,
+                    json!({"file": name}),
+                    "prove that the archive can be read",
+                ))
+                .next(next_call(
+                    &call,
+                    tool_specs::PG_RESTORE_REHEARSAL.name,
+                    json!({"file": name}),
+                    "prove that it can be restored",
+                ));
         }
         change::add_report(&call, outcome, "", added_report).await
     })
@@ -1001,7 +1038,7 @@ fn own_backups(directory: &Path) -> Result<Vec<String>> {
     Ok(backups.into_iter().map(|(_, name)| name).collect())
 }
 
-async fn earlier_backups(call: &Call, directory: &Path) -> Result<Vec<Kept>> {
+async fn earlier_backups(call: &Call, directory: &Path) -> Result<(Vec<Kept>, Vec<String>)> {
     let folder = directory.to_path_buf();
     let names = super::off_the_runtime(move || {
         backup_contents::forget_the_gone(&folder);
@@ -1009,15 +1046,36 @@ async fn earlier_backups(call: &Call, directory: &Path) -> Result<Vec<Kept>> {
     })
     .await??;
     let mut earlier = Vec::new();
+    let mut unknown = Vec::new();
     for name in names {
         let path = directory.join(&name);
         let contents = match backup_contents::read(&path) {
-            Some(contents) => Some(contents),
+            Some(contents) if contents.table_count.is_some() => Some(contents),
+            Some(contents) => Some(counted_again(call, &path, contents).await),
             None => describe_an_earlier_one(call, &path).await,
         };
-        earlier.extend(contents.map(|contents| Kept { name, contents }));
+        match contents {
+            Some(contents) if contents.scope.system_identifier.is_some() => {
+                earlier.push(Kept { name, contents });
+            }
+            _ => unknown.push(name),
+        }
     }
-    Ok(earlier)
+    Ok((earlier, unknown))
+}
+
+async fn counted_again(call: &Call, path: &Path, contents: Contents) -> Contents {
+    let counted = match super::host::archive_listing(call, path).await {
+        Ok(listing) => backup_contents::counted_again(&listing, contents),
+        Err(_) => Contents {
+            table_count: super::host::table_count_of(call, path, true).await,
+            ..contents
+        },
+    };
+    if let Err(error) = backup_contents::write(path, &counted) {
+        tracing::warn!(%error, "what an earlier backup holds could not be noted");
+    }
+    counted
 }
 
 async fn describe_an_earlier_one(call: &Call, path: &Path) -> Option<Contents> {
@@ -1082,11 +1140,20 @@ fn prune(directory: &Path, doomed: &[String]) -> (u64, Option<String>) {
 
 pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let directory = super::host::output_dir(&call)?;
         let name = super::host::output_name("file", &args.file)?;
-        let path = super::host::existing_input(&directory, "file", &name)?;
+        let path = super::backup_place::input_of_the_call(&call, "file", &name).await?;
         let database = call.settings().database.value.clone();
-        let schema = call.settings().schema.value.clone();
+        let is_limit = call.settings().reach().is_limit;
+        let saved = backup_contents::read(&path).filter(|contents| !contents.is_part && !is_limit);
+        let is_noted_as_whole = saved
+            .as_ref()
+            .is_some_and(|contents| contents.scope.schema.is_none());
+        let saved_schema = saved
+            .and_then(|contents| contents.scope.schema)
+            .filter(|schema| !schema.is_empty());
+        let schema = saved_schema
+            .clone()
+            .unwrap_or_else(|| call.settings().schema.value.clone());
         let scratch = scratch_database_name(epoch_nanos(), std::process::id());
         if args.dry_run {
             let payload = Rehearsal {
@@ -1102,10 +1169,10 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
             let text = payload.render();
             return Ok(ToolOutput::structured(&payload, text)?.into());
         }
-        let is_whole = !call.settings().reach().is_limit
-            && (backup_contents::read(&path)
-                .is_some_and(|contents| !contents.is_part && contents.scope.schema.is_none())
-                || holds_more_than(&super::host::archive_listing(&call, &path).await?, &schema));
+        let listing = super::host::archive_listing(&call, &path).await?;
+        let is_whole = !is_limit
+            && saved_schema.is_none()
+            && (is_noted_as_whole || holds_more_than(&listing, &schema));
         let compared = (!is_whole).then_some(schema.as_str());
         let created = super::host::capture_program(
             &call,
@@ -1178,13 +1245,17 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
             Err(error) => return Err(drop_after_failure(&call, &scratch, error.into()).await),
         };
         let dropped = drop_scratch(&call, &scratch).await;
+        let tables_saved = tables_of(&listing, compared).unwrap_or(tables_source);
+        let is_empty_by_mistake = tables_saved == 0 && tables_source > 0;
         let is_withheld = super::masking::may_hide_something(&call);
         let payload = Rehearsal {
             file: path.display().to_string(),
             scratch_database: scratch,
             tables_source,
             tables_restored,
-            is_restored: restore.exit_code == Some(0) && tables_restored == tables_source,
+            is_restored: restore.exit_code == Some(0)
+                && tables_restored == tables_saved
+                && !is_empty_by_mistake,
             is_dropped: dropped,
             stderr_tail: if is_withheld {
                 Vec::new()
@@ -1207,7 +1278,7 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
             change::known_check(
                 payload.is_restored,
                 format!(
-                    "pg_restore ended {}, and {} of the {} table(s) of {} are in the restored copy{}",
+                    "pg_restore ended {}, and {} of the {tables_saved} table(s) of the backup are in the restored copy{}",
                     if restore.exit_code == Some(0) {
                         "without an error"
                     } else if is_withheld {
@@ -1216,15 +1287,16 @@ pub fn rehearsal(call: Call, args: RehearsalArgs) -> BoxFuture<'static, Outcome>
                         "with an error, which stderr_tail shows"
                     },
                     payload.tables_restored,
-                    payload.tables_source,
-                    compared.map_or_else(
-                        || "the source database".to_owned(),
-                        |schema| format!("the source schema `{schema}`")
-                    ),
-                    if payload.tables_source == 0 {
-                        "; there was no table to compare"
-                    } else {
-                        ""
+                    match (tables_saved, payload.tables_source) {
+                        (0, 0) => "; there was no table to compare".to_owned(),
+                        (saved, now) if saved == now => String::new(),
+                        (_, now) => format!(
+                            "; {} has {now} table(s) today",
+                            compared.map_or_else(
+                                || "the database".to_owned(),
+                                |schema| format!("the schema `{schema}`")
+                            )
+                        ),
                     }
                 ),
             ),
@@ -1348,16 +1420,16 @@ mod tests {
         std::fs::create_dir_all(data_dir).unwrap();
         write_policy(data_dir);
         let notices = NoticeBoard::in_memory();
-        remind_of_a_backup(&settings, &notices);
+        remind_of_a_backup(&settings, None, &notices);
         assert!(notices.is_failing(&BACKUP));
         std::fs::remove_file(policy_path(data_dir)).unwrap();
         std::fs::create_dir(policy_path(data_dir)).unwrap();
-        remind_of_a_backup(&settings, &notices);
+        remind_of_a_backup(&settings, None, &notices);
         assert!(notices.is_failing(&BACKUP), "the backup is still due");
         assert!(notices.is_failing(&BACKUP_FOLDER));
         std::fs::remove_dir(policy_path(data_dir)).unwrap();
         write_policy(data_dir);
-        remind_of_a_backup(&settings, &notices);
+        remind_of_a_backup(&settings, None, &notices);
         assert!(!notices.is_failing(&BACKUP_FOLDER));
     }
 
@@ -1381,6 +1453,7 @@ mod tests {
         let path = Path::new("/backups/ownpg-backup-5.dump");
         let mut scope = Scope {
             server: "local_5432".to_owned(),
+            system_identifier: Some("7581234567890123456".to_owned()),
             database: "app".to_owned(),
             schema: None,
         };
@@ -1464,6 +1537,7 @@ mod tests {
         let contents = Contents {
             scope: Scope {
                 server: "local_5432".to_owned(),
+                system_identifier: Some("7581234567890123456".to_owned()),
                 database: "app".to_owned(),
                 schema: None,
             },

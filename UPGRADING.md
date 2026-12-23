@@ -2,6 +2,15 @@
 
 OwnPG 2.0.0 is the supported baseline. Releases before 2.0.0 are retired: they receive no security fixes and have no supported upgrade path.
 
+## From 7.0.0 to the next release
+
+Nothing has to be set, and no file has to be moved.
+
+- Call `pg_masking_rules` when you use masking. A rule with a table before the column, or in quotes, masked nothing until now and masks from this version on. The answer names each rule that fits no column. Rewrite a rule such as `people.*` as one rule for each column: it is refused now, and no value is shown while `masking.json` holds it.
+- Expect one new backup when a policy is stored, and delete the older ones yourself once nobody needs them: nobody can tell which server they are of, so the kept count leaves them.
+- Point a script of your own that copies backups at `output/HOST_PORT_IDENTIFIER/DATABASE/`, or at the whole `output` folder. The files move there with the first call that uses them. An OwnPG of 7.0.0 that still runs goes on in the old folder, and the new one takes those files over too.
+- Give a variable about access a value or remove it. An empty one, such as `OWNPG_MODE=`, does nothing, as before, and is told now.
+
 ## From 6.0.0 to 7.0.0
 
 Look at your backups first when you used `pg_backup_run`. From 2.0.0 to 6.0.0 it saved only one schema, `public` unless the call or the settings named another, and the kept count could delete an older backup that held more. Take a new backup with `pg_backup_run`, which saves the whole database now, before you delete any old one.

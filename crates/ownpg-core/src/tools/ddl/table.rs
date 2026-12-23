@@ -27,6 +27,7 @@ const CONSTRAINT_DESCRIPTION: &str = "Manage constraints on a table in the schem
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnSpec {
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub data_type: String,
@@ -485,7 +486,7 @@ pub struct ColumnArgs {
     pub column: String,
     #[serde(default)]
     #[schemars(
-        description = "add: the full column definition; the name field is ignored in favor of column."
+        description = "add: the full column definition, for what the other arguments cannot say; the name is `column`."
     )]
     pub definition: ColumnSpec,
     #[serde(default)]
@@ -495,13 +496,15 @@ pub struct ColumnArgs {
     #[schemars(description = "alter_type: expression that converts the old value.")]
     pub using: String,
     #[serde(default)]
-    #[schemars(description = "set_default: the default expression.")]
+    #[schemars(
+        description = "add and set_default: the default as an SQL expression, such as 'new' with its quotes, or now()."
+    )]
     pub default: String,
     #[serde(default)]
     #[schemars(description = "rename: the new column name.")]
     pub new_name: String,
     #[serde(default)]
-    #[schemars(description = "add_identity: always or by_default.")]
+    #[schemars(description = "add and add_identity: always or by_default.")]
     pub identity: Identity,
     #[serde(default)]
     #[schemars(description = "set_statistics: the target, -1 for the default.")]
@@ -534,6 +537,12 @@ fn column_add(
     spec.name.clone_from(&args.column);
     if spec.data_type.trim().is_empty() {
         spec.data_type.clone_from(&args.data_type);
+    }
+    if spec.default.trim().is_empty() {
+        spec.default.clone_from(&args.default);
+    }
+    if spec.identity == Identity::None {
+        spec.identity = args.identity;
     }
     let mut missing = Missing::new();
     missing.need("data_type", !spec.data_type.trim().is_empty());

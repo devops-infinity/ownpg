@@ -525,19 +525,20 @@ fn restrict_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn output_dir(call: &Call) -> Result<PathBuf> {
-    output_dir_of(call.settings())
+pub(crate) async fn output_dir(call: &Call) -> Result<PathBuf> {
+    let identity = call.engine().server_identity().await;
+    output_dir_of(call.settings(), identity.as_deref())
 }
 
-pub(crate) fn output_dir_of(settings: &Settings) -> Result<PathBuf> {
-    let Some(directory) = &settings.output_dir else {
+pub(crate) fn output_dir_of(settings: &Settings, identity: Option<&str>) -> Result<PathBuf> {
+    let Some(directory) = super::backup_place::own_folder(settings, identity) else {
         return Err(Error::ConfigInvalid {
             setting: "output_dir".to_owned(),
             value: String::new(),
             detail: "no directory is configured for dump and backup files".to_owned(),
         });
     };
-    let path = &directory.value;
+    let path = &directory;
     if !path.is_absolute() {
         return Err(Error::ConfigInvalid {
             setting: "output_dir".to_owned(),
@@ -1652,7 +1653,8 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let mut notes = super::masking::file_notes(&call);
         let named = (!args.tables.is_empty()).then(|| call.settings().schema.value.clone());
-        let scope = Scope::of_call(&call, named.as_deref());
+        let directory = output_dir(&call).await?;
+        let mut scope = Scope::of_call(&call, named.as_deref());
         if args.tables.is_empty() {
             notes.extend(note_of_the_scope(&call, &scope).await);
         }
@@ -1663,7 +1665,6 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
             }
             .into());
         }
-        let directory = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
         let format = args.format.or_for_file(&name);
         let mut arguments = vec![
@@ -1744,6 +1745,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         drop(in_use);
         if outcome.is_ok() && !args.dry_run {
             let table_count = table_count_of(&call, &written, format == DumpFormat::Plain).await;
+            scope.forget_a_server_that_changed(&call).await;
             let contents = Contents {
                 has_missed_tables: table_count == Some(0)
                     && super::backup_lifecycle::tables_there(&call, None).await > Some(0),
@@ -1788,7 +1790,7 @@ pub struct DumpallArgs {
 pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let notes = super::masking::file_notes(&call);
-        let directory = output_dir(&call)?;
+        let directory = output_dir(&call).await?;
         let name = output_name("file", &args.file)?;
         let settings = call.settings();
         let mut arguments = vec![
@@ -2164,7 +2166,7 @@ pub(super) fn listed_tables(listing: &str) -> Vec<(String, String)> {
             let mut words = line.split_once(';')?.1.split_whitespace().skip(2);
             (words.next() == Some("TABLE")).then_some(())?;
             let schema = words.next()?;
-            (schema != "DATA").then_some(())?;
+            (!matches!(schema, "DATA" | "ATTACH")).then_some(())?;
             Some((schema.to_owned(), words.next()?.to_owned()))
         })
         .collect()
@@ -2205,15 +2207,20 @@ pub(super) fn private_file(call: &Call, prefix: &str, text: &str) -> Result<Priv
     private_file_in(&call.settings().paths.data_dir, prefix, text)
 }
 
-fn archive_path(call: &Call, args: &RestoreArgs) -> Result<PathBuf> {
+async fn archive_path(call: &Call, args: &RestoreArgs) -> Result<(PathBuf, Option<String>)> {
     let from = args.from_database.trim();
-    let directory = if from.is_empty() {
-        output_dir(call)?
+    let identity = call.engine().server_identity().await;
+    let settings = if from.is_empty() {
+        Settings::clone(call.settings())
     } else {
         crate::render::validate_identifier("from_database", from)?;
-        output_dir_of(&call.settings().for_database(from)?)?
+        call.settings().for_database(from)?
     };
-    existing_input(&directory, "file", &output_name("file", &args.file)?)
+    let own = output_dir_of(&settings, identity.as_deref())?;
+    let name = output_name("file", &args.file)?;
+    let path = super::backup_place::find_input(&settings, &own, "file", &name)?;
+    let note = super::backup_place::note_of_another_server(&settings, &own, &path);
+    Ok((path, note))
 }
 
 fn psql_restore_arguments(database: &str, path: &Path) -> Vec<String> {
@@ -2381,7 +2388,31 @@ struct NewRestore {
     arguments: Vec<String>,
     list_file: Option<PrivateFile>,
     expected_tables: Vec<(String, String)>,
+    missing_schemas: Vec<String>,
+    may_lack_extensions: bool,
     left_out: Vec<String>,
+}
+
+fn schemas_not_in_the_archive(listing: &str, tables: &[(String, String)]) -> Vec<String> {
+    let is_made = |schema: &str| {
+        schema == "public"
+            || listing
+                .lines()
+                .filter(|line| !line.starts_with(';'))
+                .filter_map(|line| line.split_once(';'))
+                .any(|(_, line)| {
+                    let mut words = line.split_whitespace().skip(2);
+                    (words.next(), words.next(), words.next())
+                        == (Some("SCHEMA"), Some("-"), Some(schema))
+                })
+    };
+    let mut schemas: Vec<String> = Vec::new();
+    for (schema, _) in tables {
+        if !schemas.contains(schema) && !is_made(schema) {
+            schemas.push(schema.clone());
+        }
+    }
+    schemas
 }
 
 fn archive_arguments(
@@ -2439,6 +2470,8 @@ async fn new_restore(
             arguments: psql_restore_arguments(name, path),
             list_file: None,
             expected_tables: Vec::new(),
+            missing_schemas: Vec::new(),
+            may_lack_extensions: false,
             left_out: Vec::new(),
         });
     }
@@ -2482,6 +2515,8 @@ async fn new_restore(
         program: "pg_restore",
         arguments,
         list_file: Some(list_file),
+        missing_schemas: schemas_not_in_the_archive(&listing, &expected_tables),
+        may_lack_extensions: !lists_kind(&listing, "EXTENSION"),
         expected_tables,
         left_out,
     })
@@ -2492,10 +2527,10 @@ async fn create_restore_target(
     name: &str,
     create_sql: &str,
     schemas: &[String],
-    creates_public_schema: bool,
+    restore_plan: &NewRestore,
 ) -> std::result::Result<(), ToolFailure> {
     super::new_database::create(call, create_sql).await?;
-    if creates_public_schema
+    if restore_plan.creates_public_schema
         && schemas.is_empty()
         && let Err(error) = super::new_database::drop_public(call, name).await
     {
@@ -2507,7 +2542,11 @@ async fn create_restore_target(
         }
         return Err(super::new_database::drop_after_failure(call, name, failure).await);
     }
-    for schema in schemas {
+    let missing_schemas = restore_plan
+        .missing_schemas
+        .iter()
+        .filter(|schema| !schemas.contains(schema));
+    for schema in schemas.iter().chain(missing_schemas) {
         let made = match super::new_database::call_in_database(call, name).await {
             Ok(target_call) => {
                 super::new_database::create_missing_schema(&target_call, schema).await
@@ -2522,7 +2561,12 @@ async fn create_restore_target(
     Ok(())
 }
 
-async fn restore_into_new(call: &Call, args: &RestoreArgs, path: PathBuf) -> Outcome {
+async fn restore_into_new(
+    call: &Call,
+    args: &RestoreArgs,
+    path: PathBuf,
+    place_note: Option<String>,
+) -> Outcome {
     let name = args.new_database.trim();
     crate::render::validate_identifier("new_database", name)?;
     if args.clean {
@@ -2549,16 +2593,10 @@ async fn restore_into_new(call: &Call, args: &RestoreArgs, path: PathBuf) -> Out
     let mut notes = vec![format!(
         "the new database has the encoding and the locale of `{source}`"
     )];
+    notes.extend(place_note);
     notes.extend(restore_plan.left_out.iter().cloned());
     if !args.dry_run {
-        create_restore_target(
-            call,
-            name,
-            &create_sql,
-            &parts.0,
-            restore_plan.creates_public_schema,
-        )
-        .await?;
+        create_restore_target(call, name, &create_sql, &parts.0, &restore_plan).await?;
     }
     let outcome = run_program(
         call,
@@ -2602,9 +2640,20 @@ async fn restore_into_new(call: &Call, args: &RestoreArgs, path: PathBuf) -> Out
             }
             change::add_report(call, Ok(done), "", added_report).await
         }
-        Err(failure) => Err(super::new_database::drop_after_failure(call, name, failure).await),
+        Err(failure) => {
+            let is_lacking = restore_plan.may_lack_extensions
+                && failure.error().to_string().contains("does not exist");
+            let failure = super::new_database::drop_after_failure(call, name, failure).await;
+            Err(if is_lacking {
+                failure.with_note(LACKS_AN_EXTENSION)
+            } else {
+                failure
+            })
+        }
     }
 }
+
+const LACKS_AN_EXTENSION: &str = "The archive holds no extension, as every dump of one schema or of single tables. When the missing name comes from one, make the database with pg_database, add the extension with pg_extension, and call pg_restore with `database` and without new_database.";
 
 pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
@@ -2636,9 +2685,9 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
         let if_exists = args.clean && args.if_exists.as_bool().unwrap_or(true);
         let should_exit_on_error =
             !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
-        let existing = archive_path(&call, &args)?;
+        let (existing, place_note) = archive_path(&call, &args).await?;
         if !args.new_database.trim().is_empty() {
-            return restore_into_new(&call, &args, existing).await;
+            return restore_into_new(&call, &args, existing, place_note).await;
         }
         if !args.schemas.is_empty() {
             return Err(Error::ArgumentInvalid {
@@ -2654,7 +2703,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             let outcome = run_program(
                 &call,
                 Job {
-                    notes: Vec::new(),
+                    notes: place_note.into_iter().collect(),
                     tool: "pg_restore",
                     program: "psql",
                     arguments: psql_restore_arguments(&database, &existing),
@@ -2705,7 +2754,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             String::new()
         };
         let (listing, has_approvals) = listing_without_approvals(&listing);
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = place_note.into_iter().collect();
         let mut list_file = None;
         if has_approvals {
             let file = private_file(&call, leftover_files::RESTORE_PREFIX, &listing)?;
@@ -2856,7 +2905,7 @@ pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcom
     Box::pin(async move {
         let mut notes = super::masking::file_notes(&call);
         notes.push(args.checkpoint.note().to_owned());
-        let directory = output_dir(&call)?;
+        let directory = output_dir(&call).await?;
         let name = output_name("directory", &args.directory)?;
         let mut arguments = vec![
             format!(
@@ -3048,7 +3097,7 @@ pub(super) fn short_socket_folder() -> Result<tempfile::TempDir> {
 
 pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let directory = output_dir(&call)?;
+        let directory = output_dir(&call).await?;
         let user = call.engine().details().user;
         let bindir = Some(PathBuf::from(args.new_bindir.trim()))
             .filter(|folder| !folder.as_os_str().is_empty());

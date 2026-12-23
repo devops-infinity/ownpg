@@ -36,6 +36,7 @@
         "${user_config.user}"
       ],
       "env": {
+        "OWNPG_BUNDLE": "1",
         "OWNPG_PASSWORD": "${user_config.password}",
         "OWNPG_MODE": "${user_config.mode}",
         "OWNPG_SCHEMA": "${user_config.schema}",

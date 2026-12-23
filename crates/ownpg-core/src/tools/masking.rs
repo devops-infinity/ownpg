@@ -19,9 +19,9 @@ use crate::shape::{Caps, Cell, Column, ResultSet};
 use crate::tool_specs;
 use crate::watched_file::WatchedFile;
 
-const RULES_DESCRIPTION: &str = "Read the column masking rules stored in masking.json in the data directory. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. A rule covers every column of its name. Any statement may use a masked column; an output that is one, or is computed from one, comes back masked whatever its name, and notes in the answer say why.";
+const RULES_DESCRIPTION: &str = "Read the column masking rules stored in masking.json in the data directory. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. A rule covers every column of its name, whatever table or schema is written before it. Any statement may use a masked column; an output that is one, or is computed from one, comes back masked whatever its name, and notes in the answer say why.";
 
-const RULES_SET_DESCRIPTION: &str = "Replace the column masking rules in masking.json in the data directory with columns; an empty list clears them, so send the rules that should stay as well. Each rule names a column and a strategy, redact, email, or last4, and covers every column of that name. Filters, joins, sorting, and writes keep working on a masked column; the value is masked in rows, RETURNING, pg_copy out, and pg_sample, also under another name. A dump holds the real values, and its answer says so. It needs dry_run: true first and then confirm: true, because it changes what every caller can read. Each change is written to the audit log. The file is written with mode 0600.";
+const RULES_SET_DESCRIPTION: &str = "Replace the column masking rules in masking.json in the data directory with columns; an empty list clears them, so send the rules that should stay as well. Each rule names a column and a strategy, redact, email, or last4, and covers every column of that name, in every table, also when a table is written before it. Filters, joins, sorting, and writes keep working on a masked column; the value is masked in rows, RETURNING, pg_copy out, and pg_sample, also under another name. A dump holds the real values, and its answer says so. It needs dry_run: true first and then confirm: true, because it changes what every caller can read. Each change is written to the audit log. The file is written with mode 0600.";
 
 const RULES_FILE: &str = "masking.json";
 const REDACTED: &str = "***";
@@ -171,15 +171,137 @@ pub(crate) fn read_rules(data_dir: &Path) -> Result<Vec<MaskRule>> {
             detail: error.to_string(),
         })?;
     for rule in &file.columns {
-        if Strategy::parse(&rule.strategy).is_none() {
+        if let Some(error) = unusable(rule) {
             return Err(Error::ConfigInvalid {
                 setting: "masking".to_owned(),
                 value: path.display().to_string(),
-                detail: invalid_strategy(rule).to_string(),
+                detail: error.to_string(),
             });
         }
     }
     Ok(file.columns)
+}
+
+fn last_part(name: &str) -> (&str, bool) {
+    let mut is_quoted = false;
+    let mut start = 0;
+    for (place, character) in name.char_indices() {
+        match character {
+            '"' => is_quoted = !is_quoted,
+            '.' if !is_quoted => start = place.saturating_add(1),
+            _ => {}
+        }
+    }
+    (name.get(start..).unwrap_or(name).trim(), start > 0)
+}
+
+fn unquoted(part: &str) -> Option<String> {
+    let inner = part.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.replace("\"\"", "\""))
+}
+
+fn names_of(column: &str) -> Vec<String> {
+    let (part, _) = last_part(column);
+    let mut names = vec![column.to_owned()];
+    match unquoted(part) {
+        Some(name) => names.push(name),
+        None => names.extend([part.to_owned(), part.to_lowercase()]),
+    }
+    let mut known = BTreeSet::new();
+    names.retain(|name| known.insert(name.clone()));
+    names
+}
+
+fn no_column(rule: &MaskRule) -> Option<Error> {
+    let (part, _) = last_part(&rule.column);
+    let is_nothing =
+        part.is_empty() || part == "*" || unquoted(part).is_some_and(|name| name.is_empty());
+    is_nothing.then(|| Error::ArgumentInvalid {
+        argument: "column".to_owned(),
+        detail: format!(
+            "`{}` names no column, so the rule would mask nothing; write one rule for each column",
+            rule.column
+        ),
+    })
+}
+
+fn unusable(rule: &MaskRule) -> Option<Error> {
+    if Strategy::parse(&rule.strategy).is_none() {
+        return Some(invalid_strategy(rule));
+    }
+    no_column(rule)
+}
+
+fn with_every_name(rules: &[MaskRule]) -> Vec<MaskRule> {
+    let mut all = rules.to_vec();
+    for rule in rules {
+        for column in names_of(&rule.column) {
+            let named = MaskRule {
+                column,
+                strategy: rule.strategy.clone(),
+            };
+            if !all.contains(&named) {
+                all.push(named);
+            }
+        }
+    }
+    all
+}
+
+const KNOWN_COLUMNS_SQL: &str = "SELECT DISTINCT a.attname::text FROM pg_catalog.pg_attribute a \
+     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+     AND a.attnum > 0 AND NOT a.attisdropped AND a.attname::text = ANY($1)";
+
+async fn notes_on_the_names(call: &Call, rules: &[MaskRule]) -> Vec<String> {
+    let mut notes: Vec<String> = rules
+        .iter()
+        .filter(|rule| last_part(&rule.column).1)
+        .map(|rule| {
+            let (part, _) = last_part(&rule.column);
+            format!(
+                "a rule counts for every column of its name, in every table, so `{}` masks each column `{}`",
+                rule.column,
+                unquoted(part).unwrap_or_else(|| part.to_owned())
+            )
+        })
+        .collect();
+    let names: Vec<String> = rules
+        .iter()
+        .flat_map(|rule| names_of(&rule.column))
+        .collect();
+    let known: Vec<String> = match call
+        .engine()
+        .catalog_rows(KNOWN_COLUMNS_SQL, &[&names])
+        .await
+    {
+        Ok(rows) => rows
+            .iter()
+            .filter_map(|row| super::catalog::read_column(row, 0).ok())
+            .collect(),
+        Err(error) => {
+            notes.push(format!(
+                "whether the columns exist could not be looked up: {error}"
+            ));
+            return notes;
+        }
+    };
+    let absent: Vec<String> = rules
+        .iter()
+        .filter(|rule| {
+            !names_of(&rule.column)
+                .iter()
+                .any(|name| known.contains(name))
+        })
+        .map(|rule| format!("`{}`", rule.column))
+        .collect();
+    if !absent.is_empty() {
+        notes.push(format!(
+            "no table of `{}` has a column for {}, so that rule masks nothing in this database; look for a typing mistake",
+            call.settings().database.value,
+            absent.join(", ")
+        ));
+    }
+    notes
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,11 +388,17 @@ impl Guard {
     }
 
     fn strategy(&self, column: &str) -> Strategy {
-        self.rules
+        let mut strategies = self
+            .rules
             .iter()
-            .find(|rule| rule.column == column)
-            .and_then(|rule| Strategy::parse(&rule.strategy))
-            .unwrap_or(Strategy::Redact)
+            .filter(|rule| rule.column == column)
+            .map(|rule| Strategy::parse(&rule.strategy));
+        let first = strategies.next().flatten();
+        if strategies.all(|other| other == first) {
+            first.unwrap_or(Strategy::Redact)
+        } else {
+            Strategy::Redact
+        }
     }
 
     fn origins(&self, columns: &[Column]) -> Vec<Origin> {
@@ -827,7 +955,7 @@ fn guard_statements<'a>(
     handle: Option<&'a str>,
 ) -> BoxFuture<'a, Result<Guard>> {
     Box::pin(async move {
-        let rules = rules_of(call)?;
+        let rules = with_every_name(&rules_of(call)?);
         let login = login_of(call, statements).await;
         if rules.is_empty() {
             return Ok(Guard {
@@ -945,12 +1073,8 @@ pub(crate) fn file_notes(call: &Call) -> Vec<String> {
 
 fn set_rules(data_dir: &Path, args: &MaskingSetArgs) -> Result<MaskingReport> {
     let path = data_dir.join(RULES_FILE);
-    if let Some(rule) = args
-        .columns
-        .iter()
-        .find(|rule| Strategy::parse(&rule.strategy).is_none())
-    {
-        return Err(invalid_strategy(rule));
+    if let Some(error) = args.columns.iter().find_map(unusable) {
+        return Err(error);
     }
     let report = MaskingReport {
         file: path.display().to_string(),
@@ -1014,7 +1138,14 @@ pub fn rules(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
             is_applied: false,
             dry_run: false,
         };
-        rules_answer(&report, "get", Decision::Allowed)
+        let mut outcome = rules_answer(&report, "get", Decision::Allowed);
+        if let Ok(super::Reply::Output(output)) = &mut outcome {
+            let notes = notes_on_the_names(&call, &report.columns).await;
+            output
+                .remarks
+                .extend(notes.into_iter().map(super::Remark::new));
+        }
+        outcome
     })
 }
 
@@ -1029,7 +1160,13 @@ pub fn rules_set(call: Call, args: MaskingSetArgs) -> BoxFuture<'static, Outcome
         } else {
             Decision::ConfirmedArgument
         };
-        let outcome = rules_answer(&report, "set", decision);
+        let mut outcome = rules_answer(&report, "set", decision);
+        if let Ok(super::Reply::Output(output)) = &mut outcome {
+            let notes = notes_on_the_names(&call, &args.columns).await;
+            output
+                .remarks
+                .extend(notes.into_iter().map(super::Remark::new));
+        }
         let is_stored = rules_of(&call).is_ok_and(|stored| stored == args.columns);
         let undo_call = old_rules.ok().and_then(|old_rules| {
             next_call(
@@ -1429,6 +1566,84 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn a_rule_with_a_table_before_the_column_masks_the_column() {
+        let rule = |column: &str| MaskRule {
+            column: column.to_owned(),
+            strategy: "last4".to_owned(),
+        };
+        let names: Vec<String> = with_every_name(&[
+            rule("app.people.\"Phone\""),
+            rule("email"),
+            rule("app.people.email"),
+            rule("\"Full \"\"name\"\".x\""),
+            rule("People.Tax_ID"),
+        ])
+        .into_iter()
+        .map(|rule| rule.column)
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "app.people.\"Phone\"",
+                "email",
+                "app.people.email",
+                "\"Full \"\"name\"\".x\"",
+                "People.Tax_ID",
+                "Phone",
+                "Full \"name\".x",
+                "Tax_ID",
+                "tax_id"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_that_names_no_column_is_refused_and_not_kept_as_if_it_counted() {
+        let folder = tempfile::tempdir().unwrap();
+        for column in ["people.*", "*", "", " ", "app.people.", "app.\"\""] {
+            let rule = MaskRule {
+                column: column.to_owned(),
+                strategy: "redact".to_owned(),
+            };
+            let args = MaskingSetArgs {
+                columns: vec![rule.clone()],
+                dry_run: true,
+                confirm: false,
+            };
+            let refused = set_rules(folder.path(), &args).unwrap_err();
+            assert!(refused.to_string().contains("names no column"), "{refused}");
+            write_rules(&folder.path().join(RULES_FILE), &[rule]).unwrap();
+            assert_eq!(
+                read_rules(folder.path()).unwrap_err().id(),
+                crate::error::ErrorId::ConfigInvalid
+            );
+        }
+    }
+
+    #[test]
+    fn two_rules_for_one_name_that_differ_hide_the_whole_value() {
+        let rule = |column: &str, strategy: &str| MaskRule {
+            column: column.to_owned(),
+            strategy: strategy.to_owned(),
+        };
+        let strategy = |rules: &[MaskRule]| {
+            let guard = Guard {
+                rules: with_every_name(rules),
+                ..Guard::default()
+            };
+            guard.strategy("email")
+        };
+        assert_eq!(
+            strategy(&[rule("email", "last4"), rule("app.people.email", "redact")]),
+            Strategy::Redact
+        );
+        assert_eq!(
+            strategy(&[rule("email", "last4"), rule("app.people.email", "last4")]),
+            Strategy::Last4
+        );
     }
 
     #[test]
