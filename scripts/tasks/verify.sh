@@ -8,6 +8,13 @@ source "$REPO/scripts/tasks/lib.sh"
 require_bash 4.4 "$REPO/scripts/tasks/verify.sh" "$@"
 shopt -s inherit_errexit
 
+KEEP_BUILD=0
+case "${1:-}" in
+"") ;;
+--keep-build) KEEP_BUILD=1 ;;
+*) die "unknown option: $1; scripts/tasks/verify.sh takes only --keep-build" ;;
+esac
+
 SHELL_FILES=(scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push)
 LOG="$(mktemp)"
 STEP="startup"
@@ -15,12 +22,22 @@ STEP="startup"
 on_signal() {
 	say FAILED "interrupted during: $STEP"
 	rm -f "$LOG"
-	trap - "$1"
+	clean_build_data "$REPO" --coverage-only
+	trap - "$1" EXIT
 	kill -s "$1" "$$"
+}
+on_exit() {
+	local code="$1"
+	rm -f "$LOG"
+	if [[ $code -eq 0 && $KEEP_BUILD -eq 0 ]]; then
+		clean_build_data "$REPO"
+	else
+		clean_build_data "$REPO" --coverage-only
+	fi
 }
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
-trap 'rm -f "$LOG"' EXIT
+trap 'on_exit "$?"' EXIT
 
 run_check() {
 	STEP=$1
@@ -50,6 +67,7 @@ done
 LIVE_TESTS=1
 live_tests_enabled || LIVE_TESTS=0
 
+[[ $KEEP_BUILD -eq 1 ]] || clean_build_data "$REPO"
 say INFO "running the verification gate"
 run_check "formatting" "formatting is not clean; run: cargo fmt --all" \
 	cargo fmt --all -- --check
@@ -128,8 +146,8 @@ run_check "shell scripts" "shfmt found unformatted shell; run: shfmt -w ${SHELL_
 	shfmt -d "${SHELL_FILES[@]}"
 say SUCCESS "shell scripts"
 
-run_check "shell script tests" "the bats suite failed; run: bats scripts/tests/toolset.bats" \
-	bats scripts/tests/toolset.bats
+run_check "shell script tests" "the bats suite failed; run: bats scripts/tests" \
+	bats scripts/tests
 say SUCCESS "shell script tests"
 
 hits=$(git ls-files -z -- crates scripts ':(top,glob)*.md' ':(exclude)**/LICENSE-*' |

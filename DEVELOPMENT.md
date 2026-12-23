@@ -63,7 +63,9 @@ cargo build --workspace --all-targets --all-features --locked
 cargo check --workspace --all-targets --all-features --locked
 ```
 
-`scripts/install.sh` builds the release profile and installs `ownpg` under `~/.local/bin`, once the new program starts. A machine that lacks Rust, a C compiler, or libclang gets the released file instead, and the script says so. No running server is stopped: the last lines name each one that still runs the old program. Pass `-- --gate` to run the gate first, or `-- --prune-only` to drop stale build data. `scripts/tasks/install-lib.sh` and `scripts/tasks/fetch-release.py` are shared tasks of the dev kit: change them there.
+`scripts/install.sh` builds the release profile and installs `ownpg` under `~/.local/bin`, once the new program starts. A machine that lacks Rust, a C compiler, or libclang gets the released file instead, and the script says so. No running server is stopped: the last lines name each one that still runs the old program. Pass `-- --gate` to run the gate first, or `-- --prune-only` to only clean `target/`. `scripts/tasks/install-lib.sh`, `scripts/tasks/fetch-release.py`, and `scripts/tasks/clean-build-data.py` are shared tasks of the dev kit: change them there.
+
+The gate, the install, and a finished release clean `target/` by themselves, so there is nothing to remember: raw coverage files go at once, also after a failed or stopped run; files of versions older than the newest release tag go, and those of the newest version stay; a build that a newer one replaced goes 2 days after its last use, any other after 7 days, and then the oldest ones go until `target/` is under 40 GB. One line says what went. Nothing the next build uses is removed, and the builds stay while cargo works in this project.
 
 ## Run
 
@@ -87,7 +89,7 @@ ownpg serve --database app --user app_owner
 - Lint: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`.
 - Documentation: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`.
 - Dependencies: `cargo machete`, `cargo audit --deny warnings --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372`, and `cargo deny check`.
-- Shell checks: `shellcheck -x -P . scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push`, `shfmt -d scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push`, and `bats scripts/tests/toolset.bats`.
+- Shell checks: `shellcheck -x -P . scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push`, `shfmt -d scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push`, and `bats scripts/tests`.
 - Full gate: `scripts/verify.sh`. It runs every check above, the secret scans, and the coverage floor. When `cargo-llvm-cov` is installed and `OWNPG_TEST_DSN` is set, it fails under 80 percent line coverage.
 
 ## Source layout
