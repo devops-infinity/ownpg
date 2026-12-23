@@ -699,7 +699,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
                 default_revoke_statement(&args, &privileges_sql, &roles_sql, &schema)?
             }
         };
-        let column_rights = added_reports::roles::column_rights_before(&call, &args).await;
+        let held = added_reports::rights::held_before(&call, &args).await;
         let outcome = run_ddl(
             &call,
             "pg_grant",
@@ -713,7 +713,7 @@ pub fn grant(call: Call, args: GrantArgs) -> BoxFuture<'static, Outcome> {
         if !change::is_done(&outcome) {
             return outcome;
         }
-        let added_report = added_reports::roles::grant(&call, &args, &column_rights)
+        let added_report = added_reports::roles::grant(&call, &args, &held)
             .await
             .ran(&sql);
         change::add_report(&call, outcome, &args.transaction, added_report).await

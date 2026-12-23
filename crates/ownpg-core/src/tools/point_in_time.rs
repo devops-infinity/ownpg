@@ -898,7 +898,7 @@ pub(super) fn checked_data_directory(text: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn backup_path(call: &Call, text: &str) -> Result<PathBuf> {
+async fn backup_path(call: &Call, text: &str) -> Result<PathBuf> {
     let text = text.trim();
     if text.is_empty() {
         return Err(invalid(
@@ -911,19 +911,21 @@ fn backup_path(call: &Call, text: &str) -> Result<PathBuf> {
         return Ok(path);
     }
     let name = super::host::output_name("backup", text)?;
-    let own = output_dir(call)?;
+    let own = output_dir(call).await?;
     let folder = base_backup_folders(call)
+        .await
         .into_iter()
         .find(|folder| folder.join(&name).exists())
         .unwrap_or(own);
-    super::host::existing_input(&folder, "backup", &name)
+    super::backup_place::find_input(call.settings(), &folder, "backup", &name)
 }
 
-fn base_backup_folders(call: &Call) -> Vec<PathBuf> {
+async fn base_backup_folders(call: &Call) -> Vec<PathBuf> {
     let served = call.context.databases.served();
+    let identity = served.known_identity();
     let mut folders: Vec<PathBuf> = [
-        output_dir(call),
-        super::host::output_dir_of(served.settings()),
+        output_dir(call).await,
+        super::host::output_dir_of(served.settings(), identity.as_deref()),
     ]
     .into_iter()
     .filter_map(std::result::Result::ok)
@@ -1050,7 +1052,7 @@ fn start_commands(bindir: &str, data_folder: &Path, port: u16) -> Value {
 }
 
 async fn prepare(call: &Call, args: &RecoveryArgs) -> Outcome {
-    let backup_path = backup_path(call, &args.backup)?;
+    let backup_path = backup_path(call, &args.backup).await?;
     let backup = read_backup(&backup_path)?;
     let target = chosen_target(args, &backup)?;
     let timeline = checked_timeline(&args.target_timeline)?;
@@ -1214,8 +1216,9 @@ async fn write_data_folder(
     configure_data_folder(data, settings)
 }
 
-fn physical_backups(call: &Call) -> Vec<Value> {
+async fn physical_backups(call: &Call) -> Vec<Value> {
     let mut backups: Vec<Value> = base_backup_folders(call)
+        .await
         .iter()
         .filter_map(|folder| std::fs::read_dir(folder).ok())
         .flatten()
@@ -1271,7 +1274,7 @@ async fn status(call: &Call) -> Outcome {
             "archive_directory".to_owned(),
             json!(folder.as_ref().map(|folder| folder.display().to_string())),
         );
-        let backups = physical_backups(call);
+        let backups = physical_backups(call).await;
         let has_archived = row
             .get("last_archived_wal")
             .is_some_and(|wal| !wal.is_null());

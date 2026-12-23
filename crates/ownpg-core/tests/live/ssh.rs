@@ -613,9 +613,11 @@ impl Drop for RealServer {
 }
 
 #[cfg(unix)]
-fn make_key(path: &std::path::Path, kind: &str, bits: &str, passphrase: &str) {
+fn make_key(path: &std::path::Path, kind: &str, bits: &str, passphrase: &str, form: &str) {
     let made = std::process::Command::new("ssh-keygen")
-        .args(["-q", "-t", kind, "-b", bits, "-N", passphrase, "-f"])
+        .args([
+            "-q", "-t", kind, "-b", bits, "-m", form, "-N", passphrase, "-f",
+        ])
         .arg(path)
         .status()
         .unwrap();
@@ -632,7 +634,7 @@ async fn start_real_server(folder: &std::path::Path, keys: &[PathBuf]) -> Option
     .into_iter()
     .find(|program| std::path::Path::new(program).is_file())?;
     let host_key = folder.join("host_key");
-    make_key(&host_key, "ed25519", "256", "");
+    make_key(&host_key, "ed25519", "256", "", "RFC4716");
     let public_key = |path: &PathBuf| std::fs::read_to_string(path.with_extension("pub")).unwrap();
     let authorized: String = keys.iter().map(public_key).collect();
     std::fs::write(folder.join("authorized"), authorized).unwrap();
@@ -696,19 +698,21 @@ async fn keys_of_every_usual_type_sign_in_without_the_ssh_program() {
     }
     let folder = tempfile::tempdir().unwrap();
     let kinds = [
-        ("ecdsa", "256", ""),
-        ("ecdsa", "384", ""),
-        ("ecdsa", "521", "a phrase"),
-        ("rsa", "2048", ""),
-        ("rsa", "3072", "a phrase"),
-        ("rsa", "4096", ""),
+        ("ecdsa", "256", "", "RFC4716"),
+        ("ecdsa", "384", "", "RFC4716"),
+        ("ecdsa", "521", "a phrase", "RFC4716"),
+        ("rsa", "2048", "", "RFC4716"),
+        ("rsa", "3072", "a phrase", "RFC4716"),
+        ("rsa", "4096", "", "RFC4716"),
+        ("rsa", "2048", "", "PEM"),
+        ("rsa", "3072", "", "PKCS8"),
     ];
     let keys: Vec<PathBuf> = kinds
         .iter()
         .enumerate()
-        .map(|(index, (kind, bits, passphrase))| {
+        .map(|(index, (kind, bits, passphrase, form))| {
             let path = folder.path().join(format!("key{index}"));
-            make_key(&path, kind, bits, passphrase);
+            make_key(&path, kind, bits, passphrase, form);
             path
         })
         .collect();
@@ -716,7 +720,7 @@ async fn keys_of_every_usual_type_sign_in_without_the_ssh_program() {
         eprintln!("sshd is not installed; the test of the key types is skipped");
         return;
     };
-    for ((kind, bits, passphrase), key) in kinds.iter().zip(&keys) {
+    for ((kind, bits, passphrase, form), key) in kinds.iter().zip(&keys) {
         let mut file = ProfileFile::default();
         file.profiles.insert(
             "tunnel".to_owned(),
@@ -758,7 +762,10 @@ async fn keys_of_every_usual_type_sign_in_without_the_ssh_program() {
         )
         .unwrap()
         .0;
-        let what = format!("{kind} {bits}, passphrase {}", !passphrase.is_empty());
+        let what = format!(
+            "{kind} {bits} {form}, passphrase {}",
+            !passphrase.is_empty()
+        );
         let session = Connector::new(Arc::new(settings))
             .connect()
             .await

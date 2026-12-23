@@ -712,11 +712,7 @@ impl Settings {
         let mut settings = self.clone();
         settings.database.value = database.to_owned();
         settings.connection.read_password_file(database)?;
-        if settings
-            .output_dir
-            .as_ref()
-            .is_some_and(|directory| directory.origin == Origin::Preset)
-        {
+        if settings.has_own_output_dir() {
             settings.output_dir = Some(Resolved::preset(settings.own_output_dir()));
         }
         Ok(settings)
@@ -735,11 +731,52 @@ impl Settings {
 
     #[must_use]
     pub fn own_output_dir(&self) -> PathBuf {
+        self.own_output_dir_at(&self.server_label())
+    }
+
+    fn own_output_dir_at(&self, server: &str) -> PathBuf {
         self.paths
             .data_dir
             .join(OUTPUT_FOLDER)
-            .join(self.server_label())
+            .join(server)
             .join(folder_name(&self.database.value))
+    }
+
+    #[must_use]
+    pub(crate) fn has_own_output_dir(&self) -> bool {
+        self.output_dir
+            .as_ref()
+            .is_some_and(|directory| directory.origin == Origin::Preset)
+    }
+
+    #[must_use]
+    pub(crate) fn output_dir_of_server(&self, identity: &str) -> PathBuf {
+        self.own_output_dir_at(&format!("{}_{identity}", self.server_label()))
+    }
+
+    #[must_use]
+    pub(crate) fn output_dirs_at_this_address(&self) -> Vec<PathBuf> {
+        let label = self.server_label();
+        let is_of_the_address = |name: &str| {
+            name == label
+                || name
+                    .strip_prefix(&label)
+                    .and_then(|rest| rest.strip_prefix('_'))
+                    .is_some_and(|identity| {
+                        identity.len() > 5 && identity.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+        };
+        let mut folders: Vec<PathBuf> = std::fs::read_dir(self.paths.data_dir.join(OUTPUT_FOLDER))
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+            .map(|directory_entry| directory_entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| is_of_the_address(name))
+            .map(|name| self.own_output_dir_at(&name))
+            .filter(|folder| folder.is_dir())
+            .collect();
+        folders.sort();
+        folders
     }
 
     #[must_use]

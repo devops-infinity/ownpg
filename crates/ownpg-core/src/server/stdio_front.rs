@@ -32,6 +32,7 @@ use crate::tools::{self, Remark, Route, ToolFailure, off_the_runtime};
 const OPENING_WAIT: Duration = Duration::from_secs(4);
 const TRY_AGAIN_AFTER: Duration = Duration::from_millis(100);
 const RETRY_NOTE: &str = "No restart is needed for a change of a file or of the database: the next tool call tries again. A change of the flags or variables of this server needs a reconnect (/mcp in Claude Code).";
+const UPGRADE_NEEDS_THE_CONNECTION: &str = "pg_upgrade with operation run works while no server runs, but only in an OwnPG that was connected before: start the old server again, send one call here, stop the server with pg_ctl -m fast, and send this call again without a reconnect. The command pg_upgrade of the plan works too.";
 const STILL_STARTING: &str =
     "OwnPG is still connecting. A tool call waits for it and answers when it is ready.";
 const NOT_READY_YET: &str = "OwnPG is not ready, and a tool call names the reason and the fix";
@@ -89,6 +90,14 @@ impl StartFault {
             message: self.message(),
             remedy: format!("{} {RETRY_NOTE}", self.error.remedy()),
         }
+    }
+
+    fn as_failure_of(&self, tool: &str) -> ToolFailure {
+        let failure = ToolFailure::from(self.as_error());
+        if tool == crate::tool_specs::PG_UPGRADE.name && self.is_about_the_database() {
+            return failure.with_note(UPGRADE_NEEDS_THE_CONNECTION);
+        }
+        failure
     }
 
     fn is_about_the_database(&self) -> bool {
@@ -488,8 +497,9 @@ impl StdioFront {
         })
         .await
         .unwrap_or_default();
-        let failure =
-            ToolFailure::from(fault.as_error()).with_remarks(problems.into_iter().map(|problem| {
+        let failure = fault
+            .as_failure_of(name)
+            .with_remarks(problems.into_iter().map(|problem| {
                 if problem.is_open && (problem.code == START.code || problem.code == DATABASE.code)
                 {
                     Remark::beside_its_error(problem)
@@ -824,5 +834,25 @@ impl ServerHandler for StdioFront {
             .log
             .add(context.peer, &self.starter.plan.principal.name);
         tracing::info!("client initialized");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_upgrade_without_a_server_names_the_way_to_run_it() {
+        let fault = StartFault::new(
+            Error::ConnectFailed {
+                tried_addresses: vec!["127.0.0.1:5432 as boss".to_owned()],
+                source: "refused".into(),
+            },
+            None,
+        );
+        let upgrade = fault.as_failure_of("pg_upgrade").remedy();
+        assert!(upgrade.contains("without a reconnect"), "{upgrade}");
+        let other = fault.as_failure_of("pg_count").remedy();
+        assert!(!other.contains("pg_upgrade"), "{other}");
     }
 }

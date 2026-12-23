@@ -1045,7 +1045,7 @@ fn the_text_settings_say_not_set_and_none_and_the_json_keeps_its_words() {
         .stdout(setting("password", "not set", "built-in default"))
         .stdout(setting("mode", "read-write", "built-in default"))
         .stdout(setting("schema_reach", "every schema", "built-in default"))
-        .stdout(predicate::str::contains("output/local_5432/app"))
+        .stdout(predicate::str::contains("output/local_5432_IDENTIFIER/app"))
         .stdout(predicate::str::contains(
             "write, transactions, ddl, roles, maintenance, monitoring, host",
         ))
@@ -1756,4 +1756,68 @@ fn a_tied_program_ends_with_the_process_that_wanted_it() {
         .expect("the text");
     assert_eq!(late.wait().expect("an end").code(), Some(127));
     assert!(said.contains("has ended"), "{said}");
+}
+
+#[test]
+fn starts_at_the_same_time_bring_old_settings_up_to_date_once() {
+    const OLD_PROFILES: &str = "# mine\n[profiles.shop]\nmode = \"read-only\"\ndatabase = \"shop\"\naudit_keep_files = 9 # kept\n";
+    const OLD_CALLERS: &str =
+        "{ \"callers\": { \"ana\": { \"tools\": [\"pg_explain_write\", \"pg_count\"] } } }\n";
+    let home = Home::new();
+    let printed = at_home(&home, &["config", "path"]).assert().success();
+    let printed = String::from_utf8_lossy(&printed.get_output().stdout).into_owned();
+    let place = |start: &str| {
+        let line = printed.lines().find(|line| line.starts_with(start));
+        std::path::PathBuf::from(line.unwrap().split_once(':').unwrap().1.trim())
+    };
+    let (profiles, data) = (place("Profile file:"), place("Data:"));
+    for folder in [profiles.parent().unwrap(), &data] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let callers = data.join("callers.json");
+    for (path, text) in [(&profiles, OLD_PROFILES), (&callers, OLD_CALLERS)] {
+        std::fs::write(path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let starts: Vec<std::process::Child> = (0..5)
+        .map(|_| {
+            let mut command = program();
+            home.apply_std(&mut command);
+            command
+                .args(["config", "show", "--profile", "shop"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut start in starts {
+        assert!(start.wait().unwrap().success());
+    }
+    assert_eq!(
+        std::fs::read_to_string(&profiles).unwrap(),
+        OLD_PROFILES.replace("audit_keep_files", "audit_keep_file_count")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&callers).unwrap(),
+        OLD_CALLERS.replace("\"pg_explain_write\", ", "")
+    );
+    for (path, text) in [(&profiles, OLD_PROFILES), (&callers, OLD_CALLERS)] {
+        let stem = format!("{}.2", path.file_stem().unwrap().to_string_lossy());
+        let old_files: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&stem))
+            .collect();
+        assert_eq!(old_files.len(), 1, "{old_files:?}");
+        assert_eq!(std::fs::read_to_string(old_files[0].path()).unwrap(), text);
+    }
+    at_home(&home, &["config", "show", "--profile", "shop"])
+        .assert()
+        .success()
+        .stdout(setting("mode", "read-only", "profile"));
 }

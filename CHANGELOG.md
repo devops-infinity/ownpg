@@ -6,6 +6,39 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [7.0.1] - 2026-12-24
+
+Check your masking rules first when one of them names a table, such as `app.people.email`, or stands in quotes. Until now such a rule masked nothing, while `pg_masking_rules_set` said that it counts, so the real values were shown to every caller. It masks from the start of this version. Call `pg_masking_rules`: it names each rule that fits no column of the database.
+
+### Security
+
+- A masking rule that names a table or a schema before the column, or that is written in quotes or in other upper and lower case, masks the column. It covers every column of that name in every table, and the answer says so. When two rules give one column different forms, the whole value is hidden.
+- A masking rule that names no column, such as `people.*`, is refused. In `masking.json` it makes the file count as damaged, so no value is shown until it is correct. It counted as a rule before and masked nothing.
+- The undo of `pg_grant` gives back exactly what the roles held. The undo of a revoke of `ALL` granted every right on the whole table to a role that held a few columns only. When one call cannot give it back, the note lists each right, and the undo of a grant names what was there before and would go with it.
+- An empty variable about access, such as `OWNPG_MODE=`, is told as the problem `settings.access_ignored`, like a misspelled one. It counted as not set without a word, so the server was read-write. The defaults are the same as before.
+- A misspelled `OWNPG_` variable about schemas, tools, or TLS, such as `OWNPG_ALLOWED_SCHEMAS`, counts as one about access.
+
+### Changed
+
+- The backups of a database lie in a folder of their own for each server, `output/HOST_PORT_IDENTIFIER/DATABASE/` in the data directory, and the existing files move there by themselves. The identifier is the one that PostgreSQL gave the server. A folder that you chose with `--output-dir` stays as it is.
+
+### Fixed
+
+- Two servers that are reached one after the other through the same address, such as a tunnel on one local port, no longer share the kept count of the backup policy, so one can no longer push out the backups of the other. The kept count deletes a backup only when OwnPG noted that it is of this server.
+- A backup made before this version does not say which server it is of. It is not deleted by the kept count, and it does not count as the fresh backup that the policy asks for, so one is due at once. `pg_backup_run` names these files.
+- A backup of another server at the same address is found by its name in `pg_restore`, `pg_backup_check`, and `pg_restore_rehearsal`, so it can still be restored after a server was made anew.
+- A table with partitions counts each partition once in a dump. Each one counted twice before, so `pg_restore` said that a complete restore had failed and offered to drop the new database, the kept count of the backup policy left one backup too many, and a backup of one schema from 6.0.0 passed as the whole database, so no new backup was due.
+- A backup that says nothing about its content, such as one of 6.0.0, no longer counts as a backup of the whole database. A file of another program still counts in a folder that you chose with `--output-dir`.
+- `pg_restore_rehearsal` compares the restored tables with those that the backup holds, and takes the schema from the backup. It said that a good backup does not restore when the policy saves one schema, or when a table was added since.
+- `pg_backup_run` offers a restore after a plain backup in place of a check that cannot read plain SQL.
+- `pg_restore` with `new_database` makes the schema of a dump that holds only single tables, and says what to do when an extension is missing in the dump.
+- `pg_column` with `operation: add` uses `default` and `identity`. It ignored them without a word, so the new column was empty in every row. `definition` works without a `name`.
+- An RSA key without a passphrase in the older PEM form or in PKCS #8, as cloud providers hand out, signs in through the built-in SSH client. An encrypted key in an older form is answered with the command that renews its file, a wrong passphrase is named, and a server without a common algorithm is answered with `--ssh-transport system`.
+- A role that may read only some columns gets their names in the error, not "a privilege this call could not name", and `pg_sample` no longer asks to make that role the owner of the table.
+- A dump that row level security stops names `BYPASSRLS` as the missing right.
+- `pg_upgrade` says what to do when OwnPG was started after the server had stopped, and why the stored password is not tried for another `user`.
+- `pg_settings` without `pattern` no longer lists three file modes as changed, and says which rows are the settings of its own connection.
+
 ## [7.0.0] - 2026-12-23
 
 Check your backups first when you used `pg_backup_run`. From 2.0.0 to 6.0.0 it saved only one schema, `public` unless the call or the settings named another, so the backup of a project with a schema of its own could hold none of its tables. The kept count then took such a backup for a full one and could delete an older backup that held more. `pg_backup_run` of this version saves the whole database and says what each backup holds. `pg_backup_check` proves that an old one can be read, and `pg_restore_rehearsal` restores it into a scratch database and compares the number of tables.
@@ -576,7 +609,8 @@ An entry without `--mode` can now change data: a plain `ownpg serve --database N
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v7.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v7.0.1...HEAD
+[7.0.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v7.0.1
 [7.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v7.0.0
 [6.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v6.0.0
 [5.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v5.0.0

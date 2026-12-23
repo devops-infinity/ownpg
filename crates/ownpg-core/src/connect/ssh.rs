@@ -17,6 +17,7 @@ use crate::local_network::{is_local_name, reaches_a_local_address};
 use crate::notices::{HOST_KEY, failing_outside, recovered_outside};
 
 use super::TunnelStream;
+use super::rsa_key_file;
 use super::rsa_signer::RsaSigner;
 
 const DEFAULT_KEY_FILES: [&str; 3] = [".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_rsa"];
@@ -563,6 +564,12 @@ fn host_key_error(
             host,
             "the server presented a host certificate, which this build does not check; record the host key with ssh first",
         ),
+        _ if matches!(error, russh::Error::NoCommonAlgo { .. }) => ssh_error(
+            host,
+            format!(
+                "{error}; `--ssh-transport system` goes through the program `ssh`, which knows more algorithms"
+            ),
+        ),
         _ => ssh_error(host, error.to_string()),
     }
 }
@@ -599,13 +606,23 @@ fn decode_private_key(
     text: &str,
     passphrase: Option<&str>,
 ) -> std::result::Result<LoadedKey, String> {
-    match (decode_secret_key(text, None), passphrase) {
-        (Ok(key), _) => Ok(LoadedKey::new(key, false)),
-        (Err(first), Some(phrase)) => decode_secret_key(text, Some(phrase))
-            .map(|key| LoadedKey::new(key, true))
-            .map_err(|_| first.to_string()),
-        (Err(first), None) => Err(first.to_string()),
+    let first = match decode_secret_key(text, None) {
+        Ok(key) => return Ok(LoadedKey::new(key, false)),
+        Err(error) => error.to_string(),
+    };
+    if let Some(key) = rsa_key_file::open(text) {
+        return Ok(LoadedKey::new(key, false));
     }
+    if let Some(key) = passphrase.and_then(|phrase| decode_secret_key(text, Some(phrase)).ok()) {
+        return Ok(LoadedKey::new(key, true));
+    }
+    Err(if rsa_key_file::is_locked_in_an_older_form(text) {
+        "the key is encrypted in an older form; `ssh-keygen -p -f FILE` writes the file in the form of today, with the same key".to_owned()
+    } else if passphrase.is_some() {
+        format!("{first}, and the stored passphrase does not open it")
+    } else {
+        first
+    })
 }
 
 async fn load_keys(hops: &[Hop], settings: &SshSettings) -> Result<LoadedKeys> {
@@ -1368,6 +1385,11 @@ mod tests {
                 Err(error) => {
                     assert!(!opens, "{phrase:?}: {error}");
                     assert!(error.contains("encrypted"), "{error}");
+                    assert_eq!(
+                        error.contains("does not open it"),
+                        phrase.is_some(),
+                        "{error}"
+                    );
                 }
             }
         }
@@ -1414,6 +1436,16 @@ mod tests {
             russh::Error::Disconnect,
         );
         assert!(changed.to_string().contains("line 4"));
+        let nothing_shared = russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Cipher,
+            ours: vec!["a".to_owned()],
+            theirs: vec!["b".to_owned()],
+        };
+        assert!(
+            host_key_error("bastion", 22, None, nothing_shared)
+                .to_string()
+                .contains("--ssh-transport system")
+        );
     }
 
     #[test]

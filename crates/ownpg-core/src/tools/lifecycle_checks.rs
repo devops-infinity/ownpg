@@ -352,8 +352,8 @@ pub(super) async fn backup_age(call: &Call) -> Option<Check> {
             ));
         }
     };
-    let directory = super::host::output_dir(call).ok()?;
-    let wanted = policy.wanted(call.settings());
+    let directory = super::host::output_dir(call).await.ok()?;
+    let wanted = policy.wanted(call.settings(), call.engine().known_identity());
     let listing = super::off_the_runtime(move || {
         super::backup::list_backups(&directory, super::LIST_CAP, Some(&wanted))
     })

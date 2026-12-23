@@ -348,7 +348,7 @@ pub static ACCESS_SETTINGS: ProblemKind = kind(
     Failed,
     Operator,
     "a limit or a sign-in that the operator set is not in force, so callers can have more access than he meant",
-    "correct the name of the variable, or remove it, then reconnect; pg_doctor shows the mode and schema that count now",
+    "correct the name of the variable, give it a value, or remove it, then reconnect; pg_doctor shows the mode and schema that count now",
 );
 pub static SETTINGS: ProblemKind = kind(
     "settings.ignored",

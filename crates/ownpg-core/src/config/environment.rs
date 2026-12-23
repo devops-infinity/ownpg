@@ -91,6 +91,12 @@ impl Environment {
             })
     }
 
+    pub(super) fn is_empty_but_set(&self, name: &str) -> bool {
+        self.vars
+            .get(name)
+            .is_some_and(|env_value| env_value.trim().is_empty())
+    }
+
     #[must_use]
     pub fn home(&self) -> Option<&Path> {
         self.home.as_deref()

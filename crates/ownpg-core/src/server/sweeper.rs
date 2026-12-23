@@ -87,7 +87,11 @@ impl Sweeper {
             if files_at <= Instant::now() {
                 files_at = Instant::now() + SWEEP_AGAIN;
                 let sweeper = self.clone();
-                let swept = tokio::task::spawn_blocking(move || sweeper.sweep_files()).await;
+                let identity = self.engine.server_identity().await;
+                let swept = tokio::task::spawn_blocking(move || {
+                    sweeper.sweep_files(identity.as_deref());
+                })
+                .await;
                 if let Err(error) = swept {
                     self.notices.failing(
                         FILE_SWEEP
@@ -101,8 +105,8 @@ impl Sweeper {
 }
 
 impl Sweeper {
-    fn sweep_files(&self) {
-        let left = sweep_everything(&self.settings);
+    fn sweep_files(&self, identity: Option<&str>) {
+        let left = sweep_everything(&self.settings, identity);
         if left.is_empty() {
             self.notices
                 .recovered(&FILE_SWEEP, "the files of earlier runs are removed again");
@@ -114,7 +118,7 @@ impl Sweeper {
             );
         }
         self.writer.tend();
-        remind_of_a_backup(&self.settings, &self.notices);
+        remind_of_a_backup(&self.settings, identity, &self.notices);
         self.notices.refresh();
     }
 }

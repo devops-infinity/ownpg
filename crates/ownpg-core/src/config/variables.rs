@@ -94,7 +94,7 @@ const ACCESS_VARIABLES: [&str; 24] = [
     "OWNPG_USER",
 ];
 
-const OTHER_WORDS: [(&str, &str); 13] = [
+const OTHER_WORDS: [(&str, &str); 16] = [
     ("READ_ONLY", "OWNPG_MODE"),
     ("READONLY", "OWNPG_MODE"),
     ("READ_WRITE", "OWNPG_MODE"),
@@ -108,6 +108,9 @@ const OTHER_WORDS: [(&str, &str); 13] = [
     ("APPROVAL", "OWNPG_REQUIRE_MIGRATION_APPROVAL"),
     ("PROXY", "OWNPG_TRUSTED_PROXIES"),
     ("ORIGIN", "OWNPG_ALLOWED_ORIGINS"),
+    ("SCHEMA", "OWNPG_SCHEMA"),
+    ("TOOL", "OWNPG_TOOLS"),
+    ("SSL", "OWNPG_SSLMODE"),
 ];
 
 const SCRIPT_PREFIXES: [&str; 7] = [
@@ -119,6 +122,9 @@ const SCRIPT_PREFIXES: [&str; 7] = [
     "OWNPG_WINDOWS_SIGN_",
     "OWNPG_NOTARY_",
 ];
+
+const BUNDLE_VARIABLE: &str = "OWNPG_BUNDLE";
+const OPTIONAL_IN_THE_BUNDLE: [&str; 2] = ["OWNPG_SCHEMA", "OWNPG_TOOLS"];
 
 const SCRIPT_VARIABLES: [&str; 8] = [
     "OWNPG_ALLOW_PARTIAL",
@@ -133,10 +139,12 @@ const SCRIPT_VARIABLES: [&str; 8] = [
 
 pub(super) const UNKNOWN_VARIABLE: &str = "variable_unknown";
 pub(super) const UNKNOWN_ACCESS_VARIABLE: &str = "access_variable_unknown";
+pub(super) const EMPTY_ACCESS_VARIABLE: &str = "access_variable_empty";
 
 fn is_known(name: &str) -> bool {
     VARIABLES.contains(&name)
         || name == REMOVED_REQUEST_LIMIT_VARIABLE
+        || name == BUNDLE_VARIABLE
         || SCRIPT_VARIABLES.contains(&name)
         || SCRIPT_PREFIXES
             .iter()
@@ -163,6 +171,21 @@ fn nearest(name: &str) -> Option<&'static str> {
                 .find(|(part, _)| word.contains(part))
                 .map(|(_, known)| known)
         })
+}
+
+pub(super) fn empty_access_variables(env: &Environment) -> Vec<Warning> {
+    let is_the_bundle = env.var(BUNDLE_VARIABLE).is_some();
+    ACCESS_VARIABLES
+        .into_iter()
+        .filter(|name| env.is_empty_but_set(name))
+        .filter(|name| !(is_the_bundle && OPTIONAL_IN_THE_BUNDLE.contains(name)))
+        .map(|name| Warning {
+            code: EMPTY_ACCESS_VARIABLE,
+            message: format!(
+                "the variable {name} is empty, so it does nothing and what holds without it counts; give it a value or remove it"
+            ),
+        })
+        .collect()
 }
 
 pub(super) fn unknown_variables(env: &Environment) -> Vec<Warning> {
@@ -202,6 +225,12 @@ mod tests {
             ("ownpg_mode", "OWNPG_MODE?", UNKNOWN_ACCESS_VARIABLE),
             ("OWNPG_SHCEMA", "OWNPG_SCHEMA?", UNKNOWN_ACCESS_VARIABLE),
             (
+                "OWNPG_ALLOWED_SCHEMAS",
+                "OWNPG_SCHEMA?",
+                UNKNOWN_ACCESS_VARIABLE,
+            ),
+            ("OWNPG_TOOL_GROUP", "OWNPG_TOOLS?", UNKNOWN_ACCESS_VARIABLE),
+            (
                 "OWNPG_AUTH_TOKEN",
                 "OWNPG_BEARER_TOKENS_FILE?",
                 UNKNOWN_ACCESS_VARIABLE,
@@ -220,6 +249,29 @@ mod tests {
             );
             assert!(!message.contains("hunter2"), "{message}");
         }
+    }
+
+    #[test]
+    fn an_empty_variable_about_access_is_named_and_any_other_is_quiet() {
+        for name in ACCESS_VARIABLES {
+            let warnings = empty_access_variables(&Environment::default().with_var(name, " "));
+            assert_eq!(warnings.len(), 1, "{name}");
+            assert_eq!(warnings[0].code, EMPTY_ACCESS_VARIABLE);
+            assert!(warnings[0].message.contains(name), "{:?}", warnings[0]);
+        }
+        let quiet = Environment::default()
+            .with_var("OWNPG_MODE", "read-only")
+            .with_var("OWNPG_ROW_CAP", "");
+        assert_eq!(empty_access_variables(&quiet), Vec::new());
+        let bundle = Environment::default()
+            .with_var(BUNDLE_VARIABLE, "1")
+            .with_var("OWNPG_SCHEMA", "")
+            .with_var("OWNPG_TOOLS", "")
+            .with_var("OWNPG_MODE", "");
+        let warnings = empty_access_variables(&bundle);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("OWNPG_MODE"));
+        assert_eq!(unknown_variables(&bundle), Vec::new());
     }
 
     #[test]

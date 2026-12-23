@@ -1327,7 +1327,7 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
         Ok(facts) => facts,
         Err(reply) => return Ok(reply),
     };
-    let work = output_dir(call)?.join(format!(
+    let work = output_dir(call).await?.join(format!(
         "upgrade-to-{new_major}-{}",
         time::OffsetDateTime::now_utc().unix_timestamp()
     ));
@@ -1856,6 +1856,17 @@ fn sign_in_failure(error: Error, args: &UpgradeArgs, client_major: i32) -> Error
             }
         }
         Error::SubprocessFailed { program, status }
+            if !args.user.trim().is_empty() && status.contains("no password supplied") =>
+        {
+            Error::SubprocessFailed {
+                program,
+                status: format!(
+                    "{status}; the stored password belongs to the role that OwnPG connects as and is not tried for `{}`: leave `user` out and give that role the same password on the new server, or send new_datadir when it runs on this host",
+                    args.user.trim()
+                ),
+            }
+        }
+        Error::SubprocessFailed { program, status }
             if args.new_datadir.trim().is_empty()
                 && args.new_host.trim().is_empty()
                 && (status.contains("password") || status.contains("authentication")) =>
@@ -1941,7 +1952,7 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
         Err(reply) => return Ok(reply),
     };
     let failed = |error: Error| ToolFailure::from(error).with_facts(facts.clone());
-    let output_folder = output_dir(call)?;
+    let output_folder = output_dir(call).await?;
     let folder = tempfile::Builder::new()
         .prefix(super::leftover_files::TRANSFER_PREFIX)
         .tempdir_in(&output_folder)
@@ -2465,6 +2476,17 @@ mod tests {
             sign_in_failure(refused("fe_sendauth: no password supplied"), &by_port, 19)
                 .to_string()
                 .contains("send new_datadir")
+        );
+        let of_another_role =
+            args(json!({"operation": "transfer", "new_port": "5433", "user": "boss"}));
+        assert!(
+            sign_in_failure(
+                refused("fe_sendauth: no password supplied"),
+                &of_another_role,
+                19
+            )
+            .to_string()
+            .contains("not tried for `boss`")
         );
         assert!(
             !sign_in_failure(refused("connection refused"), &by_port, 19)

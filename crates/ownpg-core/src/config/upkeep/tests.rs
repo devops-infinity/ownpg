@@ -225,3 +225,88 @@ fn a_link_stays_a_link_and_the_rights_of_its_target_stay() {
     let mode = std::fs::metadata(&real).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+const OLD_CALLERS: &str = "{\n  \"callers\": {\n    \"ana\": { \"tools\": [\"pg_explain_write\", \"pg_count\"], \"callsPerDay\": 5 },\n    \"bob\": { \"tools\": [\"pg_explain_write\"] },\n    \"cid\": { \"tools\": [\"pg_run_query\"] }\n  }\n}\n";
+const NEW_CALLERS: &str = "{\n  \"callers\": {\n    \"ana\": { \"tools\": [\"pg_count\"], \"callsPerDay\": 5 },\n    \"bob\": { \"tools\": [] },\n    \"cid\": { \"tools\": [\"pg_run_query\"] }\n  }\n}\n";
+const OLD_POLICY: &str = "{\"schedule_hours\": 6, \"keep\": 2, \"format\": \"tar\"}";
+
+fn start_all(place: &Place, version: &str) -> Vec<String> {
+    let state_dir = place.state_dir();
+    let upkeep = Upkeep {
+        version,
+        state_dir: &state_dir,
+        now: NOW,
+    };
+    upkeep.bring_up_to_date(Kind::Profiles, &place.profile());
+    upkeep.bring_up_to_date(Kind::Callers, &state_dir.join("callers.json"));
+    upkeep.bring_up_to_date(Kind::BackupPolicy, &state_dir.join("backup-policy.json"));
+    take_untold(&state_dir)
+        .into_iter()
+        .map(|update| update.message)
+        .collect()
+}
+
+#[test]
+fn the_callers_and_the_policy_follow_once_and_no_rule_opens() {
+    let place = Place::new(
+        "[profiles.a]\nmode = \"read-only\"\nallow_masking_changes = false\naudit_on_failure = \"refuse-writes\"\naudit_keep_days = 366\n",
+    );
+    let guarded = place.text();
+    let callers = place.state_dir().join("callers.json");
+    let policy = place.state_dir().join("backup-policy.json");
+    write_private(&callers, OLD_CALLERS.as_bytes()).unwrap();
+    write_private(&policy, OLD_POLICY.as_bytes()).unwrap();
+    let told = start_all(&place, "7.0.0");
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(
+        place.text(),
+        guarded,
+        "a guard that was a default once stays"
+    );
+    assert_eq!(std::fs::read_to_string(&callers).unwrap(), NEW_CALLERS);
+    let policy_now = std::fs::read_to_string(&policy).unwrap();
+    let document: serde_json::Value = serde_json::from_str(&policy_now).unwrap();
+    assert_eq!(
+        document,
+        serde_json::json!({"schedule_hours": 6, "keep": 2, "format": "tar", "schema": null})
+    );
+    assert!(start_all(&place, "7.0.0").is_empty());
+    assert!(start_all(&place, "8.0.0").is_empty());
+    assert_eq!(std::fs::read_to_string(&callers).unwrap(), NEW_CALLERS);
+    assert_eq!(std::fs::read_to_string(&policy).unwrap(), policy_now);
+}
+
+#[test]
+fn a_broken_callers_file_and_a_broken_policy_stay_as_they_are() {
+    let place = Place::new("");
+    for (name, text) in [
+        (
+            "callers.json",
+            "{\"callers\": {\"ana\": {\"tools\": [\"pg_explain_write\"",
+        ),
+        ("backup-policy.json", "{\"schedule_hours\": 6,"),
+    ] {
+        write_private(&place.state_dir().join(name), text.as_bytes()).unwrap();
+        assert!(start_all(&place, "7.0.0").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(place.state_dir().join(name)).unwrap(),
+            text
+        );
+    }
+}
+
+#[test]
+fn a_start_that_was_killed_before_it_noted_its_work_changes_nothing_twice() {
+    let place = Place::new(OLD_PROFILE);
+    let copy = keep_old_file(&place.profile(), OLD_PROFILE, NOW).unwrap();
+    let before = std::fs::metadata(place.profile()).unwrap();
+    replace(&place.profile(), NEW_PROFILE, &before, OLD_PROFILE).unwrap();
+    assert!(read_state(&place.state_dir()).unwrap().files.is_empty());
+    place.start("7.0.0", NOW);
+    assert_eq!(place.text(), NEW_PROFILE);
+    assert_eq!(place.old_files(), std::slice::from_ref(&copy));
+    assert_eq!(
+        std::fs::read_to_string(place.folder.path().join(copy)).unwrap(),
+        OLD_PROFILE
+    );
+}

@@ -1,4 +1,5 @@
 pub(super) mod index;
+pub(super) mod rights;
 pub(super) mod roles;
 pub(super) mod routine;
 pub(super) mod rows;

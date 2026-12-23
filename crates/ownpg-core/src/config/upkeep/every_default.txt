@@ -38,7 +38,7 @@ profiles.*.lock_timeout_seconds = 5000 ms
 profiles.*.mode = read-write
 profiles.*.no_input = false
 profiles.*.options = unset
-profiles.*.output_dir = /d/output/local_5432/app
+profiles.*.output_dir = /d/output/local_5432_IDENTIFIER/app
 profiles.*.password = unset
 profiles.*.password_env
 profiles.*.password_keychain

@@ -511,7 +511,8 @@ fn settings_sql(args: &SettingsArgs) -> String {
     let pattern = args.pattern.trim();
     if pattern.is_empty() {
         return "SELECT name, setting, unit, boot_val AS default_setting, source, pending_restart \
-                FROM pg_catalog.pg_settings WHERE setting IS DISTINCT FROM boot_val ORDER BY name"
+                FROM pg_catalog.pg_settings WHERE setting IS DISTINCT FROM boot_val \
+                AND NOT (source = 'default' AND name IN ('data_directory_mode', 'log_file_mode', 'unix_socket_permissions')) ORDER BY name"
             .to_owned();
     }
     let changed = if args.changed_only {
@@ -535,7 +536,7 @@ pub fn settings(call: Call, args: SettingsArgs) -> BoxFuture<'static, Outcome> {
         };
         if args.pattern.trim().is_empty() {
             output.remarks.push(super::Remark::new(
-                "these settings differ from their default; `pattern`, such as `autovacuum%`, shows the others by name, and `%` shows every one",
+                "these settings differ from their default; `pattern`, such as `autovacuum%`, shows the others by name, and `%` shows every one; a row with the source client or session is what this connection of OwnPG set for itself, not the server",
             ));
         }
         Ok(super::Reply::Output(output))
@@ -691,6 +692,7 @@ mod tests {
             row_cap: 0,
         });
         assert!(overview.contains("boot_val AS default_setting"));
+        assert!(overview.contains("'log_file_mode'"));
         let older_server = wal_sql(crate::engine::Features::from_version(150_000));
         let new = wal_sql(crate::engine::Features::from_version(180_000));
         assert!(older_server.contains("pg_stat_bgwriter"));

@@ -348,7 +348,7 @@ impl Server {
         if without_access.is_empty() {
             self.notices().recovered(
                 &ACCESS_SETTINGS,
-                "every variable about access has a known name",
+                "every variable about access has a known name and a value",
             );
         } else {
             self.notices().failing(
@@ -1216,8 +1216,9 @@ impl Server {
             Arc::clone(self.context.settings()),
             Arc::clone(self.notices()),
         );
+        let identity = self.context.engine.server_identity().await;
         let looked = tools::off_the_runtime(move || {
-            tools::backup_lifecycle::remind_of_a_backup(&settings, &notices);
+            tools::backup_lifecycle::remind_of_a_backup(&settings, identity.as_deref(), &notices);
         });
         if let Err(error) = looked.await {
             tracing::debug!(%error, "the backups could not be looked at");
