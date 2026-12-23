@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "ownpg"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
  "anstream",
  "assert_cmd",
@@ -2435,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "ownpg-core"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
  "axum",
  "base64",

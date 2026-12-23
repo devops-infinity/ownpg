@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [6.0.0] - 2026-12-23
+
 The first start of this version removes the audit logs that are older than 7 days. Copy them first, or set `audit_keep_days` to 366, when you need them. OwnPG also no longer limits requests over HTTP, a call that changes data runs while the audit log cannot be written, and the example `docker-compose.yml` moves to PostgreSQL 19 on a new volume. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) has every step from 5.0.0.
 
 ### Security
@@ -519,7 +521,8 @@ An entry without `--mode` can now change data: a plain `ownpg serve --database N
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v6.0.0...HEAD
+[6.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v6.0.0
 [5.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v5.0.0
 [4.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v4.0.0
 [3.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v3.0.0

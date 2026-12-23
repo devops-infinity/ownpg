@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "ownpg",
   "display_name": "OwnPG",
-  "version": "5.0.0",
+  "version": "6.0.0",
   "description": "PostgreSQL DBA tools over MCP, for the full life of a database.",
   "long_description": "OwnPG connects Claude Desktop to a PostgreSQL server for the full life of its databases: start, query, change, migrate, tune, replicate, dump, restore, recover, upgrade, and retire. Every statement is parsed and classified before it runs, the access mode and the rights of the role decide what is allowed, destructive changes ask for confirmation, every change answers with a check and the way back, and an append-only audit log records every call.",
   "author": {
