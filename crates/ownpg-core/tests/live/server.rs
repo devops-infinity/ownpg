@@ -7,6 +7,7 @@ use ownpg_core::config::{FlagLayer, Mode, ToolGroup};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
 use ownpg_core::identity::Principal;
+use ownpg_core::server::stdio_front::StdioFront;
 use ownpg_core::server::{Server, stdio};
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
@@ -101,7 +102,11 @@ async fn rig_flags_as(
     );
     let (client_side, server_side) = tokio::io::duplex(1 << 20);
     let (server_read, server_write) = tokio::io::split(server_side);
-    let server_task = tokio::spawn(stdio::serve(Arc::clone(&server), server_read, server_write));
+    let server_task = tokio::spawn(stdio::serve(
+        Arc::new(StdioFront::of(Arc::clone(&server))),
+        server_read,
+        server_write,
+    ));
     let (client_read, client_write) = tokio::io::split(client_side);
     let client =
         ().serve((client_read, client_write))
@@ -301,7 +306,7 @@ async fn run_query_pages_sanitizes_and_refuses_writes_with_structured_errors() {
     let denied = rig
         .call(
             "pg_run_query",
-            json!({"sql": "SELECT pg_read_file('/etc/passwd')"}),
+            json!({"sql": "SELECT lo_import('/etc/passwd')"}),
         )
         .await;
     assert_eq!(denied.is_error, Some(true));
@@ -309,7 +314,7 @@ async fn run_query_pages_sanitizes_and_refuses_writes_with_structured_errors() {
         denied.structured_content.unwrap()["rule"]
             .as_str()
             .unwrap()
-            .contains("pg_read_file")
+            .contains("lo_import")
     );
 
     let sequence = rig
@@ -821,7 +826,10 @@ async fn health_and_doctor_report_without_secrets() {
         structured.get("audit_warning").is_none(),
         "a healthy audit log reports no warning: {structured}"
     );
-    assert_eq!(structured["features"]["pg_stat_io"], true);
+    assert_eq!(
+        structured["features"]["pg_stat_io"],
+        scratch.major().await >= 16
+    );
     let password = structured["settings"]
         .as_array()
         .unwrap()
@@ -859,7 +867,11 @@ async fn a_discover_first_client_and_a_call_first_client_are_answered() {
         );
         let (client_side, server_side) = tokio::io::duplex(1 << 16);
         let (server_read, server_write) = tokio::io::split(server_side);
-        let task = tokio::spawn(stdio::serve(Arc::clone(&server), server_read, server_write));
+        let task = tokio::spawn(stdio::serve(
+            Arc::new(StdioFront::of(Arc::clone(&server))),
+            server_read,
+            server_write,
+        ));
         let (client_read, mut client_write) = tokio::io::split(client_side);
         let mut lines = BufReader::new(client_read).lines();
         let meta = json!({
@@ -1922,6 +1934,9 @@ async fn a_masked_value_never_leaves_through_an_error_a_plan_or_another_name() {
         ),
         query("SELECT id FROM app.orders WHERE note = 'email'"),
     ] {
+        if tool == "pg_merge" && scratch.major().await < 15 {
+            continue;
+        }
         let reply = rig.call(tool, arguments.clone()).await;
         let shown = format!("{reply:?}");
         assert_ne!(reply.is_error, Some(true), "{tool} {arguments}: {shown}");

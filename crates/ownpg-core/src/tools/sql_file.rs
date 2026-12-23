@@ -575,8 +575,8 @@ fn takes_rows(statement: &str) -> bool {
 
 pub(super) fn read(file: &str, text: &str) -> Result<SqlFile> {
     let (sql, blocks) = without_rows(file, text)?;
-    let split = pg_query::split_with_parser(&sql)
-        .map_err(|error| unparsable(file, 1, error.to_string()))?;
+    let split =
+        crate::newer_syntax::split(&sql).map_err(|error| unparsable(file, 1, error.to_string()))?;
     if split.is_empty() {
         return Err(unparsable(file, 1, "the file holds no statement"));
     }

@@ -239,7 +239,10 @@ impl Server {
             database: settings.database.value.clone(),
             schema: settings.schema.value.clone(),
             is_limited: settings.reach().is_limit,
-            has_backup_policy: crate::tools::backup_lifecycle::has_policy(&settings.paths.data_dir),
+            has_backup_policy: crate::tools::backup_lifecycle::has_policy(
+                &settings.paths.data_dir,
+                &self.context.notices,
+            ),
         };
         let given = |argument_name: &str| argument(request, argument_name);
         let loaded = self.loaded_names();

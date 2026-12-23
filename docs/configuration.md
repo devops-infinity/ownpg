@@ -36,7 +36,7 @@ A profile covers the mode, the database, the schema, the connection string, TLS,
 - A call with `database` opens connections to that database of the same server on demand, with the same role. At most eight databases stay open beside the served one, and one without work is closed after two minutes. A password file is read again for the line of that database.
 - `--host`, `--port`, and `--user` set the server and the role. A whole libpq connection string in `OWNPG_DSN` fills in what no flag, `OWNPG_*` variable, or profile key sets, and wins over the libpq variables and files.
 - `--sslmode` takes the libpq meaning of each value and defaults to `prefer`. `--sslrootcert` takes a file or `system` for the platform trust store. A connection to a loopback address or a Unix socket logs no TLS warning; a remote host with an unverified or unencrypted connection logs one.
-- `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion, with the built-in client or the system `ssh` command. A host on a local address (as defined under [HTTP settings](#http-settings)) has its key recorded in the known hosts file on first use; `--ssh-trust-new-host` does the same for a public host. A key that differs from the recorded one is always refused.
+- `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion, with the built-in client or the system `ssh` command. The built-in client signs in with Ed25519 and ECDSA keys, with or without a passphrase. An RSA key goes through the system `ssh` command on its own, on macOS and Linux; the error names that program when it is missing. A host on a local address (as defined under [HTTP settings](#http-settings)) has its key recorded in the known hosts file on first use; `--ssh-trust-new-host` does the same for a public host. A key that differs from the recorded one is always refused.
 - `--strict-role` refuses to start as a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`. It is on by default with `--http`.
 
 ## Tool groups
@@ -57,7 +57,7 @@ Each limit is an environment variable in seconds or a count.
 - `OWNPG_PUBLIC_URL`, `OWNPG_ALLOWED_HOSTS`, `OWNPG_ALLOWED_ORIGINS`, and `OWNPG_TRUSTED_PROXIES` control the public address and the requests that are admitted.
 - With no list set, `/v1` and `/metrics` accept any `Host` and `Origin`. `/mcp` accepts the bind address, the public URL, and every local address or name, so a client on the same network needs no list. Local means loopback, a private or link-local address, `100.64.0.0/10`, a name without a dot, and a name under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, or `.localdomain`. A public host name needs `OWNPG_PUBLIC_URL` or a list.
 - A list you set replaces these defaults on every route.
-- `OWNPG_RATE_LIMIT_PER_MINUTE` (300, `0` turns it off), `OWNPG_BODY_CAP_BYTES` (1 MiB), `OWNPG_MAX_CONNECTIONS`, `OWNPG_POOL_SIZE` (4), and `OWNPG_SHUTDOWN_SECONDS` (10).
+- `OWNPG_BODY_CAP_BYTES` (1 MiB), `OWNPG_MAX_CONNECTIONS`, `OWNPG_POOL_SIZE` (4), and `OWNPG_SHUTDOWN_SECONDS` (10).
 - `OWNPG_OLDER_CLIENT_SESSIONS=true` keeps an `Mcp-Session-Id` session for clients on protocol revisions before 2026-07-28.
 - `OWNPG_BEARER_TOKENS_FILE` or `OWNPG_BEARER_TOKENS` holds one token per line: the token, the grant, and an optional name. The grant is `read-only`, `write-only`, `read-write`, or a comma list of `ownpg:read`, `ownpg:write`, `ownpg:ddl`, `ownpg:roles`, `ownpg:maintenance`, and `ownpg:host`.
 - `OWNPG_OAUTH_ISSUER`, `OWNPG_OAUTH_JWKS_URL`, and `OWNPG_OAUTH_AUDIENCE` configure OAuth. Both URLs use HTTPS, and plain HTTP works when they are on a local address.
@@ -78,7 +78,9 @@ The caller name is the bearer token name. `tools` restricts the tool list the ca
 
 The rule also holds for the MCP resources and prompts, because they give out the same data. The schema resource and the resource list need `pg_list_objects`, and a table resource needs `pg_describe`. The prompts need the tools they work with: `diagnose_slow_query` needs `pg_explain` and `pg_describe`, `review_indexes` needs `pg_describe`, and `plan_column_change` needs `pg_describe` and `pg_doctor`. `start_project_database` and `retire_database` need `pg_database`, `change_schema_safely` needs `pg_migration_create` and `pg_migration_apply`, `restore_after_loss` needs `pg_backup_list`, `pg_recovery`, and `pg_restore`, `tune_slow_database` needs `pg_triage` and `pg_explain`, and `move_to_new_version` needs `pg_upgrade`. The guide of a tool, `ownpg://tools/{name}`, needs that tool. A caller sees only what its rule allows, and each request counts against the same budget as a tool call. The agent skill stays readable for every caller.
 
-A caller with no rule is unrestricted. A name of no tool in a list grants nothing, and the log names it. A budget of zero stops the server at startup.
+A caller with no rule is unrestricted. A name of no tool in a list grants nothing, and `pg_doctor` names it under `problems`. A budget of zero is a mistake in the file: at the start it closes every tool until it is corrected.
+
+An edit counts at the next call, without a restart. A file that cannot be read, or that is gone, leaves the last good rules in force, and the next answers say so. Write `{"callers": {}}` to lift every rule.
 
 ## Logging
 
@@ -108,8 +110,9 @@ A caller with no rule is unrestricted. A name of no tool in a list grants nothin
 ## Automation files
 
 - `run-once/` keeps the `run_once_key` values of 24 hours, one file per server and database, so a key counts after a restart and for a second server on the same data directory. A line holds the caller, the tool, the key, a keyed fingerprint of the arguments, the state, and the time, never an argument or an answer. A damaged file is moved aside, and its good lines stay.
+- `notices/` keeps for 7 days the problems of OwnPG itself, one file per server and database, and `start.json` for a start whose settings could not be read. "Failures and interruptions" in [operations.md](operations.md#failures-and-interruptions) says what counts.
 - `backup-policy.json` holds `schedule_hours`, `keep`, and `format`; `pg_backup_policy_set` writes it and `pg_backup_status` reads it. OwnPG takes no backup by itself, and it speaks about a missing or old backup only when this file exists.
 - `output/HOST_PORT/DATABASE/` holds the dumps and backups of one database, with owner-only access. `--output-dir` (or `OWNPG_OUTPUT_DIR`) names one folder for all of them instead.
 - `alerts.json` holds `{"rules":[{"name":"...","metric":"replication_lag_bytes","above":1048576.0,"severity":"warning"}]}`. The metrics are `replication_lag_bytes`, `active_connections`, `idle_in_transaction`, and `longest_transaction_seconds`.
-- `masking.json` holds `{"columns":[{"column":"email","strategy":"email"}]}` with `redact`, `email`, or `last4`. `pg_masking_rules_set` writes it, or you do, with mode 0600. The rules mask results in the read and write tools, in every database. A dump holds the real values, and its answer says so. They are a help for an honest client, not a security boundary: see "What masking does" in `docs/tools.md`.
+- `masking.json` holds `{"columns":[{"column":"email","strategy":"email"}]}` with `redact`, `email`, or `last4`. `pg_masking_rules_set` writes it, or you do, with mode 0600. The rules mask results in the read and write tools, in every database. A field with another name, such as a typing mistake, makes the whole file count as damaged, and no value is shown until it is correct. A dump holds the real values, and its answer says so. They are a help for an honest client, not a security boundary: see "What masking does" in `docs/tools.md`.
 - `OWNPG_PATRONI_URL` and `OWNPG_PATRONI_TOKEN` point `pg_cluster_action` at the Patroni REST API. They have no flag and no profile key, and `ownpg config show` prints them as `patroni.url` and `patroni.token`, the token only as `set`.

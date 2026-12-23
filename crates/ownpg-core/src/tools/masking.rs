@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use pg_query::protobuf::Token;
@@ -12,9 +13,11 @@ use super::mask_guard::{self, Catalog, Copied, Found, Names, Origin, Output, ori
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route, write_private_json};
 use crate::audit::{Decision, Transport};
 use crate::error::{Error, Result};
+use crate::notices::{MASKING_RULES, NoticeBoard};
 use crate::render::{QualifiedName, quote_identifier, quote_literal};
 use crate::shape::{Caps, Cell, Column, ResultSet};
 use crate::tool_specs;
+use crate::watched_file::WatchedFile;
 
 const RULES_DESCRIPTION: &str = "Read the column masking rules stored in masking.json in the data directory. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. A rule covers every column of its name. Any statement may use a masked column; an output that is one, or is computed from one, comes back masked whatever its name, and notes in the answer say why.";
 
@@ -24,6 +27,7 @@ const RULES_FILE: &str = "masking.json";
 const REDACTED: &str = "***";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MaskRule {
     pub column: String,
     pub strategy: String,
@@ -78,6 +82,7 @@ impl MaskingReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MaskingFile {
     #[serde(default)]
     columns: Vec<MaskRule>,
@@ -151,7 +156,7 @@ pub(crate) fn read_rules(data_dir: &Path) -> Result<Vec<MaskRule>> {
     let path = data_dir.join(RULES_FILE);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) if crate::watched_file::is_absent(&path) => return Ok(Vec::new()),
         Err(source) => {
             return Err(Error::ConfigUnreadable {
                 path: path.to_path_buf(),
@@ -175,6 +180,50 @@ pub(crate) fn read_rules(data_dir: &Path) -> Result<Vec<MaskRule>> {
         }
     }
     Ok(file.columns)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredRules {
+    Known(Vec<MaskRule>),
+    Unreadable(String),
+}
+
+impl Default for StoredRules {
+    fn default() -> Self {
+        Self::Known(Vec::new())
+    }
+}
+
+pub(crate) fn watch_rules(
+    data_dir: &Path,
+    notices: Arc<NoticeBoard>,
+) -> Result<WatchedFile<StoredRules>> {
+    let folder = data_dir.to_path_buf();
+    WatchedFile::open(
+        data_dir.join(RULES_FILE),
+        &MASKING_RULES,
+        "the masking rules",
+        notices,
+        move |path| {
+            if crate::watched_file::is_absent(path) {
+                Ok(None)
+            } else {
+                read_rules(&folder).map(|rules| Some(StoredRules::Known(rules)))
+            }
+        },
+        Some(|error| StoredRules::Unreadable(error.to_string())),
+    )
+}
+
+pub(crate) fn rules_of(call: &Call) -> Result<Vec<MaskRule>> {
+    match call.context.masking.current().as_ref() {
+        StoredRules::Known(rules) => Ok(rules.clone()),
+        StoredRules::Unreadable(detail) => Err(Error::ConfigInvalid {
+            setting: "masking".to_owned(),
+            value: shown_file(call),
+            detail: detail.clone(),
+        }),
+    }
 }
 
 fn write_rules(path: &Path, columns: &[MaskRule]) -> Result<()> {
@@ -773,7 +822,7 @@ fn guard_statements<'a>(
     handle: Option<&'a str>,
 ) -> BoxFuture<'a, Result<Guard>> {
     Box::pin(async move {
-        let rules = read_rules(&call.settings().paths.data_dir)?;
+        let rules = rules_of(call)?;
         let login = login_of(call, statements).await;
         if rules.is_empty() {
             return Ok(Guard {
@@ -866,12 +915,12 @@ pub(super) async fn answer_columns(call: &Call, query: &str) -> Result<Vec<Colum
     Ok(answer.columns)
 }
 
-pub(crate) fn may_hide_something(data_dir: &Path) -> bool {
-    read_rules(data_dir).map_or(true, |rules| !rules.is_empty())
+pub(crate) fn may_hide_something(call: &Call) -> bool {
+    rules_of(call).map_or(true, |rules| !rules.is_empty())
 }
 
 pub(crate) fn file_notes(call: &Call) -> Vec<String> {
-    let rules = match read_rules(&call.settings().paths.data_dir) {
+    let rules = match rules_of(call) {
         Ok(rules) => rules,
         Err(error) => {
             return vec![format!(
@@ -954,10 +1003,9 @@ fn shown_file(call: &Call) -> String {
 
 pub fn rules(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let data_dir = &call.settings().paths.data_dir;
         let report = MaskingReport {
             file: shown_file(&call),
-            columns: read_rules(data_dir)?,
+            columns: rules_of(&call)?,
             is_applied: false,
             dry_run: false,
         };
@@ -968,7 +1016,7 @@ pub fn rules(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
 pub fn rules_set(call: Call, args: MaskingSetArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let data_dir = &call.settings().paths.data_dir;
-        let old_rules = read_rules(data_dir);
+        let old_rules = rules_of(&call);
         let mut report = set_rules(data_dir, &args)?;
         report.file = shown_file(&call);
         let decision = if report.dry_run {
@@ -977,8 +1025,7 @@ pub fn rules_set(call: Call, args: MaskingSetArgs) -> BoxFuture<'static, Outcome
             Decision::ConfirmedArgument
         };
         let outcome = rules_answer(&report, "set", decision);
-        let is_stored =
-            read_rules(&call.settings().paths.data_dir).is_ok_and(|stored| stored == args.columns);
+        let is_stored = rules_of(&call).is_ok_and(|stored| stored == args.columns);
         let undo_call = old_rules.ok().and_then(|old_rules| {
             next_call(
                 &call,
@@ -1465,5 +1512,27 @@ mod tests {
         let error = read_rules(directory.path()).unwrap_err();
         assert_eq!(error.id(), crate::error::ErrorId::ConfigInvalid);
         assert!(error.to_string().contains("hash"));
+    }
+
+    #[test]
+    fn a_misspelled_field_or_a_link_to_nothing_never_counts_as_no_rules() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join(RULES_FILE);
+        let open = || watch_rules(directory.path(), Arc::new(NoticeBoard::in_memory())).unwrap();
+        assert_eq!(*open().current(), StoredRules::default());
+        for text in [
+            r#"{"colums": [{"column": "email", "strategy": "redact"}]}"#,
+            r#"{"columns": [{"column": "email", "strategy": "redact", "tabel": "users"}]}"#,
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let rules = open().current();
+            assert!(matches!(*rules, StoredRules::Unreadable(_)), "{text}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(directory.path().join("gone"), &file).unwrap();
+            assert_ne!(*open().current(), StoredRules::default());
+        }
     }
 }

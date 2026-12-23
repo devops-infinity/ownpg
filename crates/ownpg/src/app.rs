@@ -46,6 +46,14 @@ fn trace_endpoint_of(
     )
 }
 
+fn serves_over_stdio(command: &Option<Command>) -> bool {
+    match command {
+        None => true,
+        Some(Command::Serve(serve_args)) => !serve_args.http,
+        Some(_) => false,
+    }
+}
+
 fn dispatch(args: Cli) -> Result<ExitClass> {
     match &args.command {
         Some(Command::Man { command_words }) => return show_manual(command_words),
@@ -55,7 +63,12 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
         Some(Command::Version(version_args)) => return show_version(version_args),
         _ => {}
     }
-    let process = context::detect(&args.global)?;
+    let over_stdio = serves_over_stdio(&args.command);
+    let process = match context::detect(&args.global) {
+        Ok(process) => process,
+        Err(error) if over_stdio => return serve::answer_with(error),
+        Err(error) => return Err(error),
+    };
     let is_human_output = !matches!(args.command, None | Some(Command::Serve(_)));
     let trace_endpoint = trace_endpoint_of(&args.command, &process);
     let _log_guard = logging::init(

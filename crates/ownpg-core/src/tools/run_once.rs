@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 use self::journal::{Journal, Stage};
 use crate::error::{Error, Result};
+use crate::notices::NoticeBoard;
 
 pub const ARGUMENT: &str = "run_once_key";
 const TTL_SECONDS: u64 = 86_400;
@@ -68,7 +69,7 @@ fn shown_time(started_at_seconds: u64) -> String {
         .unwrap_or_default()
 }
 
-fn target_of(settings: &crate::config::Settings) -> String {
+pub(crate) fn target_of(settings: &crate::config::Settings) -> String {
     let connection = &settings.connection;
     let host = connection
         .host
@@ -87,14 +88,14 @@ fn target_of(settings: &crate::config::Settings) -> String {
 
 impl RunOnce {
     #[must_use]
-    pub fn for_settings(settings: &crate::config::Settings) -> Self {
-        Self::with_journal_in(&settings.paths.data_dir, &target_of(settings))
+    pub fn for_settings(settings: &crate::config::Settings, notices: Arc<NoticeBoard>) -> Self {
+        Self::with_journal_in(&settings.paths.data_dir, &target_of(settings), notices)
     }
 
-    fn with_journal_in(data_dir: &Path, target: &str) -> Self {
+    fn with_journal_in(data_dir: &Path, target: &str, notices: Arc<NoticeBoard>) -> Self {
         Self {
             claim_entries: Mutex::default(),
-            journal: Some(Journal::new(data_dir, target)),
+            journal: Some(Journal::new(data_dir, target, notices)),
         }
     }
 
@@ -322,6 +323,10 @@ fn canonical(node: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quiet() -> Arc<NoticeBoard> {
+        Arc::new(NoticeBoard::in_memory())
+    }
     use serde_json::json;
 
     const KEY: &str = "rehearsal-key-0001";
@@ -385,7 +390,7 @@ mod tests {
     #[test]
     fn a_key_survives_a_restart_and_counts_for_a_second_server() {
         let folder = tempfile::tempdir().unwrap();
-        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target", quiet()));
         let first = server();
         let second = server();
         hold(&first, NOW).answer(json!({"rows": "secret answer"}));
@@ -420,7 +425,7 @@ mod tests {
     #[test]
     fn a_call_cut_off_by_a_restart_is_never_run_again_by_itself() {
         let folder = tempfile::tempdir().unwrap();
-        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target", quiet()));
         std::mem::forget(hold(&server(), NOW));
         let shown_answers = refusal(&server(), &args(KEY), NOW + 1);
         assert_eq!(shown_answers.id().as_str(), "commit.outcome_unknown");
@@ -430,7 +435,7 @@ mod tests {
     #[test]
     fn a_damaged_file_is_moved_aside_and_its_good_lines_stay() {
         let folder = tempfile::tempdir().unwrap();
-        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target", quiet()));
         hold(&server(), NOW).answer(json!({}));
         let path = folder.path().join("run-once/target.jsonl");
         let mut text = std::fs::read(&path).unwrap();
@@ -463,7 +468,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let blocked = folder.path().join("file");
         std::fs::write(&blocked, "x").unwrap();
-        let store = Arc::new(RunOnce::with_journal_in(&blocked, "target"));
+        let store = Arc::new(RunOnce::with_journal_in(&blocked, "target", quiet()));
         hold(&store, NOW).answer(json!({"a": 1}));
         assert!(matches!(
             claim_at(&store, &args(KEY), NOW).unwrap(),
@@ -474,7 +479,7 @@ mod tests {
     #[test]
     fn a_failure_that_changed_nothing_frees_the_key_on_the_disk_too() {
         let folder = tempfile::tempdir().unwrap();
-        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target", quiet()));
         hold(&server(), NOW).release();
         hold(&server(), NOW).release();
         drop(hold(&server(), NOW));
@@ -485,7 +490,7 @@ mod tests {
     #[test]
     fn a_long_file_is_written_anew_with_the_keys_that_still_count() {
         let folder = tempfile::tempdir().unwrap();
-        let store = Arc::new(RunOnce::with_journal_in(folder.path(), "target"));
+        let store = Arc::new(RunOnce::with_journal_in(folder.path(), "target", quiet()));
         for _ in 0..200 {
             hold(&store, NOW).release();
         }

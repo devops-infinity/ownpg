@@ -411,6 +411,8 @@ fn problem_schema() -> Value {
             "remedy": { "type": "string" },
             "rule": { "type": "string" },
             "sqlstate": { "type": "string" },
+            "notes": { "type": "array", "items": { "type": "string" } },
+            "problems": { "type": "array", "items": { "type": "object" } },
             "nextCalls": {
                 "type": "array",
                 "items": {
@@ -480,7 +482,7 @@ pub(super) fn rate_limited(seconds: u64) -> Response {
     problem(
         StatusCode::TOO_MANY_REQUESTS,
         "rate.limited",
-        "the limit of calls per minute was reached".to_owned(),
+        "too many attempts from this address".to_owned(),
         format!("Wait {seconds} seconds, then send the same request again"),
     )
 }
@@ -562,6 +564,7 @@ fn failure_problem(failure: ToolFailure) -> Response {
     if !failure.next_calls().is_empty() {
         body.insert("nextCalls".to_owned(), json!(failure.next_calls()));
     }
+    crate::tools::add_remarks_to_fields(&mut body, failure.remarks());
     (
         status,
         [(header::CONTENT_TYPE, PROBLEM_CONTENT_TYPE)],

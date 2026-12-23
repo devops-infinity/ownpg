@@ -22,6 +22,9 @@ Every tool answers over MCP and over REST at `POST /v1/tools/{name}`. The MCP `s
 - While masking rules exist, statements run as before, and the value of a covered column comes back masked in rows, `RETURNING`, `pg_copy` out, and `pg_sample`, also under another name. `notes` in the answer says why a column with another name is masked. A dump holds the real values, and its answer says so. The section "What masking does" below holds the details.
 - A server error about a statement that touches a table with a masked column comes back as its SQLSTATE and a fixed text, because the message of PostgreSQL can hold the value. `pg_restore` and `pg_restore_rehearsal` withhold their program output while rules exist, for the same reason.
 - A failed call carries `code`, `message`, and `remedy`, and sometimes `nextCalls`: typed follow-up calls with `tool`, `arguments`, `reason`, and an optional `afterSecs`. Use one when it fits the user's request.
+- `notes` in an answer also says what a caller would not hear otherwise: a change that is not in the audit log, a call of this caller that was cut off, or a part of OwnPG that fails or works again. `problems` holds the same with its code, level, effect, count, times, who can fix it, and the remedy. Each is said once. "Failures and interruptions" in [operations.md](operations.md#failures-and-interruptions) has the details.
+- A lock of `pg_advisory_lock` and its relatives lasts beyond the call, through `pg_run_write`. It belongs to the caller that took it, over stdio and over HTTP: the next calls of that caller still hold it, `pg_advisory_unlock` gives it back, also inside a transaction, and it outlives a commit and a rollback. It ends when it is released, when the MCP session of the caller ends, when its token is removed, or when the server stops. `notes` names the lock and the statement that releases it, and so do `pg_locks` and `pg_triage`, only to its caller. It holds up no call of another caller. Callers that share one token without an MCP session count as one caller. Such a lock stays when its caller never comes back, and `ownpg doctor` shows it as `lock.caller_gone` after 15 minutes without a call. Behind a transaction pooler such as PgBouncer it is refused, because the pooler gives each transaction another server session; `pg_advisory_xact_lock` in a transaction works there. A function that takes such a lock inside a `pg_run_query` gives it back at the end of the call.
+- `pg_read_file`, `pg_read_binary_file`, `pg_stat_file`, `pg_ls_dir`, the `pg_ls_*dir` functions, and `pg_file_read`, `pg_file_length`, and `pg_logdir_ls` of the old `adminpack` extension run in `pg_run_query`, and PostgreSQL decides whether the role may use them. Functions that write a file or import one stay refused.
 - `pg_transaction` with `operation: begin` returns a handle. Pass it as `transaction` to run several calls in one transaction, then commit or roll back. Other calls keep working beside it, and beside a long statement: each works on a connection of its own.
 - A statement stops after 30 seconds and waits at most 5 seconds for a lock. These tools take their own `timeout_seconds` instead: `pg_index`, `pg_vacuum`, `pg_analyze`, `pg_reindex`, `pg_refresh`, `pg_database`, `pg_migration_apply`, `pg_migration_undo`, `pg_dump`, `pg_dumpall_globals`, `pg_restore`, `pg_basebackup`, `pg_upgrade_check`, `pg_upgrade`, `pg_copy_objects`, `pg_backup_run`, and `pg_restore_rehearsal`.
 
@@ -45,6 +48,8 @@ A call asks only when it drops or destroys something, when nobody can see before
 - `pg_masking_rules_set`: values that were hidden can become readable.
 
 ## What masking does
+
+A file that SQL reads on the server, for example with `pg_read_file`, is outside masking.
 
 Masking helps an honest client avoid seeing values. It is not a security boundary: OwnPG reads the statement and the catalog, and the database role can still read the column. The only firm boundary is a database role without SELECT on that column. For a table `app.users` with the columns `id`, `email`, and `note`, and the role `app_reader`, these two lines set it:
 
@@ -82,19 +87,19 @@ What stays open:
 - `pg_describe`: describe one object. A table gives columns, constraints, indexes, triggers, policies, and size; a routine gives every overload.
 - `pg_run_query`: run one read statement, with paging for large results. A masked column is masked on every page. A function that reads SQL or a table name from text (`query_to_xml` and its family, `ts_stat`, `ts_rewrite`, `crosstab`, `connectby`, and `xpath_table`) and `pg_logical_slot_peek_changes` run here, held to reading by the read-only transaction. SQL given as a literal follows the same rules as a direct statement: it stays in the served schema and cannot call a refused function. SQL that is built at run time is limited only by the database role. `nextval`, `setval`, `pg_logical_slot_get_changes`, and every `dblink` function that uses a connection count as writes and need `pg_run_write`. `set_config` with `true` works like `SET LOCAL`: it needs `pg_run_write` and an open `transaction`.
 - `pg_count`: count the rows a filter matches.
-- `pg_explain`: show a statement's plan. `sql` is the statement, alone or with EXPLAIN and its options in front; those options are used, and the arguments add to them. With `analyze`, a statement that writes runs in a transaction, is measured, and is rolled back, and the answer carries `rolled_back: true`. That needs a mode and a token that allow the write, and no confirmation. The statement runs for real before the rollback: triggers fire, locks are held, and a sequence keeps the numbers it gave out. A trigger or function that writes a file, uses `dblink`, or runs in an untrusted language keeps its effect. The tool keeps its read-only hint, because the rows end as they were.
+- `pg_explain`: show a statement's plan. `sql` is the statement, alone or with EXPLAIN and its options in front; those options are used, and the arguments add to them. With `analyze`, a statement that writes runs in a transaction, is measured, and is rolled back, and the answer carries `rolled_back: true`. That needs a mode and a token that allow the write, and no confirmation. The statement runs for real before the rollback: triggers fire, locks are held, and a sequence keeps the numbers it gave out. A trigger or function that writes a file, uses `dblink`, or runs in an untrusted language keeps its effect. The tool keeps its read-only hint, because the rows end as they were. On PostgreSQL 19, `io: true` adds the asynchronous reads and writes to a measured plan.
 - `pg_masking_rules`: read the column masking rules in `masking.json`. It loads in every mode and takes no argument.
 - `pg_health`: summarize server health as a list of checks.
 - `pg_doctor`: report the connection, TLS, role, and resolved settings.
 
 ## Write tools
 
-- `pg_insert`: insert rows from structured values. `returning` results are masked when rules cover a returned column.
+- `pg_insert`: insert rows from structured values. On PostgreSQL 19, `on_conflict: select` with `returning` gives the row that is there and changes nothing. `returning` results are masked when rules cover a returned column.
 - `pg_update`: update the rows a filter matches. `returning` results are masked, and so are the covered fields in the row images of `returning_old_new`.
 - `pg_delete`: delete the rows a filter matches. A repeat can delete rows that came to match since the first call, so read the rows before a retry, or send a `run_once_key`. `returning` results are masked.
 - `pg_merge`: upsert rows with MERGE. `returning` results are masked.
 - `pg_run_write`: run one data statement when the structured tools cannot express it. DDL is refused, a statement that ends in a SELECT also needs the `ownpg:read` scope. A DO block or a CALL needs `confirm: true` outside an open `transaction`, because its body cannot be read for what it drops. The settings of a DO block do not stay on the connection, and while masking rules exist its error text is withheld. `SET LOCAL` runs inside a `transaction` handle. A write to a system catalog or to `pg_settings` runs where PostgreSQL allows it; an UPDATE of `pg_settings` holds for the connection OwnPG uses, until it reconnects or runs a statement that calls a routine, because OwnPG cleans the connection after that. `COMMIT PREPARED` and `ROLLBACK PREPARED` end a prepared transaction of the database of the call. `NOTIFY` and `pg_notify` send a notification. `LISTEN` runs, but no tool hands out what arrives on the channel, and the listening ends with the call or its transaction. `RETURNING` results are masked.
-- `pg_copy`: load or return rows in bulk with COPY. Direction out needs the `ownpg:read` scope, and masks each covered column.
+- `pg_copy`: load or return rows in bulk with COPY, as text or csv. On PostgreSQL 19, `format: json` returns one object per line. Direction out needs the `ownpg:read` scope, and masks each covered column.
 - `pg_approval`: request, decide, or list an approval in the `ownpg_approvals` table, so a destructive step can name the approval that allowed it. For a migration, pass `checksum`, the SHA-256 that `pg_migration_plan` returns for the file: the approval counts only for that content. The principal that approves must differ from the one that requested it: over HTTP that is another token, and over stdio another system user. One approval authorizes exactly one apply, and until it is used, `decision: denied` takes it back. No other tool writes the `ownpg_approvals` table by name: a direct write, a routine body that names it, a rename to it, and a `pg_restore` of a plain SQL dump that holds it into an existing database are refused. A routine or a query text that builds the name from parts, or a routine that existed before, can still reach it. The only firm boundary is a table that another database role owns, with no write privilege for the role OwnPG connects as. `pg_approval`, and an apply with an `approval_id`, then need a server that connects as the owner.
 - `pg_masking_rules_set`: replace the column masking rules in `masking.json` (`redact`, `email`, `last4`). It loads in the write modes. Call it with `dry_run: true` first, then `confirm: true`; an empty `columns` list clears the rules only after the same confirmation. Each change goes to the audit log. An operator who sets `allow_masking_changes` to off locks the rules, and the tool is then not loaded.
 
@@ -106,7 +111,6 @@ What stays open:
 
 - `pg_database`: list the databases of the server with owner, encoding, locale, size, limit, and sessions; create one (owner, template, encoding, locale, provider, tablespace, connection limit), copy, rename, alter, or drop it. A locale or an encoding starts from `template0` on its own. PostgreSQL copies, renames, and drops only a database without sessions: OwnPG closes its own idle connections first, `object.busy` names the others, and `force: true` ends them for a drop. The served database can be copied; to rename or drop it, start OwnPG on another one.
 - `pg_schema`: list, create, rename, give to another owner, or drop a schema, also inside a `transaction`. A schema that holds objects needs `cascade: true`, and the dry run lists what goes with it.
-
 - `pg_table`: create, alter, truncate, or drop a table, and attach or detach a partition.
 - `pg_column`: add, change, or drop a column.
 - `pg_constraint`: add, change, validate, or drop a constraint.
@@ -117,8 +121,8 @@ What stays open:
 - `pg_trigger`: create, rename, drop, enable, or disable a trigger. `create_event` and `drop_event` work on an event trigger, and so do `enable` and `disable` without a table.
 - `pg_type`: create, alter, or drop a type.
 - `pg_extension`: install, update, or drop an extension, or list what the host has. No extension is refused by name: PostgreSQL decides what the role may install. For one that reaches outside the database, such as `dblink`, `http`, or `plpython3u`, `notes` says in one sentence what it can do.
-- `pg_publication`: the sending side of logical replication: create, alter, rename, or drop a publication.
-- `pg_subscription`: the receiving side of logical replication: list, create, enable, disable, refresh, change its publications, connection, or options, skip one failed transaction, rename, give to another owner, or drop. A password in the connection is used and never shown.
+- `pg_publication`: the sending side of logical replication: create, alter, rename, or drop a publication. On PostgreSQL 19, `for_all_sequences` publishes the sequences, `except_tables` leaves tables out of `for_all_tables`, and `set_all` changes both.
+- `pg_subscription`: the receiving side of logical replication: list, create, enable, disable, refresh, change its publications, connection, or options, skip one failed transaction, rename, give to another owner, or drop. A password in the connection is used and never shown. On PostgreSQL 19, `server` names a foreign server that holds the connection, and `refresh_sequences` takes the sequence values again.
 - `pg_replication_slot`: list the slots with the WAL each one holds back, create, copy, advance, or drop one.
 - `pg_foreign_server`: name another database server, and install the extension of its wrapper when it is missing.
 - `pg_user_mapping`: store the login a role uses on a foreign server. A password appears in no answer, log, or dry run.
@@ -138,7 +142,7 @@ What stays open:
 
 ## Maintenance tools
 
-- `pg_vacuum`: run VACUUM or CHECKPOINT. PostgreSQL skips a table the role may not maintain without an error, so the answer counts only the tables that were vacuumed and names the others.
+- `pg_vacuum`: run VACUUM, CHECKPOINT, or, on PostgreSQL 19, REPACK: `operation: repack` rewrites one table without its dead space, and with `concurrently: true` others go on reading and writing it. PostgreSQL skips a table the role may not maintain without an error, so the answer counts only the tables that were vacuumed and names the others.
 - `pg_analyze`: run ANALYZE, with the same honest count.
 - `pg_reindex`: rebuild indexes.
 - `pg_refresh`: refresh a materialized view.
@@ -151,7 +155,7 @@ What stays open:
 - `pg_activity`: list running sessions.
 - `pg_locks`: list lock waits and their blockers.
 - `pg_top_queries`: list the most expensive statements from `pg_stat_statements`.
-- `pg_vacuum_needs`: report tables that need a vacuum.
+- `pg_vacuum_needs`: report tables that need a vacuum, on PostgreSQL 19 with the score that decides which one autovacuum takes next.
 - `pg_bloat`: estimate table and index bloat.
 - `pg_indexes_health`: find invalid, duplicate, and unused indexes.
 - `pg_replication`: report standby and slot state.
@@ -174,9 +178,9 @@ Statement text from the monitoring tools has every string and number literal rep
   - The `ownpg_approvals` table never comes back. An archive is restored without it, and `notes` says so. A plain SQL dump that holds it goes into a new database with `new_database`, where OwnPG drops that table before it answers.
   - A new database is dropped again when the restore fails or is cancelled. When that is not possible, the answer says so and holds the call that drops it.
   - Without `new_database` it goes into the database of the call, in one schema. `clean: true` drops the objects first and asks for a confirmation.
-  - `new_database` makes a database of that name and restores the whole archive into it, or only the parts named in `schemas` or `tables`. A failed restore drops the new database again. `from_database` names the database whose backup folder holds the file.
+  - `new_database` makes a database of that name and restores the whole archive into it, or only the parts named in `schemas` or `tables`. `from_database` names the database whose backup folder holds the file.
   - A new database gets no subscription of the archive, because it would share the replication slot of the original, and a restore in parts gets no publication. `notes` says so.
-  - An archive that would bring the `ownpg_approvals` table back into an existing database is refused, so name the other tables in `tables`.
+  - A restore into an existing database that names `ownpg_approvals` in `tables` is refused, so name the other tables there.
   - A plain dump is read before it runs. A `psql` command in it other than the ones `pg_dump` writes is refused, because such a command can run a program on the host.
   - A restore that started and ended without a clear answer reports `commit.outcome_unknown` and keeps its `run_once_key`, because part of it may be committed.
 - `pg_basebackup`: take a physical base backup. The role needs the `REPLICATION` attribute. It is not loaded in write-only mode, and it writes files.
@@ -223,7 +227,7 @@ These tools need the PostgreSQL programs on the host at the server's major versi
 
 - `postgres://{database}/{schema}` lists the objects in the schema.
 - `postgres://{database}/{schema}/{table}` describes one table.
-- `skill://ownpg/SKILL.md` is the agent skill: the tool choice by job, the safety rules, and every error remedy.
+- `skill://ownpg/SKILL.md` is the agent skill: the tool choice by job, the safety rules, and what to do when a call fails.
 - `ownpg://tools/{name}` is the full guide of one tool.
 - `start_project_database`, `change_schema_safely`, `restore_after_loss`, `tune_slow_database`, `move_to_new_version`, and `retire_database` are prompts for a whole job. Each one is a numbered plan with the typed calls to send, and leaves out the steps whose tools are not loaded. They speak about a backup only when a backup policy is stored.
 - `diagnose_slow_query`, `review_indexes`, and `plan_column_change` are prompts for one question. Their arguments complete from the catalog.

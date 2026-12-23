@@ -53,6 +53,8 @@ pub struct HostProgram {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 const FORWARDED_ENVIRONMENT: &[&str] = &[
@@ -271,7 +273,16 @@ where
     Ok(kept)
 }
 
-pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
+fn age_note(version: &str, server_major: i32) -> Option<String> {
+    let major = super::upgrade::major_of(version)?;
+    (major < server_major).then(|| {
+        format!(
+            "older than the server, PostgreSQL {server_major}; install the client programs of {server_major} and name their folder in pg_bindir"
+        )
+    })
+}
+
+pub async fn program_report(settings: &Settings, server_major: i32) -> Vec<HostProgram> {
     let mut report_lines = Vec::new();
     for name in PROGRAMS {
         let Some(path) = find_program(settings, name) else {
@@ -279,6 +290,7 @@ pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
                 name: name.to_owned(),
                 path: None,
                 version: None,
+                note: None,
             });
             continue;
         };
@@ -298,6 +310,9 @@ pub async fn program_report(settings: &Settings) -> Vec<HostProgram> {
         report_lines.push(HostProgram {
             name: name.to_owned(),
             path: Some(path.display().to_string()),
+            note: version
+                .as_deref()
+                .and_then(|version| age_note(version, server_major)),
             version,
         });
     }
@@ -1230,8 +1245,8 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
             Verdict::Ask(result) => return Ok(super::Reply::InputRequired(*result)),
         };
     facts.decision = Some(decision);
-    let is_output_withheld = job.effect != DatabaseEffect::None
-        && super::masking::may_hide_something(&call.settings().paths.data_dir);
+    let is_output_withheld =
+        job.effect != DatabaseEffect::None && super::masking::may_hide_something(call);
     let env = connection_env(call, SignIn::At(&[]))
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
@@ -1910,6 +1925,24 @@ fn listing_without_approvals(listing: &str) -> (String, bool) {
     (lines.join("\n") + "\n", has_left_out)
 }
 
+fn listing_without_the_public_schema(listing: &str) -> String {
+    let mut kept = String::with_capacity(listing.len());
+    for line in listing.lines() {
+        let entry = line.split_once(';').map_or("", |(_, entry)| entry);
+        let words: Vec<&str> = entry.split_whitespace().skip(2).take(4).collect();
+        let is_about_public = matches!(
+            words.as_slice(),
+            ["SCHEMA", "-", "public", ..] | ["COMMENT" | "ACL", "-", "SCHEMA", "public"]
+        );
+        if is_about_public && !line.starts_with(';') {
+            kept.push(';');
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    kept
+}
+
 fn creates_public_schema(listing: &str) -> bool {
     listing
         .lines()
@@ -2268,6 +2301,16 @@ async fn new_restore(
             "left out the publications, because they belong to the whole database".to_owned(),
         );
     }
+    let listing = if creates_public_schema(&listing)
+        && !super::new_database::may_drop_public(call).await?
+    {
+        left_out.push(
+            "left out the comment and the rights of the schema public, because before PostgreSQL 15 it belongs to the superuser in each new database".to_owned(),
+        );
+        listing_without_the_public_schema(&listing)
+    } else {
+        listing
+    };
     let mut expected_tables = listed_tables(&listing);
     expected_tables.retain(|(schema, table)| {
         !args.data_only
@@ -2298,7 +2341,13 @@ async fn create_restore_target(
         && schemas.is_empty()
         && let Err(error) = super::new_database::drop_public(call, name).await
     {
-        return Err(super::new_database::drop_after_failure(call, name, error.into()).await);
+        let mut failure = ToolFailure::from(error);
+        if call.engine().features().major() < 15 {
+            failure = failure.with_note(
+                "Before PostgreSQL 15 the schema public of a new database belongs to the superuser. A dump in the custom format goes in without it, also with this role.",
+            );
+        }
+        return Err(super::new_database::drop_after_failure(call, name, failure).await);
     }
     for schema in schemas {
         let made = match super::new_database::call_in_database(call, name).await {
@@ -3102,6 +3151,14 @@ mod tests {
     fn a_listing_loses_the_approvals_and_names_the_tables_that_must_come_back() {
         let listing = ";\n; Archive created\n215; 1259 16385 TABLE app orders owner\n216; 1259 16386 TABLE app ownpg_approvals owner\n\
              3400; 0 16386 TABLE DATA app ownpg_approvals owner\n3401; 0 16385 TABLE DATA app orders owner\n";
+        assert!(age_note("pg_dump (PostgreSQL) 18.7 (Homebrew)", 19).is_some());
+        assert!(age_note("pg_dump (PostgreSQL) 19.0", 19).is_none());
+        assert!(age_note("pg_dump (PostgreSQL) 19.0", 14).is_none());
+        let public = "; Archive\n3; 2615 2200 SCHEMA - public tester\n9; 0 0 COMMENT - SCHEMA public tester\n8; 0 0 ACL - SCHEMA public tester\n7; 0 0 COMMENT - SCHEMA publicity tester\n5; 1259 1 TABLE public t o\n";
+        assert_eq!(
+            listing_without_the_public_schema(public),
+            "; Archive\n;3; 2615 2200 SCHEMA - public tester\n;9; 0 0 COMMENT - SCHEMA public tester\n;8; 0 0 ACL - SCHEMA public tester\n7; 0 0 COMMENT - SCHEMA publicity tester\n5; 1259 1 TABLE public t o\n"
+        );
         let (kept, has_left_out) = listing_without_approvals(listing);
         assert!(has_left_out);
         assert_eq!(

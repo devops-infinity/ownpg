@@ -222,7 +222,7 @@ pub struct ResultSet {
     pub cells_cut: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
-        description = "What a masking rule changed in this answer, and what a write copied out of a masked column."
+        description = "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held."
     )]
     pub notes: Vec<String>,
     pub notice: &'static str,

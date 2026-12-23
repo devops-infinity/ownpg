@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ownpg_core::config::{AppPaths, Environment, FlagLayer, Settings, Sources, resolve};
+use ownpg_core::server::stdio_front::StdioFront;
 use ownpg_core::server::{Server, stdio};
 use rmcp::service::{RunningService, Service};
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
@@ -70,8 +71,13 @@ pub(crate) async fn scratch() -> Option<Scratch> {
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    let provider = if major_of(&client).await >= 15 {
+        " LOCALE_PROVIDER = 'libc'"
+    } else {
+        ""
+    };
     let statement = format!(
-        "CREATE DATABASE {database} WITH OWNER = {user} TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = 'libc' LOCALE = 'en_US.UTF-8' CONNECTION LIMIT = -1"
+        "CREATE DATABASE {database} WITH OWNER = {user} TEMPLATE = template0 ENCODING = 'UTF8'{provider} LOCALE = 'en_US.UTF-8' CONNECTION LIMIT = -1"
     );
     client
         .batch_execute(&statement)
@@ -94,7 +100,22 @@ pub(crate) async fn scratch() -> Option<Scratch> {
     })
 }
 
+pub(crate) async fn major_of(client: &tokio_postgres::Client) -> i32 {
+    client
+        .query_one(
+            "SELECT current_setting('server_version_num')::int / 10000",
+            &[],
+        )
+        .await
+        .expect("the server names its version")
+        .get(0)
+}
+
 impl Scratch {
+    pub(crate) async fn major(&self) -> i32 {
+        major_of(&self.client().await).await
+    }
+
     pub(crate) fn other_database(&self, ending: &str) -> String {
         let name = format!("{}_{ending}", self.database);
         self.at_the_end(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
@@ -245,7 +266,11 @@ where
 {
     let (client_side, server_side) = tokio::io::duplex(1 << 20);
     let (server_read, server_write) = tokio::io::split(server_side);
-    let server_task = tokio::spawn(stdio::serve(server, server_read, server_write));
+    let server_task = tokio::spawn(stdio::serve(
+        Arc::new(StdioFront::of(server)),
+        server_read,
+        server_write,
+    ));
     let (client_read, client_write) = tokio::io::split(client_side);
     let client = handler
         .serve_with_lifecycle((client_read, client_write), lifecycle)

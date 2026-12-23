@@ -5,6 +5,9 @@ REPO="${DEVKIT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
 source "$REPO/scripts/tasks/lib.sh"
 require_bash 4.4 "$REPO/scripts/tasks/setup.sh" "$@"
 shopt -s inherit_errexit
+log_line() { say "$@"; }
+INSTALL_PROGRAM="ownpg"
+source "$REPO/scripts/tasks/install-lib.sh"
 
 BINARY="${HOME:+$HOME/.local/bin/ownpg}"
 CHECK_ONLY=0
@@ -19,7 +22,7 @@ step is safe to run again.
   git hooks        point git at .githooks, so a commit is scanned and a push runs
                    the gate
   shell help       write the manual page and the bash, zsh, and fish completions
-                   under the data directory
+                   where the shells look for them, as scripts/install.sh does
   tools            report every command the gate needs, with the install line for
                    each one that is missing, and the optional ones
 Options:
@@ -143,14 +146,12 @@ install_tools() {
 }
 
 shell_help() {
-	local data_home="${XDG_DATA_HOME:-$HOME/.local/share}/ownpg"
-	[[ -x "$BINARY" ]] || die "$BINARY is not executable; run scripts/install.sh first or pass --binary"
-	mkdir -p "$data_home/man" "$data_home/completions"
-	"$BINARY" man >"$data_home/man/ownpg.1"
-	"$BINARY" completions bash >"$data_home/completions/ownpg.bash"
-	"$BINARY" completions zsh >"$data_home/completions/_ownpg"
-	"$BINARY" completions fish >"$data_home/completions/ownpg.fish"
-	say SUCCESS "manual page and completions written under $data_home"
+	if [[ ! -x "$BINARY" ]]; then
+		say INFO "the shell completions and the manual page come with scripts/install.sh"
+		return 0
+	fi
+	trap discard_staged_file EXIT
+	write_shell_help "$BINARY" || die "the shell completions and the manual page are not complete; fix what is listed above, then run this again"
 }
 
 if [[ -n "$BINARY" && ! -x "$BINARY" && "$CHECK_ONLY" -eq 0 ]]; then
@@ -168,7 +169,7 @@ if [[ "$INSTALL_TOOLS" -eq 1 ]]; then
 fi
 "$REPO/scripts/tasks/install-hooks.sh"
 shell_help
-if [[ -n "$BINARY" && -x "$BINARY" && ":$PATH:" != *":$(dirname -- "$BINARY"):"* ]]; then
-	say INFO "add $(dirname -- "$BINARY") to PATH to use ownpg by name"
+if [[ -n "$BINARY" && -x "$BINARY" ]]; then
+	warn_unless_first_on_path "$(dirname -- "$BINARY")"
 fi
 say SUCCESS "machine ready"

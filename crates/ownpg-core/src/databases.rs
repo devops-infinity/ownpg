@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::OnceCell;
 
-use crate::engine::{EndedHandle, Engine};
+use crate::engine::{EndedHandle, Engine, LockNews, LockOwner, SessionLock};
 use crate::error::{Error, HandleTrouble, Result};
 
 pub const OTHER_DATABASE_CAP: usize = 8;
@@ -220,14 +220,15 @@ impl Databases {
             })
     }
 
-    pub async fn sweep(&self) {
+    pub async fn sweep(&self) -> Vec<String> {
+        let mut failures = Vec::new();
         let names: Vec<String> = self.others().keys().cloned().collect();
         for name in names {
             let Some(engine) = self.start_sweep(&name) else {
                 continue;
             };
             if let Err(error) = engine.sweep().await {
-                tracing::debug!(%error, database = name, "part of the sweep failed");
+                failures.push(format!("{name}: {error}"));
             }
             let mut others = self.others();
             drop(engine);
@@ -238,6 +239,7 @@ impl Databases {
         for other_database in self.take_idle() {
             self.close(other_database).await;
         }
+        failures
     }
 
     fn start_sweep(&self, name: &str) -> Option<Arc<Engine>> {
@@ -264,8 +266,7 @@ impl Databases {
             .collect()
     }
 
-    #[must_use]
-    pub fn open_handle_count(&self) -> usize {
+    fn open_engines(&self) -> Vec<Arc<Engine>> {
         let others = self.others();
         std::iter::once(&self.served)
             .chain(
@@ -273,6 +274,45 @@ impl Databases {
                     .values()
                     .filter_map(|other_database| other_database.engine.get()),
             )
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
+    pub fn take_lock_news(&self) -> Vec<LockNews> {
+        self.open_engines()
+            .iter()
+            .flat_map(|engine| engine.take_lock_news())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn session_locks_of(&self, owner: &LockOwner) -> Vec<(String, Vec<SessionLock>)> {
+        self.open_engines()
+            .iter()
+            .map(|engine| {
+                (
+                    engine.settings().database.value.clone(),
+                    engine.session_locks_of(owner),
+                )
+            })
+            .filter(|(_, locks)| !locks.is_empty())
+            .collect()
+    }
+
+    pub async fn release_locks_of_ended_sessions(
+        &self,
+        has_ended: &(dyn Fn(&LockOwner) -> bool + Sync),
+    ) {
+        for engine in self.open_engines() {
+            engine.release_locks_of_ended_sessions(has_ended).await;
+        }
+    }
+
+    #[must_use]
+    pub fn open_handle_count(&self) -> usize {
+        self.open_engines()
+            .iter()
             .map(|engine| engine.open_cursors().len() + engine.open_transaction_count())
             .sum()
     }

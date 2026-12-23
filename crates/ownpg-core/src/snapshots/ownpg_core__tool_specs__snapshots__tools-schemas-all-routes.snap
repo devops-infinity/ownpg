@@ -157,11 +157,31 @@ expression: schemas
           "format": "int64",
           "type": "integer"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "notice": {
           "type": "string"
         },
         "order": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -1041,7 +1061,29 @@ expression: schemas
           ],
           "type": "object"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -1154,8 +1196,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -1163,6 +1211,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -1267,8 +1322,28 @@ expression: schemas
         "method": {
           "type": "string"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "int64",
@@ -1334,6 +1409,11 @@ expression: schemas
           "description": "Plan with parameters unbound (PostgreSQL 16 and later).",
           "type": "boolean"
         },
+        "io": {
+          "default": false,
+          "description": "Add asynchronous I/O (PostgreSQL 19 and later, needs analyze).",
+          "type": "boolean"
+        },
         "memory": {
           "default": false,
           "description": "Add planner memory use (PostgreSQL 17 and later).",
@@ -1387,6 +1467,19 @@ expression: schemas
         "format": {
           "$ref": "#/$defs/ExplainFormat"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "notice": {
           "type": "string"
         },
@@ -1405,6 +1498,13 @@ expression: schemas
             "string",
             "null"
           ]
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "rolled_back": {
           "type": "boolean"
@@ -1485,8 +1585,28 @@ expression: schemas
         "database": {
           "type": "string"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "server_version": {
           "type": "string"
@@ -1554,6 +1674,12 @@ expression: schemas
             "name": {
               "type": "string"
             },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "path": {
               "type": [
                 "string",
@@ -1569,6 +1695,122 @@ expression: schemas
           },
           "required": [
             "name"
+          ],
+          "type": "object"
+        },
+        "NoticeCall": {
+          "properties": {
+            "arguments": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool",
+            "arguments",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "Problem": {
+          "properties": {
+            "area": {
+              "type": "string"
+            },
+            "code": {
+              "type": "string"
+            },
+            "count": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "effect": {
+              "type": "string"
+            },
+            "first_at": {
+              "type": "string"
+            },
+            "is_open": {
+              "type": "boolean"
+            },
+            "last_at": {
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/$defs/ProblemLevel"
+            },
+            "message": {
+              "type": "string"
+            },
+            "nextCall": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NoticeCall"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "place": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "remedy": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "who_can_fix": {
+              "$ref": "#/$defs/WhoCanFix"
+            }
+          },
+          "required": [
+            "code",
+            "level",
+            "area",
+            "message",
+            "is_open",
+            "first_at",
+            "last_at",
+            "count",
+            "who_can_fix",
+            "version"
+          ],
+          "type": "object"
+        },
+        "ProblemLevel": {
+          "enum": [
+            "data_lost",
+            "damaged",
+            "failed",
+            "reduced",
+            "recovered"
+          ],
+          "type": "string"
+        },
+        "RunningCall": {
+          "properties": {
+            "since": {
+              "type": "string"
+            },
+            "what": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "what",
+            "since"
           ],
           "type": "object"
         },
@@ -1590,6 +1832,15 @@ expression: schemas
             "origin"
           ],
           "type": "object"
+        },
+        "WhoCanFix": {
+          "enum": [
+            "agent",
+            "operator",
+            "tool_itself",
+            "developer"
+          ],
+          "type": "string"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1636,6 +1887,19 @@ expression: schemas
         "mode": {
           "type": "string"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "open_cursor_count": {
           "format": "uint",
           "minimum": 0,
@@ -1643,6 +1907,12 @@ expression: schemas
         },
         "pooled": {
           "type": "boolean"
+        },
+        "problems": {
+          "items": {
+            "$ref": "#/$defs/Problem"
+          },
+          "type": "array"
         },
         "role": {
           "type": "string"
@@ -1658,6 +1928,12 @@ expression: schemas
             "string",
             "null"
           ]
+        },
+        "running_calls": {
+          "items": {
+            "$ref": "#/$defs/RunningCall"
+          },
+          "type": "array"
         },
         "schema": {
           "type": "string"
@@ -1721,6 +1997,7 @@ expression: schemas
         "tools",
         "settings",
         "attempts",
+        "problems",
         "open_cursor_count",
         "features",
         "host_programs",
@@ -1736,7 +2013,8 @@ expression: schemas
           "enum": [
             "error",
             "do_nothing",
-            "update"
+            "update",
+            "select"
           ],
           "type": "string"
         }
@@ -1746,7 +2024,7 @@ expression: schemas
       "properties": {
         "conflict_columns": {
           "default": [],
-          "description": "Conflict target columns for do_nothing and update.",
+          "description": "Conflict target columns.",
           "items": {
             "type": "string"
           },
@@ -1764,7 +2042,7 @@ expression: schemas
         "on_conflict": {
           "$ref": "#/$defs/OnConflict",
           "default": "error",
-          "description": "error (default), do_nothing, or update."
+          "description": "error (default), do_nothing, update, or select (19 and later: returning gives the stored row)."
         },
         "returning": {
           "default": [],
@@ -1921,7 +2199,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -2012,6 +2290,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -2196,7 +2488,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -2287,6 +2579,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -2460,7 +2766,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -2551,6 +2857,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -2749,7 +3069,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -2840,6 +3160,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -3000,7 +3334,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -3093,6 +3427,20 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "statements": {
           "type": "array"
         },
@@ -3115,7 +3463,8 @@ expression: schemas
         "CopyFormat": {
           "enum": [
             "text",
-            "csv"
+            "csv",
+            "json"
           ],
           "type": "string"
         }
@@ -3157,7 +3506,7 @@ expression: schemas
         "format": {
           "$ref": "#/$defs/CopyFormat",
           "default": "text",
-          "description": "text (default) or csv."
+          "description": "text (default), csv, or json (out, 19 and later)."
         },
         "header": {
           "default": false,
@@ -3319,6 +3668,20 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "statements": {
           "type": "array"
         },
@@ -3454,8 +3817,22 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "operation": {
           "$ref": "#/$defs/Operation"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "statements": {
           "type": "array"
@@ -3831,7 +4208,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -3922,6 +4299,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -4269,7 +4660,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -4360,6 +4751,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -4677,7 +5082,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -4768,6 +5173,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -5030,7 +5449,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -5121,6 +5540,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -5360,7 +5793,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -5451,6 +5884,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -5692,7 +6139,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -5783,6 +6230,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -6106,7 +6567,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -6197,6 +6658,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -6504,7 +6979,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -6595,6 +7070,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -6912,7 +7401,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -7003,6 +7492,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -7247,7 +7750,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -7341,6 +7844,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -7540,7 +8057,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -7633,6 +8150,20 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "statements": {
           "type": "array"
         },
@@ -7651,6 +8182,7 @@ expression: schemas
             "add_tables",
             "set_tables",
             "drop_tables",
+            "set_all",
             "rename",
             "set_owner",
             "drop"
@@ -7681,9 +8213,22 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
+        "except_tables": {
+          "default": [],
+          "description": "19 and later: what for_all_tables leaves out.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "for_all_sequences": {
+          "default": false,
+          "description": "19 and later: publish every sequence; needs a superuser.",
+          "type": "boolean"
+        },
         "for_all_tables": {
           "default": false,
-          "description": "create: publish every table in every schema of the database, present and future. The one argument on this tool that reaches outside the schema of the call; needs a superuser connection.",
+          "description": "Publish every table of every schema, present and future; needs a superuser.",
           "type": "boolean"
         },
         "if_exists": {
@@ -7691,7 +8236,7 @@ expression: schemas
           "type": "boolean"
         },
         "name": {
-          "description": "Publication name. A publication belongs to the whole database, not to the schema of the call.",
+          "description": "Publication name.",
           "type": "string"
         },
         "new_name": {
@@ -7709,7 +8254,7 @@ expression: schemas
         },
         "publish": {
           "default": "",
-          "description": "create only: comma list of insert, update, delete, truncate. Empty keeps the PostgreSQL default (every operation).",
+          "description": "create: comma list of insert, update, delete, truncate; empty means all.",
           "type": "string"
         },
         "publish_via_partition_root": {
@@ -7727,7 +8272,7 @@ expression: schemas
         },
         "tables": {
           "default": [],
-          "description": "Tables in the schema of the call. Required for create unless for_all_tables is true, and for add_tables, set_tables, and drop_tables.",
+          "description": "Tables in the schema of the call, for create, add_tables, set_tables, and drop_tables.",
           "items": {
             "type": "string"
           },
@@ -7851,7 +8396,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -7942,6 +8487,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -8213,7 +8772,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -8304,6 +8863,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -8538,7 +9111,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -8629,6 +9202,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -8856,7 +9443,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -8947,6 +9534,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -9241,7 +9842,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -9394,6 +9995,20 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "statements": {
           "type": "array"
         },
@@ -9425,6 +10040,7 @@ expression: schemas
         "VacuumOperation": {
           "enum": [
             "vacuum",
+            "repack",
             "checkpoint"
           ],
           "type": "string"
@@ -9441,6 +10057,11 @@ expression: schemas
           "default": "",
           "description": "BUFFER_USAGE_LIMIT such as 256MB (PostgreSQL 16 and later); empty leaves the default.",
           "type": "string"
+        },
+        "concurrently": {
+          "default": false,
+          "description": "repack: leave the table open to others.",
+          "type": "boolean"
         },
         "database": {
           "description": "Another database of this server; empty is the default one.",
@@ -9461,6 +10082,11 @@ expression: schemas
         "full": {
           "default": false,
           "type": "boolean"
+        },
+        "index": {
+          "default": "",
+          "description": "repack: order the rows by this index.",
+          "type": "string"
         },
         "index_cleanup": {
           "$ref": "#/$defs/IndexCleanup",
@@ -9489,7 +10115,7 @@ expression: schemas
         },
         "tables": {
           "default": [],
-          "description": "Tables to vacuum; empty means every table in the schema of the call.",
+          "description": "Tables to vacuum; empty means every table in the schema of the call. repack: exactly one.",
           "items": {
             "type": "string"
           },
@@ -9616,7 +10242,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -9707,6 +10333,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -9876,7 +10516,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -9967,6 +10607,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -10139,7 +10793,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -10230,6 +10884,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -10394,7 +11062,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -10487,6 +11155,20 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "statements": {
           "type": "array"
         },
@@ -10520,6 +11202,13 @@ expression: schemas
             "analyze_threshold": {
               "format": "int64",
               "type": "integer"
+            },
+            "autovacuum_score": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
             },
             "dead_rows": {
               "format": "int64",
@@ -10603,11 +11292,31 @@ expression: schemas
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "notice": {
           "type": "string"
         },
         "order": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -10786,7 +11495,7 @@ expression: schemas
               ]
             },
             "notes": {
-              "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+              "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
                 "type": "string"
               },
@@ -10877,6 +11586,20 @@ expression: schemas
           "type": "object"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -11057,6 +11780,13 @@ expression: schemas
         "path": {
           "type": "string"
         },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "program": {
           "type": "string"
         },
@@ -11199,6 +11929,13 @@ expression: schemas
         },
         "path": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "program": {
           "type": "string"
@@ -11428,6 +12165,13 @@ expression: schemas
         "path": {
           "type": "string"
         },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "program": {
           "type": "string"
         },
@@ -11607,6 +12351,13 @@ expression: schemas
         },
         "path": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "program": {
           "type": "string"
@@ -11788,6 +12539,13 @@ expression: schemas
         "path": {
           "type": "string"
         },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "program": {
           "type": "string"
         },
@@ -11925,8 +12683,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -11934,6 +12698,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -12080,8 +12851,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -12089,6 +12866,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -12232,8 +13016,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -12241,6 +13031,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -12380,8 +13177,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -12389,6 +13192,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -12532,8 +13342,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -12541,6 +13357,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -12696,8 +13519,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -12705,6 +13534,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -12861,8 +13697,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -12870,6 +13712,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -13031,8 +13880,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -13040,6 +13895,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -13194,8 +14056,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -13203,6 +14071,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -13406,12 +14281,26 @@ expression: schemas
           },
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "notice": {
           "type": "string"
         },
         "plan_steps": {
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
           },
           "type": "array"
         },
@@ -13521,8 +14410,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -13530,6 +14425,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -13651,8 +14553,28 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "note": {
           "type": "string"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "total_bytes": {
           "format": "uint64",
@@ -13730,6 +14652,19 @@ expression: schemas
         "kind": {
           "type": "string"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "object_count": {
           "format": "uint64",
           "minimum": 0,
@@ -13738,6 +14673,13 @@ expression: schemas
         "object_counts": {
           "items": {
             "$ref": "#/$defs/ObjectCount"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
           },
           "type": "array"
         },
@@ -13851,8 +14793,22 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "policy": {
           "$ref": "#/$defs/BackupPolicy"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "statements": {
           "type": "array"
@@ -13957,6 +14913,19 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "policy": {
           "anyOf": [
             {
@@ -13966,6 +14935,13 @@ expression: schemas
               "type": "null"
             }
           ]
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "total_bytes": {
           "format": "uint64",
@@ -14062,6 +15038,13 @@ expression: schemas
         "notes": {
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
           },
           "type": "array"
         },
@@ -14170,6 +15153,20 @@ expression: schemas
           "type": "boolean"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "scratch_database": {
@@ -14347,10 +15344,24 @@ expression: schemas
         "note": {
           "type": "string"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "pending": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "skipped": {
           "format": "uint64",
@@ -14457,9 +15468,29 @@ expression: schemas
         "has_registry": {
           "type": "boolean"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "pending_entries": {
           "items": {
             "$ref": "#/$defs/PlanEntry"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
           },
           "type": "array"
         }
@@ -14642,6 +15673,13 @@ expression: schemas
           },
           "type": "array"
         },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "statement_kinds": {
           "items": {
             "type": "string"
@@ -14784,6 +15822,13 @@ expression: schemas
         "notes": {
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
           },
           "type": "array"
         },
@@ -15035,7 +16080,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -15109,6 +16176,20 @@ expression: schemas
             "string",
             "null"
           ]
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "recorded_fingerprint": {
           "type": [
@@ -15270,6 +16351,20 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "requested_at": {
           "type": [
             "string",
@@ -15284,6 +16379,9 @@ expression: schemas
         },
         "subject": {
           "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
         },
         "undo": {
           "type": "object"
@@ -15366,6 +16464,26 @@ expression: schemas
           },
           "type": "object"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "rule_count": {
           "format": "uint64",
           "minimum": 0,
@@ -15398,6 +16516,7 @@ expression: schemas
     "output": {
       "$defs": {
         "MaskRule": {
+          "additionalProperties": false,
           "properties": {
             "column": {
               "type": "string"
@@ -15429,6 +16548,26 @@ expression: schemas
         },
         "is_applied": {
           "type": "boolean"
+        },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -15444,6 +16583,7 @@ expression: schemas
     "input": {
       "$defs": {
         "MaskRule": {
+          "additionalProperties": false,
           "properties": {
             "column": {
               "type": "string"
@@ -15493,6 +16633,7 @@ expression: schemas
     "output": {
       "$defs": {
         "MaskRule": {
+          "additionalProperties": false,
           "properties": {
             "column": {
               "type": "string"
@@ -15535,6 +16676,20 @@ expression: schemas
           "type": "boolean"
         },
         "nextCalls": {
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
           "type": "array"
         },
         "statements": {
@@ -15662,8 +16817,14 @@ expression: schemas
             "null"
           ]
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
         "notes": {
-          "description": "What a masking rule changed in this answer, and what a write copied out of a masked column.",
+          "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
           "items": {
             "type": "string"
           },
@@ -15671,6 +16832,13 @@ expression: schemas
         },
         "notice": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "row_count": {
           "format": "uint",
@@ -15779,9 +16947,29 @@ expression: schemas
           "format": "int64",
           "type": "integer"
         },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "oldest_transaction_seconds": {
           "format": "int64",
           "type": "integer"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "tables": {
           "items": {
@@ -15795,7 +16983,16 @@ expression: schemas
         },
         "wal_bytes": {
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wal_unread": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -15867,6 +17064,26 @@ expression: schemas
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -15944,8 +17161,22 @@ expression: schemas
         "nextCalls": {
           "type": "array"
         },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "operation": {
           "type": "string"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
         },
         "statements": {
           "type": "array"
@@ -16343,7 +17574,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -16638,7 +17891,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -16877,7 +18152,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -16890,6 +18187,7 @@ expression: schemas
             "enable",
             "disable",
             "refresh",
+            "refresh_sequences",
             "set_publications",
             "add_publications",
             "drop_publications",
@@ -16987,6 +18285,11 @@ expression: schemas
           "description": "skip: the finish LSN from the server log (15 and later), or NONE.",
           "type": "string"
         },
+        "max_retention_duration": {
+          "default": "",
+          "description": "Milliseconds for retain_dead_tuples; 0 sets no end.",
+          "type": "string"
+        },
         "name": {
           "default": "",
           "description": "The subscription. Empty for list.",
@@ -17030,6 +18333,11 @@ expression: schemas
           },
           "type": "array"
         },
+        "retain_dead_tuples": {
+          "$ref": "#/$defs/Toggle",
+          "default": "unset",
+          "description": "19 and later: find conflicts with deleted rows."
+        },
         "run_as_owner": {
           "$ref": "#/$defs/Toggle",
           "default": "unset",
@@ -17037,6 +18345,11 @@ expression: schemas
         },
         "run_once_key": {
           "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
+          "type": "string"
+        },
+        "server": {
+          "default": "",
+          "description": "19 and later: a foreign server that holds the connection.",
           "type": "string"
         },
         "slot_name": {
@@ -17064,6 +18377,11 @@ expression: schemas
         },
         "user": {
           "default": "",
+          "type": "string"
+        },
+        "wal_receiver_timeout": {
+          "default": "",
+          "description": "19 and later: such as 30s; -1 follows the server.",
           "type": "string"
         }
       },
@@ -17271,7 +18589,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -17568,7 +18908,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -17866,7 +19228,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -18157,7 +19541,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -18519,7 +19925,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -18812,7 +20240,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -19128,7 +20578,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -19364,7 +20836,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -19681,7 +21175,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   },
   {
@@ -19995,7 +21511,29 @@ expression: schemas
         {
           "$ref": "#/$defs/DryRun"
         }
-      ]
+      ],
+      "properties": {
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      }
     }
   }
 ]

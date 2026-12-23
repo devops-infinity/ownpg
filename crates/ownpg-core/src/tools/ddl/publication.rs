@@ -8,9 +8,10 @@ use crate::render::{quote_identifier, quote_literal, validate_identifier};
 use crate::tool_specs;
 use crate::tools::added_reports;
 use crate::tools::change;
+use crate::tools::listing::needs_version;
 use crate::tools::{Call, Outcome, Route, route};
 
-const PUBLICATION_DESCRIPTION: &str = "Create, alter, rename, or drop a logical replication publication, which belongs to the whole database, not to the schema of the call. create takes for_all_tables or a list of tables in the schema of the call, plus the optional publish list (insert, update, delete, truncate) and publish_via_partition_root. for_all_tables is the one argument on this tool that reaches outside the schema of the call: it publishes every table in every schema of the database, present and future, and needs a superuser connection to do it; a least-privilege connection, the kind this server recommends, gets PostgreSQL's own permission error back instead. add_tables appends to the table list; set_tables replaces the whole table list, so any table left out stops replicating, and drop_tables removes named tables from the list. The table list a create or add_tables call names is fixed at that moment; it does not track tables created later, and this tool cannot express PostgreSQL's per-schema or row-filtered publication forms. pg_subscription is the receiving side, in another database or on another server. drop is destructive and needs confirm: true or the confirmation prompt.";
+const PUBLICATION_DESCRIPTION: &str = "Create, alter, rename, or drop a logical replication publication, which belongs to the whole database, not to the schema of the call. create takes for_all_tables or a list of tables in the schema of the call, plus the optional publish list (insert, update, delete, truncate) and publish_via_partition_root. for_all_tables is the one argument on this tool that reaches outside the schema of the call: it publishes every table in every schema of the database, present and future, and needs a superuser connection to do it; a least-privilege connection, the kind this server recommends, gets PostgreSQL's own permission error back instead. add_tables appends to the table list; set_tables replaces the whole table list, so any table left out stops replicating, and drop_tables removes named tables from the list. On PostgreSQL 19 and later, except_tables leaves tables out of for_all_tables, for_all_sequences publishes the values of every sequence, and set_all turns a publication of everything into for_all_tables, for_all_sequences, and except_tables as given. The table list a create or add_tables call names is fixed at that moment; it does not track tables created later, and this tool cannot express PostgreSQL's per-schema or row-filtered publication forms. pg_subscription is the receiving side, in another database or on another server. drop is destructive and needs confirm: true or the confirmation prompt.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +20,7 @@ pub enum PublicationOperation {
     AddTables,
     SetTables,
     DropTables,
+    SetAll,
     Rename,
     SetOwner,
     Drop,
@@ -28,23 +30,27 @@ pub enum PublicationOperation {
 #[serde(deny_unknown_fields)]
 pub struct PublicationArgs {
     pub operation: PublicationOperation,
-    #[schemars(
-        description = "Publication name. A publication belongs to the whole database, not to the schema of the call."
-    )]
+    #[schemars(description = "Publication name.")]
     pub name: String,
     #[serde(default)]
     #[schemars(
-        description = "create: publish every table in every schema of the database, present and future. The one argument on this tool that reaches outside the schema of the call; needs a superuser connection."
+        description = "Publish every table of every schema, present and future; needs a superuser."
     )]
     pub for_all_tables: bool,
     #[serde(default)]
+    #[schemars(description = "19 and later: publish every sequence; needs a superuser.")]
+    pub for_all_sequences: bool,
+    #[serde(default)]
+    #[schemars(description = "19 and later: what for_all_tables leaves out.")]
+    pub except_tables: Vec<String>,
+    #[serde(default)]
     #[schemars(
-        description = "Tables in the schema of the call. Required for create unless for_all_tables is true, and for add_tables, set_tables, and drop_tables."
+        description = "Tables in the schema of the call, for create, add_tables, set_tables, and drop_tables."
     )]
     pub tables: Vec<String>,
     #[serde(default)]
     #[schemars(
-        description = "create only: comma list of insert, update, delete, truncate. Empty keeps the PostgreSQL default (every operation)."
+        description = "create: comma list of insert, update, delete, truncate; empty means all."
     )]
     pub publish: String,
     #[serde(default)]
@@ -107,25 +113,60 @@ fn table_list(call: &Call, tables: &[String]) -> Result<String> {
     Ok(rendered_tables.join(", "))
 }
 
+fn everything(call: &Call, args: &PublicationArgs) -> Result<Option<String>> {
+    if args.for_all_sequences {
+        needs_version(call, "for_all_sequences", "for_all_sequences", 19)?;
+    }
+    if !args.except_tables.is_empty() {
+        needs_version(call, "except_tables", "except_tables", 19)?;
+        if !args.for_all_tables {
+            return Err(Error::ArgumentInvalid {
+                argument: "except_tables".to_owned(),
+                detail: "except_tables leaves tables out of for_all_tables, so send both"
+                    .to_owned(),
+            });
+        }
+    }
+    let mut parts = Vec::new();
+    if args.for_all_tables {
+        parts.push(if args.except_tables.is_empty() {
+            "ALL TABLES".to_owned()
+        } else {
+            format!(
+                "ALL TABLES EXCEPT (TABLE {})",
+                table_list(call, &args.except_tables)?
+            )
+        });
+    }
+    if args.for_all_sequences {
+        parts.push("ALL SEQUENCES".to_owned());
+    }
+    Ok((!parts.is_empty()).then(|| parts.join(", ")))
+}
+
 pub fn publication(call: Call, args: PublicationArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         validate_identifier("name", &args.name)?;
         let name = quote_identifier(&args.name);
         let (sql, kinds): (String, &[&str]) = match args.operation {
             PublicationOperation::Create => {
-                if args.for_all_tables && !args.tables.is_empty() {
+                let everything = everything(&call, &args)?;
+                if everything.is_some() && !args.tables.is_empty() {
                     return Err(Error::ArgumentInvalid {
                         argument: "tables".to_owned(),
-                        detail: "for_all_tables and tables cannot both be set".to_owned(),
+                        detail: "tables cannot stand beside for_all_tables or for_all_sequences"
+                            .to_owned(),
                     }
                     .into());
                 }
-                let target = if args.for_all_tables {
-                    " FOR ALL TABLES".to_owned()
+                let target = if let Some(everything) = everything {
+                    format!(" FOR {everything}")
                 } else if args.tables.is_empty() {
                     return Err(Error::ArgumentInvalid {
                         argument: "tables".to_owned(),
-                        detail: "create needs for_all_tables or at least one table".to_owned(),
+                        detail:
+                            "create needs for_all_tables, for_all_sequences, or at least one table"
+                                .to_owned(),
                     }
                     .into());
                 } else {
@@ -172,6 +213,20 @@ pub fn publication(call: Call, args: PublicationArgs) -> BoxFuture<'static, Outc
                 ),
                 &["AlterPublicationStmt"],
             ),
+            PublicationOperation::SetAll => {
+                needs_version(&call, "operation", "set_all", 19)?;
+                let Some(everything) = everything(&call, &args)? else {
+                    return Err(Error::ArgumentInvalid {
+                        argument: "for_all_tables".to_owned(),
+                        detail: "set_all needs for_all_tables or for_all_sequences".to_owned(),
+                    }
+                    .into());
+                };
+                (
+                    format!("ALTER PUBLICATION {name} SET {everything}"),
+                    &["AlterPublicationStmt"],
+                )
+            }
             PublicationOperation::Rename => {
                 validate_identifier("new_name", &args.new_name)?;
                 (

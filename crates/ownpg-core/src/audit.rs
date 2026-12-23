@@ -11,6 +11,7 @@ use crate::config::{AuditFailure, AuditSettings, Mode};
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
 use crate::identity::PrincipalKind;
+use crate::notices::file_name_of;
 
 pub const FORMAT_VERSION: u32 = 1;
 const CHAIN_START: &str = "chain-start";
@@ -18,6 +19,8 @@ const GAP: &str = "gap";
 const PRUNED: &str = "pruned";
 const TAIL_SCAN_BYTES: u64 = 65_536;
 const SECONDS_PER_DAY: u64 = 86_400;
+const SECONDS_PER_DAY_SIGNED: i64 = 86_400;
+const HEAD_SUFFIX: &str = ".head";
 const DEFAULT_LABEL: &str = "default";
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const READONLY_FILE_MODE: u32 = 0o400;
@@ -93,6 +96,8 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     pub superuser: bool,
+    #[serde(skip)]
+    pub is_change: bool,
 }
 
 #[derive(Serialize)]
@@ -128,6 +133,8 @@ struct Marker<'a> {
     resumed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     dropped: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dropped_changes: Option<u64>,
     #[serde(rename = "pruned", skip_serializing_if = "<[PrunedFile]>::is_empty")]
     pruned_files: &'a [PrunedFile],
     #[serde(rename = "prev")]
@@ -145,6 +152,7 @@ impl<'a> Marker<'a> {
             rotated_from: None,
             resumed: false,
             dropped: None,
+            dropped_changes: None,
             pruned_files: &[],
             previous,
         }
@@ -160,9 +168,25 @@ struct OpenLog {
     written: u64,
     previous: String,
     rotated_to: Option<String>,
+    first_line_at: Option<i64>,
+    head_trouble: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct LogState {
+    open: Option<OpenLog>,
+    unrecorded_pruned: Vec<PrunedFile>,
+    prune_trouble: Option<String>,
+    rotation_trouble: Option<String>,
+    lost_file: Option<String>,
 }
 
 impl OpenLog {
+    fn is_a_day_old(&self, now: i64) -> bool {
+        self.first_line_at
+            .is_some_and(|started| now.saturating_sub(started) >= SECONDS_PER_DAY_SIGNED)
+    }
+
     #[cfg(unix)]
     fn still_at(&self, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
@@ -215,7 +239,7 @@ fn is_rotation_suffix(suffix: &str) -> bool {
 
 #[derive(Debug)]
 pub struct Sink {
-    inner: Mutex<Option<OpenLog>>,
+    inner: Mutex<LogState>,
     max_bytes: u64,
     keep_file_count: u32,
     keep_days: u32,
@@ -225,6 +249,7 @@ pub struct Sink {
     is_enabled: bool,
     dropped: AtomicU64,
     unreported: AtomicU64,
+    unreported_changes: AtomicU64,
     degraded: AtomicBool,
     last_failure: Mutex<Option<String>>,
 }
@@ -275,7 +300,7 @@ pub fn default_file_name(profile: Option<&str>, process_id: u32) -> String {
 impl Sink {
     pub fn disabled() -> Self {
         Self {
-            inner: Mutex::new(None),
+            inner: Mutex::default(),
             max_bytes: 0,
             keep_file_count: 0,
             keep_days: 0,
@@ -287,6 +312,7 @@ impl Sink {
             is_enabled: false,
             dropped: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
+            unreported_changes: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
             last_failure: Mutex::new(None),
         }
@@ -321,9 +347,8 @@ impl Sink {
         }
         let (base, family) = Self::location(settings, data_dir, profile);
         let on_failure = settings.on_failure.value;
-        let mut open = open_file(&base, Start::Fresh { on_failure }, "")?;
         let sink = Self {
-            inner: Mutex::new(None),
+            inner: Mutex::default(),
             max_bytes: settings.max_bytes.value,
             keep_file_count: settings.keep_file_count.value,
             keep_days: settings.keep_days.value,
@@ -333,14 +358,45 @@ impl Sink {
             is_enabled: true,
             dropped: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
+            unreported_changes: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
             last_failure: Mutex::new(None),
         };
-        sink.prune(&mut open);
-        if let Ok(mut held) = sink.inner.lock() {
-            *held = Some(open);
+        if let Err(error) = sink.tend() {
+            if on_failure != AuditFailure::Continue {
+                return Err(error);
+            }
+            sink.remember(&error);
+            sink.degraded.store(true, Ordering::Release);
         }
         Ok(sink)
+    }
+
+    pub fn tend(&self) -> Result<()> {
+        if !self.is_enabled {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
+        self.prune(&mut state);
+        self.make_ready(&mut state)?;
+        self.record_pruned(&mut state);
+        match state.open.as_mut() {
+            Some(open) => self.close_gap(open),
+            None => Ok(()),
+        }
+    }
+
+    fn make_ready(&self, state: &mut LogState) -> Result<()> {
+        if state.open.is_none() {
+            state.open = Some(open_file(
+                &self.base,
+                Start::Fresh {
+                    on_failure: self.on_failure,
+                },
+                "",
+            )?);
+        }
+        self.keep_current(state)
     }
 
     pub fn probe(
@@ -395,13 +451,36 @@ impl Sink {
     }
 
     #[must_use]
+    pub fn upkeep_trouble(&self) -> Option<String> {
+        let state = self.inner.lock().ok()?;
+        let head_trouble = state
+            .open
+            .as_ref()
+            .and_then(|open| open.head_trouble.clone());
+        let troubles: Vec<String> = [
+            state.prune_trouble.clone(),
+            state.rotation_trouble.clone(),
+            head_trouble,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!troubles.is_empty()).then(|| troubles.join("; "))
+    }
+
+    #[must_use]
+    pub fn take_lost_file(&self) -> Option<String> {
+        self.inner.lock().ok()?.lost_file.take()
+    }
+
+    #[must_use]
     pub fn is_degraded(&self) -> bool {
         self.is_enabled && self.degraded.load(Ordering::Acquire)
     }
 
     pub fn record(&self, audit_entry: &Entry) -> Result<()> {
         self.write(audit_entry)
-            .inspect_err(|error| self.note_failure(error))
+            .inspect_err(|error| self.note_failure(error, audit_entry.is_change))
     }
 
     pub fn admit(&self, is_read_only: bool) -> Result<()> {
@@ -462,14 +541,25 @@ impl Sink {
         }
     }
 
-    fn note_failure(&self, error: &Error) {
+    pub fn expect_missing(&self, lines: u64, changes: u64) {
+        if !self.is_enabled || lines == 0 {
+            return;
+        }
+        self.unreported.fetch_add(lines, Ordering::AcqRel);
+        self.unreported_changes.fetch_add(changes, Ordering::AcqRel);
+        self.degraded.store(true, Ordering::Release);
+    }
+
+    fn note_failure(&self, error: &Error, is_change: bool) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
         self.unreported.fetch_add(1, Ordering::AcqRel);
+        self.unreported_changes
+            .fetch_add(u64::from(is_change), Ordering::AcqRel);
         self.degraded.store(true, Ordering::Release);
         self.remember(error);
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Option<OpenLog>>> {
+    fn lock(&self) -> Result<MutexGuard<'_, LogState>> {
         self.inner.lock().map_err(|_| Error::AuditUnwritable {
             path: self.base.clone(),
             source: std::io::Error::other("the audit lock is poisoned"),
@@ -480,12 +570,13 @@ impl Sink {
         if !self.is_enabled {
             return Ok(());
         }
-        let mut guard = self.lock()?;
-        let Some(open) = guard.as_mut() else {
-            return Ok(());
-        };
-        self.keep_current(open)?;
-        work(self, open)
+        let mut state = self.lock()?;
+        self.make_ready(&mut state)?;
+        self.record_pruned(&mut state);
+        match state.open.as_mut() {
+            Some(open) => work(self, open),
+            None => Ok(()),
+        }
     }
 
     fn write(&self, audit_entry: &Entry) -> Result<()> {
@@ -501,7 +592,9 @@ impl Sink {
                 path: open.path.clone(),
                 source: std::io::Error::other(error.to_string()),
             })?;
-            write_line(open, &text)
+            write_line(open, &text)?;
+            open.first_line_at.get_or_insert_with(unix_now);
+            Ok(())
         })
     }
 
@@ -510,20 +603,32 @@ impl Sink {
             return Ok(());
         }
         let dropped = self.unreported.load(Ordering::Acquire);
+        if dropped == 0 {
+            self.degraded.store(false, Ordering::Release);
+            return Ok(());
+        }
+        let dropped_changes = self.unreported_changes.load(Ordering::Acquire);
         let mut marker = Marker::new(GAP, &open.previous);
         marker.dropped = Some(dropped);
+        marker.dropped_changes = Some(dropped_changes);
         let text = marker_text(&marker, &open.path)?;
         write_line(open, &text)?;
         self.unreported.fetch_sub(dropped, Ordering::AcqRel);
+        self.unreported_changes
+            .fetch_sub(dropped_changes, Ordering::AcqRel);
         self.degraded.store(false, Ordering::Release);
         tracing::warn!(
             dropped,
+            dropped_changes,
             "the audit log is writable again; a gap marker records the lost entries"
         );
         Ok(())
     }
 
-    fn keep_current(&self, open: &mut OpenLog) -> Result<()> {
+    fn keep_current(&self, state: &mut LogState) -> Result<()> {
+        let Some(open) = state.open.as_mut() else {
+            return Ok(());
+        };
         if open.rotated_to.is_none() && !open.still_at(&self.base) {
             let fresh = open_file(
                 &self.base,
@@ -532,10 +637,12 @@ impl Sink {
                 },
                 &open.previous,
             )?;
-            tracing::warn!(path = %self.base.display(), "the audit file was moved or removed; a new file continues the chain");
+            state.lost_file = Some(file_name_of(&open.path));
             *open = fresh;
         }
-        if self.max_bytes > 0 && open.written >= self.max_bytes {
+        let is_too_large = self.max_bytes > 0 && open.written >= self.max_bytes;
+        let is_too_old = self.keep_days > 0 && open.is_a_day_old(unix_now());
+        if is_too_large || is_too_old {
             if open.rotated_to.is_none() {
                 let rotated = rotate(open)?;
                 open.rotated_to = Some(rotated);
@@ -551,17 +658,21 @@ impl Sink {
             ) {
                 Ok(fresh) => {
                     *open = fresh;
-                    self.prune(open);
+                    state.rotation_trouble = None;
+                    self.prune(state);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "the audit log could not be reopened after rotation; still writing to the rotated file");
+                    state.rotation_trouble = Some(format!(
+                        "no new file could be opened, so the closed one still grows: {}",
+                        reason_of(&error)
+                    ));
                 }
             }
         }
         Ok(())
     }
 
-    fn prune(&self, open: &mut OpenLog) {
+    fn prune(&self, state: &mut LogState) {
         if self.keep_days == 0 && self.keep_file_count == 0 {
             return;
         }
@@ -570,15 +681,17 @@ impl Sink {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let active_paths: Vec<String> = [self.base.as_path(), open.path.as_path()]
-            .iter()
+        let active_paths: Vec<String> = std::iter::once(self.base.as_path())
+            .chain(state.open.as_ref().map(|open| open.path.as_path()))
             .filter_map(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .collect();
+        state.prune_trouble = None;
         let directory_entries = match fs::read_dir(parent) {
             Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
             Err(error) => {
-                tracing::warn!(%error, "the audit directory could not be listed for pruning");
+                state.prune_trouble = Some(format!("the folder cannot be listed: {error}"));
                 return;
             }
         };
@@ -617,37 +730,67 @@ impl Sink {
         } else {
             0
         };
-        let mut pruned_files = Vec::new();
         for (position, (modified, name)) in closed_files.iter().enumerate() {
             let expired = cutoff.is_some_and(|cutoff| *modified < cutoff);
             if !expired && position >= over_count {
                 continue;
             }
             match remove_closed(&parent.join(name)) {
-                Ok(Some(last_hash)) => pruned_files.push(PrunedFile {
+                Ok(Some(last_hash)) => state.unrecorded_pruned.push(PrunedFile {
                     name: name.clone(),
                     last_hash,
                 }),
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!(%error, file = %name, "an old audit file could not be removed");
+                    state.prune_trouble =
+                        Some(format!("the old file {name} cannot be removed: {error}"));
                 }
             }
         }
-        if pruned_files.is_empty() {
+        self.remove_stray_heads(parent);
+    }
+
+    fn remove_stray_heads(&self, directory: &Path) {
+        for directory_entry in fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+        {
+            let name = directory_entry.file_name().to_string_lossy().into_owned();
+            let log_name = name
+                .strip_prefix('.')
+                .and_then(|rest| rest.strip_suffix(HEAD_SUFFIX));
+            if let Some(log_name) = log_name
+                && self.family.owns(log_name)
+                && !directory.join(log_name).exists()
+                && let Err(error) = fs::remove_file(directory_entry.path())
+            {
+                tracing::debug!(%error, file = %name, "the checkpoint of a removed audit file is still there");
+            }
+        }
+    }
+
+    fn record_pruned(&self, state: &mut LogState) {
+        let Some(open) = state.open.as_mut() else {
+            return;
+        };
+        if state.unrecorded_pruned.is_empty() {
             return;
         }
         let mut marker = Marker::new(PRUNED, &open.previous);
-        marker.pruned_files = &pruned_files;
+        marker.pruned_files = &state.unrecorded_pruned;
         let written = marker_text(&marker, &open.path).and_then(|text| write_line(open, &text));
-        if let Err(error) = written {
-            tracing::warn!(%error, "the pruned audit files could not be recorded in the chain");
+        match written {
+            Ok(()) => state.unrecorded_pruned.clear(),
+            Err(error) => {
+                tracing::warn!(%error, "the pruned audit files are recorded in the chain once it can be written");
+            }
         }
     }
 
     pub fn flush(&self) -> Result<()> {
-        if let Ok(mut guard) = self.inner.lock()
-            && let Some(open) = guard.as_mut()
+        if let Ok(mut state) = self.inner.lock()
+            && let Some(open) = state.open.as_mut()
         {
             open.file
                 .flush()
@@ -659,6 +802,18 @@ impl Sink {
         }
         Ok(())
     }
+}
+
+#[must_use]
+pub fn reason_of(error: &Error) -> String {
+    match error {
+        Error::AuditUnwritable { source, .. } => source.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
 fn rotation_order(name: &str) -> Vec<u64> {
@@ -680,6 +835,7 @@ fn remove_closed(path: &Path) -> std::io::Result<Option<String>> {
     let last_hash = last_line_hash(&mut file)?;
     drop(file);
     fs::remove_file(path)?;
+    let _ = fs::remove_file(head_path(path));
     Ok(Some(last_hash))
 }
 
@@ -748,6 +904,7 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
         std::fs::TryLockError::Error(source) => unwritable(source),
     })?;
     let (written, tail) = recover_tail(&mut file).map_err(unwritable)?;
+    let first_line_at = first_line_time(&mut file, written).map_err(unwritable)?;
     let is_new_file = written == 0;
     let previous_hash = if is_new_file {
         carried.to_owned()
@@ -760,6 +917,8 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
         written,
         previous: previous_hash,
         rotated_to: None,
+        first_line_at,
+        head_trouble: None,
     };
     let mut marker = Marker::new(CHAIN_START, &open.previous);
     match start {
@@ -780,6 +939,36 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
     let text = marker_text(&marker, path)?;
     write_line(&mut open, &text)?;
     Ok(open)
+}
+
+fn first_line_time(file: &mut File, written: u64) -> std::io::Result<Option<i64>> {
+    if written == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut start = Vec::new();
+    Read::by_ref(file)
+        .take(TAIL_SCAN_BYTES)
+        .read_to_end(&mut start)?;
+    let mut oldest_marker = None;
+    for line in start.split(|byte| *byte == b'\n') {
+        let Ok(line) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        let written_at = line
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| {
+                time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .map(time::OffsetDateTime::unix_timestamp);
+        if line.get("marker").is_none() {
+            return Ok(written_at);
+        }
+        oldest_marker = oldest_marker.or(written_at);
+    }
+    Ok(oldest_marker.filter(|_| written > TAIL_SCAN_BYTES))
 }
 
 fn recover_tail(file: &mut File) -> std::io::Result<(u64, String)> {
@@ -813,7 +1002,7 @@ fn head_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    path.with_file_name(format!(".{name}.head"))
+    path.with_file_name(format!(".{name}{HEAD_SUFFIX}"))
 }
 
 fn write_head(open: &OpenLog) -> std::io::Result<()> {
@@ -849,9 +1038,9 @@ fn write_line(open: &mut OpenLog, text: &str) -> Result<()> {
     }
     open.written += bytes.len() as u64;
     open.previous = sha256_hex(text.as_bytes());
-    if let Err(error) = write_head(open) {
-        tracing::warn!(%error, "the audit head checkpoint could not be written");
-    }
+    open.head_trouble = write_head(open).err().map(|error| {
+        format!("the checkpoint beside the log cannot be written, so a cut at its end would not be noticed: {error}")
+    });
     Ok(())
 }
 
@@ -1018,6 +1207,7 @@ mod tests {
             truncated: false,
             outcome: None,
             superuser: false,
+            is_change: false,
         }
     }
 
@@ -1041,7 +1231,7 @@ mod tests {
     }
 
     fn age(path: &Path, days: u64) {
-        let file = OpenOptions::new().append(true).open(path).unwrap();
+        let file = File::open(path).unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(days * SECONDS_PER_DAY))
             .unwrap();
     }
@@ -1306,8 +1496,12 @@ mod tests {
         let sink = Sink::open(&settings(&nested, 0), &nested, None).unwrap();
         sink.admit(false).unwrap();
         break_directory(&nested);
-        sink.record(&audit_entry("pg_run_write")).unwrap_err();
-        sink.record(&audit_entry("pg_run_write")).unwrap_err();
+        sink.record(&audit_entry("pg_run_query")).unwrap_err();
+        let change = Entry {
+            is_change: true,
+            ..audit_entry("pg_run_write")
+        };
+        sink.record(&change).unwrap_err();
         assert!(sink.is_degraded());
         let refused = sink.admit(false).unwrap_err();
         assert_eq!(refused.id().as_str(), "audit.degraded");
@@ -1323,6 +1517,7 @@ mod tests {
         let written = lines(&path);
         let gap_line = written.iter().find(|line| line["marker"] == "gap").unwrap();
         assert_eq!(gap_line["dropped"], 2);
+        assert_eq!(gap_line["dropped_changes"], 1);
         assert_eq!(written.first().unwrap()["resumed"], true);
         assert_eq!(verify_chain(&path).unwrap(), 1);
     }
@@ -1593,9 +1788,130 @@ mod tests {
         assert_eq!(second["call_id"], 7);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_cannot_be_opened_stops_only_the_start_of_a_server_that_asked_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("data");
+        fs::write(&nested, "").unwrap();
+        let mut chosen = settings(&nested, 0);
+        assert!(Sink::open(&chosen, &nested, None).is_err());
+        chosen.on_failure = Resolved::preset(AuditFailure::Continue);
+        let sink = Sink::open(&chosen, &nested, None).unwrap();
+        assert!(sink.is_degraded());
+        sink.admit(false).unwrap();
+        sink.record(&audit_entry("pg_run_write")).unwrap_err();
+        repair_directory(&nested);
+        sink.record(&audit_entry("pg_run_write")).unwrap();
+        let path = nested.join("audit.jsonl");
+        assert!(lines(&path).iter().any(|line| line["dropped"] == 1));
+        assert_eq!(verify_chain(&path).unwrap(), 1);
+    }
+
+    fn write_day_old_log(path: &Path) {
+        let yesterday = (time::OffsetDateTime::now_utc() - time::Duration::hours(25))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let start = format!(
+            "{{\"v\":1,\"timestamp\":\"{yesterday}\",\"marker\":\"chain-start\",\"prev\":\"\"}}"
+        );
+        let entry = format!(
+            "{{\"v\":1,\"timestamp\":\"{yesterday}\",\"tool\":\"pg_health\",\"prev\":\"{}\"}}",
+            sha256_hex(start.as_bytes())
+        );
+        fs::write(path, format!("{start}\n{entry}\n")).unwrap();
+    }
+
+    #[test]
+    fn a_file_whose_first_line_is_a_day_old_is_closed_also_without_a_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.jsonl");
+        write_day_old_log(&path);
+        let mut chosen = settings(directory.path(), 0);
+        let rotated = || {
+            fs::read_dir(directory.path())
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("audit.jsonl."))
+                })
+        };
+        drop(Sink::open(&chosen, directory.path(), None).unwrap());
+        assert!(
+            rotated().is_none(),
+            "without a limit in days nothing closes by age"
+        );
+        chosen.keep_days = Resolved::preset(7);
+        let sink = Sink::open(&chosen, directory.path(), None).unwrap();
+        let closed = rotated().unwrap();
+        assert!(fs::read_to_string(&closed).unwrap().contains("pg_health"));
+        assert!(verify_chain(&closed).is_ok());
+        assert_eq!(lines(&path).len(), 1);
+        sink.tend().unwrap();
+        assert_eq!(lines(&path).len(), 1, "a file without a call stays open");
+        age(&closed, 8);
+        sink.tend().unwrap();
+        assert!(!closed.exists(), "the old file goes while the server runs");
+        assert_eq!(lines(&path)[1]["marker"], "pruned");
+        assert_eq!(verify_chain(&path).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_old_log_goes_with_its_checkpoint_also_while_nothing_can_be_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join("audit-default-11.jsonl");
+        fs::write(&old, "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}\n").unwrap();
+        age(&old, 8);
+        fs::write(head_path(&old), "{}").unwrap();
+        let stray = head_path(&directory.path().join("audit-default-10.jsonl"));
+        fs::write(&stray, "{}").unwrap();
+        let mut chosen = settings_for_one_writer(directory.path(), 7);
+        chosen.on_failure = Resolved::preset(AuditFailure::Continue);
+        let own = directory
+            .path()
+            .join(default_file_name(None, std::process::id()));
+        fs::create_dir(&own).unwrap();
+        let sink = Sink::open(&chosen, directory.path(), None).unwrap();
+        assert!(sink.is_degraded());
+        for gone in [&old, &head_path(&old), &stray] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
+        fs::remove_dir(&own).unwrap();
+        sink.record(&audit_entry("pg_health")).unwrap();
+        let pruned = lines(&own)
+            .into_iter()
+            .find(|line| line["marker"] == "pruned")
+            .unwrap();
+        assert_eq!(pruned["pruned"][0]["name"], "audit-default-11.jsonl");
+        assert_eq!(verify_chain(&own).unwrap(), 1);
+    }
+
     #[test]
     fn only_a_short_normalized_statement_is_kept_in_the_clear() {
         assert!(short_statement("SELECT $1").is_some());
         assert!(short_statement(&"x".repeat(SHORT_STATEMENT_CAP + 1)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_log_and_a_checkpoint_that_cannot_be_written_are_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let sink = Sink::open(&settings(directory.path(), 0), directory.path(), None).unwrap();
+        let log = directory.path().join("audit.jsonl");
+        sink.record(&audit_entry("pg_health")).unwrap();
+        assert_eq!(sink.upkeep_trouble(), None);
+        assert_eq!(sink.take_lost_file(), None);
+        fs::remove_file(&log).unwrap();
+        fs::remove_file(head_path(&log)).unwrap();
+        fs::create_dir(head_path(&log)).unwrap();
+        sink.record(&audit_entry("pg_health")).unwrap();
+        assert_eq!(sink.take_lost_file().as_deref(), Some("audit.jsonl"));
+        assert_eq!(sink.take_lost_file(), None);
+        assert!(sink.upkeep_trouble().unwrap().contains("checkpoint"));
+        fs::remove_dir(head_path(&log)).unwrap();
+        sink.record(&audit_entry("pg_health")).unwrap();
+        assert_eq!(sink.upkeep_trouble(), None);
     }
 }

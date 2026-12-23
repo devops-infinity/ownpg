@@ -4,9 +4,12 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt as _;
 
 use super::audit_writer::AuditWriter;
+use super::lock_notes::LockNotes;
 use crate::config::Settings;
 use crate::databases::Databases;
 use crate::engine::Engine;
+use crate::notices::{FILE_SWEEP, NoticeBoard, SESSION_SWEEP};
+use crate::tools::backup_lifecycle::remind_of_a_backup;
 use crate::tools::leftover_files::{SWEEP_AFTER_START, SWEEP_AGAIN, sweep_everything};
 
 const START_AGAIN_AFTER: Duration = Duration::from_secs(1);
@@ -18,13 +21,15 @@ pub(super) struct Sweeper {
     pub(super) settings: Arc<Settings>,
     pub(super) writer: AuditWriter,
     pub(super) gauge: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(super) notices: Arc<NoticeBoard>,
+    pub(super) locks: Arc<LockNotes>,
 }
 
 pub(super) fn start(sweeper: Sweeper) -> tokio::task::JoinHandle<()> {
     tokio::spawn(supervise("sweeper", move || sweeper.clone().run()))
 }
 
-async fn supervise<Work, Running>(name: &'static str, work: Work)
+pub(super) async fn supervise<Work, Running>(name: &'static str, work: Work)
 where
     Work: Fn() -> Running,
     Running: Future<Output = ()>,
@@ -47,16 +52,32 @@ impl Sweeper {
         let mut files_at = Instant::now() + SWEEP_AFTER_START;
         loop {
             tick.tick().await;
+            let mut failures = Vec::new();
             match self.engine.sweep().await {
-                Ok(0) => {}
-                Ok(swept) => {
+                Ok(swept) if swept > 0 => {
                     tracing::debug!(swept, "expired cursors and handles were released");
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "part of the sweep failed; the rest of it ran");
-                }
+                Ok(_) => {}
+                Err(error) => failures.push(error.to_string()),
             }
-            self.databases.sweep().await;
+            failures.extend(self.databases.sweep().await);
+            if failures.is_empty() {
+                self.notices.recovered(
+                    &SESSION_SWEEP,
+                    "expired cursors and transactions are released again",
+                );
+            } else {
+                self.notices.failing(
+                    SESSION_SWEEP
+                        .report(
+                            "part of the expired cursors and transactions could not be released",
+                        )
+                        .because(&failures.join("; ")),
+                );
+            }
+            self.notices.take_in_the_process_news();
+            self.locks.catch_up(&self.databases).await;
+            self.locks.look_for_gone_callers();
             self.writer
                 .record_ended(self.databases.take_ended_handles());
             if let Some(gauge) = &self.gauge {
@@ -65,13 +86,36 @@ impl Sweeper {
             }
             if files_at <= Instant::now() {
                 files_at = Instant::now() + SWEEP_AGAIN;
-                let settings = Arc::clone(&self.settings);
-                let swept = tokio::task::spawn_blocking(move || sweep_everything(&settings)).await;
+                let sweeper = self.clone();
+                let swept = tokio::task::spawn_blocking(move || sweeper.sweep_files()).await;
                 if let Err(error) = swept {
-                    tracing::warn!(%error, "the files of earlier runs could not be swept");
+                    self.notices.failing(
+                        FILE_SWEEP
+                            .report("the files of earlier runs could not be removed")
+                            .because(&error.to_string()),
+                    );
                 }
             }
         }
+    }
+}
+
+impl Sweeper {
+    fn sweep_files(&self) {
+        let left = sweep_everything(&self.settings);
+        if left.is_empty() {
+            self.notices
+                .recovered(&FILE_SWEEP, "the files of earlier runs are removed again");
+        } else {
+            self.notices.failing(
+                FILE_SWEEP
+                    .report("files of earlier runs could not be removed")
+                    .because(&left.join("; ")),
+            );
+        }
+        self.writer.tend();
+        remind_of_a_backup(&self.settings, &self.notices);
+        self.notices.refresh();
     }
 }
 

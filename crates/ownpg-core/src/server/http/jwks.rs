@@ -7,6 +7,8 @@ use ring::signature::{self, VerificationAlgorithm};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+use crate::notices::{KEY_SET, NoticeBoard};
+
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const BODY_CAP: usize = 1024 * 1024;
@@ -274,6 +276,7 @@ pub struct JwksClient {
     http: reqwest::Client,
     cache: std::sync::RwLock<Cache>,
     refreshing: Mutex<()>,
+    notices: Arc<NoticeBoard>,
 }
 
 impl std::fmt::Debug for JwksClient {
@@ -295,7 +298,7 @@ fn max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 }
 
 impl JwksClient {
-    pub fn new(url: String) -> Result<Self, JwksError> {
+    pub fn new(url: String, notices: Arc<NoticeBoard>) -> Result<Self, JwksError> {
         crate::connect::tls::ensure_tls_provider();
         super::announce_proxy("key endpoint");
         let http = reqwest::Client::builder()
@@ -315,6 +318,7 @@ impl JwksClient {
                 last_attempt: None,
             }),
             refreshing: Mutex::new(()),
+            notices,
         })
     }
 
@@ -396,7 +400,17 @@ impl JwksClient {
             };
         }
         self.store(|cache| cache.last_attempt = Some(Instant::now()));
-        let (keys, ttl) = self.fetch().await?;
+        let (keys, ttl) = self.fetch().await.inspect_err(|error| {
+            self.notices.failing(
+                KEY_SET
+                    .report("the keys that check the sign-in tokens cannot be fetched")
+                    .because(&error.to_string()),
+            );
+        })?;
+        self.notices.recovered(
+            &KEY_SET,
+            "the keys that check the sign-in tokens are fetched again",
+        );
         self.store(|cache| {
             cache.keys = Arc::new(keys);
             cache.ttl = ttl;
@@ -454,7 +468,11 @@ mod tests {
 
     #[tokio::test]
     async fn keys_past_the_stale_limit_are_not_served_while_a_refetch_is_throttled() {
-        let client = JwksClient::new("https://127.0.0.1:9/jwks.json".to_owned()).unwrap();
+        let client = JwksClient::new(
+            "https://127.0.0.1:9/jwks.json".to_owned(),
+            Arc::new(NoticeBoard::in_memory()),
+        )
+        .unwrap();
         let mut keys = HashMap::new();
         keys.insert(
             "k1".to_owned(),

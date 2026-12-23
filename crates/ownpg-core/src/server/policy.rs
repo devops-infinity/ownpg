@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::notices::{CALLER_POLICY, CALLER_POLICY_NAMES, NoticeBoard};
 use crate::tool_specs;
+use crate::watched_file::{WatchedFile, is_absent};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(86_400);
@@ -37,55 +39,81 @@ struct Usage {
     day_count: u32,
 }
 
-#[derive(Debug, Default)]
+type Rules = HashMap<String, CallerRule>;
+
+#[derive(Debug)]
 pub struct Policy {
-    rules: HashMap<String, CallerRule>,
+    rules: WatchedFile<Rules>,
     usage: Mutex<HashMap<String, Usage>>,
 }
 
+fn follow_the_names(rules: &Rules, notices: &NoticeBoard) {
+    let mut unknown: Vec<&str> = rules
+        .values()
+        .flat_map(|rule| rule.tools.iter().flatten())
+        .filter(|tool| tool_specs::spec(tool).is_none())
+        .map(String::as_str)
+        .collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    if unknown.is_empty() {
+        notices.recovered(
+            &CALLER_POLICY_NAMES,
+            "every tool that the caller policy names exists",
+        );
+    } else {
+        notices.failing(
+            CALLER_POLICY_NAMES
+                .report("the caller policy (callers.json) names a tool that does not exist")
+                .because(&unknown.join(", ")),
+        );
+    }
+}
+
+fn read_rules(path: &Path, notices: &NoticeBoard) -> Result<Option<Rules>> {
+    if is_absent(path) {
+        follow_the_names(&Rules::new(), notices);
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|source| Error::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file: PolicyFile = serde_json::from_str(&text).map_err(|error| Error::ConfigMalformed {
+        path: path.to_path_buf(),
+        line: None,
+        detail: error.to_string(),
+    })?;
+    for rule in file.callers.values() {
+        for (name, cap) in [
+            ("callsPerMinute", rule.calls_per_minute),
+            ("callsPerDay", rule.calls_per_day),
+        ] {
+            if cap == Some(0) {
+                return Err(Error::ConfigInvalid {
+                    setting: format!("callers.{name}"),
+                    value: "0".to_owned(),
+                    detail: "the budget must be at least 1".to_owned(),
+                });
+            }
+        }
+    }
+    follow_the_names(&file.callers, notices);
+    Ok(Some(file.callers))
+}
+
 impl Policy {
-    pub fn load(path: &Path) -> Result<Self> {
-        let is_absent = std::fs::symlink_metadata(path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if is_absent {
-            return Ok(Self::default());
-        }
-        let text = std::fs::read_to_string(path).map_err(|source| Error::ConfigUnreadable {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let file: PolicyFile =
-            serde_json::from_str(&text).map_err(|error| Error::ConfigMalformed {
-                path: path.to_path_buf(),
-                line: None,
-                detail: error.to_string(),
-            })?;
-        for (caller, rule) in &file.callers {
-            for tool in rule.tools.iter().flatten() {
-                if tool_specs::spec(tool).is_none() {
-                    tracing::warn!(
-                        path = %path.display(),
-                        caller,
-                        tool,
-                        "the caller policy names a tool that does not exist; the name grants nothing, and the rest of the list counts"
-                    );
-                }
-            }
-            for (name, cap) in [
-                ("callsPerMinute", rule.calls_per_minute),
-                ("callsPerDay", rule.calls_per_day),
-            ] {
-                if cap == Some(0) {
-                    return Err(Error::ConfigInvalid {
-                        setting: format!("callers.{name}"),
-                        value: "0".to_owned(),
-                        detail: "the budget must be at least 1".to_owned(),
-                    });
-                }
-            }
-        }
+    pub fn load(path: &Path, notices: Arc<NoticeBoard>) -> Result<Self> {
+        let board = Arc::clone(&notices);
         Ok(Self {
-            rules: file.callers,
+            rules: WatchedFile::open(
+                path.to_path_buf(),
+                &CALLER_POLICY,
+                "the caller policy",
+                notices,
+                move |path| read_rules(path, &board),
+                None,
+            )?,
             usage: Mutex::new(HashMap::new()),
         })
     }
@@ -93,6 +121,7 @@ impl Policy {
     #[must_use]
     pub fn permits(&self, caller: &str, tool: &str) -> bool {
         self.rules
+            .current()
             .get(caller)
             .and_then(|rule| rule.tools.as_ref())
             .is_none_or(|tools| tools.iter().any(|allowed| allowed == tool))
@@ -125,7 +154,8 @@ impl Policy {
     }
 
     fn spend(&self, caller: &str, now: Instant) -> Result<()> {
-        let Some(rule) = self.rules.get(caller) else {
+        let rules = self.rules.current();
+        let Some(rule) = rules.get(caller) else {
             return Ok(());
         };
         let mut usage = self
@@ -176,12 +206,39 @@ fn window(start: &mut Option<Instant>, call_count: &mut u32, now: Instant, lengt
 mod tests {
     use super::*;
 
+    fn load(path: &Path) -> Result<Policy> {
+        Policy::load(path, Arc::new(NoticeBoard::in_memory()))
+    }
+
     fn policy(callers: &str) -> Policy {
-        let file: PolicyFile = serde_json::from_str(callers).expect("valid policy");
-        Policy {
-            rules: file.callers,
-            usage: Mutex::new(HashMap::new()),
-        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("callers.json");
+        std::fs::write(&path, callers).unwrap();
+        load(&path).unwrap()
+    }
+
+    #[test]
+    fn an_edit_of_the_policy_counts_at_the_next_call_and_a_broken_one_opens_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("callers.json");
+        std::fs::write(
+            &path,
+            r#"{"callers": {"reader": {"tools": ["pg_health"]}}}"#,
+        )
+        .unwrap();
+        let policy = load(&path).unwrap();
+        assert!(!policy.permits("reader", "pg_delete"));
+        std::fs::write(
+            &path,
+            r#"{"callers": {"reader": {"tools": ["pg_delete"]}}}"#,
+        )
+        .unwrap();
+        assert!(policy.permits("reader", "pg_delete"));
+        assert!(!policy.permits("reader", "pg_health"));
+        std::fs::write(&path, r#"{"callers": {"reader": "#).unwrap();
+        assert!(!policy.permits("reader", "pg_health"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!policy.permits("reader", "pg_health"));
     }
 
     #[cfg(unix)]
@@ -189,13 +246,13 @@ mod tests {
     fn a_policy_that_cannot_be_reached_stops_the_start() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("callers.json");
-        assert!(Policy::load(&path).unwrap().rules.is_empty());
+        assert!(load(&path).unwrap().rules.current().is_empty());
         std::os::unix::fs::symlink(directory.path().join("gone.json"), &path).unwrap();
-        let refused = Policy::load(&path).unwrap_err();
+        let refused = load(&path).unwrap_err();
         assert_eq!(refused.id().as_str(), "config.unreadable");
         let behind_a_file = directory.path().join("file");
         std::fs::write(&behind_a_file, "x").unwrap();
-        assert!(Policy::load(&behind_a_file.join("callers.json")).is_err());
+        assert!(load(&behind_a_file.join("callers.json")).is_err());
     }
 
     #[test]
@@ -257,7 +314,7 @@ mod tests {
             r#"{"callers": {"reader": {"tools": ["pg_nope", "pg_health"]}, "nobody": {"tools": ["pg_nope"]}}}"#,
         )
         .unwrap();
-        let policy = Policy::load(&path).unwrap();
+        let policy = load(&path).unwrap();
         assert!(policy.permits("reader", "pg_health"));
         assert!(!policy.permits("reader", "pg_delete"));
         assert!(!policy.permits("nobody", "pg_health"));

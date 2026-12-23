@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ring::hmac;
@@ -10,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Slot, TTL_SECONDS};
 use crate::config::profile::{create_private_directory, write_private};
+use crate::notices::{MovedAside, NoticeBoard, RUN_ONCE_DAMAGED, RUN_ONCE_FILE, move_aside};
 
 const FOLDER: &str = "run-once";
 const KEY_BYTES: usize = 32;
@@ -51,7 +51,7 @@ pub(super) struct Journal {
     key_path: PathBuf,
     lock_path: PathBuf,
     key: OnceLock<hmac::Key>,
-    has_warned: AtomicBool,
+    notices: Arc<NoticeBoard>,
 }
 
 #[derive(Default)]
@@ -104,7 +104,7 @@ fn owner_only(options: &mut std::fs::OpenOptions) {
 }
 
 impl Journal {
-    pub(super) fn new(data_dir: &Path, target: &str) -> Self {
+    pub(super) fn new(data_dir: &Path, target: &str, notices: Arc<NoticeBoard>) -> Self {
         let folder = data_dir.join(FOLDER);
         let named = |ending: &str| folder.join(format!("{target}.{ending}"));
         Self {
@@ -113,18 +113,25 @@ impl Journal {
             lock_path: named("lock"),
             folder,
             key: OnceLock::new(),
-            has_warned: AtomicBool::new(false),
+            notices,
         }
     }
 
-    fn warn_once(&self, error: &std::io::Error) {
-        if !self.has_warned.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                %error,
-                path = %self.path.display(),
-                "the run_once_key values cannot be kept on the disk, so a restart forgets them"
-            );
-        }
+    fn note_unwritten(&self, error: &std::io::Error) {
+        self.notices.failing(
+            RUN_ONCE_FILE
+                .report(
+                    "the run_once_key values cannot be kept on the disk, so a restart forgets them",
+                )
+                .because(&error.to_string()),
+        );
+    }
+
+    fn note_written(&self) {
+        self.notices.recovered(
+            &RUN_ONCE_FILE,
+            "the run_once_key values are kept on the disk again",
+        );
     }
 
     fn lock(&self, wait: Duration) -> std::io::Result<std::fs::File> {
@@ -150,14 +157,12 @@ impl Journal {
     }
 
     fn move_aside(&self, now: u64) {
-        let aside = self.path.with_extension(format!("damaged-{now}"));
-        match std::fs::rename(&self.path, &aside) {
-            Ok(()) => tracing::warn!(
-                path = %aside.display(),
-                "the file of the run_once_key values was damaged; it was moved aside, and every line that could be read is kept"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => self.warn_once(&error),
+        let moved = move_aside(&self.path, now);
+        if moved != MovedAside::Gone {
+            self.notices.happened(RUN_ONCE_DAMAGED.report(&format!(
+                "the file of the run_once_key values was damaged and {}; every line that could be read still counts",
+                moved.describe(&self.path)
+            )));
         }
     }
 
@@ -165,9 +170,11 @@ impl Journal {
         if let Some(key) = self.key.get() {
             return Ok(key);
         }
-        let stored = std::fs::read(&self.key_path)
-            .ok()
-            .filter(|bytes| bytes.len() == KEY_BYTES);
+        let stored = match std::fs::read(&self.key_path) {
+            Ok(bytes) => Some(bytes).filter(|bytes| bytes.len() == KEY_BYTES),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let bytes = match stored {
             Some(bytes) => bytes,
             None => {
@@ -260,9 +267,16 @@ impl Journal {
         canonical: &str,
         now: u64,
     ) -> Option<(JournalLine, bool)> {
-        self.try_claim(slot, canonical, now)
-            .inspect_err(|error| self.warn_once(error))
-            .unwrap_or_default()
+        match self.try_claim(slot, canonical, now) {
+            Ok(known) => {
+                self.note_written();
+                known
+            }
+            Err(error) => {
+                self.note_unwritten(&error);
+                None
+            }
+        }
     }
 
     pub(super) fn settle(
@@ -284,7 +298,7 @@ impl Journal {
             self.append(&line, false)
         });
         if let Err(error) = written {
-            self.warn_once(&error);
+            self.note_unwritten(&error);
         }
     }
 }

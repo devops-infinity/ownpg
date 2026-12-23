@@ -487,6 +487,30 @@ async fn read_registry(call: &Call, schema: &str) -> Result<BTreeMap<String, Reg
     Ok(registry)
 }
 
+async fn older_form_note(call: &Call, schema: &str) -> Option<String> {
+    let older = match crate::server::saved_tables::older_tables(call.engine()).await {
+        Ok(tables) => tables,
+        Err(error) => {
+            return Some(format!(
+                "whether {REGISTRY_TABLE} has the form of an earlier release could not be read: {error}"
+            ));
+        }
+    };
+    let is_older = older
+        .iter()
+        .any(|(found, table)| found == schema && table == REGISTRY_TABLE);
+    is_older.then(|| {
+        format!(
+            "{schema}.{REGISTRY_TABLE} has the form of an earlier release: every version counts as run in one transaction, and pg_migration_apply and pg_migration_undo need the new form; {}",
+            if call.settings().mode.value.allows_writes() {
+                "this server could not move it at its start, and pg_doctor says why"
+            } else {
+                "this server only reads, so start OwnPG once in a mode that writes, and it moves the table on its own"
+            }
+        )
+    })
+}
+
 pub fn migration_status(call: Call, args: MigrationStatusArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = migration_directory(&args.directory)?;
@@ -513,6 +537,9 @@ pub fn migration_status(call: Call, args: MigrationStatusArgs) -> BoxFuture<'sta
             notes.push(format!(
                 "{hidden} older version(s) are counted and not listed, applied ones first"
             ));
+        }
+        if registry_exists {
+            notes.extend(older_form_note(&call, &schema).await);
         }
         if !registry_exists {
             notes.push(format!(
@@ -1307,19 +1334,22 @@ async fn claim_approval(
     check_claimed(claimed.rows_affected, approval.id, approval.subject)
 }
 
-async fn return_approval(call: &Call, schema: &str, approval: Claim<'_>) {
+async fn return_approval(call: &Call, schema: &str, approval: Claim<'_>) -> Option<String> {
     let sql = format!(
         "UPDATE {} SET state = 'approved' WHERE id = {} AND state = 'consumed'",
         approvals_table(schema),
         quote_literal(approval.id)
     );
-    if let Err(error) = call
+    let returned = call
         .engine()
         .run_write(&sql, call.caps(0), &call.principal, None, false)
-        .await
-    {
-        tracing::warn!(%error, approval = approval.id, "the approval of a failed file could not be given back");
-    }
+        .await;
+    returned.err().map(|error| {
+        format!(
+            "The approval `{}` counts as used although nothing ran, because it could not be given back ({error}); ask for a new one with pg_approval.",
+            approval.id
+        )
+    })
 }
 
 fn after_earlier_statements(error: Error, file: &str, done_count: usize) -> Error {
@@ -1357,11 +1387,9 @@ async fn indexes_left_by(
     schema: &str,
     content: &SqlFile,
     earlier_unfinished: &[String],
-) -> Vec<String> {
-    let found = crate::engine::outside_the_call(unfinished_indexes(call, schema)).await;
-    found
-        .inspect_err(|error| tracing::debug!(%error, "the unfinished indexes could not be read"))
-        .unwrap_or_default()
+) -> Result<Vec<String>> {
+    let found = crate::engine::outside_the_call(unfinished_indexes(call, schema)).await?;
+    Ok(found
         .into_iter()
         .filter(|name| {
             !earlier_unfinished.contains(name)
@@ -1370,7 +1398,7 @@ async fn indexes_left_by(
                     .iter()
                     .any(|statement| statement.contains(name.as_str()))
         })
-        .collect()
+        .collect())
 }
 
 fn as_values(calls: impl IntoIterator<Item = Option<TypedCall>>) -> Vec<serde_json::Value> {
@@ -1467,17 +1495,29 @@ async fn run_outside(
             .run_write_with(statement, caps, principal, None, true, step.timeout)
             .await;
         if let Err(error) = ran {
-            if let Some(approval) = step.approval.filter(|_| done_count == 0) {
-                crate::engine::outside_the_call(return_approval(call, schema, approval)).await;
-            }
-            let unfinished = indexes_left_by(call, schema, step.content, &before).await;
-            return Err(partial_run_failure(
-                call,
-                step,
-                guard.shown(error),
-                done_count,
-                &unfinished,
-            ));
+            let kept_approval = match step.approval.filter(|_| done_count == 0) {
+                Some(approval) => {
+                    crate::engine::outside_the_call(return_approval(call, schema, approval)).await
+                }
+                None => None,
+            };
+            let (unfinished, unread) = match indexes_left_by(call, schema, step.content, &before)
+                .await
+            {
+                Ok(names) => (names, None),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!(
+                        "Whether PostgreSQL left an invalid index behind could not be read ({error}); pg_indexes_health shows it."
+                    )),
+                ),
+            };
+            let failure =
+                partial_run_failure(call, step, guard.shown(error), done_count, &unfinished);
+            return Err([kept_approval, unread]
+                .into_iter()
+                .flatten()
+                .fold(failure, ToolFailure::with_note));
         }
     }
     crate::engine::outside_the_call(async {
@@ -1628,7 +1668,15 @@ async fn note_unfinished_indexes(
     content: &SqlFile,
     answer: &mut ApplyResult,
 ) {
-    let unfinished = indexes_left_by(call, schema, content, &[]).await;
+    let unfinished = match indexes_left_by(call, schema, content, &[]).await {
+        Ok(names) => names,
+        Err(error) => {
+            answer.notes.push(format!(
+                "whether an index of the file is invalid could not be read ({error}); pg_indexes_health shows it"
+            ));
+            return;
+        }
+    };
     let file_indexes: Vec<&String> = unfinished
         .iter()
         .filter(|name| {

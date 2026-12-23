@@ -94,6 +94,7 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
         return;
     };
     let rig = rig(&scratch).await;
+    let is_fifteen = scratch.major().await >= 15;
     let listed_targets = rig.client.list_tools(None).await.unwrap();
     let names: Vec<&str> = listed_targets
         .tools
@@ -224,7 +225,7 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
     .await;
     rig.ok(
         "pg_constraint",
-        json!({"operation": "add", "table": "orders", "name": "orders_note_unique", "kind": "unique", "columns": ["note"], "nulls_not_distinct": true}),
+        json!({"operation": "add", "table": "orders", "name": "orders_note_unique", "kind": "unique", "columns": ["note"], "nulls_not_distinct": is_fifteen}),
     )
     .await;
     let drop_constraint = rig
@@ -284,7 +285,7 @@ async fn the_ddl_tools_build_a_schema_end_to_end() {
 
     rig.ok(
         "pg_view",
-        json!({"operation": "create", "name": "open_orders", "query": "SELECT id, total FROM orders WHERE status = 'new'", "security_invoker": true}),
+        json!({"operation": "create", "name": "open_orders", "query": "SELECT id, total FROM orders WHERE status = 'new'", "security_invoker": is_fifteen}),
     )
     .await;
     rig.ok(

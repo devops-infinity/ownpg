@@ -959,7 +959,7 @@ fn a_pipe_is_never_wrapped_also_when_the_shell_exports_a_width() {
     for words in [
         &["doctor"][..],
         &["--help"],
-        &["serve"],
+        &["--quiet", "serve"],
         &["serve", "--databse", "app"],
     ] {
         assert_eq!(run(words, Some("50")), run(words, None), "{words:?}");
@@ -1517,4 +1517,147 @@ fn a_role_the_policy_refuses_exits_with_the_refused_class() {
         .assert()
         .code(4)
         .stderr(predicate::str::contains("code: role.refused"));
+}
+
+fn talk(
+    command: &mut std::process::Command,
+    requests: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    use std::io::{BufRead, Write};
+    command.stdin(std::process::Stdio::piped());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::null());
+    let mut child = command.spawn().expect("the server starts");
+    let mut stdin = child.stdin.take().expect("a stdin");
+    let mut lines = std::io::BufReader::new(child.stdout.take().expect("a stdout")).lines();
+    let mut answers = Vec::new();
+    for request in requests {
+        writeln!(stdin, "{request}").expect("the request is sent");
+        stdin.flush().expect("the request is sent");
+        while request.get("id").is_some() {
+            let line = lines.next().expect("an answer").expect("a line");
+            let answer: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            if answer.get("id") == request.get("id") {
+                answers.push(answer);
+                break;
+            }
+        }
+    }
+    drop(stdin);
+    child.wait().expect("the server exits");
+    answers
+}
+
+fn opening_and_one_call() -> [serde_json::Value; 3] {
+    [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "pg_run_query", "arguments": {"sql": "SELECT 1"}}}),
+    ]
+}
+
+#[test]
+fn a_client_always_gets_an_answer_that_names_the_fault_of_the_start() {
+    let home = Home::new();
+    let broken = home.directory.path().join("broken.toml");
+    std::fs::write(&broken, "[profiles.app\n").expect("the file is written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let broken = format!("--config={}", broken.display());
+    let unwritable = home.directory.path().join("in-the-way");
+    std::fs::write(&unwritable, "a file").expect("the file is written");
+    let log_file = format!("--log-file={}", unwritable.join("ownpg.log").display());
+    let unreachable = ["serve", "-d", "app", "--host", "127.0.0.1", "--port", "1"];
+    for (words, code, fix) in [
+        (vec!["serve"], "database.missing", "OWNPG_DATABASE"),
+        (
+            vec!["serve", "--a-flag-of-an-older-version"],
+            "argument.invalid",
+            "ownpg serve --help",
+        ),
+        (
+            vec!["serve", "-d", "app", "--tools", "nonsense"],
+            "config.invalid",
+            "--tools",
+        ),
+        (
+            vec![broken.as_str(), "serve"],
+            "config.malformed",
+            "config init",
+        ),
+        (unreachable.to_vec(), "connect.failed", "127.0.0.1:1"),
+        (
+            [&[log_file.as_str()], unreachable.as_slice()].concat(),
+            "connect.failed",
+            "127.0.0.1:1",
+        ),
+    ] {
+        let mut command = program();
+        home.apply_std(&mut command);
+        command.args(&words);
+        let answers = talk(&mut command, &opening_and_one_call());
+        let opened = answers[0]["result"]["instructions"].as_str().unwrap();
+        assert!(
+            opened.starts_with("OwnPG cannot work yet: "),
+            "{words:?}: {opened}"
+        );
+        assert_eq!(
+            opened.matches("OwnPG cannot work yet").count(),
+            1,
+            "{words:?}: {opened}"
+        );
+        assert!(
+            opened.contains(code) && opened.contains(fix),
+            "{words:?}: {opened}"
+        );
+        let called = &answers[1]["result"];
+        assert_eq!(called["isError"], true, "{words:?}: {called}");
+        let failure = &called["structuredContent"];
+        assert_eq!(failure["code"], code, "{words:?}: {failure}");
+        assert!(
+            failure["remedy"].as_str().unwrap().contains(fix),
+            "{failure}"
+        );
+        assert_eq!(
+            failure["problems"]
+                .to_string()
+                .contains("log_file.unwritten"),
+            words.contains(&log_file.as_str()),
+            "{failure}"
+        );
+    }
+}
+
+#[test]
+fn doctor_keeps_what_failed_with_its_count_and_its_version_also_in_json() {
+    let home = Home::new();
+    let words = ["-d", "app", "--host", "127.0.0.1", "--port", "1"];
+    let mut command = program();
+    home.apply_std(&mut command);
+    command.arg("serve").args(words);
+    let talked = talk(&mut command, &opening_and_one_call());
+    let answer = at_home(&home, &["doctor", "--format", "json"])
+        .args(words)
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let verdict: serde_json::Value = serde_json::from_slice(&answer).expect("json report");
+    let problem = &verdict["problems"][0];
+    let called = &talked[1]["result"]["structuredContent"];
+    assert_eq!(called["problems"][0]["code"], problem["code"], "{called}");
+    assert!(called.get("notes").is_none(), "said once: {called}");
+    assert_eq!(problem["code"], "database.unreachable", "{verdict}");
+    assert_eq!(problem["level"], "failed");
+    assert_eq!(problem["version"], env!("CARGO_PKG_VERSION"));
+    assert!(problem["count"].as_u64().unwrap() >= 1);
+    at_home(&home, &["doctor"])
+        .args(words)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("database.unreachable (failed)"));
 }

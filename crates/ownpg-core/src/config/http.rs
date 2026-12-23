@@ -11,7 +11,6 @@ use crate::error::Result;
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8765";
 pub const DEFAULT_BODY_CAP: usize = 1024 * 1024;
-pub const DEFAULT_RATE_LIMIT: u32 = 300;
 pub const DEFAULT_SHUTDOWN: Duration = Duration::from_secs(10);
 pub const DEFAULT_POOL_SIZE: u32 = 4;
 pub const MAX_POOL_SIZE: u32 = 64;
@@ -54,6 +53,12 @@ impl std::fmt::Display for AuthMode {
     }
 }
 
+fn is_given<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpEntry {
@@ -67,8 +72,14 @@ pub struct HttpEntry {
     pub allowed_origins: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_cap_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limit_per_minute: Option<u32>,
+    #[serde(
+        rename = "rate_limit_per_minute",
+        default,
+        skip_serializing,
+        deserialize_with = "is_given"
+    )]
+    #[schemars(skip)]
+    pub names_removed_request_limit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_older_client_sessions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,7 +142,6 @@ pub struct HttpSettings {
     pub allowed_hosts: Resolved<Vec<String>>,
     pub allowed_origins: Resolved<Vec<String>>,
     pub body_cap: Resolved<usize>,
-    pub rate_limit_per_minute: Resolved<u32>,
     pub allow_older_client_sessions: Resolved<bool>,
     pub shutdown: Resolved<Duration>,
     pub pool_size: Resolved<u32>,
@@ -294,7 +304,6 @@ struct HttpBindingValues {
 
 struct HttpCapValues {
     body_cap: Resolved<usize>,
-    rate_limit_per_minute: Resolved<u32>,
     allow_older_client_sessions: Resolved<bool>,
     shutdown: Resolved<Duration>,
     pool_size: Resolved<u32>,
@@ -423,12 +432,6 @@ fn resolve_http_caps(env: &Environment, http_entry: &HttpEntry) -> Result<HttpCa
             "the body cap must be at least 1024 bytes",
         ));
     }
-    let rate_limit_per_minute = pick(
-        None,
-        env_u32(env, "OWNPG_RATE_LIMIT_PER_MINUTE")?,
-        http_entry.rate_limit_per_minute,
-    )
-    .unwrap_or_else(|| Resolved::preset(DEFAULT_RATE_LIMIT));
     let allow_older_client_sessions = pick(
         None,
         env_bool(env, "OWNPG_OLDER_CLIENT_SESSIONS")?,
@@ -453,7 +456,6 @@ fn resolve_http_caps(env: &Environment, http_entry: &HttpEntry) -> Result<HttpCa
     }
     Ok(HttpCapValues {
         body_cap,
-        rate_limit_per_minute,
         allow_older_client_sessions,
         shutdown,
         pool_size,
@@ -600,7 +602,6 @@ pub fn resolve_http(
     } = resolve_http_bindings(http_flags, env, &http_entry)?;
     let HttpCapValues {
         body_cap,
-        rate_limit_per_minute,
         allow_older_client_sessions,
         shutdown,
         pool_size,
@@ -659,7 +660,6 @@ pub fn resolve_http(
         allowed_hosts,
         allowed_origins,
         body_cap,
-        rate_limit_per_minute,
         allow_older_client_sessions,
         shutdown,
         pool_size,
@@ -761,7 +761,6 @@ mod tests {
         assert_eq!(settings.public_url.value, "http://127.0.0.1:8765/mcp");
         assert_eq!(settings.auth, AuthSettings::None);
         assert_eq!(settings.body_cap.value, DEFAULT_BODY_CAP);
-        assert_eq!(settings.rate_limit_per_minute.value, DEFAULT_RATE_LIMIT);
         assert!(!settings.allow_older_client_sessions.value);
         assert!(
             settings
@@ -789,11 +788,7 @@ mod tests {
             enabled: true,
             ..HttpFlags::default()
         };
-        for name in [
-            "OWNPG_RATE_LIMIT_PER_MINUTE",
-            "OWNPG_MAX_CONNECTIONS",
-            "OWNPG_POOL_SIZE",
-        ] {
+        for name in ["OWNPG_MAX_CONNECTIONS", "OWNPG_POOL_SIZE"] {
             let error = resolve_http(
                 &http_flags,
                 &env(&[(name, "4294967296")]),

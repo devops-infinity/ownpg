@@ -3,7 +3,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 
-async fn there_and_back(rig: &Rig, tool: &str, arguments: Value) -> Value {
+pub(crate) async fn there_and_back(rig: &Rig, tool: &str, arguments: Value) -> Value {
     let answer = rig.changed(tool, arguments).await;
     rig.undo(&answer).await;
     answer
@@ -448,6 +448,10 @@ async fn a_setting_that_is_written_and_not_loaded_says_so_and_both_privileges_ar
     let Some(scratch) = support::scratch().await else {
         return;
     };
+    if scratch.major().await < 15 {
+        eprintln!("rights on a parameter came with PostgreSQL 15; this test is skipped");
+        return;
+    }
     let role = format!("{}_keeper", scratch.database);
     let client = scratch.client().await;
     scratch.at_the_end(format!("DROP ROLE IF EXISTS {role}"));
@@ -852,6 +856,12 @@ async fn a_changed_collation_version_is_recorded_by_an_alter_with_only_the_name(
     let Some(scratch) = support::scratch().await else {
         return;
     };
+    if scratch.major().await < 15 {
+        eprintln!(
+            "the collation version of a database came with PostgreSQL 15; this test is skipped"
+        );
+        return;
+    }
     let rig = plain(&scratch).await;
     let alter = json!({"operation": "alter", "name": scratch.database});
     let current = rig.failed("pg_database", alter.clone()).await;
@@ -917,5 +927,61 @@ async fn a_template_and_a_publication_for_all_tables_run_without_a_question() {
         everything["notes"].to_string().contains("every schema"),
         "{everything}"
     );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a superuser on a throwaway server"]
+async fn a_server_file_is_read_with_the_right_of_the_role_and_outside_masking() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let rig = plain(&scratch).await;
+    rig.done(
+        "pg_masking_rules_set",
+        json!({"columns": [{"column": "email", "strategy": "redact"}], "confirm": true}),
+    )
+    .await;
+    for (sql, expected) in [
+        ("SELECT pg_read_file('PG_VERSION') AS content", "1"),
+        (
+            "SELECT encode(pg_read_binary_file('PG_VERSION'), 'escape')",
+            "1",
+        ),
+        ("SELECT count(*) > 5 FROM pg_ls_dir('.')", "t"),
+        ("SELECT (pg_stat_file('PG_VERSION')).size > 0", "t"),
+        ("SELECT count(*) > 0 FROM pg_ls_waldir()", "t"),
+        ("SELECT count(*) >= 0 FROM pg_ls_tmpdir()", "t"),
+        ("SELECT count(*) >= 0 FROM pg_ls_archive_statusdir()", "t"),
+        ("SELECT count(*) >= 0 FROM pg_ls_logicalsnapdir()", "t"),
+        ("SELECT count(*) >= 0 FROM pg_ls_logicalmapdir()", "t"),
+    ] {
+        if sql.contains("pg_ls_logical") && scratch.major().await < 15 {
+            continue;
+        }
+        let answer = rig.done("pg_run_query", json!({ "sql": sql })).await;
+        let cell = answer["rows"][0][0].to_string();
+        assert!(
+            cell.contains(expected) || (expected == "t" && cell == "true"),
+            "{sql}: {answer}"
+        );
+    }
+    let listed = rig
+        .done(
+            "pg_run_query",
+            json!({"sql": "SELECT * FROM pg_ls_dir('.') AS entry ORDER BY 1"}),
+        )
+        .await;
+    assert!(
+        listed["rows"].to_string().contains("PG_VERSION"),
+        "{listed}"
+    );
+    for sql in [
+        "SELECT lo_import('PG_VERSION')",
+        "SELECT pg_file_write('x', 'y', false)",
+    ] {
+        let refused = rig.failed("pg_run_query", json!({ "sql": sql })).await;
+        assert_eq!(refused["code"], "statement.refused", "{refused}");
+    }
     rig.finish().await;
 }

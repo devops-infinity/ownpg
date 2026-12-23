@@ -328,19 +328,17 @@ async fn move_rows(
     Ok(())
 }
 
-async fn drop_empty_schema(target_call: &Call, schema: &str) {
+async fn drop_empty_schema(target_call: &Call, schema: &str) -> Result<(), Error> {
     let sql = format!("DROP SCHEMA {}", quote_identifier(schema));
-    let dropped = crate::engine::outside_the_call(target_call.engine().run_write(
+    crate::engine::outside_the_call(target_call.engine().run_write(
         &sql,
         target_call.caps(1),
         &target_call.principal,
         None,
         false,
     ))
-    .await;
-    if let Err(error) = dropped {
-        tracing::debug!(%error, "the empty schema of a failed copy is still there");
-    }
+    .await
+    .map(drop)
 }
 
 async fn copy_into_target(
@@ -352,10 +350,19 @@ async fn copy_into_target(
     let target_call = new_database::call_in_database(call, &plan.target).await?;
     let has_new_schema = new_database::create_missing_schema(&target_call, &plan.schema).await?;
     let filled = copy_into_schema(call, &target_call, plan, args, decision).await;
-    if filled.is_err() && has_new_schema {
-        drop_empty_schema(&target_call, &plan.schema).await;
+    let Err(failure) = filled else {
+        return Ok(has_new_schema);
+    };
+    if !has_new_schema {
+        return Err(failure);
     }
-    filled.map(|()| has_new_schema)
+    Err(match drop_empty_schema(&target_call, &plan.schema).await {
+        Ok(()) => failure,
+        Err(error) => failure.with_changes_left().with_note(format!(
+            "The schema `{}` that this call made in `{}` is still there, because it could not be dropped ({error}). Look what it holds, and drop it with pg_schema.",
+            plan.schema, plan.target
+        )),
+    })
 }
 
 async fn copy_into_schema(

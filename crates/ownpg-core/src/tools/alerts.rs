@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
@@ -8,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use super::catalog;
 use super::{Call, Outcome, Route, ToolOutput, route};
 use crate::error::{Error, Result};
+use crate::notices::{ALERT_RULES, NoticeBoard};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
+use crate::watched_file::WatchedFile;
 
 const ALERTS_DESCRIPTION: &str = "Evaluate the alert rules stored in alerts.json in the data directory against live metrics from this database: replication_lag_bytes (the role-aware replay lag, the receive-to-replay gap on a standby and the largest sent-to-replayed gap across standbys on a primary), active_connections (client backends), idle_in_transaction (sessions holding a transaction open while idle), and longest_transaction_seconds. A rule fires when its metric is greater than its above value. The report carries every rule that fires with its value, and the count that stays clear. A missing rules file means zero rules.";
 
@@ -94,6 +97,40 @@ impl AlertReport {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StoredRules {
+    rules: Vec<AlertRule>,
+    note: String,
+}
+
+pub(crate) fn watch_rules(
+    data_dir: &Path,
+    notices: Arc<NoticeBoard>,
+) -> Result<WatchedFile<StoredRules>> {
+    WatchedFile::open(
+        data_dir.join(RULES_FILE),
+        &ALERT_RULES,
+        "the alert rules",
+        notices,
+        |path| {
+            Ok(Some(match read_rules(path)? {
+                Some(rules) => StoredRules {
+                    rules,
+                    note: String::new(),
+                },
+                None => StoredRules {
+                    rules: Vec::new(),
+                    note: format!("no alert rules at {}", path.display()),
+                },
+            }))
+        },
+        Some(|error| StoredRules {
+            rules: Vec::new(),
+            note: format!("no alert rule counts: {error}"),
+        }),
+    )
+}
+
 fn read_rules(path: &Path) -> Result<Option<Vec<AlertRule>>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -156,13 +193,10 @@ fn evaluate(
 
 pub fn alerts(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let path = call.settings().paths.data_dir.join(RULES_FILE);
-        let (rules, note) = match read_rules(&path)? {
-            Some(rules) => (rules, String::new()),
-            None => (Vec::new(), format!("no alert rules at {}", path.display())),
-        };
+        let stored = call.context.alert_rules.current();
+        let StoredRules { rules, note } = stored.as_ref();
         let metrics = metrics(&call).await?;
-        let (firing_rules, clear, unknown_rules) = evaluate(&rules, &metrics);
+        let (firing_rules, clear, unknown_rules) = evaluate(rules, &metrics);
         let payload = AlertReport {
             rule_count: rules.len() as u64,
             firing_rules,
@@ -170,7 +204,7 @@ pub fn alerts(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Ou
             unknown_rules,
             metrics,
         };
-        let text = payload.render(&note);
+        let text = payload.render(note);
         Ok(ToolOutput::structured(&payload, text)?.into())
     })
 }

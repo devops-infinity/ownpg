@@ -18,6 +18,7 @@ pub mod ddl;
 mod folder_permissions;
 pub mod foreign;
 pub mod health;
+pub(crate) mod held_locks;
 pub mod host;
 pub(crate) mod leftover_files;
 mod lifecycle_checks;
@@ -64,8 +65,10 @@ use crate::config::{MAX_ROW_CAP, ResultText, Settings};
 use crate::databases::Databases;
 use crate::engine::Engine;
 use crate::error::Error;
+use crate::notices::{NoticeBoard, NoticeCall, Problem};
 use crate::shape::{Caps, ResultSet};
 use crate::tool_specs::{TargetLevel, ToolSpec};
+use crate::watched_file::WatchedFile;
 
 pub const LIST_CAP: usize = 200;
 
@@ -77,6 +80,9 @@ pub struct Context {
     pub audit: Arc<Sink>,
     pub gate: Arc<confirm::Gate>,
     pub policy: Arc<crate::server::policy::Policy>,
+    pub notices: Arc<NoticeBoard>,
+    pub masking: Arc<WatchedFile<masking::StoredRules>>,
+    pub alert_rules: Arc<WatchedFile<alerts::StoredRules>>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +139,7 @@ impl Call {
             name: self.principal.clone(),
             kind: crate::identity::PrincipalKind::Local,
             scopes: self.scopes.clone(),
+            session: None,
         }
     }
 
@@ -214,6 +221,126 @@ pub struct ToolOutput {
     pub text: String,
     pub structured: serde_json::Value,
     pub facts: AuditFacts,
+    pub remarks: Vec<Remark>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remark {
+    pub note: String,
+    pub next_call: Option<NoticeCall>,
+    pub problem: Option<Box<Problem>>,
+}
+
+impl Remark {
+    #[must_use]
+    pub fn new(note: impl Into<String>) -> Self {
+        Self {
+            note: note.into(),
+            next_call: None,
+            problem: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_next_call(mut self, call: NoticeCall) -> Self {
+        self.next_call = Some(call);
+        self
+    }
+
+    #[must_use]
+    pub fn beside_its_error(problem: Problem) -> Self {
+        Self {
+            note: String::new(),
+            ..Self::from(problem)
+        }
+    }
+
+    #[must_use]
+    pub fn offering_only(mut self, may_call: &dyn Fn(&ToolSpec) -> bool) -> Self {
+        self.next_call = self
+            .next_call
+            .filter(|call| crate::tool_specs::spec(&call.tool).is_some_and(may_call));
+        if let Some(problem) = &mut self.problem {
+            problem.next_call.clone_from(&self.next_call);
+        }
+        self
+    }
+}
+
+impl From<Problem> for Remark {
+    fn from(problem: Problem) -> Self {
+        Self {
+            note: problem.line(),
+            next_call: problem.next_call.clone(),
+            problem: Some(Box::new(problem)),
+        }
+    }
+}
+
+const NOTES: &str = "notes";
+const NEXT_CALLS: &str = "nextCalls";
+const PROBLEMS: &str = "problems";
+
+fn append_to(fields: &mut JsonObject, name: &str, item: serde_json::Value) {
+    let list = fields
+        .entry(name.to_owned())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if let Some(items) = list.as_array_mut() {
+        items.push(item);
+    }
+}
+
+pub(crate) fn add_remarks_to_fields(fields: &mut JsonObject, remarks: &[Remark]) {
+    for remark in remarks {
+        if !remark.note.is_empty() {
+            append_to(
+                fields,
+                NOTES,
+                serde_json::Value::String(crate::shape::sanitize(&remark.note)),
+            );
+        }
+        if let Some(call) = &remark.next_call {
+            append_to(fields, NEXT_CALLS, serde_json::json!(call));
+        }
+        if let Some(problem) = &remark.problem {
+            append_to(fields, PROBLEMS, serde_json::json!(problem));
+        }
+    }
+}
+
+pub(crate) fn add_remarks(call_result: &mut CallToolResult, remarks: &[Remark]) {
+    if remarks.is_empty() {
+        return;
+    }
+    if let Some(serde_json::Value::Object(fields)) = &mut call_result.structured_content {
+        add_remarks_to_fields(fields, remarks);
+    }
+    let shown = call_result
+        .content
+        .iter()
+        .find_map(|block| block.as_text().map(|text| text.text.clone()));
+    if let Some(mut text) = shown {
+        for remark in remarks {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if !remark.note.is_empty() {
+                text.push_str(&format!(
+                    "note: {}\n",
+                    crate::shape::escape_cell(&crate::shape::sanitize(&remark.note))
+                ));
+            }
+            if let Some(call) = &remark.next_call {
+                text.push_str(&format!(
+                    "next: {} {} ({})\n",
+                    call.tool,
+                    serde_json::Value::Object(call.arguments.clone()),
+                    call.reason
+                ));
+            }
+        }
+        call_result.content = vec![ContentBlock::text(text)];
+    }
 }
 
 fn sanitize_strings(node: &mut serde_json::Value) {
@@ -230,17 +357,23 @@ fn sanitize_strings(node: &mut serde_json::Value) {
 }
 
 impl ToolOutput {
+    #[track_caller]
     pub fn structured<T: Serialize>(payload: &T, text: String) -> Result<Self, ToolFailure> {
-        let mut structured = serde_json::to_value(payload).map_err(|error| {
-            ToolFailure::from(Error::ProtocolFailed {
-                detail: format!("the result could not be serialized: {error}"),
-            })
-        })?;
+        let mut structured = match serde_json::to_value(payload) {
+            Ok(structured) => structured,
+            Err(error) => {
+                crate::notices::note_internal_error_here();
+                return Err(ToolFailure::from(Error::ProtocolFailed {
+                    detail: format!("the result could not be serialized: {error}"),
+                }));
+            }
+        };
         sanitize_strings(&mut structured);
         Ok(Self {
             text: crate::shape::sanitize(&text),
             structured,
             facts: AuditFacts::default(),
+            remarks: Vec::new(),
         })
     }
 
@@ -258,6 +391,7 @@ impl ToolOutput {
         };
         let mut call_result = CallToolResult::structured(self.structured);
         call_result.content = vec![ContentBlock::text(text)];
+        add_remarks(&mut call_result, &self.remarks);
         call_result
     }
 }
@@ -342,6 +476,7 @@ pub struct FailureParts {
     pub guide: Option<String>,
     pub notes: Vec<String>,
     pub has_changes_left: bool,
+    pub remarks: Vec<Remark>,
 }
 
 impl ToolFailure {
@@ -425,6 +560,17 @@ impl ToolFailure {
     pub fn with_next_calls(mut self, calls: Vec<serde_json::Value>) -> Self {
         self.0.next_calls = calls;
         self
+    }
+
+    #[must_use]
+    pub fn with_remarks(mut self, remarks: impl IntoIterator<Item = Remark>) -> Self {
+        self.0.remarks.extend(remarks);
+        self
+    }
+
+    #[must_use]
+    pub fn remarks(&self) -> &[Remark] {
+        &self.0.remarks
     }
 
     #[must_use]
@@ -524,6 +670,7 @@ impl ToolFailure {
         let mut call_result =
             CallToolResult::structured_error(serde_json::Value::Object(structured));
         call_result.content = vec![ContentBlock::text(text)];
+        add_remarks(&mut call_result, &self.0.remarks);
         call_result
     }
 }
@@ -537,6 +684,7 @@ impl From<Error> for ToolFailure {
             guide: None,
             notes: Vec::new(),
             has_changes_left: false,
+            remarks: Vec::new(),
         }))
     }
 }
@@ -622,6 +770,31 @@ const SCHEMA_TEXT: (&str, &str) = (
     "The schema to work in; empty is the default one.",
 );
 
+fn with_remark_fields(output_schema: &JsonObject) -> Arc<JsonObject> {
+    let mut schema = output_schema.clone();
+    let properties = schema
+        .entry("properties".to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(properties) = properties.as_object_mut() {
+        properties.entry(NOTES.to_owned()).or_insert_with(|| {
+            serde_json::json!({
+                "type": "array", "items": { "type": "string" },
+                "description": "What to know about this answer, or about work of this caller that failed or was cut off."
+            })
+        });
+        properties.entry(NEXT_CALLS.to_owned()).or_insert_with(
+            || serde_json::json!({ "type": "array", "items": { "type": "object" } }),
+        );
+        properties.entry(PROBLEMS.to_owned()).or_insert_with(|| {
+            serde_json::json!({
+                "type": "array", "items": { "type": "object" },
+                "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy."
+            })
+        });
+    }
+    Arc::new(schema)
+}
+
 fn shared_arguments(spec: &ToolSpec) -> Vec<(&'static str, &'static str)> {
     let mut arguments = Vec::new();
     if !spec.is_read_only {
@@ -670,7 +843,7 @@ where
     }
     let tool = Tool::new(spec.name, description, input_schema)
         .with_title(spec.title)
-        .with_raw_output_schema(schema_for_output::<O>())
+        .with_raw_output_schema(with_remark_fields(&schema_for_output::<O>()))
         .with_annotations(spec.annotations());
     let brief = brief::brief(spec, &tool);
     let does_ask = tool
@@ -780,6 +953,7 @@ mod tests {
                 "rows": [], "row_count": rows, "truncated": cursor.is_some(), "cursor": cursor
             }),
             facts: AuditFacts::default(),
+            remarks: Vec::new(),
         }
     }
 
@@ -886,6 +1060,28 @@ mod tests {
             );
         }
         assert_eq!(routes.len(), crate::tool_specs::TOOLS.len());
+    }
+
+    #[test]
+    fn every_changing_tool_can_say_what_it_changed_and_every_tool_can_add_a_note() {
+        let mut silent = Vec::new();
+        for route in all_routes().unwrap() {
+            let schema = serde_json::json!(route.tool.output_schema);
+            assert_eq!(
+                schema["properties"]["notes"]["type"], "array",
+                "{}",
+                route.spec.name
+            );
+            assert_eq!(
+                schema["properties"]["nextCalls"]["type"], "array",
+                "{}",
+                route.spec.name
+            );
+            if !route.spec.is_read_only && !schema.to_string().contains("\"changed\":") {
+                silent.push(route.spec.name);
+            }
+        }
+        assert!(silent.is_empty(), "{silent:?}");
     }
 
     #[test]

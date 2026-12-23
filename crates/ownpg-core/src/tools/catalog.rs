@@ -127,13 +127,20 @@ pub async fn resolve_relation(
     })
 }
 
+#[track_caller]
 pub fn read_column<'a, T: tokio_postgres::types::FromSql<'a>>(
     row: &'a Row,
     index: usize,
 ) -> Result<T> {
-    row.try_get(index).map_err(|error| Error::ProtocolFailed {
-        detail: format!("catalog column {index} could not be read: {error}"),
-    })
+    match row.try_get(index) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            crate::notices::note_internal_error_here();
+            Err(Error::ProtocolFailed {
+                detail: format!("catalog column {index} could not be read: {error}"),
+            })
+        }
+    }
 }
 
 fn relation_missing(argument: &str, name: &str) -> Error {

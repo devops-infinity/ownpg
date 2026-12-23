@@ -988,6 +988,7 @@ async fn a_missing_privilege_is_answered_with_its_name_and_the_statement() {
         .unwrap();
     let rig = plain(&scratch).await;
     let parameter = "log_parameter_max_length";
+    let has_parameter_rights = scratch.major().await >= 15;
     assert_missing(
         &rig,
         "pg_schema",
@@ -1003,8 +1004,16 @@ async fn a_missing_privilege_is_answered_with_its_name_and_the_statement() {
         &rig,
         "pg_configure",
         json!({"operation": "set", "parameter": parameter, "parameter_value": "1"}),
-        "ALTER SYSTEM on the parameter",
-        &format!("GRANT ALTER SYSTEM ON PARAMETER \"{parameter}\" TO \"{role}\""),
+        if has_parameter_rights {
+            "ALTER SYSTEM on the parameter"
+        } else {
+            "SUPERUSER attribute"
+        },
+        &if has_parameter_rights {
+            format!("GRANT ALTER SYSTEM ON PARAMETER \"{parameter}\" TO \"{role}\"")
+        } else {
+            format!("ALTER ROLE \"{role}\" SUPERUSER")
+        },
     )
     .await;
     assert_missing(
@@ -1019,8 +1028,16 @@ async fn a_missing_privilege_is_answered_with_its_name_and_the_statement() {
         &rig,
         "pg_configure",
         json!({"operation": "set", "target": "database", "parameter": parameter, "parameter_value": "1"}),
-        "SET on the parameter",
-        &format!("GRANT SET ON PARAMETER \"{parameter}\" TO \"{role}\""),
+        if has_parameter_rights {
+            "SET on the parameter"
+        } else {
+            "SUPERUSER attribute"
+        },
+        &if has_parameter_rights {
+            format!("GRANT SET ON PARAMETER \"{parameter}\" TO \"{role}\"")
+        } else {
+            format!("ALTER ROLE \"{role}\" SUPERUSER")
+        },
     )
     .await;
     assert_missing(
@@ -1060,6 +1077,7 @@ async fn a_role_without_privileges_learns_which_one_it_lacks() {
         .await;
     assert_eq!(who["rows"][0][0], role.as_str());
     let new_database = scratch.other_database("denied");
+    let has_parameter_rights = scratch.major().await >= 15;
     for (tool, arguments, right, statement) in [
         (
             "pg_database",
@@ -1085,8 +1103,18 @@ async fn a_role_without_privileges_learns_which_one_it_lacks() {
         (
             "pg_configure",
             json!({"operation": "set", "parameter": "log_parameter_max_length", "parameter_value": "1"}),
-            "ALTER SYSTEM on the parameter".to_owned(),
-            format!("GRANT ALTER SYSTEM ON PARAMETER \"log_parameter_max_length\" TO \"{role}\""),
+            if has_parameter_rights {
+                "ALTER SYSTEM on the parameter".to_owned()
+            } else {
+                "SUPERUSER attribute".to_owned()
+            },
+            if has_parameter_rights {
+                format!(
+                    "GRANT ALTER SYSTEM ON PARAMETER \"log_parameter_max_length\" TO \"{role}\""
+                )
+            } else {
+                format!("ALTER ROLE \"{role}\" SUPERUSER")
+            },
         ),
         (
             "pg_configure",

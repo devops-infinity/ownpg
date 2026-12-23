@@ -155,12 +155,6 @@ hash_comment_lines() {
 	awk 'FNR == 1 && /^#!/ { next } /^[[:space:]]*#/ { printf "%s:%d:%s\n", FILENAME, FNR, $0 }' "${files[@]}"
 }
 
-sweep_stale_install_temps() {
-	local directory="$1" bin="$2"
-	[[ -d "$directory" ]] || return 0
-	find "$directory" -maxdepth 1 -type f \( -name ".$bin.??????" -o -name ".$bin.exe.??????" \) -mmin +1440 -delete
-}
-
 isolate_home() {
 	local new_home="$1" real_home="$HOME"
 	export HOME="$new_home"

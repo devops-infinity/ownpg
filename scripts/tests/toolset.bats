@@ -143,33 +143,245 @@ setup() {
 	[ "$output" = "skipped" ]
 }
 
-@test "sweep_stale_install_temps deletes day-old install temp files and keeps everything else" {
-	mkdir bin
-	touch -t 202001010000 bin/.ownpg.abc123 bin/.ownpg.exe.def456 bin/.ownpg.toolong7 bin/ownpg
-	touch bin/.ownpg.fresh1
-	run bash -c 'source scripts/tasks/lib.sh; sweep_stale_install_temps bin ownpg'
-	[ "$status" -eq 0 ]
-	[ ! -e bin/.ownpg.abc123 ]
-	[ ! -e bin/.ownpg.exe.def456 ]
-	[ -e bin/.ownpg.fresh1 ]
-	[ -e bin/.ownpg.toolong7 ]
-	[ -e bin/ownpg ]
-}
-
-@test "sweep_stale_install_temps does nothing when the install directory does not exist" {
-	run bash -c 'source scripts/tasks/lib.sh; sweep_stale_install_temps missing-dir ownpg'
-	[ "$status" -eq 0 ]
-}
-
 @test "install.sh --prune-only drops stale build folders and keeps the rehearsed release files" {
-	cp "$REPO_ROOT/scripts/tasks/install.sh" scripts/tasks/install.sh
+	cp "$REPO_ROOT/scripts/tasks/install.sh" "$REPO_ROOT/scripts/tasks/install-lib.sh" scripts/tasks/
 	mkdir -p target/distrib target/abandoned
 	touch target/distrib/sha256.sum target/abandoned/file
 	touch -t 202001010000 target/distrib/sha256.sum target/abandoned/file target/distrib target/abandoned
-	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" bash scripts/tasks/install.sh --prune-only
+	mkdir -p "$BATS_TEST_TMPDIR/stubs"
+	printf '#!/bin/sh\nexit "${NO_CARGO:-0}"\n' >"$BATS_TEST_TMPDIR/stubs/pgrep"
+	chmod +x "$BATS_TEST_TMPDIR/stubs/pgrep"
+	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" PATH="$BATS_TEST_TMPDIR/stubs:$PATH" bash scripts/tasks/install.sh --prune-only
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"a cargo process is running, so the prune is skipped this time"* ]]
+	[ -e target/abandoned ]
+	run env -u CARGO_TARGET_DIR HOME="$BATS_TEST_TMPDIR" PATH="$BATS_TEST_TMPDIR/stubs:$PATH" NO_CARGO=1 bash scripts/tasks/install.sh --prune-only
 	[ "$status" -eq 0 ]
 	[ -f target/distrib/sha256.sum ]
 	[ ! -e target/abandoned ]
+}
+
+install_sandbox() {
+	local tool
+	cp "$REPO_ROOT"/scripts/tasks/{install,setup,install-lib}.sh "$REPO_ROOT/scripts/tasks/fetch-release.py" scripts/tasks/
+	cp "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/rust-toolchain.toml" .
+	export HOME="$BATS_TEST_TMPDIR/home" CARGO_HOME="$BATS_TEST_TMPDIR/home/.cargo" CALLS="$BATS_TEST_TMPDIR/calls" SHELL=/bin/bash
+	unset XDG_DATA_HOME XDG_CONFIG_HOME CARGO_TARGET_DIR CARGO_BUILD_TARGET CARGO_INSTALL_ROOT LIBCLANG_PATH PROCESSOR_IDENTIFIER
+	MACHINE="$BATS_TEST_TMPDIR/machine"
+	mkdir -p "$HOME" "$MACHINE"
+	: >"$CALLS"
+	for tool in awk bash cat chmod cmp cp cut date dirname du env find git grep head jq ln mkdir mktemp mv python3 rm rmdir sed sleep sort tail tr; do
+		ln -s "$(type -aP "$tool" | grep -v '/devkit-guard/' | head -1)" "$MACHINE/$tool"
+	done
+	stub uname 'case "$1" in -m) echo "${CPU:-x86_64}" ;; *) echo "${SYSTEM:-Linux}" ;; esac'
+	stub sysctl 'echo "${TRANSLATED:-0}"'
+	stub ldd 'echo "${LDD:-ldd (Ubuntu GLIBC 2.43-2ubuntu2.8) 2.43}"'
+	stub pgrep 'exit 1'
+	stub cc 'exit 0'
+	mkdir -p "$MACHINE/llvm/clang/21/include"
+	touch "$MACHINE/llvm/libclang.so" "$MACHINE/llvm/clang/21/include/stdbool.h"
+	stub llvm-config 'echo "${0%/*}/llvm"'
+	stub xcode-select 'exit 0'
+	stub rustc 'printf "host: %s\nrelease: 1.100.1\n" "${HOST:-x86_64-unknown-linux-gnu}"'
+	stub cargo 'echo "cargo $*" >>"$CALLS"
+case "$1" in
+metadata) printf "{\"target_directory\":\"%s\"}\n" "$PWD/target" ;;
+build)
+	[ -z "${BUILD_FAILS:-}" ] || exit 101
+	mkdir -p target/release
+	cp "$PROGRAM" target/release/ownpg
+	;;
+esac'
+	PROGRAM="$BATS_TEST_TMPDIR/program"
+	export PROGRAM
+	program 5.0.0 "$PROGRAM"
+}
+
+stub() {
+	printf '#!/bin/sh\n%s\n' "$2" >"$MACHINE/$1"
+	chmod +x "$MACHINE/$1"
+}
+
+program() {
+	local answer="echo 'OwnPG $1 (commit abc)'"
+	mkdir -p "$(dirname -- "$2")"
+	cat >"$2" <<STUB
+#!/bin/sh
+case "\$1 \$2" in
+"--version ") ${3:-$answer} ;;
+"skill auto-install") printf '{\n  "auto_install": "%s"\n}\n' "\${SKILL:-on}" ;;
+*) echo "ownpg \$*" >>"\$CALLS"; echo "help for \$*" ;;
+esac
+STUB
+	chmod +x "$2"
+}
+
+install_run() {
+	PATH="$MACHINE" run "$BASH" scripts/tasks/install.sh "$@"
+}
+
+@test "install.sh builds this checkout, installs it, and adds the skill, the completions, and the manual page" {
+	install_sandbox
+	mkdir -p "$HOME/.local/share/ownpg/man" "$HOME/.local/share/ownpg/completions"
+	touch "$HOME/.local/share/ownpg/man/ownpg.1" "$HOME/.local/share/ownpg/completions/_ownpg" "$HOME/.local/share/ownpg/audit"
+	install_run
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"this machine is Linux on x86_64 with glibc 2.43, with Rust 1.100.1; building ownpg "*" from this checkout and installing it in $HOME/.local/bin"* ]]
+	[ "$("$HOME/.local/bin/ownpg" --version)" = "OwnPG 5.0.0 (commit abc)" ]
+	grep -qx 'cargo build --release --locked --color=never -p ownpg' "$CALLS"
+	grep -qx 'ownpg skill install --to auto' "$CALLS"
+	[ "$(cat "$HOME/.local/share/man/man1/ownpg.1")" = "help for man" ]
+	[ "$(cat "$HOME/.local/share/bash-completion/completions/ownpg")" = "help for completions bash" ]
+	[ ! -e "$HOME/.local/share/ownpg/man" ]
+	[ ! -e "$HOME/.local/share/ownpg/completions" ]
+	[ -e "$HOME/.local/share/ownpg/audit" ]
+	[[ "$output" == *"$HOME/.local/bin is not on PATH; add this line to $HOME/.bashrc: export PATH=\"$HOME/.local/bin:\$PATH\""* ]]
+	[[ "$output" == *"no running server uses an old ownpg"* ]]
+	install_run
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"in place of the same version"* ]]
+	[[ "$output" == *"is already at $HOME/.local/bin/ownpg, so that file was left as it is"* ]]
+}
+
+@test "install.sh leaves a running server alone and names it with the way to load the new program" {
+	install_sandbox
+	local folder="$HOME/.local/bin" tool server is_alive=0
+	for tool in ps readlink; do
+		ln -s "$(type -aP "$tool" | head -1)" "$MACHINE/$tool"
+	done
+	mkdir -p "$folder"
+	cp "$BASH" "$folder/ownpg"
+	printf 'while :; do sleep 0.1; done\n' >"$folder/serve"
+	(cd "$folder" && exec "$folder/ownpg" serve) >/dev/null 2>&1 3>&- &
+	server=$!
+	sleep 0.5
+	stub pgrep "case \"\$*\" in *ownpg) echo $server ;; *) exit 1 ;; esac"
+	install_run --skip-setup
+	kill -0 "$server" && is_alive=1
+	kill -9 "$server"
+	[ "$status" -eq 0 ]
+	[ "$is_alive" -eq 1 ]
+	[ "$("$folder/ownpg" --version)" = "OwnPG 5.0.0 (commit abc)" ]
+	[[ "$output" == *"process $server still serves with the old ownpg "*", over stdio, since 20"*"; it was not stopped"* ]]
+	[[ "$output" == *"each open session loads the new ownpg with /mcp, or by starting a new session"* ]]
+}
+
+@test "install.sh names what it finds on each system and what it will do, and --dry-run changes nothing" {
+	install_sandbox
+	local machine
+	while IFS='|' read -r SYSTEM CPU TRANSLATED LDD HOST machine; do
+		export SYSTEM CPU TRANSLATED LDD HOST
+		install_run --dry-run
+		[ "$status" -eq 0 ] || { echo "$machine: $output" && return 1; }
+		[[ "$output" == *"this machine is $machine, with Rust 1.100.1; building"* ]] || { echo "$machine: $output" && return 1; }
+		[[ "$output" == *"action: build and install"* ]]
+	done <<'MACHINES'
+Linux|aarch64|0|ldd (GNU libc) 2.36|aarch64-unknown-linux-gnu|Linux on arm64 with glibc 2.36
+Linux|x86_64|0|musl libc (x86_64)|x86_64-alpine-linux-musl|Linux on x86_64 with musl
+Darwin|arm64|0||aarch64-apple-darwin|macOS on arm64
+Darwin|x86_64|0||x86_64-apple-darwin|macOS on x86_64
+Darwin|x86_64|1||aarch64-apple-darwin|macOS on arm64 (this shell runs under Rosetta)
+MINGW64_NT-10.0|x86_64|0||x86_64-pc-windows-msvc|Windows on x86_64
+MACHINES
+	[ ! -e "$HOME/.local" ]
+	[ ! -e target ]
+	run ! grep -q '^cargo build' "$CALLS"
+}
+
+@test "install.sh on Windows without Rust names the command that installs OwnPG there" {
+	install_sandbox
+	rm "$MACHINE/cargo"
+	SYSTEM=MINGW64_NT-10.0 install_run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"this machine is Windows on x86_64, and it has no Rust toolchain; install the released OwnPG with: npm install -g @devops-infinity/ownpg"* ]]
+}
+
+@test "install.sh takes the released file when this machine cannot build, and says a step back in the same line" {
+	install_sandbox
+	cat >scripts/tasks/fetch-release.py <<'FETCH'
+import os, shutil, sys
+words = sys.argv[1:]
+value = lambda name: words[words.index(name) + 1]
+print(" ".join(words), file=open(os.environ["CALLS"], "a"))
+if words[0] == "find":
+    print("5.0.0", value("--target"))
+else:
+    target = os.path.join(value("--folder"), "ownpg")
+    shutil.copy(os.environ["PROGRAM"], target)
+    print(target)
+FETCH
+	program 6.0.0 "$HOME/.local/bin/ownpg"
+	rm "$MACHINE/cc"
+	install_run --skip-setup
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"[PLAN] this machine is Linux on x86_64 with glibc 2.43, and it lacks what the build needs: a C compiler; installing the released ownpg 5.0.0 for x86_64-unknown-linux-gnu in $HOME/.local/bin, in place of 6.0.0, which is newer, so this is a step back"* ]]
+	[ "$("$HOME/.local/bin/ownpg" --version)" = "OwnPG 5.0.0 (commit abc)" ]
+	grep -q '^find --releases https://github.com/devops-infinity/ownpg-releases/releases --program ownpg --version .* --glibc 2.43 --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl$' "$CALLS"
+	grep -q "^get .* --target x86_64-unknown-linux-gnu --public-key $TEST_REPO/minisign.pub --folder " "$CALLS"
+	run ! grep -q '^cargo build' "$CALLS"
+	rm "$MACHINE/cargo"
+	SYSTEM=Darwin CPU=x86_64 TRANSLATED=1 install_run --check
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"it has no Rust toolchain; installing the released ownpg 5.0.0 for aarch64-apple-darwin"* ]]
+	[[ "$output" == *"action: download and install 5.0.0 for aarch64-apple-darwin"* ]]
+	install_run --debug
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"--debug needs a build"* ]]
+}
+
+@test "install.sh keeps the old program when the build fails or the new one does not start" {
+	install_sandbox
+	program 4.0.0 "$HOME/.local/bin/ownpg"
+	BUILD_FAILS=1 install_run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the build failed, so $HOME/.local/bin/ownpg was left as it was"* ]]
+	program 5.0.0 "$PROGRAM" 'exit 3'
+	install_run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"the new binary does not run, so $HOME/.local/bin/ownpg was left as it was"* ]]
+	program 5.0.0 "$PROGRAM" 'case "$0" in *.new.*) echo OwnPG 5.0.0 ;; *) exit 1 ;; esac'
+	install_run
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"so the old one is back"* ]]
+	[ "$("$HOME/.local/bin/ownpg" --version)" = "OwnPG 4.0.0 (commit abc)" ]
+	[ "$(ls -A "$HOME/.local/bin")" = "ownpg" ]
+}
+
+@test "install.sh leaves the skill alone when auto-install is off, and other copies when a folder was chosen" {
+	install_sandbox
+	program 1.0.0 "$CARGO_HOME/bin/ownpg"
+	SKILL=off install_run --dir "$BATS_TEST_TMPDIR/chosen"
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"left $CARGO_HOME/bin/ownpg alone"* ]]
+	[ -e "$CARGO_HOME/bin/ownpg" ]
+	run ! grep -q '^ownpg skill install' "$CALLS"
+	stub brew 'case "$1" in list) exit 0 ;; --prefix) echo /none ;; *) echo "brew $*" >>"$CALLS" ;; esac'
+	install_run --keep-brew
+	[[ "$output" == *"keeping the Homebrew ownpg formula"* ]]
+	install_run
+	[ "$status" -eq 0 ]
+	grep -qx 'brew uninstall ownpg' "$CALLS"
+	grep -qx 'cargo uninstall ownpg' "$CALLS"
+}
+
+@test "install.sh runs the gate only with --gate" {
+	install_sandbox
+	printf '#!/bin/sh\necho gate >>"$CALLS"\n' >scripts/tasks/verify.sh
+	install_run --skip-gate
+	run ! grep -qx gate "$CALLS"
+	install_run --gate
+	[ "$status" -eq 0 ]
+	grep -qx gate "$CALLS"
+}
+
+@test "install.sh names the command that finishes a stopped install and keeps the old program" {
+	install_sandbox
+	program 4.0.0 "$HOME/.local/bin/ownpg"
+	stub cargo 'case "$1" in metadata) ;; *) kill -TERM "$PPID" ;; esac'
+	install_run --skip-setup
+	[ "$status" -eq 143 ]
+	[[ "$output" == *"interrupted during: build; to finish the install, run: $TEST_REPO/scripts/install.sh -- --skip-setup"* ]]
+	[ "$("$HOME/.local/bin/ownpg" --version)" = "OwnPG 4.0.0 (commit abc)" ]
 }
 
 @test "isolate_home moves HOME and keeps the machine's rustup and cargo folders" {

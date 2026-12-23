@@ -401,12 +401,31 @@ pub(crate) fn extension(call: &Call, args: &ExtensionArgs, before: &JsonObject) 
 }
 
 pub(crate) async fn publication_before(call: &Call, args: &PublicationArgs) -> JsonObject {
+    let tables = |filter: &str| {
+        format!(
+            "(SELECT pg_catalog.jsonb_agg(pg_catalog.format('%I.%I', n.nspname, c.relname) ORDER BY 1) FROM pg_catalog.pg_publication_rel r \
+             JOIN pg_catalog.pg_class c ON c.oid = r.prrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE r.prpubid = p.oid{filter})"
+        )
+    };
+    let table_fields = if call
+        .engine()
+        .features()
+        .supports_publication_of_all_sequences()
+    {
+        format!(
+            "'for_all_sequences', p.puballsequences, 'tables', {}, 'except_tables', {}",
+            tables(" AND NOT r.prexcept"),
+            tables(" AND r.prexcept")
+        )
+    } else {
+        format!("'tables', {}", tables(""))
+    };
     read_state(
         call,
         &format!(
             "SELECT pg_catalog.jsonb_build_object('for_all_tables', p.puballtables, 'owner', pg_catalog.pg_get_userbyid(p.pubowner), 'root', p.pubviaroot, \
              'publish', pg_catalog.concat_ws(', ', CASE WHEN p.pubinsert THEN 'insert' END, CASE WHEN p.pubupdate THEN 'update' END, CASE WHEN p.pubdelete THEN 'delete' END, CASE WHEN p.pubtruncate THEN 'truncate' END), \
-             'tables', (SELECT pg_catalog.jsonb_agg(pg_catalog.format('%I.%I', n.nspname, c.relname) ORDER BY 1) FROM pg_catalog.pg_publication_rel r JOIN pg_catalog.pg_class c ON c.oid = r.prrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE r.prpubid = p.oid))::text \
+             {table_fields})::text \
              FROM pg_catalog.pg_publication p WHERE p.pubname = {}",
             quote_literal(&args.name)
         ),
@@ -456,6 +475,24 @@ pub(crate) fn publication(call: &Call, args: &PublicationArgs, before: &JsonObje
             json!({"operation": "create", "name": "SUBSCRIPTION_NAME", "connection": "host=HOST dbname=DATABASE user=USER", "publications": [name], "database": "THE_OTHER_DATABASE"}),
             "receive its changes in another database",
         )),
+        PublicationOperation::SetAll => AddedReport::new(
+            format!("the publication `{name}` publishes everything that this call names now"),
+            there(name, true),
+            undo_with(
+                tool_call(
+                    json!({
+                        "operation": "set_all", "for_all_tables": is_on(before, "for_all_tables"),
+                        "for_all_sequences": is_on(before, "for_all_sequences"),
+                        "except_tables": text_list(before, "except_tables"),
+                    }),
+                    "publishes what it published before",
+                )
+                .filter(|_| is_on(before, "for_all_tables") || is_on(before, "for_all_sequences")),
+                "set what it published before; a publication that was empty is dropped and made again",
+            ),
+        )
+        .note(refresh)
+        .note(stops),
         PublicationOperation::AddTables => AddedReport::new(
             format!("added {} to the publication `{name}`", args.tables.join(", ")),
             there(name, true),
@@ -525,6 +562,8 @@ pub(crate) fn publication(call: &Call, args: &PublicationArgs, before: &JsonObje
                 tool_call(
                     json!({
                         "operation": "create", "for_all_tables": is_on(before, "for_all_tables"),
+                        "for_all_sequences": is_on(before, "for_all_sequences"),
+                        "except_tables": text_list(before, "except_tables"),
                         "tables": text_list(before, "tables"), "publish": field(before, "publish"),
                         "publish_via_partition_root": if is_on(before, "root") { "on" } else { "" },
                     }),

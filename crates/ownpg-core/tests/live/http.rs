@@ -178,7 +178,7 @@ async fn the_endpoint_answers_calls_and_enforces_the_transport_rules() {
         .batch_execute("CREATE SCHEMA app; CREATE TABLE app.t (id int)")
         .await
         .unwrap();
-    let remote = remote(&scratch, None, &[("OWNPG_RATE_LIMIT_PER_MINUTE", "60")]).await;
+    let remote = remote(&scratch, None, &[]).await;
 
     let live = remote
         .client
@@ -345,29 +345,10 @@ async fn the_endpoint_answers_calls_and_enforces_the_transport_rules() {
     assert_eq!(document["resource_name"], "OwnPG");
     assert_eq!(document["authorization_servers"], Value::Null);
 
-    let mut last = 200;
-    let mut retry_after = None;
-    let mut throttled = Value::Null;
-    for _ in 0..300 {
-        let (status, body, headers) = remote.call_tool("pg_health", None).await;
-        last = status;
-        if status == 429 {
-            retry_after = headers
-                .get("retry-after")
-                .and_then(|header| header.to_str().ok())
-                .and_then(|header| header.parse::<u64>().ok());
-            throttled = body;
-            break;
-        }
+    for _ in 0..400 {
+        let (status, body, _) = remote.call_tool("pg_health", None).await;
+        assert_eq!(status, 200, "no request is refused for its number: {body}");
     }
-    assert_eq!(last, 429);
-    assert!(retry_after.is_some_and(|seconds| seconds >= 1));
-    assert_eq!(throttled["jsonrpc"], "2.0", "{throttled}");
-    assert_eq!(throttled["error"]["code"], http::RATE_LIMITED_CODE);
-    assert_eq!(
-        throttled["error"]["data"]["retry_after_seconds"].as_u64(),
-        retry_after
-    );
     remote.finish().await;
 }
 
@@ -382,7 +363,7 @@ async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
         .batch_execute("CREATE SCHEMA app; CREATE TABLE app.t (id int)")
         .await
         .unwrap();
-    let remote = remote(&scratch, None, &[("OWNPG_RATE_LIMIT_PER_MINUTE", "60")]).await;
+    let remote = remote(&scratch, None, &[]).await;
     let base = &remote.base_url;
 
     let listed: Value = remote
@@ -525,7 +506,6 @@ async fn every_refusal_of_rest_is_a_problem_body_with_its_own_status() {
         &[
             ("OWNPG_BEARER_TOKENS", tokens.as_str()),
             ("OWNPG_BODY_CAP_BYTES", "2048"),
-            ("OWNPG_RATE_LIMIT_PER_MINUTE", "6"),
         ],
     )
     .await;
@@ -561,10 +541,15 @@ async fn every_refusal_of_rest_is_a_problem_body_with_its_own_status() {
     let large = json!({"sql": "x".repeat(4096)});
     let (status, code, _) = request(post(&read).json(&large)).await;
     assert_eq!((status, code.as_str()), (413, "request.too_large"));
-    for _ in 0..6 {
-        let _ = post(&read).body("{").send().await.unwrap();
+    let mut last = (401, String::new(), headers);
+    for _ in 0..1_000 {
+        let guess = remote.client.get(format!("{base}/metrics"));
+        last = request(guess.bearer_auth("wrong-token-0123456789")).await;
+        if last.0 == 429 {
+            break;
+        }
     }
-    let (status, code, headers) = request(post(&read).json(&json!({"sql": "SELECT 1"}))).await;
+    let (status, code, headers) = last;
     assert_eq!((status, code.as_str()), (429, "rate.limited"));
     assert!(headers.contains_key("retry-after"));
     remote.finish().await;
@@ -1038,10 +1023,7 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
     let remote = remote(
         &scratch,
         Some(AuthMode::Bearer),
-        &[
-            ("OWNPG_BEARER_TOKENS", tokens.as_str()),
-            ("OWNPG_RATE_LIMIT_PER_MINUTE", "60"),
-        ],
+        &[("OWNPG_BEARER_TOKENS", tokens.as_str())],
     )
     .await;
 
@@ -1212,7 +1194,7 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
     );
 
     let mut last = 401;
-    for _ in 0..70 {
+    for _ in 0..1_000 {
         let (status, _, _) = remote
             .call_tool("pg_health", Some("wrong-token-0123456789"))
             .await;
@@ -1222,6 +1204,8 @@ async fn bearer_tokens_gate_the_endpoint_and_bind_a_mode() {
         }
     }
     assert_eq!(last, 429, "guessing tokens is not throttled");
+    let (status, body, _) = remote.call_tool("pg_health", Some(TOKEN_READ)).await;
+    assert_eq!(status, 200, "a good token still works: {body}");
     remote.finish().await;
 }
 
@@ -1240,10 +1224,7 @@ async fn a_read_scoped_token_cannot_use_explain_analyze_to_run_a_write() {
     let remote = remote(
         &scratch,
         Some(AuthMode::Bearer),
-        &[
-            ("OWNPG_BEARER_TOKENS", tokens.as_str()),
-            ("OWNPG_RATE_LIMIT_PER_MINUTE", "60"),
-        ],
+        &[("OWNPG_BEARER_TOKENS", tokens.as_str())],
     )
     .await;
 
@@ -1297,7 +1278,7 @@ async fn guess_until_throttled(remote: &HttpRig, forwarded: &str) -> (u16, u16) 
     let body = remote.call_body("pg_health", json!({}));
     let mut first = None;
     let mut last = 401;
-    for _ in 0..70 {
+    for _ in 0..1_000 {
         let http_response = remote
             .post(&body)
             .header("Mcp-Name", "pg_health")
@@ -1333,7 +1314,6 @@ async fn forwarded_addresses_count_only_behind_a_trusted_proxy() {
         &[
             ("OWNPG_BEARER_TOKENS", tokens.as_str()),
             ("OWNPG_TRUSTED_PROXIES", "127.0.0.1"),
-            ("OWNPG_RATE_LIMIT_PER_MINUTE", "60"),
         ],
     )
     .await;
@@ -1353,10 +1333,7 @@ async fn forwarded_addresses_count_only_behind_a_trusted_proxy() {
     let exposed = remote(
         &scratch,
         Some(AuthMode::Bearer),
-        &[
-            ("OWNPG_BEARER_TOKENS", tokens.as_str()),
-            ("OWNPG_RATE_LIMIT_PER_MINUTE", "60"),
-        ],
+        &[("OWNPG_BEARER_TOKENS", tokens.as_str())],
     )
     .await;
     assert_eq!(
@@ -1756,5 +1733,71 @@ async fn readiness_recovers_after_the_database_drops_every_connection() {
         .unwrap()
         .get(0);
     assert!(reopened >= 2, "{reopened}");
+    remote.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_the_opening_and_every_caller_hear_of_an_open_problem_without_its_folder() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let remote = remote(&scratch, None, &[]).await;
+    let folder = scratch.paths.data_dir.display().to_string();
+    std::fs::write(scratch.paths.data_dir.join("callers.json"), "{ not json").unwrap();
+    let (_, body, _) = remote.call_tool("pg_health", None).await;
+    let answer = &result_of(&body)["structuredContent"];
+    assert_eq!(
+        answer["problems"][0]["code"], "caller_policy.unreadable",
+        "{answer}"
+    );
+    assert_eq!(answer["problems"][0]["level"], "damaged", "{answer}");
+    assert!(!answer.to_string().contains(&folder), "{answer}");
+    let ready = remote
+        .client
+        .get(format!("{}/healthz/ready", remote.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), 200);
+    assert_eq!(
+        ready.text().await.unwrap(),
+        "ready; open problems: caller_policy.unreadable (damaged); pg_doctor says more"
+    );
+    let discover = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "server/discover",
+        "params": { "_meta": {
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}
+    });
+    let opened: Value = serde_json::from_str(
+        &remote
+            .post(&discover)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let instructions = result_of(&opened)["instructions"].as_str().unwrap();
+    assert!(
+        instructions.starts_with("OwnPG has open problems. Tell the user"),
+        "{instructions}"
+    );
+    let (_, body, _) = remote.call_tool("pg_health", None).await;
+    assert_eq!(
+        result_of(&body)["structuredContent"]["problems"][0]["code"],
+        "caller_policy.unreadable",
+        "a damaged part is told once more in a new session: {body}"
+    );
+    let (_, body, _) = remote.call_tool("pg_health", None).await;
+    assert!(
+        result_of(&body)["structuredContent"]
+            .get("problems")
+            .is_none(),
+        "{body}"
+    );
     remote.finish().await;
 }

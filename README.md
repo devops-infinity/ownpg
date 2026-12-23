@@ -53,12 +53,13 @@ OwnPG is actively developed. Releases use semantic versioning, and [CHANGELOG.md
 - Every SQL statement goes through PostgreSQL's own parser and is classified before it reaches the server. A statement the mode does not allow is refused, and a call carrying more than one statement is refused too.
 - What drops or destroys something runs only after a confirmation: a `DROP`, a `TRUNCATE`, an `UPDATE` or `DELETE` with no narrowing `WHERE` clause, an `ALTER TABLE` that drops or rewrites a column, disables row level security, or no longer forces it on the owner, and a `DO` block or a `CALL` outside an open transaction, because nobody can see before what its body does. Everything else runs at once. [docs/tools.md](https://github.com/devops-infinity/ownpg/blob/main/docs/tools.md#what-asks-for-a-confirmation) names every case.
 - PostgreSQL has the last word. When the role lacks a privilege, the answer names that right and the statement an administrator would run.
-- An append-only, hash-chained audit log records every call. `ownpg audit verify` catches any line that was changed or removed.
+- An append-only, hash-chained audit log records every call. `ownpg audit verify` catches any line that was changed or removed. A change that could not be recorded says so in its answer.
+- What nobody waits for is told as well: a call that was cut off, a part of the server that fails, and a backup that is due show up in the next answer. [docs/operations.md](https://github.com/devops-infinity/ownpg/blob/main/docs/operations.md#failures-and-interruptions) has the list.
 
 ## Prerequisites
 
 - An MCP client, local or remote.
-- A reachable PostgreSQL server, version 14 through 18. This release was tested on PostgreSQL 18 only. What it does on 14 to 17 follows the official documentation of those versions.
+- A reachable PostgreSQL server, version 14 through 19. The live tests pass on each of these versions.
 - Rust 1.89 or newer to build and install with `cargo`. The workspace pins Rust 1.100.1 for its own build and tests.
 - For the dump, restore, backup, and upgrade-check tools, the PostgreSQL client programs (`pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, `pg_upgrade`) on the machine running OwnPG, at the server's major version or newer. `pg_recovery` and `pg_upgrade` also need `initdb` and `postgres`, which come with the server package, and access to the folders they work on.
 
@@ -90,13 +91,15 @@ minisign -Vm sha256.sum -P RWSPyQWAsXwP5vjgAFI/PAAtbFAd5tA4BlhyFrT+MCPNmE2J+jgT2
 grep ownpg-aarch64-apple-darwin.tar.gz sha256.sum | shasum -a 256 --check
 ```
 
-Or build it from a checkout:
+Or install it from this folder, with one command on Linux and macOS:
 
 ```bash
 git clone https://github.com/devops-infinity/ownpg.git
 cd ownpg
-cargo install --path crates/ownpg --locked
+scripts/install.sh
 ```
+
+The script detects the system, the CPU, and on Linux the C library. With Rust, a C compiler, and libclang on the machine, it builds this checkout. Without one of them, it downloads the released file for the machine and checks its signature and checksum. It needs Python 3.11 and Bash 4.4 or newer, and never `sudo`. The program goes into `~/.local/bin`, and the new one must start before it replaces the old one. The agent skill, the shell completions, and the manual page come with it. The script stops no running server. It names each one that still runs the old program: an open AI session loads the new one with `/mcp` or a new session, and for a system service it prints the restart command. `scripts/install.sh -v -- --check` shows what it found and what it would do, and changes nothing. On Windows, use the npm package or the PowerShell installer.
 
 Or build the container image, which serves Streamable HTTP on `0.0.0.0:8765`:
 
@@ -266,7 +269,7 @@ OWNPG_BEARER_TOKENS_FILE=/run/secrets/ownpg_tokens \
 ownpg serve --http --auth bearer --bind 0.0.0.0:8765 --database app --user app_owner
 ```
 
-A token file holds one token per line: the token (at least 16 characters), then what it grants, then an optional name that appears in the audit log. The grant is `read-only` (the default), `write-only`, `read-write`, or a comma list of scopes: `ownpg:read`, `ownpg:write`, `ownpg:ddl`, `ownpg:roles`, `ownpg:maintenance`, and `ownpg:host`. Lines starting with `#` are skipped. `OWNPG_BEARER_TOKENS` takes the same entries, separated by semicolons.
+A token file holds one token per line: the token (at least 16 characters), then what it grants, then an optional name that appears in the audit log. The grant is `read-only` (the default), `write-only`, `read-write`, or a comma list of scopes: `ownpg:read`, `ownpg:write`, `ownpg:ddl`, `ownpg:roles`, `ownpg:maintenance`, and `ownpg:host`. Lines starting with `#` are skipped. An edit of the file counts at the next request, without a restart. `OWNPG_BEARER_TOKENS` takes the same entries, separated by semicolons.
 
 ```text
 a-long-random-token-for-client-a read-only client-a
@@ -280,15 +283,14 @@ Settings for the HTTP listener:
 - `OWNPG_PUBLIC_URL`: the address clients use when OwnPG runs behind a reverse proxy.
 - `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS`: the only `Host` and `Origin` values accepted, on every route. Without them, `/mcp` accepts its own address and any local address or name, which blocks DNS-rebinding requests, and the REST and metrics routes accept any.
 - `OWNPG_TRUSTED_PROXIES`: proxies whose forwarded client address is trusted.
-- `OWNPG_RATE_LIMIT_PER_MINUTE`: requests per caller per minute, 300 by default; `0` turns the limit off.
 - `OWNPG_BODY_CAP_BYTES`: the largest request body, 1 MiB by default.
-- `OWNPG_MAX_CONNECTIONS`: concurrent HTTP connections, 256 by default; `0` is refused.
+- `OWNPG_MAX_CONNECTIONS`: concurrent HTTP connections, 256 by default; `0` is refused. A connection beyond that waits for a free place.
 - `OWNPG_POOL_SIZE`: database connections shared by all callers, 4 by default.
 - `OWNPG_SHUTDOWN_SECONDS`: how long a shutdown waits for the calls that are still running, 10 by default.
 - `OWNPG_OLDER_CLIENT_SESSIONS=true`: keeps an `Mcp-Session-Id` session, with `GET` and `DELETE` on `/mcp`, for clients on MCP revisions before 2026-07-28.
 - `OWNPG_STATE_KEY_FILE`: a private file of at least 32 random bytes. Every instance that shares it can check a confirmation another instance issued.
 
-`/healthz/live` answers as long as the process runs. `/healthz/ready` answers `200` only while PostgreSQL is reachable. With `--auth oauth` it also needs the OAuth key endpoint to answer, and under `audit_on_failure = refuse-all` it needs a writable audit log. `ownpg health` asks `/healthz/ready` and exits 0 or 1; the container image uses it as its health check.
+`/healthz/live` answers as long as the process runs. `/healthz/ready` answers `200` only while PostgreSQL is reachable. With `--auth oauth` it also needs the OAuth key endpoint to answer, and under `audit_on_failure = refuse-all` it needs a writable audit log. When OwnPG has open problems, the text of the answer lists their codes. `ownpg health` asks `/healthz/ready` and exits 0 or 1; the container image uses it as its health check.
 
 With `OTEL_EXPORTER_OTLP_ENDPOINT` set, or `otel_endpoint` in the `http` table of the profile, OwnPG exports tracing spans to that endpoint at `/v1/traces`, and in HTTP mode it also sends OpenTelemetry metrics over OTLP/HTTP: tool calls, refusals, call duration, open handles, dropped audit lines, refused HTTP requests, and the database connection pool (`db.client.connection.count`, `db.client.connection.max`, and `db.client.connection.pending_requests`).
 
@@ -299,7 +301,7 @@ With `OTEL_EXPORTER_OTLP_ENDPOINT` set, or `otel_endpoint` in the `http` table o
 1. Make the data volume and the three secret files. Each file gets a random value, and only its owner can read it:
 
    ```bash
-   docker volume create ownpg-postgres-data
+   docker volume create ownpg-postgres-19-data
    mkdir -p secrets
    (
      umask 077
@@ -404,7 +406,7 @@ The server also offers the resource templates `postgres://{database}/{schema}` a
 - `ownpg audit verify`: check that every line of an audit log chains to the one before it.
 - `ownpg audit export`: write the audit lines in a time range to stdout, or to a file with `--out`.
 - `ownpg man`: print a manual page, for the whole tool or one named subcommand.
-- `ownpg skill`: print the agent skill that teaches an AI client the tool choice, the safety rules, and every error remedy. `ownpg skill install --to auto` writes it into the skills folder of every AI tool found on this machine, replaces the copy that is there, and writes through a linked folder. `serve` does the same at startup. `ownpg skill auto-install off` stops the startup install, and `ownpg skill auto-install status` shows what decides it.
+- `ownpg skill`: print the agent skill that teaches an AI client the tool choice, the safety rules, and what to do when a call fails. `ownpg skill install --to auto` writes it into the skills folder of every AI tool found on this machine, replaces the copy that is there, and writes through a linked folder. `serve` does the same at startup. `ownpg skill auto-install off` stops the startup install, and `ownpg skill auto-install status` shows what decides it.
 - `ownpg sbom`: print a CycloneDX 1.7 bill of materials for the locked dependencies, with license ids and the dependency graph.
 - `ownpg update`: check for a release newer than the running one and print the upgrade command, or a JSON document with `--format json`. It never upgrades itself.
 - `ownpg completions`: print a shell completion script for bash, elvish, fish, powershell, or zsh.
@@ -423,7 +425,7 @@ The `serve` options, grouped:
 - What to serve: `--database` (required), `--schema` (default `public`; when you set it, the server stays inside it), `--mode` (default `read-write`), `--tools` (default: every group the mode allows).
 - Where the server is: `--host`, `--port` (default 5432), `--user`, `OWNPG_PASSWORD`, or a whole libpq connection string in `OWNPG_DSN`.
 - TLS: `--sslmode` (default `prefer`, with the libpq meaning of each value) and `--sslrootcert`, which takes a file or `system` for the platform trust store. A loopback address or Unix socket logs no TLS warning; a remote host does.
-- SSH: `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion host, with the built-in client or the system `ssh` command (`--ssh-transport`; the system command needs macOS or Linux). A host on a local address has its key recorded on first use, and `--ssh-trust-new-host` does the same for a public host. A key that changed is always refused.
+- SSH: `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion host, with the built-in client or the system `ssh` command (`--ssh-transport`; the system command needs macOS or Linux). The built-in client signs in with Ed25519 and ECDSA keys, and an RSA key goes through the system `ssh` command on its own. A host on a local address has its key recorded on first use, and `--ssh-trust-new-host` does the same for a public host. A key that changed is always refused.
 - Profiles: `--profile` picks a named profile, and `--config` points at a profile file other than the default.
 - Host programs: `--pg-bindir` names the folder holding `pg_dump` and the other programs, when they are not on `PATH`, and `--output-dir` is where their files go (default: a folder per database in the data directory).
 - Audit log: `--no-audit` and `--audit-path`.
@@ -443,9 +445,9 @@ A connection profile is a TOML file whose path `ownpg config path` prints on the
 
 Each tool result carries its data twice by default: once as `structuredContent` and once as text, as the MCP specification asks. Gemini CLI and Cursor read only the text, so they need it. On a server whose clients all read `structuredContent`, set `result_text = "summary"` (or `OWNPG_RESULT_TEXT=summary`) and the text shrinks to one line naming the row count and the next-page cursor. A text of 400 bytes or less is sent as it is either way.
 
-The audit log is on by default and lives in the data directory that `ownpg config path` prints. While it can't be written, OwnPG refuses the tools that can change the database and keeps reads working; `audit_on_failure` set to `refuse-all` or `continue` changes that. A closed audit file is removed 366 days after it closes, and the count cap `audit_keep_file_count` keeps at most 30 closed files per profile by default; `audit_keep_days` sets another number of days, and `0` turns each limit off.
+The audit log is on by default and lives in the data directory that `ownpg config path` prints. While it can't be written, every tool keeps working, and each answer that changed something says that the change was not recorded, and why; `audit_on_failure` set to `refuse-writes` or `refuse-all` refuses calls instead. An open file is closed once its first line is a day old, and a closed file is removed after 7 days, so no line gets much older than 8 days; the count cap `audit_keep_file_count` keeps at most 30 closed files per profile by default. `audit_keep_days` sets another number of days, and `0` turns each limit off.
 
-To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ownpg config unset-ssh-passphrase <name>` for each profile that stored a secret, then delete the binary and the profile file, data directory, and log directory that `ownpg config path` prints. The data directory holds the audit logs, so copy them elsewhere first to keep them.
+To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ownpg config unset-ssh-passphrase <name>` for each profile that stored a secret, then delete the binary, the `ownpg` folders under `~/.claude/skills`, `~/.agents/skills`, and `~/.commandcode/skills`, and the profile file, data directory, and log directory that `ownpg config path` prints. `scripts/install.sh` also wrote `bash-completion/completions/ownpg`, `zsh/site-functions/_ownpg`, and `man/man1/ownpg.1` under `~/.local/share`, and `~/.config/fish/completions/ownpg.fish`. The data directory holds the audit logs, so copy them elsewhere first to keep them.
 
 ## Documentation
 
@@ -476,8 +478,8 @@ See [SUPPORT.md](https://github.com/devops-infinity/ownpg/blob/main/SUPPORT.md) 
 
 These commands run on your machine and need no hosted service.
 
-- `scripts/setup.sh -- --check` reports every tool the gate needs, with its install line for each one that is missing. Run `scripts/setup.sh` to install the git hooks and write the manual page and the shell completions.
-- `scripts/install.sh` builds the release profile from this checkout, proves that the installed copy matches the build, and installs it under `~/.local/bin`. `-- --skip-gate` installs without the gate, and `-- --prune-only` only drops stale build data.
+- `scripts/setup.sh -- --check` reports every tool the gate needs, with its install line for each one that is missing. Run `scripts/setup.sh` to install the git hooks. When `ownpg` is installed, it also writes the manual page and the shell completions.
+- `scripts/install.sh` installs this checkout under `~/.local/bin`, as [Install](#install) says. `-- --gate` runs the gate first, `-- --debug` builds the debug profile, and `-- --prune-only` only drops stale build data.
 - `scripts/smoke.sh -- http://127.0.0.1:8765` checks a running server: the health routes, the MCP handshake and tool list, the REST tool list and one call, the OpenAPI document, the capabilities, the agent skill, `/metrics`, the Prometheus counters, and, where the loaded groups allow them, `pg_topology`, `pg_backup_list`, and `pg_migration_status`.
 - `scripts/rehearse.sh end-to-end` installs the checkout, starts the server on the default port against the local PostgreSQL, runs the smoke test and the CLI cases, then stops the server and removes its temporary folder. Without the step name, `scripts/rehearse.sh` also builds and tests every file a release sends.
 - `scripts/verify.sh` is the gate: formatting, clippy, tests, doc tests, MSRV, docs, advisories, dependency policy, shell checks, secret scans, and the coverage floor. Set `OWNPG_TEST_DSN` to a libpq connection string for the enforced run, which runs the live database tests and enforces the 80 percent coverage floor; set `OWNPG_SKIP_LIVE_TESTS=1` for the reduced run. The gate stops when neither is set.

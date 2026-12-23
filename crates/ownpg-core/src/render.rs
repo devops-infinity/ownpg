@@ -451,7 +451,7 @@ mod tests {
         assert!(type_name("type", "").is_err());
         assert_eq!(expression("default", "now()").unwrap(), "now()");
         assert!(expression("default", "1); DROP TABLE x; --").is_err());
-        assert!(expression("default", "pg_read_file('/etc/passwd')").is_err());
+        assert!(expression("default", "lo_import('/etc/passwd')").is_err());
         for good in [
             "id = 1",
             "status IN ('a', 'b') AND created_at > now() - interval '1 day'",
@@ -475,9 +475,9 @@ mod tests {
 
     #[test]
     fn a_type_name_that_smuggles_a_refused_function_is_turned_away() {
-        let error = type_name("type", "int, pg_read_file('/etc/passwd')").unwrap_err();
+        let error = type_name("type", "int, lo_import('/etc/passwd')").unwrap_err();
         assert_eq!(error.id(), crate::error::ErrorId::StatementRefused);
-        assert!(error.to_string().contains("pg_read_file"));
+        assert!(error.to_string().contains("lo_import"));
     }
 
     #[test]

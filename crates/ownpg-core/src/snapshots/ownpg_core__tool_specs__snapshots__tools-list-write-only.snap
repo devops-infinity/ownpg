@@ -165,7 +165,7 @@ expression: tools
       "additionalProperties": false,
       "properties": {
         "conflict_columns": {
-          "description": "Conflict target columns for do_nothing and update.",
+          "description": "Conflict target columns.",
           "items": {
             "type": "string"
           },
@@ -179,11 +179,12 @@ expression: tools
         },
         "on_conflict": {
           "default": "error",
-          "description": "error (default), do_nothing, or update.",
+          "description": "error (default), do_nothing, update, or select (19 and later: returning gives the stored row).",
           "enum": [
             "error",
             "do_nothing",
-            "update"
+            "update",
+            "select"
           ]
         },
         "returning": {
@@ -505,10 +506,11 @@ expression: tools
         },
         "format": {
           "default": "text",
-          "description": "text (default) or csv.",
+          "description": "text (default), csv, or json (out, 19 and later).",
           "enum": [
             "text",
-            "csv"
+            "csv",
+            "json"
           ]
         },
         "header": {
@@ -2044,15 +2046,25 @@ expression: tools
         "dry_run": {
           "type": "boolean"
         },
+        "except_tables": {
+          "description": "19 and later: what for_all_tables leaves out.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "for_all_sequences": {
+          "description": "19 and later: publish every sequence; needs a superuser.",
+          "type": "boolean"
+        },
         "for_all_tables": {
-          "description": "create: publish every table in every schema of the database, present and future. The one argument on this tool that reaches outside the schema of the call; needs a superuser connection.",
+          "description": "Publish every table of every schema, present and future; needs a superuser.",
           "type": "boolean"
         },
         "if_exists": {
           "type": "boolean"
         },
         "name": {
-          "description": "Publication name. A publication belongs to the whole database, not to the schema of the call.",
           "type": "string"
         },
         "new_name": {
@@ -2064,6 +2076,7 @@ expression: tools
             "add_tables",
             "set_tables",
             "drop_tables",
+            "set_all",
             "rename",
             "set_owner",
             "drop"
@@ -2074,7 +2087,7 @@ expression: tools
           "type": "string"
         },
         "publish": {
-          "description": "create only: comma list of insert, update, delete, truncate. Empty keeps the PostgreSQL default (every operation).",
+          "description": "create: comma list of insert, update, delete, truncate; empty means all.",
           "type": "string"
         },
         "publish_via_partition_root": {
@@ -2092,7 +2105,7 @@ expression: tools
           "type": "string"
         },
         "tables": {
-          "description": "Tables in the schema of the call. Required for create unless for_all_tables is true, and for add_tables, set_tables, and drop_tables.",
+          "description": "Tables in the schema of the call, for create, add_tables, set_tables, and drop_tables.",
           "items": {
             "type": "string"
           },
@@ -2608,6 +2621,10 @@ expression: tools
           "description": "BUFFER_USAGE_LIMIT such as 256MB (PostgreSQL 16 and later); empty leaves the default.",
           "type": "string"
         },
+        "concurrently": {
+          "description": "repack: leave the table open to others.",
+          "type": "boolean"
+        },
         "database": {
           "type": "string"
         },
@@ -2623,6 +2640,10 @@ expression: tools
         "full": {
           "type": "boolean"
         },
+        "index": {
+          "description": "repack: order the rows by this index.",
+          "type": "string"
+        },
         "index_cleanup": {
           "default": "auto",
           "enum": [
@@ -2635,6 +2656,7 @@ expression: tools
           "default": "vacuum",
           "enum": [
             "vacuum",
+            "repack",
             "checkpoint"
           ]
         },
@@ -2653,7 +2675,7 @@ expression: tools
           "type": "boolean"
         },
         "tables": {
-          "description": "Tables to vacuum; empty means every table in the schema of the call.",
+          "description": "Tables to vacuum; empty means every table in the schema of the call. repack: exactly one.",
           "items": {
             "type": "string"
           },
@@ -3814,6 +3836,10 @@ expression: tools
           "description": "skip: the finish LSN from the server log (15 and later), or NONE.",
           "type": "string"
         },
+        "max_retention_duration": {
+          "description": "Milliseconds for retain_dead_tuples; 0 sets no end.",
+          "type": "string"
+        },
         "name": {
           "description": "The subscription. Empty for list.",
           "type": "string"
@@ -3828,6 +3854,7 @@ expression: tools
             "enable",
             "disable",
             "refresh",
+            "refresh_sequences",
             "set_publications",
             "add_publications",
             "drop_publications",
@@ -3867,6 +3894,13 @@ expression: tools
           },
           "type": "array"
         },
+        "retain_dead_tuples": {
+          "description": "19 and later: find conflicts with deleted rows.",
+          "enum": [
+            "on",
+            "off"
+          ]
+        },
         "run_as_owner": {
           "description": "PostgreSQL 16 and later.",
           "enum": [
@@ -3876,6 +3910,10 @@ expression: tools
         },
         "run_once_key": {
           "description": "Same key, same answer: makes a retry safe.",
+          "type": "string"
+        },
+        "server": {
+          "description": "19 and later: a foreign server that holds the connection.",
           "type": "string"
         },
         "slot_name": {
@@ -3900,6 +3938,10 @@ expression: tools
           ]
         },
         "user": {
+          "type": "string"
+        },
+        "wal_receiver_timeout": {
+          "description": "19 and later: such as 30s; -1 follows the server.",
           "type": "string"
         }
       },

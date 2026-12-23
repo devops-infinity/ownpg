@@ -6,7 +6,7 @@ How to build, test, and run OwnPG from a checkout. [README.md](README.md) covers
 
 - Rust through rustup. `rust-toolchain.toml` names the toolchain the workspace uses, and `Cargo.toml` declares 1.89 as the minimum supported version.
 - Git, bash 4.4 or newer, python3 3.11 or newer, and jq.
-- A PostgreSQL server, version 14 through 18, for the live database tests. The role in `OWNPG_TEST_DSN` needs permission to create databases.
+- A PostgreSQL server, version 14 through 19, for the live database tests. The role in `OWNPG_TEST_DSN` needs permission to create databases.
 - The PostgreSQL client programs (`pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, `pg_upgrade`) for the host tools.
 - The gate uses shellcheck, shfmt, bats, gitleaks, cargo-machete, cargo-audit, and cargo-deny. cargo-nextest and cargo-llvm-cov are optional, and releases also need cargo-about. `scripts/setup.sh -- --check` reports which are missing, and `scripts/setup.sh -- --install-tools` installs the missing tools with Homebrew or cargo.
 
@@ -20,7 +20,7 @@ scripts/setup.sh -- --install-tools
 scripts/setup.sh
 ```
 
-`scripts/setup.sh` points git at `.githooks/`, so `.githooks/pre-commit` scans staged changes for secrets with gitleaks and `.githooks/pre-push` runs `scripts/verify.sh`, unless the gate already passed on exactly this clean tree. It also writes the manual page and the shell completions.
+`scripts/setup.sh` points git at `.githooks/`, so `.githooks/pre-commit` scans staged changes for secrets with gitleaks and `.githooks/pre-push` runs `scripts/verify.sh`, unless the gate already passed on exactly this clean tree. When `ownpg` is installed, it also writes the manual page and the shell completions.
 
 ## Test database
 
@@ -47,6 +47,8 @@ pg_ctl -D "$folder/data" -m fast -w stop
 
 `initdb` and `pg_ctl` belong to the PostgreSQL server package. Delete the folder afterward.
 
+The live test of the SSH key types starts the `sshd` of this machine as your own user, on a free local port, with keys in a temporary folder. It is skipped where `sshd` is not installed.
+
 Four more variables serve single tests:
 
 - `OWNPG_TEST_SOCKET_DIR`: the folder with the Unix socket of the test server, `/tmp` by default, for the ignored socket test.
@@ -61,7 +63,7 @@ cargo build --workspace --all-targets --all-features --locked
 cargo check --workspace --all-targets --all-features --locked
 ```
 
-`scripts/install.sh` builds the release profile, checks that the installed copy matches the build, and installs `ownpg` under `~/.local/bin`. Pass `-- --skip-gate` to install without the gate, or `-- --prune-only` to drop stale build data.
+`scripts/install.sh` builds the release profile and installs `ownpg` under `~/.local/bin`, once the new program starts. A machine that lacks Rust, a C compiler, or libclang gets the released file instead, and the script says so. No running server is stopped: the last lines name each one that still runs the old program. Pass `-- --gate` to run the gate first, or `-- --prune-only` to drop stale build data. `scripts/tasks/install-lib.sh` and `scripts/tasks/fetch-release.py` are shared tasks of the dev kit: change them there.
 
 ## Run
 

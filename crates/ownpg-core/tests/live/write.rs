@@ -222,33 +222,41 @@ async fn the_typed_write_tools_insert_update_delete_merge_and_copy() {
         .await;
     assert_eq!(structured(&deleted)["rows"][0][0], "five");
 
-    let merged = rig
-        .call(
-            "pg_merge",
-            json!({"table": "items", "rows": [{"id": 3, "name": "three merged", "qty": 33}, {"id": 6, "name": "six", "qty": 6}], "match_on": ["id"], "returning": ["id"]}),
-        )
-        .await;
-    assert_ne!(merged.is_error, Some(true), "{merged:?}");
-    assert_eq!(structured(&merged)["rows_affected"], 2);
+    let major = scratch.major().await;
+    if major >= 15 {
+        let returning = if major >= 17 {
+            json!(["id"])
+        } else {
+            json!([])
+        };
+        let merged = rig
+            .call(
+                "pg_merge",
+                json!({"table": "items", "rows": [{"id": 3, "name": "three merged", "qty": 33}, {"id": 6, "name": "six", "qty": 6}], "match_on": ["id"], "returning": returning}),
+            )
+            .await;
+        assert_ne!(merged.is_error, Some(true), "{merged:?}");
+        assert_eq!(structured(&merged)["rows_affected"], 2);
 
-    let partial = rig
-        .call(
-            "pg_merge",
-            json!({"table": "items", "rows": [{"id": 3, "qty": 34}, {"id": 6, "name": "six renamed"}], "match_on": ["id"]}),
-        )
-        .await;
-    assert_ne!(partial.is_error, Some(true), "{partial:?}");
-    let kept = rig
-        .call(
-            "pg_run_query",
-            json!({"sql": "SELECT name, qty FROM items WHERE id IN (3, 6) ORDER BY id"}),
-        )
-        .await;
-    let kept = structured(&kept);
-    assert_eq!(kept["rows"][0][0], "three merged");
-    assert_eq!(kept["rows"][0][1], 34);
-    assert_eq!(kept["rows"][1][0], "six renamed");
-    assert_eq!(kept["rows"][1][1], 6);
+        let partial = rig
+            .call(
+                "pg_merge",
+                json!({"table": "items", "rows": [{"id": 3, "qty": 34}, {"id": 6, "name": "six renamed"}], "match_on": ["id"]}),
+            )
+            .await;
+        assert_ne!(partial.is_error, Some(true), "{partial:?}");
+        let kept = rig
+            .call(
+                "pg_run_query",
+                json!({"sql": "SELECT name, qty FROM items WHERE id IN (3, 6) ORDER BY id"}),
+            )
+            .await;
+        let kept = structured(&kept);
+        assert_eq!(kept["rows"][0][0], "three merged");
+        assert_eq!(kept["rows"][0][1], 34);
+        assert_eq!(kept["rows"][1][0], "six renamed");
+        assert_eq!(kept["rows"][1][1], 6);
+    }
 
     let uneven_upsert = rig
         .call(
@@ -333,7 +341,8 @@ async fn the_typed_write_tools_insert_update_delete_merge_and_copy() {
     let row_count = rig
         .call("pg_run_query", json!({"sql": "SELECT count(*) FROM items"}))
         .await;
-    assert_eq!(structured(&row_count)["rows"][0][0], 8);
+    let expected_rows = if major >= 15 { 8 } else { 7 };
+    assert_eq!(structured(&row_count)["rows"][0][0], expected_rows);
     rig.finish().await;
 }
 

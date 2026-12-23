@@ -18,7 +18,7 @@ use crate::render::{
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
-const INSERT_DESCRIPTION: &str = "Insert one or more rows into a table of the schema of the call. Rows are JSON objects keyed by column name; values are converted to the column types by PostgreSQL. One statement inserts every row with the union of the columns the rows name: a column a row leaves out becomes NULL, and only a column no row names takes its default. Send a decimal with more than 15 significant digits as a JSON string so it arrives exactly; PostgreSQL converts the string to the column type. on_conflict can ignore duplicates or update the listed columns; with update, every row must name the same columns. returning lists the columns to return (\"*\" for all). dry_run shows the statement without running it; transaction runs it inside an open handle.";
+const INSERT_DESCRIPTION: &str = "Insert one or more rows into a table of the schema of the call. Rows are JSON objects keyed by column name; values are converted to the column types by PostgreSQL. One statement inserts every row with the union of the columns the rows name: a column a row leaves out becomes NULL, and only a column no row names takes its default. Send a decimal with more than 15 significant digits as a JSON string so it arrives exactly; PostgreSQL converts the string to the column type. on_conflict can ignore duplicates, update the listed columns, or, with select on PostgreSQL 19 and later, return the stored rows unchanged; with update, every row must name the same columns. returning lists the columns to return (\"*\" for all). dry_run shows the statement without running it; transaction runs it inside an open handle.";
 
 const UPDATE_DESCRIPTION: &str = "Update rows of a table in the schema of the call. set is a JSON object of column values (send a decimal with more than 15 significant digits as a JSON string); filter is a SQL boolean expression placed after WHERE. An update without a filter, or with a filter that is always true, touches every row and needs confirm: true (or the confirmation prompt when the client supports it). returning lists columns to return; on PostgreSQL 18, returning_old_new adds the old and new row images.";
 
@@ -26,9 +26,9 @@ const DELETE_DESCRIPTION: &str = "Delete rows from a table in the schema of the 
 
 const MERGE_DESCRIPTION: &str = "Upsert rows with MERGE (PostgreSQL 15 and later). rows are JSON objects; match_on names the columns that identify a row. A matched row updates only the update_columns it names (default: every column the rows name except match_on), so a column a row leaves out keeps its stored value; unmatched rows are inserted when insert_unmatched is true. Two sessions that MERGE the same new key at the same time can hit a unique violation instead of one updating the other's row; for upserts that race, use pg_insert with on_conflict update, which PostgreSQL resolves safely. Send a decimal with more than 15 significant digits as a JSON string. returning (PostgreSQL 17 and later) lists columns to return. dry_run shows the statement without running it; confirm is accepted for the same reason it exists on pg_update and pg_delete, though match_on always builds a real join on named columns, so this tool never generates the unconditional MERGE the classifier would flag.";
 
-const RUN_WRITE_DESCRIPTION: &str = "Run one write statement written in SQL: INSERT, UPDATE, DELETE, MERGE, CALL, DO, SET LOCAL, COMMIT PREPARED, ROLLBACK PREPARED, NOTIFY, or a SELECT that writes, such as set_config with true. Exactly one statement per call. COPY ... FROM STDIN goes through pg_copy. A local setting needs an open transaction, passed as transaction. The statement is parsed and classified first: reads are refused (use pg_run_query), schema changes are refused (use the DDL tools), and a DELETE or UPDATE without a narrowing WHERE, and a DO or CALL outside an open transaction, need confirm: true or the confirmation prompt. dry_run returns the classification without running anything. A statement the parser cannot read is refused in every mode and never runs, because a statement without a class cannot be held to the access mode or to a schema limit; dry_run still reports it, with the kind unparsed and the class unknown.";
+const RUN_WRITE_DESCRIPTION: &str = "Run one write statement written in SQL: INSERT, UPDATE, DELETE, MERGE, CALL, DO, SET LOCAL, COMMIT PREPARED, ROLLBACK PREPARED, NOTIFY, or a SELECT that writes, such as set_config with true or pg_advisory_lock. A lock of pg_advisory_lock stays with this caller after the call, and notes names the statement that releases it. Exactly one statement per call. COPY ... FROM STDIN goes through pg_copy. A local setting needs an open transaction, passed as transaction. The statement is parsed and classified first: reads are refused (use pg_run_query), schema changes are refused (use the DDL tools), and a DELETE or UPDATE without a narrowing WHERE, and a DO or CALL outside an open transaction, need confirm: true or the confirmation prompt. dry_run returns the classification without running anything. A statement the parser cannot read is refused in every mode and never runs, because a statement without a class cannot be held to the access mode or to a schema limit; dry_run still reports it, with the kind unparsed and the class unknown.";
 
-const COPY_DESCRIPTION: &str = "Move rows in bulk. direction in loads data into a table from the data argument through COPY FROM STDIN; direction out returns the rows of a table or a read query through COPY TO STDOUT, cut at the byte cap. Formats are text and csv; binary is refused. COPY never touches a file or a program on the database host.";
+const COPY_DESCRIPTION: &str = "Move rows in bulk. direction in loads data into a table from the data argument through COPY FROM STDIN; direction out returns the rows of a table or a read query through COPY TO STDOUT, cut at the byte cap. Formats are text and csv, and json for out on PostgreSQL 19 and later; binary is refused. COPY never touches a file or a program on the database host.";
 
 fn default_returning() -> Vec<String> {
     Vec::new()
@@ -41,6 +41,7 @@ pub enum OnConflict {
     Error,
     DoNothing,
     Update,
+    Select,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -51,10 +52,12 @@ pub struct InsertArgs {
     #[schemars(description = "Rows to insert, each a JSON object keyed by column name.")]
     pub rows: Vec<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
-    #[schemars(description = "error (default), do_nothing, or update.")]
+    #[schemars(
+        description = "error (default), do_nothing, update, or select (19 and later: returning gives the stored row)."
+    )]
     pub on_conflict: OnConflict,
     #[serde(default)]
-    #[schemars(description = "Conflict target columns for do_nothing and update.")]
+    #[schemars(description = "Conflict target columns.")]
     pub conflict_columns: Vec<String>,
     #[serde(default)]
     #[schemars(
@@ -193,6 +196,7 @@ pub enum CopyFormat {
     #[default]
     Text,
     Csv,
+    Json,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -215,7 +219,7 @@ pub struct CopyArgs {
     #[schemars(description = "For in: the rows in text or csv form.")]
     pub data: String,
     #[serde(default)]
-    #[schemars(description = "text (default) or csv.")]
+    #[schemars(description = "text (default), csv, or json (out, 19 and later).")]
     pub format: CopyFormat,
     #[serde(default)]
     #[schemars(description = "csv only: the first line is a header.")]
@@ -630,6 +634,19 @@ pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
                     ));
                 }
             }
+            OnConflict::Select => {
+                super::listing::needs_version(&call, "on_conflict", "select", 19)?;
+                if args.returning.is_empty() {
+                    return Err(Error::ArgumentInvalid {
+                        argument: "returning".to_owned(),
+                        detail: "on_conflict select returns the stored rows, so name the columns to return, or [\"*\"]"
+                            .to_owned(),
+                    }
+                    .into());
+                }
+                let targets = identifier_list("conflict_columns", &args.conflict_columns)?;
+                sql.push_str(&format!(" ON CONFLICT ({targets}) DO SELECT"));
+            }
             OnConflict::Update => {
                 let targets = identifier_list("conflict_columns", &args.conflict_columns)?;
                 if let Some(partial) = args.rows.iter().position(|row| row.len() != columns.len()) {
@@ -669,7 +686,12 @@ pub fn insert(call: Call, args: InsertArgs) -> BoxFuture<'static, Outcome> {
             &args.transaction,
         )
         .await;
-        add_rows_report(&call, outcome, "inserted", &table, &args.transaction).await
+        let verb = if args.on_conflict == OnConflict::Select {
+            "inserted or found"
+        } else {
+            "inserted"
+        };
+        add_rows_report(&call, outcome, verb, &table, &args.transaction).await
     })
 }
 
@@ -993,6 +1015,7 @@ fn copy_options(args: &CopyArgs) -> Result<String, Error> {
     let mut options = vec![match args.format {
         CopyFormat::Text => "FORMAT text".to_owned(),
         CopyFormat::Csv => "FORMAT csv".to_owned(),
+        CopyFormat::Json => "FORMAT json".to_owned(),
     }];
     if args.header {
         if args.format != CopyFormat::Csv {
@@ -1073,6 +1096,17 @@ async fn masked_copy(
 pub fn copy(call: Call, args: CopyArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let options = copy_options(&args)?;
+        if args.format == CopyFormat::Json {
+            if args.direction == CopyDirection::In {
+                return Err(Error::ArgumentInvalid {
+                    argument: "format".to_owned(),
+                    detail: "PostgreSQL writes json and does not read it; load JSON objects with pg_insert"
+                        .to_owned(),
+                }
+                .into());
+            }
+            super::listing::needs_version(&call, "format", "json", 19)?;
+        }
         let column_sql = if args.columns.is_empty() {
             String::new()
         } else {

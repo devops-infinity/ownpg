@@ -6,6 +6,72 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+The first start of this version removes the audit logs that are older than 7 days. Copy them first, or set `audit_keep_days` to 366, when you need them. OwnPG also no longer limits requests over HTTP, a call that changes data runs while the audit log cannot be written, and the example `docker-compose.yml` moves to PostgreSQL 19 on a new volume. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) has every step from 5.0.0.
+
+### Security
+
+- russh 0.67.1 for the connection through `--ssh`: a bastion that changes its host key in the middle of a connection is refused, and one that opens channels on its own can no longer fill the memory of OwnPG. The releases before it carry the advisories GHSA-2g9f-8rqf-xc75 and GHSA-m769-ww2m-fh88.
+
+### Added
+
+- PostgreSQL 19 is supported, and the live tests pass on every version from 14 to 19.
+- Statements that are new in PostgreSQL 19 are read and classified: `REPACK`, `WAIT FOR LSN`, `CHECKPOINT` with options, `ON CONFLICT DO SELECT`, `IGNORE NULLS` and `RESPECT NULLS`, a setting set to `NULL`, `COPY` with `FORMAT json`, publications of all sequences or with `EXCEPT`, and subscriptions through a foreign server. They run in `pg_run_query`, `pg_run_write`, migration files, and plain dumps.
+- For PostgreSQL 19, `pg_vacuum` has `operation: repack` with `index` and `concurrently`, `pg_insert` has `on_conflict: select`, `pg_copy` has `format: json` for rows out, `pg_explain` has `io`, `pg_publication` has `for_all_sequences`, `except_tables`, and `set_all`, and `pg_subscription` has `server`, `refresh_sequences`, `retain_dead_tuples`, `max_retention_duration`, and `wal_receiver_timeout`. `pg_vacuum_needs` shows the autovacuum score, `pg_wal` the bytes of full page images, and `pg_replication_slot` why a slot was not synchronized.
+- `pg_upgrade` with `operation: plan` names what PostgreSQL 19 no longer takes: `btree_gist` indexes over `inet` and `cidr`, the encoding `MULE_INTERNAL`, and line breaks in names.
+- A warning that PostgreSQL gives at the sign-in is a problem `login.warned`: a password that ends soon, one stored as MD5, or a changed collation version.
+- `pg_doctor` and `ownpg doctor` name each PostgreSQL program that is older than the server, and a dump that fails for that reason says which programs to install.
+- Locks that last beyond a call: `pg_advisory_lock` and its relatives run through `pg_run_write`. A lock stays with its caller, over stdio and over HTTP, until it is released, the MCP session ends, or the server stops. `notes` names it with the statement that releases it, and `pg_locks` and `pg_triage` show it to its caller.
+- `pg_read_file`, `pg_read_binary_file`, `pg_stat_file`, `pg_ls_dir`, the `pg_ls_*dir` functions, and `pg_file_read`, `pg_file_length`, and `pg_logdir_ls` of `adminpack` run in every mode that reads. PostgreSQL decides whether the role may use them. Masking rules do not cover a server file.
+- OwnPG tells what fails, was damaged, was lost, or was cut off in OwnPG itself. Each problem has a code, a level, its effect, the first and last time, a count, the version, who can fix it, and the remedy. The next answer holds it in `notes` and `problems`, the `instructions` of `initialize` name the open ones, clients with an `initialize` session get it at once as `notifications/message`, and `/healthz/ready`, `pg_doctor`, and `ownpg doctor` (also with `--format json`) list it. The record lasts 7 days and over a restart.
+- `ownpg serve` over stdio always answers its client. With a wrong setting or flag, a damaged file, a missing password, or a database that does not answer, the instructions and every tool name the fault and the fix, and the next call works once it is gone, without a restart.
+- A running server says when another version was installed in its place, and that a reconnect loads it.
+- A lock over HTTP whose caller sent no call for 15 minutes is a problem for the operator, with its age and the statement that releases it.
+- `pg_migration_status` says when `ownpg_migrations` has the form of an earlier release and this server only reads.
+- An edit of `callers.json` and of the bearer token file counts at the next request, without a restart. A removed token stops at once.
+- ECDSA keys sign in through the built-in SSH client, and an RSA key goes through the `ssh` program of the system on its own. Both were refused before.
+
+### Changed
+
+- **Breaking:** audit logs are removed after 7 days, not 366. The logs that are there now count too, so the older ones go at the first start. An open file is closed once its first line is a day old, and old files also go while the server runs and on a full disk. `audit_keep_days` and `audit_keep_file_count` count as before.
+- **Breaking:** `docker-compose.yml` runs PostgreSQL 19.0 on the volume `ownpg-postgres-19-data`. The rows of PostgreSQL 18 go over in a dump; [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md#the-database-of-docker-composeyml) has the steps.
+- **Breaking:** `scripts/install.sh` runs the gate only with `-- --gate`. `--check`, `--dry-run`, `--keep-brew`, and `--skip-setup` are new.
+- **Breaking:** while the audit log cannot be written, every tool keeps working, and each answer that changed something says that the change was not recorded, and why. The tools that change something were refused before; `audit_on_failure = "refuse-writes"` brings that back. The gap line in the log also counts the missing changes, in `dropped_changes`.
+- **Breaking:** a masking rules file that is deleted or cannot be read leaves the last good rules in force. Write an empty list to clear them.
+- **Breaking:** `ownpg serve` over stdio no longer exits at a fault of its start once a client has sent a request. It still exits with the same code in a terminal and when stdin closes first.
+- **Breaking:** `wal_bytes` of `pg_capacity` is null, with the reason in `wal_unread`, when the role may not read the WAL folder. It was 0 before.
+- **Breaking:** a `masking.json` with an unknown field counts as damaged, so no value is shown until it is correct. A misspelled `columns` meant "no rules" before.
+- **Breaking:** in `ownpg-core`, `stdio::serve` takes a `StdioFront`, `Server` keeps a `NoticeBoard`, which `Metrics::start`, `JwksClient::new`, `Authenticator::build`, `Policy::load`, `RunOnce::for_settings`, and `doctor_report` take or show. `Principal` has `session`, `audit::Entry` has `is_change`, `ToolOutput` and `FailureParts` have `remarks`, `Error` has `StartFailed`, `Counters::begin` returns a guard in place of `end`, `Context` holds the rules files, `Authenticator::Bearer` holds a `TokenList`, `Limiter::new` takes a `NonZeroU32`, `Gatekeeper` has `failed_sign_ins` in place of `limiter`, `HttpSettings` and `HttpEntry` lost `rate_limit_per_minute`, `DEFAULT_AUDIT_KEEP_DAYS` is 7, `program_report` takes the major version of the server, `HostProgram` has `note`, `VacuumNeed` has `autovacuum_score`, and the arguments and enums of the tools with new options have the new fields and values.
+- `scripts/install.sh` installs OwnPG on the machine it runs on with nothing to set. It detects the system, the CPU, and the C library, builds this checkout, and without Rust, a C compiler, or libclang installs the released file after a check of its signature and checksum. The new program must start before it replaces the old one, and the old one comes back when it does not.
+- `scripts/install.sh` also installs the agent skill, the shell completions, and the manual page. The completions and the manual page moved to the folders where bash, zsh, fish, and `man` look for them.
+- `scripts/install.sh` names each server that still runs the old program, with its process id, version, transport, and start time, and says how it loads the new one. It stops none.
+- `scripts/setup.sh` no longer fails on a machine where `ownpg` is not installed yet.
+- The tables `ownpg_migrations` and `ownpg_approvals` of an earlier release get their new columns at the start of a server that may write.
+- A damaged `backup-policy.json` is moved aside under a dated name, and a damaged `alerts.json` no longer fails `pg_alerts`.
+- The output schema of every tool names `notes`, `problems`, and `nextCalls`.
+- The agent skill has a part on problems of OwnPG itself, and it asks the user only where the server asks for a confirmation.
+
+### Removed
+
+- **Breaking:** the limit of requests per minute over HTTP, with `OWNPG_RATE_LIMIT_PER_MINUTE` and the profile key `rate_limit_per_minute`. A server that still has one of them starts, and the log and `ownpg doctor` say that it does nothing. Failed sign-ins stay limited per address.
+- The start-up warning about `audit_on_failure = continue`, which is the default now.
+- The Dependabot configuration of this repository.
+
+### Fixed
+
+- `pg_subscription` works on PostgreSQL 19, where a column of `pg_stat_subscription_stats` has another name.
+- `pg_replication` no longer lists the tables that a publication of PostgreSQL 19 leaves out as published.
+- `pg_restore` into a new database works on PostgreSQL 14 for a role that is no superuser. It failed at the schema `public`, which belongs to the superuser there.
+- On PostgreSQL 14, an extension that is not installed on the host is answered with the way to see what is there.
+- A `CLUSTER` statement without a table runs outside a transaction, as PostgreSQL asks.
+- An advisory lock or a setting that a trigger of an UPDATE or a DELETE left on a shared connection is cleaned up at once.
+- A panic in a tool is answered. The client waited forever for that call before.
+- An answer says what it hid before: a used-up approval or an invalid index after a failed migration, a half filled database after a failed `pg_upgrade transfer`, the slot of a failed subscription, the empty schema of a failed copy, approvals past the newest 200, and backup entries that could not be read.
+- A backup policy that cannot be read no longer counts as "no policy".
+- `pg_upgrade prepare` no longer writes over a `pg_ident.conf` that it could not read.
+- A `run_once_key` file stays in place when its key file cannot be read for a moment.
+- An SSH key file with a passphrase opens in the built-in SSH client. `ownpg config set-ssh-passphrase` stored the passphrase before, and every encrypted key was still refused with "The key is encrypted".
+- The hidden `.head` file of an audit log goes together with the log. It stayed behind forever before.
+
 ## [5.0.0] - 2026-12-23
 
 An entry without `--mode` can now change data: a plain `ownpg serve --database NAME` runs read-write with every tool. Add `--mode read-only` to each entry that must only read. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) has the rest of the way from 4.0.0.

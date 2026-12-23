@@ -90,7 +90,8 @@ Flags beat environment variables, which beat the profile file, which beat the li
 `engine/lanes.rs` owns every connection. A lane is one connection with its open cursors behind one async lock, and a call holds that lock from its first statement to its last. A call holds one lane at a time and never waits for a second one while it holds the first.
 
 - `Engine::start_to_serve` starts also when the database does not exist yet: the first lane stays empty, and a tool for the whole server works through `postgres` or `template1` until the database is there.
-- After a statement that can leave a setting or a session lock behind (a DO block, a CALL, or a function outside a short list), the connection is cleaned before it goes back, unless a cursor is open on it.
+- After a statement that can leave a setting or a session lock behind (a DO block, a CALL, or a function outside a short list), the connection is cleaned before it goes back, unless a cursor is open on it. A read releases every session lock.
+- After a write, `engine/session_locks.rs` asks PostgreSQL which advisory locks the connection still holds. With one left, the connection leaves the pool or the list of lanes and belongs to its caller, the principal with its MCP session. Later writes and transactions of that caller go there, no other call does, and the lane is given back once the last lock is released. It ends with the MCP session, with a removed token, when the connection is lost, and with the server. `server/lock_notes.rs` reports a lock over HTTP whose caller sent no call for 15 minutes; nothing releases it.
 - Over stdio, the first lane is the connection from the start. A call waits 50 milliseconds for it, then takes another free lane or opens one, up to eight per database; when none can be opened, it waits. Idle extra lanes close at the next sweep.
 - With a pool, a call takes a connection from the pool and gives it back at its end. A lane with an open cursor stays out of the pool and is listed as pinned; other reads share it only when the pool is full.
 - `HandleRegistry` says who holds what: the open transaction handles with their lane, the handles that ended, and the cursors with theirs. It sits behind a plain mutex that is never held across an `await`, so the owner of a handle, the state of a cursor, and the session details can be read while a statement runs. The list of other databases in `databases.rs` follows the same rule, and each of them opens through a `OnceCell` of its own.
@@ -107,6 +108,38 @@ What ends a call early:
 
 `tools/run_once.rs` holds the keys of 24 hours with their answers in memory. `run_once/journal.rs` keeps the caller, the tool, the key, a keyed fingerprint, the state, and the time in the data directory, in one file per server and database, behind a lock file that every server of that directory takes for a moment. A key that another process or an earlier run claimed is never run again. A file that cannot be written costs only the memory across restarts, and a damaged one is moved aside.
 
+### Problems
+
+`notices/` keeps what a caller would not hear otherwise: a part of the service that fails, damaged or lost data, work that was cut off, and the end of each. It is the one system for this; add no second one.
+
+- `kinds.rs` lists every kind with its code, area, level, effect, remedy, and who can fix it. A test asks for each code in `docs/troubleshooting.md` and in the guide of `pg_doctor`.
+- `record.rs` holds the stored record, the `Report` that makes one, and the `Problem` that a caller sees.
+- `store.rs` keeps the records in `notices/` in the data directory, in one file per server and database, behind a lock file, for 7 days. `start.json` is for a start whose settings could not be read. Each process holds a lock on a `.live` file of its own; work that still says running when nobody holds that lock is interrupted. A record that cannot be written stays in memory, is a problem itself, and never fails a call.
+- `mod.rs` is the `NoticeBoard`: who was told, what a new session hears again, and the channel for `notifications/message`.
+- `outside.rs` takes reports from places without a board: the panic hook, the trace exporter, the log file, and the SSH client. The board of the server takes them in before each answer.
+
+Report a new background failure with a kind of its own: `notices.failing(KIND.report("what happened").because(&cause))`, and `notices.recovered(&KIND, "...")` once it works again. Use `happened` for one event, such as a damaged file. Put no value of a caller into a message.
+
+`Server::answer` adds the news of its caller to `notes`, `problems`, and `nextCalls`, and turns a panic into an answer. `server/opening.rs` writes the `instructions` with the open problems, `server/log_stream.rs` sends the log messages, and `server/replaced_program.rs` compares the program file with the one that runs.
+
+`server/interrupted_work.rs` says which calls are noted while they run: the long ones at once, every other change after two seconds.
+
+### A start over stdio
+
+`server/stdio_front.rs` answers the client from the first moment. It starts the server in a task of its own, waits up to 4 seconds for it before `initialize` answers, and passes every request on once the server is there. Until then it answers each tool call with the fault, and the next call starts a new attempt. The settings are read again at each attempt, so a corrected file counts without a restart. HTTP has no such front: a server that could open access wrongly must not start.
+
+### Files read again
+
+`watched_file.rs` holds `callers.json`, `masking.json`, `alerts.json`, and the bearer token file. Each use compares the file with what was read last and reads it again when it changed. A version that cannot be read, or a file that is gone, leaves the last good one in force and becomes a problem. Only a file that is not there counts as absent; a folder that cannot be read does not.
+
+### Saved state of earlier releases
+
+`server/saved_tables.rs` gives the tables `ownpg_migrations` and `ownpg_approvals` of an earlier release the columns they lack, when a server that may write starts. It is the one place that knows the older forms.
+
+### Statements newer than the parser
+
+`pg_query` reads the grammar of PostgreSQL 18. `newer_syntax.rs` is the one entrance to it for the classifier, the masking, and SQL files. When a statement does not parse, it replaces the words that PostgreSQL 19 added with older ones of the same effect and parses that. `REPACK` becomes `CLUSTER`, for example. Only the tree comes from the replaced text: PostgreSQL gets the statement as written, and so does the audit line, without its constants. Remove a rule once a release of `pg_query` reads its statement.
+
 ### Files of a dead run
 
 `tools/leftover_files.rs` marks each temporary file and each partial output with a file lock that ends with the process. What carries no lock and is a minute old belongs to a run that is dead, and is removed at the start, before a host program runs, and once an hour. Create a temporary file of a tool through `host::private_file`, and add the prefix of a new one to that list.
@@ -116,8 +149,8 @@ What ends a call early:
 A request passes these layers in this order, and each one trusts only what the earlier ones settled:
 
 1. The HTTP server caps connections, the header time, the body time, and the body size.
-2. `guard` in `server/http/mod.rs` checks `Host` and `Origin`, then the token, then the scope of the named tool, then the rate limit of that caller, then the owner of the MCP session. Failed sign-ins are counted per address.
-3. `Server::answer` checks the caller policy and the scope again, because stdio and older MCP clients reach it without the guard, then the audit log, then the `run_once_key`.
+2. `guard` in `server/http/mod.rs` checks `Host` and `Origin`, then the token, then the scope of the named tool, then the owner of the MCP session. Failed sign-ins are counted per address.
+3. `Server::answer` checks the caller policy and the scope again, because stdio and older MCP clients reach it without the guard, then the audit log when `audit_on_failure` refuses calls, then the `run_once_key`.
 4. The tool classifies every statement and holds it to the access mode, the schema limit, and the scope of its class, and asks for a confirmation where something is dropped.
 5. PostgreSQL decides with the privileges of the database role.
 6. On the way back, masking, `shape::sanitize`, and `secrets.rs` clean the answer, the error, and the audit line.
@@ -156,11 +189,11 @@ The newer tools build their statements and call `change::run`. The older ones ke
 
 ### Audit
 
-Each tool call writes one hash-chained line with the caller, the tool, the decision, the statement hash, the duration, and the outcome. `ownpg audit verify` checks the chain. A write is refused while the audit log cannot be written, unless `audit_on_failure` says otherwise.
+Each tool call writes one hash-chained line with the caller, the tool, the decision, the statement hash, the duration, and the outcome. `ownpg audit verify` checks the chain. While the log cannot be written, calls go on: `Server::run` waits for the audit line of a call that changed something and puts the cause into its answer, and the first line that can be written again is a gap marker with the number of missing lines and changes. `Sink::tend` runs at the start and once an hour. It removes old files before it opens or writes one, so a full disk gets its space back, and closes a file whose first line is a day old.
 
 ### Observability
 
-Tracing goes to stderr and to an optional rotated file; with `OTEL_EXPORTER_OTLP_ENDPOINT` set, tracing spans go over OTLP/HTTP to `/v1/traces`, and HTTP mode sends OpenTelemetry metrics over OTLP/HTTP: calls, refusals, HTTP rejections, duration, open handles, audit drops, and the connection pool.
+Tracing goes to stderr and to an optional rotated file; with `OTEL_EXPORTER_OTLP_ENDPOINT` set or an endpoint in the profile, tracing spans go over OTLP/HTTP to `/v1/traces`, and HTTP mode sends OpenTelemetry metrics over OTLP/HTTP: calls, refusals, HTTP rejections, duration, open handles, audit drops, and the connection pool.
 
 ### Testing
 

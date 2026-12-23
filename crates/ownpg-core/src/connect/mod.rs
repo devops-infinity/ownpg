@@ -4,16 +4,18 @@ pub mod tls;
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_postgres::error::{DbError, Severity};
 use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::{CancelToken, Client};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, Connection};
 
 use crate::config::presets::{self, FALLBACK_TCP_HOST, FALLBACK_TCP_USER};
 use crate::config::{ChannelBinding, Origin, Settings, SslMode, SslNegotiation};
 use crate::error::{Error, Result};
+use crate::notices::{LOGIN_WARNING, happened_outside};
 
 pub use tls::{Tls, TlsPlan, Verification};
 
@@ -193,15 +195,18 @@ impl Session {
         self.driver.abort();
     }
 
-    pub async fn clean_up(&self, transaction_timeout: Option<std::time::Duration>) -> Result<()> {
+    pub(crate) fn clean_up_statements(
+        &self,
+        transaction_timeout: Option<Duration>,
+    ) -> Option<String> {
         let is_needed = self
             .needs_clean_up
             .swap(false, std::sync::atomic::Ordering::Relaxed);
         if !is_needed || self.details.pooled || self.client.is_closed() {
-            return Ok(());
+            return None;
         }
         let mut statements =
-            "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ROLE; RESET ALL; UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all()"
+            "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ROLE; RESET ALL; UNLISTEN *"
                 .to_owned();
         if let Some(timeout) = transaction_timeout {
             statements.push_str(&format!(
@@ -210,8 +215,17 @@ impl Session {
             ));
         }
         self.expect_other_schema();
+        Some(statements)
+    }
+
+    pub async fn clean_up(&self, transaction_timeout: Option<Duration>) -> Result<()> {
+        let Some(statements) = self.clean_up_statements(transaction_timeout) else {
+            return Ok(());
+        };
         self.client
-            .batch_execute(&statements)
+            .batch_execute(&format!(
+                "{statements}; SELECT pg_catalog.pg_advisory_unlock_all()"
+            ))
             .await
             .map_err(|error| {
                 self.expect_a_block();
@@ -381,6 +395,68 @@ pub struct Connector {
 impl fmt::Debug for Connector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connector").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LoginWarnings {
+    told: Arc<Mutex<Option<Vec<String>>>>,
+}
+
+impl LoginWarnings {
+    fn before_the_first_call() -> Self {
+        Self {
+            told: Arc::new(Mutex::new(Some(Vec::new()))),
+        }
+    }
+
+    fn take_in(&self, notice: &DbError) {
+        if notice.parsed_severity() != Some(Severity::Warning) {
+            return;
+        }
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(told) = told.as_mut() {
+            told.push(notice.detail().map_or_else(
+                || notice.message().to_owned(),
+                |detail| format!("{}: {detail}", notice.message()),
+            ));
+        }
+    }
+
+    fn report(&self) {
+        let told = self
+            .told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        if !told.is_empty() {
+            happened_outside(
+                LOGIN_WARNING
+                    .report("PostgreSQL gave a warning when OwnPG signed in")
+                    .because(&told.join("; ")),
+            );
+        }
+    }
+}
+
+async fn drive<S, T>(mut connection: Connection<S, T>, warnings: LoginWarnings)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        match std::future::poll_fn(|context| connection.poll_message(context)).await {
+            Some(Ok(AsyncMessage::Notice(notice))) => {
+                warnings.take_in(&notice);
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                tracing::warn!(%error, "the database connection ended");
+                return;
+            }
+            None => return,
+        }
     }
 }
 
@@ -668,11 +744,8 @@ impl Connector {
                         ),
                     )
                 })??;
-        let driver = tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                tracing::warn!(%error, "the database connection ended");
-            }
-        });
+        let warnings = LoginWarnings::before_the_first_call();
+        let driver = tokio::spawn(drive(connection, warnings.clone()));
         let via = if candidate.endpoint.is_socket() {
             Via::Socket
         } else {
@@ -688,6 +761,7 @@ impl Connector {
             candidate,
         )
         .await
+        .inspect(|_| warnings.report())
     }
 
     async fn connect_through_ssh(&self, ssh: &crate::config::SshSettings) -> Result<Session> {
@@ -757,11 +831,8 @@ impl Connector {
                     tried_addresses: vec![format!("{target_name} as {}", candidate.user)],
                     source: Box::new(error),
                 })?;
-        let driver = tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                tracing::warn!(%error, "the database connection ended");
-            }
-        });
+        let warnings = LoginWarnings::before_the_first_call();
+        let driver = tokio::spawn(drive(connection, warnings.clone()));
         self.build_session(
             client,
             driver,
@@ -772,6 +843,7 @@ impl Connector {
             candidate,
         )
         .await
+        .inspect(|_| warnings.report())
         .map_err(|error| Error::ConnectFailed {
             tried_addresses: vec![format!("{target_name} as {}", candidate.user)],
             source: error,

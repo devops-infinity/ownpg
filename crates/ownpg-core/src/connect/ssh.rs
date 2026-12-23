@@ -14,6 +14,7 @@ use russh::keys::{
 use crate::config::{SshSettings, SshTransport, parse_ssh_target};
 use crate::error::{Error, Result};
 use crate::local_network::{is_local_name, reaches_a_local_address};
+use crate::notices::{HOST_KEY, failing_outside, recovered_outside};
 
 use super::TunnelStream;
 
@@ -185,16 +186,26 @@ impl Handler for HostKeyHandler {
             Ok(true) => Ok(self.record(HostKeyVerdict::Known)),
             Ok(false) => {
                 if self.trust_new_host || self.is_local {
-                    if let Err(error) = learn_known_hosts_path(&self.host, self.port, key, path) {
-                        tracing::warn!(%error, "the host key could not be recorded");
+                    match learn_known_hosts_path(&self.host, self.port, key, path) {
+                        Ok(()) => {
+                            tracing::warn!(
+                                host = %self.host,
+                                port = self.port,
+                                fingerprint = %fingerprint,
+                                reason = if self.trust_new_host { "ssh_trust_new_host is on" } else { "the host is on a local address" },
+                                "a new host key was recorded; a different key is refused from now on"
+                            );
+                            recovered_outside(&HOST_KEY, "the key of the bastion is recorded now");
+                        }
+                        Err(error) => failing_outside(
+                            HOST_KEY
+                                .report(&format!(
+                                    "the new host key of {}:{} was accepted and could not be recorded",
+                                    self.host, self.port
+                                ))
+                                .because(&error.to_string()),
+                        ),
                     }
-                    tracing::warn!(
-                        host = %self.host,
-                        port = self.port,
-                        fingerprint = %fingerprint,
-                        reason = if self.trust_new_host { "ssh_trust_new_host is on" } else { "the host is on a local address" },
-                        "a new host key was recorded; a different key is refused from now on"
-                    );
                     Ok(self.record(HostKeyVerdict::Learned(fingerprint)))
                 } else {
                     Ok(self.record(HostKeyVerdict::Unknown(fingerprint)))
@@ -337,27 +348,87 @@ pub async fn open(
     target_port: u16,
     hints: &Hints,
 ) -> Result<Tunnel> {
-    match settings.transport.value {
-        SshTransport::InProcess => open_in_process(settings, target_host, target_port, hints).await,
-        SshTransport::System => open_system(settings, target_host, target_port, hints).await,
+    let hops = spawn_plan_route(settings, hints).await?;
+    if settings.transport.value == SshTransport::System {
+        return open_system(settings, &hops, None, target_host, target_port).await;
     }
+    let keys = load_keys(&hops, settings).await?;
+    let rsa_key = hops.last().and_then(|hop| rsa_key_of(hop, &keys));
+    let failure = if rsa_key.is_some() && !has_another_way_in(&hops, &keys, settings, hints) {
+        None
+    } else {
+        match open_in_process(settings, &hops, &keys, target_host, target_port, hints).await {
+            Ok(tunnel) => return Ok(tunnel),
+            Err(InProcessFailure::SignIn(error)) if rsa_key.is_some() => Some(error),
+            Err(InProcessFailure::SignIn(error) | InProcessFailure::Other(error)) => {
+                return Err(error);
+            }
+        }
+    };
+    tracing::info!(
+        first_failure = failure.map(|error| error.to_string()),
+        "an RSA key signs in through the ssh program of the system"
+    );
+    open_system(settings, &hops, rsa_key, target_host, target_port).await
+}
+
+enum InProcessFailure {
+    SignIn(Error),
+    Other(Error),
+}
+
+impl From<Error> for InProcessFailure {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+struct RsaKey {
+    file: PathBuf,
+    key: Arc<PrivateKey>,
+    is_locked: bool,
+}
+
+fn rsa_key_of(hop: &Hop, keys: &LoadedKeys) -> Option<RsaKey> {
+    hop.key_files.iter().find_map(|file| {
+        let loaded = keys.get(file)?.as_ref().ok()?;
+        loaded.key.algorithm().is_rsa().then(|| RsaKey {
+            file: file.clone(),
+            key: Arc::clone(&loaded.key),
+            is_locked: loaded.has_passphrase,
+        })
+    })
+}
+
+fn has_another_way_in(
+    hops: &[Hop],
+    keys: &LoadedKeys,
+    settings: &SshSettings,
+    hints: &Hints,
+) -> bool {
+    let has_agent = settings.agent.value && hints.agent_socket.is_some();
+    let has_other_key = |hop: &Hop| {
+        hop.key_files.iter().any(
+            |file| matches!(keys.get(file), Some(Ok(loaded)) if !loaded.key.algorithm().is_rsa()),
+        )
+    };
+    has_agent || settings.password.is_some() || hops.iter().all(has_other_key)
 }
 
 async fn open_in_process(
     settings: &SshSettings,
+    hops: &[Hop],
+    keys: &LoadedKeys,
     target_host: &str,
     target_port: u16,
     hints: &Hints,
-) -> Result<Tunnel> {
-    let hops = spawn_plan_route(settings, hints).await?;
+) -> std::result::Result<Tunnel, InProcessFailure> {
     let timeout = settings.connect_timeout.value;
-    let keys = load_keys(&hops, settings).await?;
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        ..client::Config::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_max = 3;
+    let config = Arc::new(config);
     let mut hop_names: Vec<String> = Vec::new();
     let mut handles: Vec<Handle<HostKeyHandler>> = Vec::new();
     let last_hop = hops.len().saturating_sub(1);
@@ -409,13 +480,14 @@ async fn open_in_process(
             Ok(Ok(handle)) => handle,
             Ok(Err(error)) => {
                 let recorded = verdict.lock().ok().and_then(|slot| slot.clone());
-                return Err(host_key_error(&hop.host, hop.port, recorded, error));
+                return Err(host_key_error(&hop.host, hop.port, recorded, error).into());
             }
             Err(_) => {
                 return Err(ssh_error(
                     &hop.host,
                     format!("no answer within {} seconds", timeout.as_secs()),
-                ));
+                )
+                .into());
             }
         };
         let should_offer_password = index == last_hop;
@@ -425,10 +497,11 @@ async fn open_in_process(
             settings,
             should_offer_password,
             hints,
-            &keys,
+            keys,
             timeout,
         )
-        .await?;
+        .await
+        .map_err(InProcessFailure::SignIn)?;
         hop_names.push(format!("{}@{}:{}", hop.user, hop.host, hop.port));
         handles.push(handle);
     }
@@ -493,11 +566,34 @@ fn host_key_error(
     }
 }
 
-type LoadedKeys = HashMap<PathBuf, std::result::Result<Arc<PrivateKey>, String>>;
+#[derive(Debug)]
+struct LoadedKey {
+    key: Arc<PrivateKey>,
+    has_passphrase: bool,
+}
+
+type LoadedKeys = HashMap<PathBuf, std::result::Result<LoadedKey, String>>;
 
 fn read_private_key(path: &Path) -> std::result::Result<String, String> {
     let file = crate::config::profile::open_private(path).map_err(|error| error.to_string())?;
     crate::config::profile::read_capped_handle(file, path).map_err(|error| error.to_string())
+}
+
+fn decode_private_key(
+    text: &str,
+    passphrase: Option<&str>,
+) -> std::result::Result<LoadedKey, String> {
+    let loaded = |key: PrivateKey, has_passphrase: bool| LoadedKey {
+        key: Arc::new(key),
+        has_passphrase,
+    };
+    match (decode_secret_key(text, None), passphrase) {
+        (Ok(key), _) => Ok(loaded(key, false)),
+        (Err(first), Some(phrase)) => decode_secret_key(text, Some(phrase))
+            .map(|key| loaded(key, true))
+            .map_err(|_| first.to_string()),
+        (Err(first), None) => Err(first.to_string()),
+    }
 }
 
 async fn load_keys(hops: &[Hop], settings: &SshSettings) -> Result<LoadedKeys> {
@@ -516,19 +612,9 @@ async fn load_keys(hops: &[Hop], settings: &SshSettings) -> Result<LoadedKeys> {
         files
             .into_iter()
             .map(|file| {
-                let loaded: std::result::Result<PrivateKey, String> = match read_private_key(&file)
-                {
-                    Err(error) => Err(error),
-                    Ok(text) => match decode_secret_key(&text, None) {
-                        Ok(key) => Ok(key),
-                        Err(first) => match passphrase.as_deref() {
-                            Some(phrase) => decode_secret_key(&text, Some(phrase))
-                                .map_err(|_| first.to_string()),
-                            None => Err(first.to_string()),
-                        },
-                    },
-                };
-                (file, loaded.map(Arc::new))
+                let loaded = read_private_key(&file)
+                    .and_then(|text| decode_private_key(&text, passphrase.as_deref()));
+                (file, loaded)
             })
             .collect()
     })
@@ -615,7 +701,14 @@ async fn authenticate(
 
     for key_file in &hop.key_files {
         let key = match keys.get(key_file) {
-            Some(Ok(key)) => Arc::clone(key),
+            Some(Ok(loaded)) if loaded.key.algorithm().is_rsa() => {
+                tried_addresses.push(format!(
+                    "{} (an RSA key, which signs in through the ssh program of the system)",
+                    key_file.display()
+                ));
+                continue;
+            }
+            Some(Ok(loaded)) => Arc::clone(&loaded.key),
             Some(Err(error)) => {
                 tried_addresses.push(format!("{} ({error})", key_file.display()));
                 continue;
@@ -699,20 +792,123 @@ fn system_jumps(hops: &[Hop]) -> Vec<String> {
 }
 
 #[cfg(unix)]
+struct KeyAgent {
+    socket: PathBuf,
+    _process: tokio::process::Child,
+}
+
+#[cfg(unix)]
+const AGENT_CHECKS: usize = 100;
+#[cfg(unix)]
+const AGENT_CHECK: Duration = Duration::from_millis(20);
+
+#[cfg(unix)]
+impl KeyAgent {
+    async fn holding(rsa_key: &RsaKey, folder: &Path, host: &str) -> Result<Self> {
+        use tokio::io::AsyncWriteExt as _;
+        let failed = |detail: String| {
+            ssh_error(
+                host,
+                format!(
+                    "the RSA key {} has a passphrase and could not be handed to ssh-agent: {detail}",
+                    rsa_key.file.display()
+                ),
+            )
+        };
+        let quiet = || std::process::Stdio::null();
+        let key_text = rsa_key
+            .key
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .map_err(|error| failed(error.to_string()))?;
+        let socket = folder.join("agent.sock");
+        let process = tokio::process::Command::new("ssh-agent")
+            .arg("-D")
+            .arg("-a")
+            .arg(&socket)
+            .stdin(quiet())
+            .stdout(quiet())
+            .stderr(quiet())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| failed(format!("ssh-agent did not start: {error}")))?;
+        for _ in 0..AGENT_CHECKS {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(AGENT_CHECK).await;
+        }
+        let mut adding = tokio::process::Command::new("ssh-add")
+            .arg("-q")
+            .arg("-")
+            .env("SSH_AUTH_SOCK", &socket)
+            .stdin(std::process::Stdio::piped())
+            .stdout(quiet())
+            .stderr(quiet())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| failed(format!("ssh-add did not start: {error}")))?;
+        if let Some(mut stdin) = adding.stdin.take() {
+            stdin
+                .write_all(key_text.as_bytes())
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+        }
+        let ended = adding
+            .wait()
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        if !ended.success() {
+            return Err(failed(format!("ssh-add ended with {ended}")));
+        }
+        Ok(Self {
+            socket,
+            _process: process,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn system_ssh_error(host: &str, rsa_key: Option<&RsaKey>, error: &openssh::Error) -> Error {
+    let is_missing = match error {
+        openssh::Error::Master(source)
+        | openssh::Error::Connect(source)
+        | openssh::Error::Ssh(source) => source.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    };
+    let why = rsa_key
+        .map(|rsa_key| {
+            format!(
+                "the RSA key {} signs in through the program `ssh`",
+                rsa_key.file.display()
+            )
+        })
+        .unwrap_or_else(|| "the system transport runs the program `ssh`".to_owned());
+    if is_missing {
+        return ssh_error(
+            host,
+            format!(
+                "{why}, and it was not found on this machine; install the OpenSSH client, or use an Ed25519 or ECDSA key"
+            ),
+        );
+    }
+    ssh_error(host, format!("{why}, and it failed: {error}"))
+}
+
+#[cfg(unix)]
 async fn open_system(
     settings: &SshSettings,
+    hops: &[Hop],
+    rsa_key: Option<RsaKey>,
     target_host: &str,
     target_port: u16,
-    hints: &Hints,
 ) -> Result<Tunnel> {
     use openssh::{ForwardType, KnownHosts, SessionBuilder, Socket};
 
-    let hops = spawn_plan_route(settings, hints).await?;
     let bastion = hops
         .last()
         .ok_or_else(|| ssh_error(&settings.host.value, "no hop"))?;
     let known_hosts = system_known_hosts(settings, &bastion.host)?;
-    let jumps = system_jumps(&hops);
+    let jumps = system_jumps(hops);
     let should_record = settings.trust_new_host.value
         || if jumps.is_empty() {
             reaches_a_local_address(&bastion.host, bastion.port).await
@@ -736,8 +932,12 @@ async fn open_system(
     if !jumps.is_empty() {
         builder.jump_hosts(&jumps);
     }
-    if let Some(key) = &settings.key_file {
-        builder.keyfile(&key.value);
+    let key_file = rsa_key
+        .as_ref()
+        .map(|rsa_key| &rsa_key.file)
+        .or(settings.key_file.as_ref().map(|key| &key.value));
+    if let Some(key_file) = key_file {
+        builder.keyfile(key_file);
     }
     if let Some(config) = &settings.config_file
         && config.value.is_file()
@@ -769,13 +969,23 @@ async fn open_system(
         )
     })?;
     builder.control_directory(socket_directory.path());
+    let agent = match rsa_key.as_ref().filter(|rsa_key| rsa_key.is_locked) {
+        Some(rsa_key) => {
+            Some(KeyAgent::holding(rsa_key, socket_directory.path(), &bastion.host).await?)
+        }
+        None => None,
+    };
+    if let Some(agent) = &agent {
+        builder.ssh_auth_sock(agent.socket.clone());
+    }
     let session = tokio::time::timeout(
         settings.connect_timeout.value,
         builder.connect(&bastion.host),
     )
     .await
     .map_err(|_| ssh_error(&bastion.host, "the system ssh connect timed out"))?
-    .map_err(|error| ssh_error(&bastion.host, format!("the system ssh failed: {error}")))?;
+    .map_err(|error| system_ssh_error(&bastion.host, rsa_key.as_ref(), &error))?;
+    drop(agent);
     let socket_path = socket_directory.path().join("forward.sock");
     tokio::time::timeout(
         settings.connect_timeout.value,
@@ -869,13 +1079,20 @@ fn sweep_stale_socket_directories(parent: &Path) {
 #[cfg(not(unix))]
 async fn open_system(
     settings: &SshSettings,
+    _hops: &[Hop],
+    rsa_key: Option<RsaKey>,
     _target_host: &str,
     _target_port: u16,
-    _hints: &Hints,
 ) -> Result<Tunnel> {
     Err(ssh_error(
         &settings.host.value,
-        "the system ssh transport is available on macOS and Linux only; use the in-process transport",
+        match rsa_key {
+            Some(rsa_key) => format!(
+                "the RSA key {} signs in through the program `ssh`, which OwnPG runs on macOS and Linux only; use an Ed25519 or ECDSA key",
+                rsa_key.file.display()
+            ),
+            None => "the system ssh transport is available on macOS and Linux only; use the in-process transport".to_owned(),
+        },
     ))
 }
 
@@ -1082,6 +1299,74 @@ mod tests {
         let refused = system_known_hosts(&resolved, "bastion").unwrap_err();
         assert_eq!(refused.id(), crate::error::ErrorId::SshFailed);
         assert!(refused.to_string().contains("known hosts"));
+    }
+
+    #[tokio::test]
+    async fn a_key_with_a_passphrase_opens_with_it_and_with_no_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("id_ed25519");
+        let key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
+        let locked = key.encrypt(&mut rand::rng(), "right phrase").unwrap();
+        let text = locked.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let hop = Hop {
+            host: "bastion".to_owned(),
+            port: 22,
+            user: "deploy".to_owned(),
+            key_files: vec![path.clone()],
+        };
+        for (phrase, opens) in [
+            (Some("right phrase"), true),
+            (Some("wrong phrase"), false),
+            (None, false),
+        ] {
+            let mut with_phrase = settings("bastion", Vec::new(), None);
+            with_phrase.password =
+                phrase.map(|text| Resolved::new(Secret::new(text.to_owned()), Origin::Profile));
+            let keys = load_keys(std::slice::from_ref(&hop), &with_phrase)
+                .await
+                .unwrap();
+            match &keys[&path] {
+                Ok(opened) => {
+                    assert!(opens, "{phrase:?} opened the key");
+                    assert_eq!(opened.key.public_key(), key.public_key());
+                }
+                Err(error) => {
+                    assert!(!opens, "{phrase:?}: {error}");
+                    assert!(error.contains("encrypted"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_ssh_program_is_named_with_the_key_that_needs_it() {
+        let rsa_key = RsaKey {
+            file: PathBuf::from("/keys/id_rsa"),
+            key: Arc::new(
+                russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                    .unwrap(),
+            ),
+            is_locked: false,
+        };
+        let missing = openssh::Error::Master(std::io::ErrorKind::NotFound.into());
+        let told = system_ssh_error("bastion", Some(&rsa_key), &missing).to_string();
+        assert!(told.contains("/keys/id_rsa"), "{told}");
+        assert!(
+            told.contains("`ssh`") && told.contains("not found"),
+            "{told}"
+        );
+        let refused = openssh::Error::Disconnected;
+        let told = system_ssh_error("bastion", Some(&rsa_key), &refused).to_string();
+        assert!(!told.contains("not found"), "{told}");
     }
 
     #[test]

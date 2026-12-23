@@ -2,6 +2,54 @@
 
 OwnPG 2.0.0 is the supported baseline. Releases before 2.0.0 are retired: they receive no security fixes and have no supported upgrade path.
 
+## From 5.0.0 to the next release
+
+Nothing has to be set, and no file has to be moved. [CHANGELOG.md](CHANGELOG.md) lists every change.
+
+- Look at the first answers after the upgrade, or run `ownpg doctor`: a fault that was only a log line before is now told under `problems`.
+- A script that starts `ownpg serve` over stdio and waits for its exit code still gets it when it closes stdin before it sends a request. With a request, the server answers with the fault and keeps running.
+- Correct a field name in `masking.json` that OwnPG does not know, such as `colums`. Such a file counted as no rules before; now it hides every value until it is correct.
+- Read `wal_bytes` of `pg_capacity` as a number or null, and `problems` of `pg_doctor`.
+- Set `audit_on_failure` to `refuse-writes` where a change must never run without its audit line. Calls go on by default now while the log cannot be written, and the answer says so.
+- Set `audit_keep_days` to 366 to keep the audit logs for a year as before. By default a log is removed after 7 days, the logs that are there now included. Copy them first when you need them.
+- Expect a closed audit file for each day and server. `audit_keep_file_count` still keeps 30 per profile.
+- Remove `OWNPG_RATE_LIMIT_PER_MINUTE` and `rate_limit_per_minute`. They no longer do anything, and the log and `ownpg doctor` say so. Put a limit of requests into the reverse proxy of a public server.
+- Give the database role no right on server files (`pg_read_server_files`) where SQL must not read them. OwnPG no longer refuses `pg_read_file` and its relatives.
+- Write an empty list to clear `callers.json`, `masking.json`, or the token file. A file that is gone or cannot be read leaves its last good version in force.
+- The tables `ownpg_migrations` and `ownpg_approvals` of a release before 5.0.0 get their new columns when the server starts in a mode that writes.
+- Move the database before you take the new `docker-compose.yml`, as the next part says.
+
+### The database of docker-compose.yml
+
+The example runs PostgreSQL 19 now, on a volume of its own, `ownpg-postgres-19-data`. PostgreSQL 19 cannot open the files of 18, so the rows go over in a file. Do this in the folder of `docker-compose.yml`:
+
+1. Stop OwnPG, and write everything into a file while PostgreSQL 18 still runs:
+
+   ```bash
+   docker compose stop ownpg
+   (umask 077; docker compose exec -T postgres pg_dumpall -U app_admin > before-19.sql)
+   tail -n 3 before-19.sql
+   docker compose down
+   ```
+
+   The end of the file has to say `PostgreSQL database cluster dump complete`.
+2. Take the new `docker-compose.yml`, make its volume, and start only PostgreSQL:
+
+   ```bash
+   docker volume create ownpg-postgres-19-data
+   docker compose up -d --wait postgres
+   ```
+
+3. Load the file, and start the rest. Two errors, that the role `app_admin` and the database `app` exist already, are expected:
+
+   ```bash
+   docker compose exec -T postgres psql -U app_admin -d postgres < before-19.sql
+   docker compose exec -T postgres vacuumdb -U app_admin --all --analyze-in-stages
+   docker compose up -d --wait
+   ```
+
+4. Look at your rows. The old volume, `ownpg-postgres-data`, stays as it was, so the old `docker-compose.yml` brings the old server back. Remove that volume and `before-19.sql` when you no longer need them; the file holds every row and the password hashes.
+
 ## From 4.0.0 to 5.0.0
 
 An entry without `--mode` can now change data, because a plain `ownpg serve --database NAME` runs read-write with every tool; add `--mode read-only` to each entry that must only read (or `OWNPG_MODE=read-only`, or `mode = "read-only"` in its profile).
@@ -26,7 +74,6 @@ Databases and migrations:
 
 - One entry can serve every database of a server: pass `database` on a call. Entries per project keep working.
 - Rename a migration file that ends in `.down.sql` and is no way back, because that name now belongs to `pg_migration_undo`.
-- OwnPG adds the column `in_transaction` to `ownpg_migrations` on the next apply or undo.
 - `pg_migration_drift` cannot compare the fingerprint that 4.0.0 recorded, and its `note` says so. The next migration records one it can compare.
 - Over stdio, OwnPG opens more than one connection when calls run at the same time, up to eight per database, and closes the idle ones within seconds. When the role has a `CONNECTION LIMIT`, calls wait for a free connection as before.
 - Read `notes` in the answer of a dump while masking rules exist: the dump runs now, and the file holds the real values.
@@ -78,7 +125,7 @@ Agent skill:
 
 ## From 3.0.0 to 4.0.0
 
-Install 4.0.0 with one of the methods in [README.md](README.md#install). The profile file, the data directory, `masking.json`, `callers.json`, and the audit logs stay in use. `ownpg config path` prints where they are. OwnPG adds the new `checksum` column to the `ownpg_approvals` table on its next use.
+Install 4.0.0 with one of the methods in [README.md](README.md#install). The profile file, the data directory, `masking.json`, `callers.json`, and the audit logs stay in use. `ownpg config path` prints where they are.
 
 These points hold for 4.0.0 itself; the part above lists what 5.0.0 takes back. Go through them before you switch a shared server. [CHANGELOG.md](CHANGELOG.md) lists every change.
 

@@ -115,7 +115,7 @@ async fn a_run_once_key_counts_after_a_restart_and_a_dry_run_leaves_it_free() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_function_in_a_select_leaves_no_lock_and_no_setting_and_ends_no_cursor() {
+async fn a_function_leaves_no_setting_and_ends_no_cursor_and_only_a_write_keeps_its_lock() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -154,14 +154,32 @@ async fn a_function_in_a_select_leaves_no_lock_and_no_setting_and_ends_no_cursor
             .run_write("SELECT leave()", PAGE, "tester", None, false)
             .await
             .unwrap();
-        assert_eq!(locks().await, 0, "after a write, pooled {is_pooled}");
+        assert_eq!(
+            locks().await,
+            1,
+            "a write keeps its lock, pooled {is_pooled}"
+        );
+        let release = "SELECT pg_advisory_unlock_shared(4711)";
+        engine
+            .run_write(release, PAGE, "tester", None, false)
+            .await
+            .unwrap();
+        assert_eq!(locks().await, 0, "after the release, pooled {is_pooled}");
         let handle = engine.begin_transaction("tester").await.unwrap();
         engine
             .run_write("SELECT leave()", PAGE, "tester", Some(&handle.id), false)
             .await
             .unwrap();
         engine.commit(&handle.id, "tester").await.unwrap();
-        assert_eq!(locks().await, 0, "after a commit, pooled {is_pooled}");
+        assert_eq!(
+            locks().await,
+            1,
+            "the lock outlives the commit, pooled {is_pooled}"
+        );
+        engine
+            .run_write(release, PAGE, "tester", None, false)
+            .await
+            .unwrap();
         let page = engine
             .run_read_paged(
                 "SELECT leave(), g FROM generate_series(1, 10) g",
@@ -541,9 +559,12 @@ async fn damaged_files_in_the_data_folder_name_the_tool_that_mends_them() {
     );
     let found = rig.done("pg_triage", json!({"focus": "lifecycle"})).await;
     assert!(
-        found["reasons"].to_string().contains("backup policy"),
+        found["notes"]
+            .to_string()
+            .contains("the backup policy was damaged"),
         "{found}"
     );
+    assert!(!place("backup-policy.json").exists());
     rig.done(
         "pg_masking_rules_set",
         json!({"columns": [], "confirm": true}),
@@ -563,7 +584,9 @@ async fn a_request_that_is_too_long_fails_alone_over_stdio() {
     let (client_side, server_side) = tokio::io::duplex(1 << 20);
     let (server_read, server_write) = tokio::io::split(server_side);
     let task = tokio::spawn(ownpg_core::server::stdio::serve(
-        std::sync::Arc::clone(rig.server()),
+        std::sync::Arc::new(ownpg_core::server::stdio_front::StdioFront::of(
+            std::sync::Arc::clone(rig.server()),
+        )),
         server_read,
         server_write,
     ));
