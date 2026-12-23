@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [7.0.0] - 2026-12-23
+
 Check your backups first when you used `pg_backup_run`. From 2.0.0 to 6.0.0 it saved only one schema, `public` unless the call or the settings named another, so the backup of a project with a schema of its own could hold none of its tables. The kept count then took such a backup for a full one and could delete an older backup that held more. `pg_backup_run` of this version saves the whole database and says what each backup holds. `pg_backup_check` proves that an old one can be read, and `pg_restore_rehearsal` restores it into a scratch database and compares the number of tables.
 
 The first start of this version brings the profile file, `callers.json`, and `backup-policy.json` up to date by itself. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) has every step from 6.0.0.
@@ -574,7 +576,8 @@ An entry without `--mode` can now change data: a plain `ownpg serve --database N
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v6.0.0...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v7.0.0...HEAD
+[7.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v7.0.0
 [6.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v6.0.0
 [5.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v5.0.0
 [4.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v4.0.0

@@ -2,7 +2,7 @@
 
 OwnPG 2.0.0 is the supported baseline. Releases before 2.0.0 are retired: they receive no security fixes and have no supported upgrade path.
 
-## From 6.0.0 to the next release
+## From 6.0.0 to 7.0.0
 
 Look at your backups first when you used `pg_backup_run`. From 2.0.0 to 6.0.0 it saved only one schema, `public` unless the call or the settings named another, and the kept count could delete an older backup that held more. Take a new backup with `pg_backup_run`, which saves the whole database now, before you delete any old one.
 
