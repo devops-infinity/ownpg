@@ -697,6 +697,7 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
         .route(rest::OPENAPI_PATH, get(rest::openapi))
         .route(rest::CAPABILITIES_PATH, get(rest::capabilities))
         .route(rest::SKILL_PATH, get(rest::skill))
+        .route(rest::PROMPT_PATH, get(rest::prompt))
         .route(METRICS_PATH, get(metrics_snapshot))
         .route(HISTORY_PATH, get(metrics_history))
         .route(PROMETHEUS_PATH, get(metrics_prometheus))

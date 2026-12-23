@@ -5,13 +5,10 @@ expression: tools
 [
   {
     "name": "pg_list_objects",
-    "title": "List the objects of a schema",
     "description": "List the objects of a schema (tables, views, routines, types, indexes) and the extensions, publications, event triggers, and schemas of the database. Start here when you do not know a name.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cursor": {
-          "description": "Cursor from a previous truncated result. Leave empty for the first page.",
           "type": "string"
         },
         "database": {
@@ -63,10 +60,8 @@ expression: tools
   },
   {
     "name": "pg_describe",
-    "title": "Describe one database object",
     "description": "Describe one object: the columns, constraints, indexes, triggers, policies, and size of a table, every overload of a routine, a type, a sequence, an extension, a role, or the grants on a relation.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -104,17 +99,14 @@ expression: tools
   },
   {
     "name": "pg_run_query",
-    "title": "Run one read statement",
     "description": "Run one read statement and return the rows, 100 by default. A truncated answer carries `cursor`; pass it back without sql for the next page.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "close": {
           "description": "With a cursor, true closes it instead of reading the next page and releases its connection.",
           "type": "boolean"
         },
         "cursor": {
-          "description": "Cursor from a previous truncated result. Leave empty to run sql.",
           "type": "string"
         },
         "database": {
@@ -122,14 +114,12 @@ expression: tools
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         },
         "schema": {
           "type": "string"
         },
         "sql": {
-          "description": "The single read statement to run. Leave empty when passing a cursor.",
           "type": "string"
         }
       },
@@ -142,10 +132,8 @@ expression: tools
   },
   {
     "name": "pg_count",
-    "title": "Count rows in a table",
     "description": "Count rows: the planner's estimate at once, or the true count with exact.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -177,17 +165,14 @@ expression: tools
   },
   {
     "name": "pg_explain",
-    "title": "Explain a statement's plan",
     "description": "Show the plan of one statement. analyze runs it and measures; a statement that writes is rolled back.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "analyze": {
           "description": "Run the statement and report actual timing. A statement that writes is rolled back.",
           "type": "boolean"
         },
         "buffers": {
-          "description": "Add buffer usage (needs analyze on PostgreSQL 16 and older).",
           "type": "boolean"
         },
         "database": {
@@ -195,7 +180,6 @@ expression: tools
         },
         "format": {
           "default": "text",
-          "description": "text or json.",
           "enum": [
             "text",
             "json"
@@ -230,7 +214,6 @@ expression: tools
           "type": "boolean"
         },
         "sql": {
-          "description": "The statement to explain, alone or with EXPLAIN and its options in front.",
           "type": "string"
         },
         "wal": {
@@ -250,10 +233,8 @@ expression: tools
   },
   {
     "name": "pg_health",
-    "title": "Summarize server health",
     "description": "Summarize connections, cache, transaction age, idle transactions, indexes, bloat, replication, and size, each as ok, warning, or critical.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -271,10 +252,8 @@ expression: tools
   },
   {
     "name": "pg_doctor",
-    "title": "Report the connection and its settings",
     "description": "Report how OwnPG is connected and set up: role, TLS, version, mode, limits, server features, and the host programs it found.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -291,11 +270,29 @@ expression: tools
     }
   },
   {
+    "name": "pg_guide",
+    "description": "Read the full guide of a tool, with every argument, or the plan of a whole job. The list explains the arguments of the everyday tools only.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "description": "A tool such as pg_subscription, a plan such as restore_after_loss, or skill.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "pg_masking_rules",
-    "title": "Read the column masking rules",
     "description": "Read the column masking rules.",
     "inputSchema": {
-      "additionalProperties": false,
       "type": "object"
     },
     "annotations": {
@@ -305,10 +302,8 @@ expression: tools
   },
   {
     "name": "pg_triage",
-    "title": "Diagnose the database with a bounded check plan",
     "description": "Find out what is wrong: a bounded set of read-only checks, one verdict, and the calls that go deeper. Start here for a slow or sick database. focus lifecycle names the step that is missing in the life of the database.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -347,10 +342,8 @@ expression: tools
   },
   {
     "name": "pg_insert",
-    "title": "Insert rows",
     "description": "Insert rows given as JSON objects, or upsert them with on_conflict. A column that a row leaves out becomes NULL when another row names it. Send a long decimal as a string.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "conflict_columns": {
           "description": "Conflict target columns.",
@@ -391,7 +384,6 @@ expression: tools
           "type": "array"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -418,17 +410,14 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_update",
-    "title": "Update rows",
     "description": "Update the rows a filter matches. Without a narrowing filter it needs confirm.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -455,7 +444,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -480,17 +468,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_delete",
-    "title": "Delete rows",
     "description": "Delete the rows a filter matches. Without a narrowing filter it needs confirm.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -513,7 +497,6 @@ expression: tools
           "type": "array"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -532,17 +515,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_merge",
-    "title": "Upsert rows with MERGE",
     "description": "Upsert rows with MERGE (PostgreSQL 15 and later). For writers that race on the same key, use pg_insert with on_conflict.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -555,25 +534,21 @@ expression: tools
         },
         "insert_unmatched": {
           "default": true,
-          "description": "Insert rows that match nothing (default true).",
           "type": "boolean"
         },
         "match_on": {
-          "description": "Columns that identify a matching row.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "returning": {
-          "description": "PostgreSQL 17 and later: columns to return, or [\"*\"].",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "rows": {
-          "description": "Source rows, each a JSON object keyed by column name.",
           "items": {
             "additionalProperties": true,
             "type": "object"
@@ -581,21 +556,18 @@ expression: tools
           "type": "array"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "table": {
-          "description": "Target table, optionally schema-qualified.",
           "type": "string"
         },
         "transaction": {
           "type": "string"
         },
         "update_columns": {
-          "description": "Columns to set on matched rows. Default: every source column except match_on.",
           "items": {
             "type": "string"
           },
@@ -610,17 +582,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_run_write",
-    "title": "Run one write statement",
     "description": "Run one writing SQL statement that the structured tools cannot express: INSERT ... SELECT, CALL, DO, SET LOCAL, or a SELECT that writes, also through dblink. Schema changes go to their own tools.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -632,14 +600,12 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "sql": {
-          "description": "The single write statement to run.",
           "type": "string"
         },
         "transaction": {
@@ -652,38 +618,30 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_copy",
-    "title": "Load or return rows in bulk",
     "description": "Load or return many rows with COPY, as text or CSV, through this answer and never through a file on the server.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "columns": {
-          "description": "Columns to load or return. Empty means every column.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "data": {
-          "description": "For in: the rows in text or csv form.",
           "type": "string"
         },
         "database": {
           "type": "string"
         },
         "delimiter": {
-          "description": "Field delimiter; the default is a tab for text and a comma for csv.",
           "type": "string"
         },
         "direction": {
-          "description": "in loads rows into a table; out returns rows.",
           "enum": [
             "in",
             "out"
@@ -694,7 +652,6 @@ expression: tools
         },
         "format": {
           "default": "text",
-          "description": "text (default), csv, or json (out, 19 and later).",
           "enum": [
             "text",
             "csv",
@@ -702,26 +659,21 @@ expression: tools
           ]
         },
         "header": {
-          "description": "csv only: the first line is a header.",
           "type": "boolean"
         },
         "null_string": {
-          "description": "The string that stands for NULL; the default is \\N for text and an empty field for csv.",
           "type": "string"
         },
         "query": {
-          "description": "For out: a read statement whose rows are returned instead of a table.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "table": {
-          "description": "Table name for in, and for out when query is empty.",
           "type": "string"
         },
         "transaction": {
@@ -734,23 +686,19 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_transaction",
-    "title": "Open, commit, or roll back a transaction",
     "description": "Begin a transaction and get a handle; pass it as `transaction` to other tools, then commit or roll back. An idle handle ends by itself.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "handle": {
-          "description": "The handle returned by begin. Required for every operation but begin.",
           "type": "string"
         },
         "operation": {
@@ -765,11 +713,9 @@ expression: tools
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "savepoint": {
-          "description": "Savepoint name for savepoint and rollback_to.",
           "type": "string"
         }
       },
@@ -779,17 +725,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_table",
-    "title": "Create, alter, or drop a table",
     "description": "Create, change, truncate, or drop a table, and attach or detach partitions.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "bound": {
           "description": "attach_partition: the bound, such as FOR VALUES FROM (1) TO (10), FOR VALUES IN ('a'), or DEFAULT.",
@@ -926,7 +868,6 @@ expression: tools
           ]
         },
         "owner": {
-          "description": "set_owner: the new owner role.",
           "type": "string"
         },
         "partition": {
@@ -962,7 +903,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -985,17 +925,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_column",
-    "title": "Change a column",
     "description": "Add, change, rename, or drop a column.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
           "type": "boolean"
@@ -1135,7 +1071,6 @@ expression: tools
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -1174,17 +1109,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_constraint",
-    "title": "Manage a constraint",
     "description": "Add, validate, change, or drop a constraint: primary key, unique, check, foreign key, exclusion, or not null.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
           "type": "boolean"
@@ -1309,7 +1240,6 @@ expression: tools
           "type": "array"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -1337,17 +1267,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_index",
-    "title": "Create, drop, or rebuild an index",
     "description": "Create, rebuild, rename, or drop an index. concurrently does not block writes.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
           "type": "boolean"
@@ -1415,7 +1341,6 @@ expression: tools
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -1454,24 +1379,19 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_view",
-    "title": "Create, drop, or refresh a view",
     "description": "Create, replace, refresh, rename, or drop a view or a materialized view.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
           "type": "boolean"
         },
         "check_option": {
           "default": "none",
-          "description": "create view: WITH CHECK OPTION, local or cascaded.",
           "enum": [
             "none",
             "local",
@@ -1479,14 +1399,12 @@ expression: tools
           ]
         },
         "columns": {
-          "description": "create: column names for the view.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "concurrently": {
-          "description": "refresh: refresh concurrently, which needs a unique index.",
           "type": "boolean"
         },
         "confirm": {
@@ -1505,7 +1423,6 @@ expression: tools
           "type": "boolean"
         },
         "materialized": {
-          "description": "The view is a materialized view.",
           "type": "boolean"
         },
         "name": {
@@ -1526,18 +1443,15 @@ expression: tools
           "type": "boolean"
         },
         "query": {
-          "description": "create: the SELECT that defines the view.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "security_invoker": {
-          "description": "create view: run with the caller's privileges (PostgreSQL 15 and later).",
           "type": "boolean"
         },
         "transaction": {
@@ -1545,7 +1459,6 @@ expression: tools
         },
         "with_data": {
           "default": true,
-          "description": "create and refresh materialized: populate the view (default true).",
           "type": "boolean"
         }
       },
@@ -1556,24 +1469,18 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_sequence",
-    "title": "Create, alter, or drop a sequence",
     "description": "Create, change, rename, or drop a sequence.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "as_type": {
-          "description": "create: smallint, integer, or bigint.",
           "type": "string"
         },
         "cache": {
-          "description": "Whole number as text; empty leaves it unset.",
           "type": "string"
         },
         "cascade": {
@@ -1601,15 +1508,12 @@ expression: tools
           "type": "boolean"
         },
         "increment": {
-          "description": "Whole number as text; empty leaves it unset.",
           "type": "string"
         },
         "max_value": {
-          "description": "Whole number as text; empty leaves it unset.",
           "type": "string"
         },
         "min_value": {
-          "description": "Whole number as text; empty leaves it unset.",
           "type": "string"
         },
         "name": {
@@ -1627,22 +1531,18 @@ expression: tools
           ]
         },
         "owned_by": {
-          "description": "table.column that owns the sequence, or NONE.",
           "type": "string"
         },
         "restart": {
-          "description": "alter: restart from this value.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "start": {
-          "description": "Whole number as text; empty leaves it unset.",
           "type": "string"
         },
         "transaction": {
@@ -1656,20 +1556,15 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_routine",
-    "title": "Create, alter, or drop a function or procedure",
     "description": "Create, replace, change, rename, or drop a function or procedure, in any language the database has.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "arguments": {
-          "description": "The arguments. For alter, rename, and drop, the types identify the overload.",
           "items": {
             "properties": {
               "data_type": {
@@ -1699,7 +1594,6 @@ expression: tools
           "type": "array"
         },
         "body": {
-          "description": "create: the body.",
           "type": "string"
         },
         "cascade": {
@@ -1709,7 +1603,6 @@ expression: tools
           "type": "boolean"
         },
         "cost": {
-          "description": "Planner cost estimate as text; empty leaves it unset.",
           "type": "string"
         },
         "database": {
@@ -1729,7 +1622,6 @@ expression: tools
           ]
         },
         "language": {
-          "description": "create: the language, such as sql or plpgsql.",
           "type": "string"
         },
         "name": {
@@ -1750,7 +1642,6 @@ expression: tools
           "type": "boolean"
         },
         "owner": {
-          "description": "alter: the new owner.",
           "type": "string"
         },
         "parallel": {
@@ -1761,36 +1652,30 @@ expression: tools
           ]
         },
         "returns": {
-          "description": "create function: the return type, such as integer, SETOF text, TABLE (id int), or trigger.",
           "type": "string"
         },
         "row_estimate": {
-          "description": "Planner row estimate as text for set-returning functions; empty leaves it unset.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "security_definer": {
-          "description": "create or alter: on runs with the owner's privileges and pins search_path.",
           "enum": [
             "on",
             "off"
           ]
         },
         "set_config": {
-          "description": "create or alter: settings such as \"work_mem = '64MB'\" applied while the routine runs.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "strict": {
-          "description": "create or alter: on returns NULL on NULL input; off calls the routine anyway.",
           "enum": [
             "on",
             "off"
@@ -1814,20 +1699,15 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_trigger",
-    "title": "Create, drop, or toggle a trigger",
     "description": "Create, rename, enable, disable, or drop a trigger, or an event trigger.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "arguments": {
-          "description": "create: literal arguments passed to the function.",
           "items": {
             "type": "string"
           },
@@ -1840,7 +1720,6 @@ expression: tools
           "type": "boolean"
         },
         "constraint_trigger": {
-          "description": "create: a constraint trigger that can be deferred.",
           "type": "boolean"
         },
         "database": {
@@ -1854,7 +1733,6 @@ expression: tools
         },
         "enable_mode": {
           "default": "origin",
-          "description": "enable: origin (default), replica, or always.",
           "enum": [
             "origin",
             "replica",
@@ -1862,7 +1740,6 @@ expression: tools
           ]
         },
         "event": {
-          "description": "create_event: ddl_command_start, ddl_command_end, table_rewrite, or sql_drop.",
           "type": "string"
         },
         "events": {
@@ -1877,11 +1754,9 @@ expression: tools
           "type": "array"
         },
         "for_each_row": {
-          "description": "create: fire once per row instead of once per statement.",
           "type": "boolean"
         },
         "function": {
-          "description": "create: the trigger function, optionally schema-qualified.",
           "type": "string"
         },
         "if_exists": {
@@ -1897,11 +1772,9 @@ expression: tools
           "type": "string"
         },
         "new_table": {
-          "description": "create: transition table name for NEW TABLE.",
           "type": "string"
         },
         "old_table": {
-          "description": "create: transition table name for OLD TABLE.",
           "type": "string"
         },
         "operation": {
@@ -1919,25 +1792,21 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "table": {
-          "description": "The table. enable and disable without one work on an event trigger.",
           "type": "string"
         },
         "tags": {
-          "description": "create_event: command tags that fire the trigger, such as CREATE TABLE.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "timing": {
-          "description": "create: before, after, or instead_of.",
           "enum": [
             "before",
             "after",
@@ -1948,14 +1817,12 @@ expression: tools
           "type": "string"
         },
         "update_columns": {
-          "description": "create: fire only when these columns change (UPDATE OF).",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "when": {
-          "description": "create: WHEN condition over OLD and NEW.",
           "type": "string"
         }
       },
@@ -1966,24 +1833,18 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_type",
-    "title": "Create, alter, or drop a type",
     "description": "Create, change, rename, or drop an enum, composite, domain, or range type. A new enum value works only after its transaction commits.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "after": {
-          "description": "add_value: place the label after this one.",
           "type": "string"
         },
         "attribute": {
-          "description": "add_attribute, drop_attribute, alter_attribute: the attribute.",
           "properties": {
             "collation": {
               "type": "string"
@@ -2002,7 +1863,6 @@ expression: tools
           "type": "object"
         },
         "attributes": {
-          "description": "create_composite: the attributes.",
           "items": {
             "properties": {
               "collation": {
@@ -2024,22 +1884,18 @@ expression: tools
           "type": "array"
         },
         "base_type": {
-          "description": "create_domain and create_range: the base or subtype.",
           "type": "string"
         },
         "before": {
-          "description": "add_value: place the label before this one.",
           "type": "string"
         },
         "canonical": {
-          "description": "create_range: the canonical function.",
           "type": "string"
         },
         "cascade": {
           "type": "boolean"
         },
         "check": {
-          "description": "create_domain and add_check: the check expression over VALUE.",
           "type": "string"
         },
         "collation": {
@@ -2049,14 +1905,12 @@ expression: tools
           "type": "boolean"
         },
         "constraint_name": {
-          "description": "add_check, drop_constraint, validate_constraint: the constraint name.",
           "type": "string"
         },
         "database": {
           "type": "string"
         },
         "default": {
-          "description": "create_domain and set_default: the default expression.",
           "type": "string"
         },
         "dry_run": {
@@ -2069,32 +1923,27 @@ expression: tools
           "type": "boolean"
         },
         "label": {
-          "description": "add_value and rename_value: the label.",
           "type": "string"
         },
         "labels": {
-          "description": "create_enum: the labels in order.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "multirange_type_name": {
-          "description": "create_range: the multirange type name (PostgreSQL 14 and later).",
           "type": "string"
         },
         "name": {
           "type": "string"
         },
         "new_label": {
-          "description": "rename_value: the new label.",
           "type": "string"
         },
         "new_name": {
           "type": "string"
         },
         "not_null": {
-          "description": "create_domain: NOT NULL.",
           "type": "boolean"
         },
         "operation": {
@@ -2121,22 +1970,18 @@ expression: tools
           ]
         },
         "owner": {
-          "description": "set_owner: the new owner.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "subtype_diff": {
-          "description": "create_range: the subtype difference function.",
           "type": "string"
         },
         "subtype_opclass": {
-          "description": "create_range: the subtype operator class.",
           "type": "string"
         },
         "transaction": {
@@ -2150,17 +1995,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_extension",
-    "title": "Install, update, or drop an extension",
     "description": "Install, update, or drop an extension, or list what the server has.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
           "type": "boolean"
@@ -2181,7 +2022,6 @@ expression: tools
           "type": "boolean"
         },
         "name": {
-          "description": "Extension name (not for available).",
           "type": "string"
         },
         "operation": {
@@ -2193,7 +2033,6 @@ expression: tools
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -2203,7 +2042,6 @@ expression: tools
           "type": "string"
         },
         "version": {
-          "description": "create and update: the version.",
           "type": "string"
         }
       },
@@ -2213,17 +2051,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_publication",
-    "title": "Create, alter, rename, or drop a publication",
     "description": "The sending side of logical replication: choose the tables whose changes go out. pg_subscription receives them.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -2235,18 +2069,15 @@ expression: tools
           "type": "boolean"
         },
         "except_tables": {
-          "description": "19 and later: what for_all_tables leaves out.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "for_all_sequences": {
-          "description": "19 and later: publish every sequence; needs a superuser.",
           "type": "boolean"
         },
         "for_all_tables": {
-          "description": "Publish every table of every schema, present and future; needs a superuser.",
           "type": "boolean"
         },
         "if_exists": {
@@ -2271,29 +2102,24 @@ expression: tools
           ]
         },
         "owner": {
-          "description": "set_owner: the new owner role.",
           "type": "string"
         },
         "publish": {
-          "description": "create: comma list of insert, update, delete, truncate; empty means all.",
           "type": "string"
         },
         "publish_via_partition_root": {
-          "description": "create only: ship a partitioned table's changes under its root name.",
           "enum": [
             "on",
             "off"
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "tables": {
-          "description": "Tables in the schema of the call, for create, add_tables, set_tables, and drop_tables.",
           "items": {
             "type": "string"
           },
@@ -2310,27 +2136,21 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_comment",
-    "title": "Set or remove a comment",
     "description": "Set or remove the comment on an object, a role, or the database.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "argument_types": {
-          "description": "function and procedure: the argument types that identify the overload.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "comment": {
-          "description": "The comment text. Empty removes the comment.",
           "type": "string"
         },
         "database": {
@@ -2340,15 +2160,12 @@ expression: tools
           "type": "boolean"
         },
         "member": {
-          "description": "column: the column; constraint, trigger, policy: the constraint, trigger, or policy name.",
           "type": "string"
         },
         "name": {
-          "description": "Object name; for column, constraint, trigger, and policy the owning table; for schema and database the scoped one is used when empty.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -2385,7 +2202,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -2393,10 +2209,8 @@ expression: tools
   },
   {
     "name": "pg_role",
-    "title": "Create, alter, or drop a role",
     "description": "Create, change, rename, or drop a role, its memberships, and its default settings. A password is hashed before it is sent.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "admin_option": {
           "description": "grant_membership: WITH ADMIN OPTION.",
@@ -2504,7 +2318,6 @@ expression: tools
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "set_option": {
@@ -2535,17 +2348,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_grant",
-    "title": "Grant or revoke privileges",
-    "description": "Grant or revoke privileges on objects, a schema, the database, or a server parameter, and set the default privileges of future objects.",
+    "description": "Grant or revoke privileges on objects, single columns, a schema, the database, or a server parameter, and set the default privileges of future objects.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "argument_types": {
           "description": "function and procedure: argument types that identify the overload.",
@@ -2557,6 +2366,13 @@ expression: tools
         "cascade": {
           "description": "revoke: also revoke dependent grants.",
           "type": "boolean"
+        },
+        "columns": {
+          "description": "table: only these columns, with SELECT, INSERT, UPDATE, REFERENCES, or ALL. Empty means the whole table.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "confirm": {
           "type": "boolean"
@@ -2601,7 +2417,6 @@ expression: tools
           "type": "array"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -2639,18 +2454,14 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_policy",
-    "title": "Manage row-level security",
     "description": "Turn row level security on or off for a table, and create, change, or drop its policies. disable_rls, no_force_rls, and drop need confirm.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "command": {
           "default": "all",
@@ -2675,7 +2486,6 @@ expression: tools
           "type": "boolean"
         },
         "name": {
-          "description": "Policy name (not for the rls operations).",
           "type": "string"
         },
         "new_name": {
@@ -2694,36 +2504,30 @@ expression: tools
           ]
         },
         "restrictive": {
-          "description": "create: a restrictive policy instead of a permissive one.",
           "type": "boolean"
         },
         "roles": {
-          "description": "Roles the policy applies to; empty means PUBLIC.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "table": {
-          "description": "The table, optionally schema-qualified.",
           "type": "string"
         },
         "transaction": {
           "type": "string"
         },
         "using": {
-          "description": "The USING expression.",
           "type": "string"
         },
         "with_check": {
-          "description": "The WITH CHECK expression.",
           "type": "string"
         }
       },
@@ -2734,17 +2538,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_privileges",
-    "title": "List privileges or apply a template",
     "description": "List the grants on an object, what a role may do, or the default privileges, or give a role the read_only, write_only, or read_write set.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -2765,7 +2565,6 @@ expression: tools
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -2789,7 +2588,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -2797,20 +2595,16 @@ expression: tools
   },
   {
     "name": "pg_vacuum",
-    "title": "Run VACUUM or CHECKPOINT",
     "description": "Run VACUUM on the named tables, or on every table of the schema, or a CHECKPOINT. full rewrites and locks the table.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "analyze": {
           "type": "boolean"
         },
         "buffer_usage_limit": {
-          "description": "BUFFER_USAGE_LIMIT such as 256MB (PostgreSQL 16 and later); empty leaves the default.",
           "type": "string"
         },
         "concurrently": {
-          "description": "repack: leave the table open to others.",
           "type": "boolean"
         },
         "database": {
@@ -2829,7 +2623,6 @@ expression: tools
           "type": "boolean"
         },
         "index": {
-          "description": "repack: order the rows by this index.",
           "type": "string"
         },
         "index_cleanup": {
@@ -2849,11 +2642,9 @@ expression: tools
           ]
         },
         "parallel": {
-          "description": "Parallel workers as text; empty leaves the default.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -2863,7 +2654,6 @@ expression: tools
           "type": "boolean"
         },
         "tables": {
-          "description": "Tables to vacuum; empty means every table in the schema of the call. repack: exactly one.",
           "items": {
             "type": "string"
           },
@@ -2883,7 +2673,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -2891,13 +2680,10 @@ expression: tools
   },
   {
     "name": "pg_analyze",
-    "title": "Run ANALYZE",
     "description": "Collect planner statistics for the named tables, or for every table of the schema.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "columns": {
-          "description": "Columns to analyze, for a single table.",
           "items": {
             "type": "string"
           },
@@ -2910,7 +2696,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -2920,7 +2705,6 @@ expression: tools
           "type": "boolean"
         },
         "tables": {
-          "description": "Tables to analyze; empty means every table in the schema of the call.",
           "items": {
             "type": "string"
           },
@@ -2934,7 +2718,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -2942,10 +2725,8 @@ expression: tools
   },
   {
     "name": "pg_reindex",
-    "title": "Rebuild indexes",
     "description": "Rebuild one index, or every index of a table or schema.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "concurrently": {
           "type": "boolean"
@@ -2957,11 +2738,9 @@ expression: tools
           "type": "boolean"
         },
         "name": {
-          "description": "Index or table name; empty for the schema of the call.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -2983,7 +2762,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -2991,10 +2769,8 @@ expression: tools
   },
   {
     "name": "pg_refresh",
-    "title": "Refresh a materialized view",
     "description": "Refresh a materialized view.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "concurrently": {
           "type": "boolean"
@@ -3006,7 +2782,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -3017,7 +2792,6 @@ expression: tools
           "type": "integer"
         },
         "view": {
-          "description": "The materialized view, optionally schema-qualified.",
           "type": "string"
         },
         "with_data": {
@@ -3031,7 +2805,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3039,10 +2812,8 @@ expression: tools
   },
   {
     "name": "pg_vacuum_needs",
-    "title": "Report tables that need a vacuum",
     "description": "List the tables that need a vacuum or an analyze, most dead rows first.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3060,10 +2831,8 @@ expression: tools
   },
   {
     "name": "pg_backend",
-    "title": "Cancel or terminate a backend",
     "description": "Cancel the statement of a session, or end the session. Cancel first.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -3081,11 +2850,9 @@ expression: tools
           ]
         },
         "pid": {
-          "description": "The backend process id from pg_activity.",
           "type": "integer"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         }
       },
@@ -3096,17 +2863,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_activity",
-    "title": "List running sessions",
     "description": "List the running sessions with their statement, wait, and age.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3116,12 +2879,10 @@ expression: tools
         },
         "min_duration_seconds": {
           "default": 0,
-          "description": "Keep statements running at least this many seconds; 0 keeps every one.",
           "type": "integer"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         }
       },
@@ -3134,17 +2895,14 @@ expression: tools
   },
   {
     "name": "pg_locks",
-    "title": "List lock waits and blockers",
     "description": "List who waits for a lock and who blocks them.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         }
       },
@@ -3157,10 +2915,8 @@ expression: tools
   },
   {
     "name": "pg_replication",
-    "title": "Report replication state",
     "description": "Report standbys, slots, and publications with state and lag.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3178,10 +2934,8 @@ expression: tools
   },
   {
     "name": "pg_wal",
-    "title": "Report WAL and checkpoint activity",
     "description": "Report WAL, checkpoint, and I/O activity.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3196,10 +2950,8 @@ expression: tools
   },
   {
     "name": "pg_indexes_health",
-    "title": "Find invalid, duplicate, and unused indexes",
     "description": "Find invalid, duplicate, and unused indexes.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3217,21 +2969,17 @@ expression: tools
   },
   {
     "name": "pg_bloat",
-    "title": "Estimate table and index bloat",
     "description": "Estimate the wasted space of tables and indexes, or measure one table with exact_table.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "exact_table": {
-          "description": "A table in the schema of the call to measure exactly with pgstattuple, which scans the table and its B-tree indexes; empty runs the estimator over the whole schema.",
           "type": "string"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         },
         "schema": {
@@ -3247,25 +2995,22 @@ expression: tools
   },
   {
     "name": "pg_settings",
-    "title": "List server settings",
     "description": "List server settings with value, source, and pending restarts. pg_configure changes them.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "changed_only": {
-          "description": "Keep only settings whose value differs from the default.",
+          "description": "With pattern: keep only settings whose value differs from the default.",
           "type": "boolean"
         },
         "database": {
           "type": "string"
         },
         "pattern": {
-          "description": "LIKE pattern on the setting name; empty means every setting.",
+          "description": "LIKE pattern on the setting name, such as `autovacuum%`; `%` is every setting, and empty is those that differ from their default.",
           "type": "string"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         }
       },
@@ -3278,10 +3023,8 @@ expression: tools
   },
   {
     "name": "pg_top_queries",
-    "title": "List the most expensive statements",
     "description": "List the statements that cost the most, from pg_stat_statements.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3297,7 +3040,6 @@ expression: tools
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         }
       },
@@ -3310,14 +3052,11 @@ expression: tools
   },
   {
     "name": "pg_pool_status",
-    "title": "Report PgBouncer connection-pool status",
     "description": "Report the pools of PgBouncer from its admin console, when OwnPG connects through one.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "command": {
           "default": "pools",
-          "description": "The PgBouncer SHOW report to run. Default: pools.",
           "enum": [
             "pools",
             "stats",
@@ -3338,13 +3077,10 @@ expression: tools
   },
   {
     "name": "pg_dump",
-    "title": "Dump a schema, tables, or a database with pg_dump",
-    "description": "Write a dump of the schema, of named tables, or of the whole database into the backup folder. It holds the real values, also of masked columns.",
+    "description": "Write a dump into the backup folder: the whole database, or with schema or tables a part of it. It holds the real values, also of masked columns.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "compress": {
-          "description": "Compression as a level (6) or method:level (zstd:3); empty keeps the default.",
           "type": "string"
         },
         "data_only": {
@@ -3368,7 +3104,6 @@ expression: tools
           "type": "string"
         },
         "format": {
-          "default": "plain",
           "enum": [
             "plain",
             "custom",
@@ -3377,7 +3112,6 @@ expression: tools
           ]
         },
         "jobs": {
-          "description": "Parallel jobs for the directory format as text; empty keeps one.",
           "type": "string"
         },
         "no_owner": {
@@ -3387,7 +3121,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -3397,7 +3130,7 @@ expression: tools
           "type": "boolean"
         },
         "tables": {
-          "description": "Tables in the schema of the call to include; empty dumps the whole schema.",
+          "description": "Tables in the schema of the call to include; empty takes every table.",
           "items": {
             "type": "string"
           },
@@ -3406,10 +3139,6 @@ expression: tools
         "timeout_seconds": {
           "default": 3600,
           "type": "integer"
-        },
-        "whole_database": {
-          "description": "Dump every schema and extension of the database, not only the one schema.",
-          "type": "boolean"
         }
       },
       "required": [
@@ -3418,7 +3147,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3426,10 +3154,8 @@ expression: tools
   },
   {
     "name": "pg_dumpall_globals",
-    "title": "Dump roles and tablespaces with pg_dumpall",
     "description": "Write the roles and tablespaces of the server into a file in the backup folder.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3438,16 +3164,13 @@ expression: tools
           "type": "boolean"
         },
         "file": {
-          "description": "File name inside output_dir.",
           "type": "string"
         },
         "no_role_passwords": {
           "default": true,
-          "description": "Leave password hashes out of the role definitions (default true). A stored hash works as a login credential for MD5 roles and is needed for nothing but a full cluster copy; false writes the hashes into an owner-only file, and needs a role allowed to read them.",
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -3461,7 +3184,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3469,10 +3191,8 @@ expression: tools
   },
   {
     "name": "pg_restore",
-    "title": "Restore an archive with pg_restore",
     "description": "Load a dump from the backup folder: into this database, or with new_database into a new one, whole or in parts. It runs in one transaction unless jobs or transaction_size is set.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "clean": {
           "description": "Drop the objects before recreating them; destructive.",
@@ -3506,14 +3226,12 @@ expression: tools
           "type": "string"
         },
         "if_exists": {
-          "description": "With clean, skip objects that do not exist yet instead of failing; defaults to on whenever clean is on.",
           "enum": [
             "on",
             "off"
           ]
         },
         "jobs": {
-          "description": "Parallel jobs as text; empty keeps one.",
           "type": "string"
         },
         "new_database": {
@@ -3527,7 +3245,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -3572,31 +3289,25 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_basebackup",
-    "title": "Take a base backup with pg_basebackup",
     "description": "Copy the whole server into the backup folder, the start for pg_recovery. The role needs REPLICATION.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "checkpoint": {
-          "default": "spread",
+          "default": "fast",
           "enum": [
-            "spread",
-            "fast"
+            "fast",
+            "spread"
           ]
         },
         "compress": {
-          "description": "Compression as a level (6) or method:level (zstd:3); empty keeps none.",
           "type": "string"
         },
         "directory": {
-          "description": "New directory name inside output_dir that receives the backup.",
           "type": "string"
         },
         "dry_run": {
@@ -3610,11 +3321,9 @@ expression: tools
           ]
         },
         "label": {
-          "description": "Backup label written into the backup; empty keeps the default.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -3636,7 +3345,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3644,16 +3352,13 @@ expression: tools
   },
   {
     "name": "pg_upgrade_check",
-    "title": "Check an upgrade with pg_upgrade --check",
     "description": "Run pg_upgrade --check on two data folders. pg_upgrade plan gives the whole way.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "dry_run": {
           "type": "boolean"
         },
         "jobs": {
-          "description": "Parallel jobs as text; empty keeps one.",
           "type": "string"
         },
         "method": {
@@ -3667,31 +3372,24 @@ expression: tools
           ]
         },
         "new_bindir": {
-          "description": "Absolute path of the new binary directory; empty uses the directory that holds pg_upgrade.",
           "type": "string"
         },
         "new_datadir": {
-          "description": "Absolute path of the new, initialized data directory.",
           "type": "string"
         },
         "new_port": {
-          "description": "Port for the new cluster as text; empty keeps the default.",
           "type": "string"
         },
         "old_bindir": {
-          "description": "Absolute path of the old cluster's binary directory.",
           "type": "string"
         },
         "old_datadir": {
-          "description": "Absolute path of the old data directory.",
           "type": "string"
         },
         "old_port": {
-          "description": "Port for the old cluster as text; empty keeps the default.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -3707,7 +3405,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3715,10 +3412,8 @@ expression: tools
   },
   {
     "name": "pg_backup_list",
-    "title": "List backups in output_dir",
     "description": "List the files in the backup folder with kind, size, and age.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3733,16 +3428,13 @@ expression: tools
   },
   {
     "name": "pg_backup_check",
-    "title": "Check that a backup archive is readable",
     "description": "Check that a dump or base backup can be read, and what it holds. pg_restore_rehearsal proves that it restores.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "file": {
-          "description": "File or directory name inside output_dir, as pg_dump or pg_basebackup wrote it.",
           "type": "string"
         }
       },
@@ -3758,10 +3450,8 @@ expression: tools
   },
   {
     "name": "pg_topology",
-    "title": "Report the cluster topology and failover readiness",
     "description": "Report primary, standbys, slots, and whether a failover target exists.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3776,10 +3466,8 @@ expression: tools
   },
   {
     "name": "pg_migration_status",
-    "title": "Compare migration files with the applied history",
     "description": "Compare a folder of migration files with the applied history: applied, pending, changed, or missing.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3804,26 +3492,23 @@ expression: tools
   },
   {
     "name": "pg_backup_policy_set",
-    "title": "Set the backup policy",
     "description": "Store how often a backup is due, how many to keep, and the format. Only with a policy do other tools speak about a backup that is due.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "format": {
-          "description": "pg_dump format: plain, custom, directory, or tar.",
           "type": "string"
         },
         "keep": {
-          "description": "How many recent backups to keep.",
           "type": "integer"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schedule_hours": {
-          "description": "Hours between backups; the interval pg_backup_status reports against.",
           "type": "integer"
+        },
+        "schema": {
+          "type": "string"
         }
       },
       "required": [
@@ -3834,7 +3519,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3842,10 +3526,8 @@ expression: tools
   },
   {
     "name": "pg_backup_status",
-    "title": "Report the backup policy, the newest backup, and WAL archiving",
     "description": "Report the backup policy, the newest backup, and the WAL archive.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3860,10 +3542,8 @@ expression: tools
   },
   {
     "name": "pg_backup_run",
-    "title": "Take a dump under the backup policy",
-    "description": "Take a dump under the policy and remove the oldest of its own dumps beyond the kept count.",
+    "description": "Save the whole database under the policy, or with schema one schema, and remove older backups of the same content beyond the kept count.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -3875,7 +3555,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -3889,17 +3568,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_restore_rehearsal",
-    "title": "Restore a backup into a scratch database and compare it",
     "description": "Prove that a dump restores: load it into a scratch database, compare the tables, and drop it.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3908,11 +3583,9 @@ expression: tools
           "type": "boolean"
         },
         "file": {
-          "description": "Archive file name inside output_dir to restore into the scratch database.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -3929,17 +3602,14 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_migration_plan",
-    "title": "List the migration files that are not applied",
     "description": "List the pending migration files with their statements and checksums.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -3964,10 +3634,8 @@ expression: tools
   },
   {
     "name": "pg_migration_apply",
-    "title": "Apply one migration file and record it",
     "description": "Apply one migration file in one transaction and record it. The file may hold any statement the mode allows, and a file of pg_dump works. A statement such as CREATE INDEX CONCURRENTLY needs a file of its own.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "approval_id": {
           "description": "An approval id from pg_approval, approved for this version and the checksum of its file. Empty is refused when the operator requires an approval.",
@@ -3987,7 +3655,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -4009,23 +3676,18 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_migration_drift",
-    "title": "Compare the live schema with the fingerprint recorded at apply",
     "description": "Tell whether the live schema changed since the last migration.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "directory": {
-          "description": "Absolute path to the directory that holds the .sql migration files.",
           "type": "string"
         },
         "schema": {
@@ -4044,43 +3706,34 @@ expression: tools
   },
   {
     "name": "pg_approval",
-    "title": "Request, decide, or list an approval",
     "description": "Request, decide, or list an approval, which pg_migration_apply can demand.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "checksum": {
-          "description": "For a migration, the SHA-256 of its file, the checksum that pg_migration_plan returns. The approval then counts only for that content.",
           "type": "string"
         },
         "database": {
           "type": "string"
         },
         "decision": {
-          "description": "approved or denied, for decide.",
           "type": "string"
         },
         "id": {
-          "description": "The approval id for decide.",
           "type": "string"
         },
         "note": {
-          "description": "A free-text note stored with the approval.",
           "type": "string"
         },
         "operation": {
-          "description": "request, decide, or list.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "subject": {
-          "description": "The subject an approval is about, usually a migration version or a tool call.",
           "type": "string"
         }
       },
@@ -4090,17 +3743,14 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_alerts",
-    "title": "Evaluate the alert rules against the database",
     "description": "Evaluate the rules in alerts.json: replication lag, connections, idle and long transactions.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -4115,13 +3765,10 @@ expression: tools
   },
   {
     "name": "pg_masking_rules_set",
-    "title": "Replace the column masking rules",
     "description": "Replace every column masking rule: send the rules that stay as well. Run dry_run first, then confirm.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "columns": {
-          "description": "The full set of rules: each column name and its strategy, redact, email, or last4. An empty list clears masking.",
           "items": {
             "properties": {
               "column": {
@@ -4146,7 +3793,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         }
       },
@@ -4156,30 +3802,24 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_sample",
-    "title": "Sample rows from a table with masking applied",
     "description": "Return a few rows of a table with masking applied.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "limit": {
           "default": 0,
-          "description": "Rows to return, 1 to 1000; 0 uses 100.",
           "type": "integer"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page; 0 uses the configured default.",
           "type": "integer"
         },
         "schema": {
@@ -4201,10 +3841,8 @@ expression: tools
   },
   {
     "name": "pg_compliance_report",
-    "title": "Report the security-relevant settings and their state",
     "description": "Check password storage, TLS, logging, superusers, row level security, public grants, and checksums.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -4222,10 +3860,8 @@ expression: tools
   },
   {
     "name": "pg_capacity",
-    "title": "Report sizes, connections, and the oldest transaction",
     "description": "Report database size, largest tables, connections, temporary and WAL bytes, and the oldest transaction.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -4243,13 +3879,10 @@ expression: tools
   },
   {
     "name": "pg_cluster_action",
-    "title": "Switch over or fail over the cluster through Patroni",
     "description": "Switch over or fail over a Patroni cluster to a named member.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "candidate": {
-          "description": "The Patroni member that should take over.",
           "type": "string"
         },
         "confirm": {
@@ -4259,15 +3892,12 @@ expression: tools
           "type": "boolean"
         },
         "operation": {
-          "description": "switchover for a planned handover or failover for a forced one.",
           "type": "string"
         },
         "rpo_statement": {
-          "description": "The data loss you accept; the call is refused when it is empty.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         }
       },
@@ -4279,17 +3909,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_database",
-    "title": "List, create, copy, rename, change, or drop a database",
     "description": "List, create, copy, rename, change, or drop a database. Name the one to work on in `name`; every other tool works in it with `database`.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "allow_connections": {
           "description": "create and alter: whether anyone can connect to it.",
@@ -4309,7 +3935,6 @@ expression: tools
           "type": "boolean"
         },
         "encoding": {
-          "description": "create: the character set, such as UTF8.",
           "type": "string"
         },
         "force": {
@@ -4321,7 +3946,6 @@ expression: tools
           "type": "string"
         },
         "if_exists": {
-          "description": "drop: a missing database is no error.",
           "type": "boolean"
         },
         "is_template": {
@@ -4332,7 +3956,6 @@ expression: tools
           ]
         },
         "locale": {
-          "description": "create: the locale, such as en_US.UTF-8 or C.",
           "type": "string"
         },
         "locale_provider": {
@@ -4358,15 +3981,12 @@ expression: tools
           ]
         },
         "owner": {
-          "description": "create, copy, and alter: the role that owns the database.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "tablespace": {
-          "description": "create, copy, and alter: the default tablespace.",
           "type": "string"
         },
         "template": {
@@ -4384,20 +4004,15 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_schema",
-    "title": "List, create, rename, change, or drop a schema",
     "description": "List, create, rename, hand over, or drop a schema.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
-          "description": "drop: also drop everything in it and everything that depends on it.",
           "type": "boolean"
         },
         "confirm": {
@@ -4410,15 +4025,12 @@ expression: tools
           "type": "boolean"
         },
         "if_exists": {
-          "description": "drop: a missing schema is no error.",
           "type": "boolean"
         },
         "if_not_exists": {
-          "description": "create: an existing schema is no error.",
           "type": "boolean"
         },
         "name": {
-          "description": "The schema. Empty for list.",
           "type": "string"
         },
         "new_name": {
@@ -4434,11 +4046,9 @@ expression: tools
           ]
         },
         "owner": {
-          "description": "create and set_owner: the role that owns the schema.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "transaction": {
@@ -4451,31 +4061,24 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_configure",
-    "title": "Set or reset a setting for the server, a database, or a role",
     "description": "Set or reset a setting for the server (ALTER SYSTEM with reload), a database, a role, or an open transaction. The answer says whether a restart is needed.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "defer_reload": {
-          "description": "target server: write the parameter and leave the reload for a later call.",
           "type": "boolean"
         },
         "dry_run": {
           "type": "boolean"
         },
         "in_database": {
-          "description": "target role: keep the default to sessions in this database.",
           "type": "string"
         },
         "name": {
-          "description": "target database or role: its name. Empty is the served database or the connected role.",
           "type": "string"
         },
         "operation": {
@@ -4486,15 +4089,12 @@ expression: tools
           ]
         },
         "parameter": {
-          "description": "The parameter, such as work_mem or auto_explain.log_min_duration.",
           "type": "string"
         },
         "parameter_value": {
-          "description": "set: the value as text, such as 64MB, on, or a comma list for search_path.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "target": {
@@ -4516,7 +4116,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -4524,10 +4123,8 @@ expression: tools
   },
   {
     "name": "pg_migration_create",
-    "title": "Start a new migration file",
     "description": "Write the next versioned migration file, with an undo file when wanted. pg_migration_apply runs it.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -4544,14 +4141,12 @@ expression: tools
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "sql": {
-          "description": "The SQL of the migration. Empty writes a file to fill in.",
           "type": "string"
         },
         "undo_sql": {
@@ -4570,17 +4165,14 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_migration_undo",
-    "title": "Undo applied migrations with their undo files",
     "description": "Undo the last migration, or every one after to_version, with the undo files.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "approval_id": {
           "description": "An approval id from pg_approval with the subject `undo VERSION` and the checksum of the undo file. It covers one version.",
@@ -4600,7 +4192,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -4621,17 +4212,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_subscription",
-    "title": "List, create, change, or drop a subscription",
     "description": "The receiving side of logical replication: copy and follow the tables of a publication on another server. The tables must exist here first; pg_copy_objects or pg_dump with schema_only brings them. A password is never shown.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "binary": {
           "enum": [
@@ -4643,25 +4230,21 @@ expression: tools
           "type": "boolean"
         },
         "connect": {
-          "description": "create: off does not contact the publisher.",
           "enum": [
             "on",
             "off"
           ]
         },
         "connection": {
-          "description": "create and set_connection: a libpq connection string, in place of or beside the fields below.",
           "type": "string"
         },
         "copy_data": {
-          "description": "create, refresh, and the publication operations: copy the rows that are there (default on).",
           "enum": [
             "on",
             "off"
           ]
         },
         "create_slot": {
-          "description": "create: make the slot on the publisher (default on).",
           "enum": [
             "on",
             "off"
@@ -4674,7 +4257,6 @@ expression: tools
           "type": "string"
         },
         "disable_on_error": {
-          "description": "PostgreSQL 15 and later.",
           "enum": [
             "on",
             "off"
@@ -4684,14 +4266,12 @@ expression: tools
           "type": "boolean"
         },
         "enabled": {
-          "description": "create: start at once (default on).",
           "enum": [
             "on",
             "off"
           ]
         },
         "failover": {
-          "description": "PostgreSQL 17 and later: keep the slot on the standbys.",
           "enum": [
             "on",
             "off"
@@ -4704,19 +4284,15 @@ expression: tools
           "type": "boolean"
         },
         "keep_slot": {
-          "description": "drop: leave the slot on the publisher behind.",
           "type": "boolean"
         },
         "lsn": {
-          "description": "skip: the finish LSN from the server log (15 and later), or NONE.",
           "type": "string"
         },
         "max_retention_duration": {
-          "description": "Milliseconds for retain_dead_tuples; 0 sets no end.",
           "type": "string"
         },
         "name": {
-          "description": "The subscription. Empty for list.",
           "type": "string"
         },
         "new_name": {
@@ -4742,18 +4318,15 @@ expression: tools
           ]
         },
         "origin": {
-          "description": "PostgreSQL 16 and later: any or none.",
           "type": "string"
         },
         "owner": {
           "type": "string"
         },
         "password": {
-          "description": "Used for the connection; it appears in no answer and no log.",
           "type": "string"
         },
         "password_required": {
-          "description": "PostgreSQL 16 and later; off needs a superuser.",
           "enum": [
             "on",
             "off"
@@ -4763,50 +4336,42 @@ expression: tools
           "type": "string"
         },
         "publications": {
-          "description": "The publications on the publisher.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "retain_dead_tuples": {
-          "description": "19 and later: find conflicts with deleted rows.",
           "enum": [
             "on",
             "off"
           ]
         },
         "run_as_owner": {
-          "description": "PostgreSQL 16 and later.",
           "enum": [
             "on",
             "off"
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "server": {
-          "description": "19 and later: a foreign server that holds the connection.",
           "type": "string"
         },
         "slot_name": {
-          "description": "create and alter: the slot on the publisher, or NONE.",
           "type": "string"
         },
         "sslmode": {
           "type": "string"
         },
         "streaming": {
-          "description": "off, on, or parallel (16 and later).",
           "type": "string"
         },
         "synchronous_commit": {
           "type": "string"
         },
         "two_phase": {
-          "description": "PostgreSQL 15 and later.",
           "enum": [
             "on",
             "off"
@@ -4816,7 +4381,6 @@ expression: tools
           "type": "string"
         },
         "wal_receiver_timeout": {
-          "description": "19 and later: such as 30s; -1 follows the server.",
           "type": "string"
         }
       },
@@ -4826,17 +4390,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_replication_slot",
-    "title": "List, create, copy, advance, or drop a replication slot",
     "description": "List, create, copy, advance, or drop a replication slot. A slot that nobody reads keeps WAL until the disk is full.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -4848,7 +4408,6 @@ expression: tools
           "type": "boolean"
         },
         "failover": {
-          "description": "create logical, PostgreSQL 17 and later: keep it on the standbys.",
           "enum": [
             "on",
             "off"
@@ -4862,15 +4421,12 @@ expression: tools
           ]
         },
         "lsn": {
-          "description": "advance: the position; empty is the current end of the WAL.",
           "type": "string"
         },
         "name": {
-          "description": "The slot: lower case letters, digits, and underscores. Empty for list.",
           "type": "string"
         },
         "new_name": {
-          "description": "copy: the new slot.",
           "type": "string"
         },
         "operation": {
@@ -4883,18 +4439,15 @@ expression: tools
           ]
         },
         "plugin": {
-          "description": "create logical: the output plugin; empty is pgoutput.",
           "type": "string"
         },
         "reserve_now": {
-          "description": "create physical: keep WAL from now on, not from the first use (default on).",
           "enum": [
             "on",
             "off"
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "two_phase": {
@@ -4910,17 +4463,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_foreign_server",
-    "title": "List, create, change, or drop a foreign server",
     "description": "Name another database server for foreign tables; the wrapper is installed when it is missing. Then pg_user_mapping stores the login and pg_foreign_table brings the tables.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
           "type": "boolean"
@@ -4960,11 +4509,9 @@ expression: tools
           "additionalProperties": {
             "type": "string"
           },
-          "description": "create and alter: option names with their values.",
           "type": "object"
         },
         "options_to_drop": {
-          "description": "alter: option names to take away.",
           "items": {
             "type": "string"
           },
@@ -4974,7 +4521,6 @@ expression: tools
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "transaction": {
@@ -4984,7 +4530,6 @@ expression: tools
           "type": "string"
         },
         "wrapper": {
-          "description": "create: the foreign-data wrapper; empty is postgres_fdw.",
           "type": "string"
         }
       },
@@ -4994,17 +4539,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_user_mapping",
-    "title": "List, create, change, or drop a login for a foreign server",
     "description": "Store the login a local role uses on a foreign server. A password is never shown.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -5033,37 +4574,30 @@ expression: tools
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Further options of the wrapper.",
           "type": "object"
         },
         "options_to_drop": {
-          "description": "alter: option names to take away.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "password": {
-          "description": "The password on the other server; it appears in no answer and no log.",
           "type": "string"
         },
         "role": {
-          "description": "The local role, or PUBLIC. Empty is the connected role.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "server": {
-          "description": "The foreign server. Empty for list shows all.",
           "type": "string"
         },
         "transaction": {
           "type": "string"
         },
         "user": {
-          "description": "The user name on the other server.",
           "type": "string"
         }
       },
@@ -5073,23 +4607,18 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_foreign_table",
-    "title": "Import, create, change, or drop foreign tables",
     "description": "Import the tables of a foreign server, or create, change, and drop them one by one. Query them like any table.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
           "type": "boolean"
         },
         "column": {
-          "description": "alter: change the options of this column instead of the table.",
           "type": "string"
         },
         "columns": {
@@ -5111,7 +4640,6 @@ expression: tools
                 "additionalProperties": {
                   "type": "string"
                 },
-                "description": "Such as {\"column_name\": \"its name on the other server\"}.",
                 "type": "object"
               }
             },
@@ -5133,7 +4661,6 @@ expression: tools
           "type": "boolean"
         },
         "except_tables": {
-          "description": "import: every table but these.",
           "items": {
             "type": "string"
           },
@@ -5166,11 +4693,9 @@ expression: tools
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Options of the table, of the import, or of `column`.",
           "type": "object"
         },
         "options_to_drop": {
-          "description": "alter: option names to take away.",
           "items": {
             "type": "string"
           },
@@ -5180,11 +4705,9 @@ expression: tools
           "type": "string"
         },
         "remote_schema": {
-          "description": "import: the schema on the other server; empty is public.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -5194,7 +4717,6 @@ expression: tools
           "type": "string"
         },
         "tables": {
-          "description": "import: only these remote tables. drop: these foreign tables instead of name.",
           "items": {
             "type": "string"
           },
@@ -5210,17 +4732,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_tablespace",
-    "title": "List, create, change, empty, or drop a tablespace",
     "description": "List, create, change, empty (move), or drop a tablespace, a folder on another disk of the server.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -5235,7 +4753,6 @@ expression: tools
           "type": "boolean"
         },
         "location": {
-          "description": "create: the absolute path of the folder on the database host.",
           "type": "string"
         },
         "name": {
@@ -5245,12 +4762,10 @@ expression: tools
           "type": "string"
         },
         "new_tablespace": {
-          "description": "move: where the objects go, such as pg_default.",
           "type": "string"
         },
         "object_type": {
           "default": "tables",
-          "description": "move: which objects to move.",
           "enum": [
             "tables",
             "indexes",
@@ -5272,14 +4787,12 @@ expression: tools
           "additionalProperties": {
             "type": "string"
           },
-          "description": "create and alter: option names with their values; an empty value resets one.",
           "type": "object"
         },
         "owner": {
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         }
       },
@@ -5289,17 +4802,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_statistics",
-    "title": "List, create, change, or drop extended statistics",
     "description": "List, create, change, or drop extended statistics, for columns whose values belong together and mislead the row estimate. pg_analyze fills them.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cascade": {
           "type": "boolean"
@@ -5320,7 +4829,6 @@ expression: tools
           "type": "boolean"
         },
         "expressions": {
-          "description": "create: SQL expressions, such as lower(email).",
           "items": {
             "type": "string"
           },
@@ -5333,14 +4841,12 @@ expression: tools
           "type": "boolean"
         },
         "kinds": {
-          "description": "create: ndistinct, dependencies, or mcv; empty takes all.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "name": {
-          "description": "The statistics object. create may leave it empty from PostgreSQL 16 on.",
           "type": "string"
         },
         "new_name": {
@@ -5364,18 +4870,15 @@ expression: tools
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "table": {
-          "description": "create and list: the table.",
           "type": "string"
         },
         "target": {
-          "description": "set_target: 0 to 10000 as text, or -1 for the default.",
           "type": "string"
         },
         "transaction": {
@@ -5388,20 +4891,15 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_copy_objects",
-    "title": "Copy tables or a schema into another database",
     "description": "Copy tables or a whole schema into another database of this server and compare the row counts. The target is made when it is missing.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "clean": {
-          "description": "Drop the objects in the target first and copy them again; destructive.",
           "type": "boolean"
         },
         "confirm": {
@@ -5423,18 +4921,15 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
           "type": "string"
         },
         "schema_only": {
-          "description": "Copy the definitions without the rows.",
           "type": "boolean"
         },
         "tables": {
-          "description": "Tables of the schema to copy; empty copies the whole schema.",
           "items": {
             "type": "string"
           },
@@ -5445,7 +4940,6 @@ expression: tools
           "type": "integer"
         },
         "to_database": {
-          "description": "The database that receives the copy; it is made when it is missing.",
           "type": "string"
         }
       },
@@ -5455,28 +4949,21 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_recovery",
-    "title": "Prepare a recovery to a point in time",
     "description": "Bring the server back to a point in time, in a new folder: status shows the WAL archive and base backups, create_restore_point names a moment, prepare builds the folder and gives the start command. It starts nothing.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "archive_directory": {
-          "description": "The folder with the archived WAL files. Empty finds it from archive_command.",
           "type": "string"
         },
         "backup": {
-          "description": "prepare: a base backup in output_dir, or the absolute path of one.",
           "type": "string"
         },
         "data_directory": {
-          "description": "prepare: the absolute path of a new or empty folder on this host.",
           "type": "string"
         },
         "database": {
@@ -5493,24 +4980,19 @@ expression: tools
           ]
         },
         "port": {
-          "description": "The port of the new server; empty picks a free one.",
           "type": "string"
         },
         "restore_command": {
-          "description": "A restore_command of your own, with %f and %p, in place of the folder.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "stop_when_consistent": {
-          "description": "Stop as soon as the backup is consistent, without any later change.",
           "type": "boolean"
         },
         "target_action": {
           "default": "pause",
-          "description": "pause (default) lets you look first; promote opens the server for writes.",
           "enum": [
             "pause",
             "promote",
@@ -5518,7 +5000,6 @@ expression: tools
           ]
         },
         "target_inclusive": {
-          "description": "off stops just before the target (default on).",
           "enum": [
             "on",
             "off"
@@ -5528,15 +5009,12 @@ expression: tools
           "type": "string"
         },
         "target_name": {
-          "description": "create_restore_point: the name to write. prepare: the restore point to stop at.",
           "type": "string"
         },
         "target_time": {
-          "description": "Such as 2026-12-22 14:05:00+06; without an offset it is UTC.",
           "type": "string"
         },
         "target_timeline": {
-          "description": "latest (default), current, or a number.",
           "type": "string"
         },
         "target_xid": {
@@ -5549,17 +5027,14 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_upgrade",
-    "title": "Plan and run the move to a new major version",
     "description": "Move the server to a new major version: plan gives the steps, prepare makes the new folder, run or transfer moves the data, verify checks the result. It starts and stops no server.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -5568,7 +5043,6 @@ expression: tools
           "type": "string"
         },
         "databases": {
-          "description": "transfer: only these databases; empty takes every one.",
           "items": {
             "type": "string"
           },
@@ -5578,12 +5052,10 @@ expression: tools
           "type": "boolean"
         },
         "jobs": {
-          "description": "Parallel jobs as text; empty keeps one.",
           "type": "string"
         },
         "method": {
           "default": "copy",
-          "description": "run: how the data files reach the new folder; copy and clone keep the old one usable.",
           "enum": [
             "copy",
             "link",
@@ -5593,27 +5065,21 @@ expression: tools
           ]
         },
         "new_bindir": {
-          "description": "The program folder of the new version; empty takes the one on the PATH.",
           "type": "string"
         },
         "new_datadir": {
-          "description": "The new data folder. prepare: a new or empty folder.",
           "type": "string"
         },
         "new_host": {
-          "description": "transfer: the host or socket folder of the new server; empty takes the socket of the server in new_datadir, else the host of the old one.",
           "type": "string"
         },
         "new_port": {
-          "description": "transfer: the port of the new server; empty reads it from new_datadir.",
           "type": "string"
         },
         "old_bindir": {
-          "description": "The program folder of the old version; empty reads it from the old data folder.",
           "type": "string"
         },
         "old_datadir": {
-          "description": "The old data folder; empty asks the connected server.",
           "type": "string"
         },
         "operation": {
@@ -5626,7 +5092,6 @@ expression: tools
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -5634,7 +5099,6 @@ expression: tools
           "type": "integer"
         },
         "user": {
-          "description": "The first superuser of the cluster for prepare and run, or the login on the new server for transfer; empty finds it.",
           "type": "string"
         }
       },
@@ -5644,8 +5108,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   }

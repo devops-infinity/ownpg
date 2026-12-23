@@ -13,6 +13,7 @@
 - A remote client connects to `http://HOST:PORT/mcp` and sends a bearer token or an OAuth token.
 - The same tools answer over REST. `GET /v1/tools` lists them, and `POST /v1/tools/{name}` calls one with a JSON object body.
 - `GET /v1/skill` returns the agent skill, and `ownpg skill` prints it on the command line.
+- `GET /v1/prompts/NAME` returns the worked plan of a job, such as `restore_after_loss`, for a client that has no prompts. The resource `ownpg://prompts/NAME` holds the same text.
 
 ## The agent skill
 
@@ -113,19 +114,21 @@ They are kept for 7 days in `notices/` in the data directory, also over a restar
 
 ## Backups and upgrades
 
-- `pg_dump` writes one schema, named tables, or the whole database, and `pg_dumpall_globals` writes the roles and tablespaces. `pg_restore` loads a dump into its database, or into a new one that it makes. `pg_basebackup` takes a physical backup of the whole server.
+- `pg_dump` writes the whole database, one schema, or named tables, and `pg_dumpall_globals` writes the roles and tablespaces. `pg_restore` loads a dump into its database, or into a new one that it makes. `pg_basebackup` takes a physical backup of the whole server.
 - `pg_dump`, `pg_dumpall_globals`, `pg_basebackup`, and `pg_backup_run` read rows or roles out and are not loaded in write-only mode. A dump cannot mask a column: while masking rules exist, the file holds the real values and the answer says so. The file is readable by its owner only, and no tool returns its content.
 - A temporary file with a password or a dump, left by a run that was killed, is removed at the next start and then once an hour. A killed dump does not block its file name.
 - Files the host tools write go into the output directory: a folder per database in the data directory, or the one the operator set.
 - OwnPG takes no backup by itself: not at start, not before a migration, a drop, or a restore, and not on a schedule. No tool asks for one first. A stored policy is the way to get a reminder.
-- `pg_backup_policy_set` records how often to take a backup, how many to keep, and the format in `backup-policy.json` in the data directory. `pg_backup_status` reads it, reports the newest backup and its age, the WAL archive state from `pg_stat_archiver`, and whether a backup is due. `pg_backup_run` takes a dump under the policy; `dry_run: true` checks the setup and returns the planned file, and a run asks for `confirm: true` only when the policy makes it delete older backups. `pg_restore_rehearsal` restores a named archive into a scratch database, compares the table count with the source, and drops the scratch database; it takes `dry_run: true` and needs a role that can create databases.
+- `pg_backup_policy_set` records how often to take a backup, how many to keep, the format, and, when wanted, one schema, in `backup-policy.json` in the data directory. A policy of an earlier version covers the whole database from its first start with this one on. `pg_backup_status` reads it, reports the newest backup and its age, the WAL archive state from `pg_stat_archiver`, and whether a backup is due. `pg_backup_run` saves the whole database under the policy, or one schema with `schema`; `dry_run: true` checks the setup and returns the planned file, and a run asks for `confirm: true` only when it deletes older backups. The kept count counts per database and content, so a smaller or an empty backup never pushes out a fuller one. An older backup with more tables than the newer ones stays beyond the count, and the answer names it. Beside each dump OwnPG keeps a small hidden file, `.NAME.contents.json`, that says what is in it. `pg_restore_rehearsal` restores a named archive into a scratch database, compares the table count with the source, and drops the scratch database; it takes `dry_run: true` and needs a role that can create databases.
+
+- When OwnPG is killed, the `pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, and `psql` that it started end with it on Linux. On another system, and `pg_upgrade` everywhere, the program goes on by itself. The next start says which of the two happened, with the process id while the program still runs, and again when it has ended.
 
 ## Recovery to a point in time
 
 A server that archives its WAL can go back to any minute after its oldest base backup. `pg_recovery` with `operation: status` says whether yours does.
 
 1. Turn the archive on with `pg_configure`: `archive_mode` to `on` and `archive_command` to a command that copies `%p` to a safe place. `archive_mode` needs a restart of PostgreSQL.
-2. Take a base backup with `pg_basebackup`.
+2. Take a base backup with `pg_basebackup`. It asks for a fast checkpoint; send `checkpoint: spread` on a server that is busy at that moment, and expect to wait for minutes.
 3. Before a risky change, name the moment with `pg_recovery` and `operation: create_restore_point`.
 4. After a loss, call `operation: prepare` with the backup, a new folder, and the time or the name. Run the start command from the answer as the user who owns the folder.
 5. Look at the rows on the new port. Copy them back, or open the new server for writes with the command under `finish`.
@@ -139,7 +142,9 @@ OwnPG runs on the machine that holds the backup and the archive, because it copi
 - By `pg_upgrade`: fast, on the same host, with both servers stopped. `copy` and `clone` leave the old folder as it was. `link` and `swap` do not.
 - By dump and restore: `transfer` fills a second, running server and compares the row counts. The old server stays untouched. Rows that applications write during the copy are missing on the new side, so stop the writes first.
 
-You stop and start the servers. This release was tested by moving PostgreSQL 18 to PostgreSQL 18 both ways, and to PostgreSQL 19 by dump and restore. The step from an older major version with `pg_upgrade` follows its documentation and was not run.
+You stop and start the servers. This release was tested by moving PostgreSQL 18 to PostgreSQL 19 both ways, with the methods `copy` and `link`, extensions, roles, identity columns, and a database with an ICU locale. Every row was the same after each move. The step from another major version follows the documentation of PostgreSQL and was not run.
+
+After `run`, carry over your settings, `pg_hba.conf`, and `pg_ident.conf` before you start the new server: the new folder lets in only the installing user over the socket and passwords over the loopback address. Then `verify` names what is left, with the call for each point: extension versions, planner statistics, invalid indexes, and programs of OwnPG that are older than the server. Set `pg_bindir` to the programs of the new version.
 
 PostgreSQL 19 no longer takes a few things: an index with the `inet` or `cidr` class of `btree_gist`, a database in the encoding `MULE_INTERNAL`, and a line break in the name of a database, a role, or a tablespace. `plan` names each one it finds. After the move, rebuild the indexes over full text search, `pg_trgm`, and `fuzzystrmatch` in a database whose locale comes from ICU or from PostgreSQL itself. PostgreSQL 19 also turns JIT off by default; set `jit` to `on` with `pg_configure` where large reports need it.
 

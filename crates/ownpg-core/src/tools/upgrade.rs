@@ -26,12 +26,13 @@ use super::write::DryRun;
 use super::{AuditFacts, Call, Outcome, Reply, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::classify::Classification;
+use crate::config::{Settings, SslMode};
 use crate::error::{Error, Result};
 use crate::render::{quote_identifier, quote_literal, validate_identifier};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const DESCRIPTION: &str = "Move the whole server to a new major version. plan looks at the server and gives two worked ways, step by step, with the typed call or the command of each step and the checks before: pg_upgrade (fast, both servers stopped) and dump and restore into the new server (the old one keeps running and stays untouched). prepare makes the new, empty data folder with initdb, in the encoding, locale, and checksum state of the old one. run runs pg_upgrade once both servers are stopped; a cancel counts only until pg_upgrade starts, because a half-moved folder is worse than a late answer. transfer copies the roles and every database into the new server that you started, and compares both sides. verify checks the server you are connected to: extensions, statistics, indexes, and collations. It never starts or stops a server; the plan names those steps with their commands. link and swap give up the old folder, so run asks for confirm there.";
+const DESCRIPTION: &str = "Move the whole server to a new major version. plan looks at the server and gives two worked ways, step by step, with the typed call or the command of each step and the checks before: pg_upgrade (fast, both servers stopped) and dump and restore into the new server (the old one keeps running and stays untouched). prepare makes the new, empty data folder with initdb, in the encoding, locale, and checksum state of the old one. run runs pg_upgrade once both servers are stopped; a cancel counts only until pg_upgrade starts, because a half-moved folder is worse than a late answer. transfer copies the roles and every database into the new server that you started, and compares both sides; it gives the stored password only to a server that proves who it is, by SCRAM or a verified certificate. verify checks the server you are connected to: extensions, statistics, indexes, and collations. It never starts or stops a server; the plan names those steps with their commands. link and swap give up the old folder, so run asks for confirm there.";
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 const COUNTED_ROWS_CAP: f64 = 5_000_000.0;
@@ -625,7 +626,7 @@ fn worked_ways(
     let settings = user_step(
         "carry your own settings over to the new data folder",
         &format!(
-            "compare postgresql.conf, postgresql.auto.conf, and pg_hba.conf in {} with those in {}",
+            "compare postgresql.conf, postgresql.auto.conf, pg_hba.conf, and pg_ident.conf in {} with those in {}",
             shell_quoted(&paths.old_datadir),
             shell_quoted(&paths.new_datadir)
         ),
@@ -1423,7 +1424,7 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
                 "check the new server once you started it",
             )],
             notes: [
-                "nothing was started: carry your settings over, then start the new server with details.commands.start, or its service".to_owned(),
+                "nothing was started: carry over your settings (details.settings_of_the_old_server names them), pg_hba.conf, and pg_ident.conf, because the new folder lets in only what prepare wrote; then start the new server with details.commands.start, or its service".to_owned(),
                 "run each .sql file of details.files with psql on the new server; delete_old_cluster.sh removes the old one when all is well".to_owned(),
             ]
             .into_iter()
@@ -1569,6 +1570,25 @@ fn new_server_variables(args: &UpgradeArgs) -> Result<Vec<(&'static str, String)
         variables.push(("PGUSER", user.to_owned()));
     }
     Ok(variables)
+}
+
+const FIRST_MAJOR_THAT_REFUSES_METHODS: i32 = 16;
+const NO_BARE_PASSWORD: &str = "!password,!md5";
+const METHOD_REFUSED: &str = "authentication method requirement";
+
+fn has_proven_itself(settings: &Settings, variables: &[(&'static str, String)]) -> bool {
+    let is_replaced = variables.iter().any(|(name, _)| *name == "PGSSLMODE");
+    !is_replaced && settings.connection.sslmode.value == SslMode::VerifyFull
+}
+
+fn password_rule(has_proof: bool, client_major: i32) -> Option<(&'static str, String)> {
+    if has_proof {
+        None
+    } else if client_major >= FIRST_MAJOR_THAT_REFUSES_METHODS {
+        Some(("PGREQUIREAUTH", NO_BARE_PASSWORD.to_owned()))
+    } else {
+        Some(("PGPASSFILE", String::new()))
+    }
 }
 
 fn dump_arguments(database: &str, folder: &Path, jobs: i64) -> Vec<String> {
@@ -1794,8 +1814,9 @@ async fn databases_to_move(
         return Err(invalid(
             "databases",
             format!(
-                "the new server has {} already, and it does not hold the same as here; empty or drop it there, or name the other databases",
-                different_databases.join(", ")
+                "the new server has {} already, and it does not hold the same as here, as after a transfer that was cut off; drop it there, with `dropdb` or DROP DATABASE on port {}, and send the same call again, or name the other databases",
+                different_databases.join(", "),
+                new.port()
             ),
         ));
     }
@@ -1813,8 +1834,27 @@ async fn databases_to_move(
 const HOLDS_SOMETHING_SQL: &str = "SELECT (EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')) \
      OR EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname NOT IN ('information_schema', 'public')))::text";
 
-fn sign_in_failure(error: Error, args: &UpgradeArgs) -> Error {
+fn sign_in_failure(error: Error, args: &UpgradeArgs, client_major: i32) -> Error {
     match error {
+        Error::SubprocessFailed { program, status } if status.contains(METHOD_REFUSED) => {
+            Error::SubprocessFailed {
+                program,
+                status: format!(
+                    "{status}; that form hands the password to a server that has not proven who it is, so nothing was sent: on the new server set `password_encryption = 'scram-sha-256'`, set the password of the role again, and use `scram-sha-256` in pg_hba.conf, or connect with sslmode verify-full, or send new_datadir when it runs on this host"
+                ),
+            }
+        }
+        Error::SubprocessFailed { program, status }
+            if client_major < FIRST_MAJOR_THAT_REFUSES_METHODS
+                && status.contains("no password supplied") =>
+        {
+            Error::SubprocessFailed {
+                program,
+                status: format!(
+                    "{status}; the programs of PostgreSQL {client_major} cannot check that the new server proves who it is, so the stored password was not sent: name the programs of 16 or newer in new_bindir, connect with sslmode verify-full, or send new_datadir when it runs on this host"
+                ),
+            }
+        }
         Error::SubprocessFailed { program, status }
             if args.new_datadir.trim().is_empty()
                 && args.new_host.trim().is_empty()
@@ -1833,10 +1873,17 @@ fn sign_in_failure(error: Error, args: &UpgradeArgs) -> Error {
 
 async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
     refuse_beyond_the_limit(call.settings())?;
+    let bindir = args.bindir()?;
+    let mut variables = new_server_variables(args)?;
+    let (_, client_major) = version_in(call, bindir.as_deref(), "psql").await?;
+    variables.extend(password_rule(
+        has_proven_itself(call.settings(), &variables),
+        client_major,
+    ));
     let new = NewServer {
         call,
-        bindir: args.bindir()?,
-        variables: new_server_variables(args)?,
+        bindir,
+        variables,
         timeout: args.timeout(),
     };
     let jobs = parse_integer("jobs", &args.jobs)?.unwrap_or(1).clamp(1, 64);
@@ -1846,7 +1893,7 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
             "SELECT pg_catalog.current_setting('server_version_num')",
         )
         .await
-        .map_err(|error| sign_in_failure(error, args))?;
+        .map_err(|error| sign_in_failure(error, args, client_major))?;
     let new_major = new_version
         .parse::<i32>()
         .unwrap_or_default()
@@ -1999,6 +2046,27 @@ const CHECKS_AFTER_SQL: &str = "SELECT (SELECT coalesce(pg_catalog.jsonb_agg(pg_
      (SELECT count(*) FROM pg_catalog.pg_collation c WHERE c.collversion <> pg_catalog.pg_collation_actual_version(c.oid)) AS changed_collations, \
      (SELECT (pg_catalog.to_jsonb(d)->>'datcollversion') FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()) AS collation_version";
 
+async fn programs_check(call: &Call) -> Option<Value> {
+    let server_major = call.engine().features().major();
+    let programs = super::host::program_report(call.settings(), server_major).await;
+    let older: Vec<String> = programs
+        .iter()
+        .filter(|program| program.note.is_some())
+        .filter_map(|program| program.path.clone())
+        .collect();
+    (!older.is_empty()).then(|| {
+        checked(
+            "programs of OwnPG",
+            false,
+            format!(
+                "OwnPG still runs programs older than the server, so dumps and backups fail: {}; the operator names the folder of the programs of PostgreSQL {server_major} in pg_bindir (OWNPG_PG_BINDIR or --pg-bindir) and reconnects",
+                older.join(", ")
+            ),
+            None,
+        )
+    })
+}
+
 async fn checks_after(call: &Call, database: &str) -> Result<Vec<Value>> {
     let database_call = call_in_database(call, database).await?;
     let row = read_objects(&database_call, CHECKS_AFTER_SQL, &[])
@@ -2142,6 +2210,7 @@ async fn verify(call: &Call, args: &UpgradeArgs) -> Outcome {
             )),
         }
     }
+    checks.extend(programs_check(call).await);
     let open = checks
         .iter()
         .filter(|check| check["has_passed"] != true)
@@ -2155,9 +2224,9 @@ async fn verify(call: &Call, args: &UpgradeArgs) -> Outcome {
         ));
     }
     let notes = vec![if open == 0 {
-        "the move is complete".to_owned()
+        "no check found anything left to do on this server".to_owned()
     } else {
-        format!("{open} point(s) are open; each one names its call")
+        format!("{open} point(s) are open; each one names its call or who solves it")
     }];
     listed("checks after the upgrade", "verify", checks, notes, text)
 }
@@ -2326,6 +2395,32 @@ mod tests {
     }
 
     #[test]
+    fn a_password_goes_only_to_a_server_that_proves_who_it_is() {
+        assert_eq!(password_rule(true, 15), None);
+        assert_eq!(
+            password_rule(false, 19),
+            Some(("PGREQUIREAUTH", "!password,!md5".to_owned()))
+        );
+        assert_eq!(
+            password_rule(false, 15),
+            Some(("PGPASSFILE", String::new()))
+        );
+        let failed = |status: &str| Error::SubprocessFailed {
+            program: "psql".to_owned(),
+            status: status.to_owned(),
+        };
+        let args = args(json!({"operation": "transfer", "new_host": "db", "new_port": "5433"}));
+        let asked = "authentication method requirement \"!password,!md5\" failed: server requested a cleartext password";
+        let told = sign_in_failure(failed(asked), &args, 19).to_string();
+        assert!(told.contains("nothing was sent") && told.contains("scram-sha-256"));
+        let older = "code 2: fe_sendauth: no password supplied";
+        let told = sign_in_failure(failed(older), &args, 15).to_string();
+        assert!(told.contains("16 or newer"), "{told}");
+        let told = sign_in_failure(failed(older), &args, 19).to_string();
+        assert!(!told.contains("16 or newer"), "{told}");
+    }
+
+    #[test]
     fn the_new_server_is_reached_by_its_own_address_and_never_by_a_guess() {
         assert!(new_server_variables(&args(json!({"operation": "transfer"}))).is_err());
         let near = new_server_variables(&args(json!({
@@ -2367,12 +2462,12 @@ mod tests {
         };
         let by_port = args(json!({"operation": "transfer", "new_port": "5433"}));
         assert!(
-            sign_in_failure(refused("fe_sendauth: no password supplied"), &by_port)
+            sign_in_failure(refused("fe_sendauth: no password supplied"), &by_port, 19)
                 .to_string()
                 .contains("send new_datadir")
         );
         assert!(
-            !sign_in_failure(refused("connection refused"), &by_port)
+            !sign_in_failure(refused("connection refused"), &by_port, 19)
                 .to_string()
                 .contains("new_datadir")
         );

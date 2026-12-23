@@ -69,6 +69,7 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
         Err(error) if over_stdio => return serve::answer_with(error),
         Err(error) => return Err(error),
     };
+    ownpg_core::config::upkeep::bring_up_to_date(&process.paths);
     let is_human_output = !matches!(args.command, None | Some(Command::Serve(_)));
     let trace_endpoint = trace_endpoint_of(&args.command, &process);
     let _log_guard = logging::init(

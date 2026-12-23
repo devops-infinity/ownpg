@@ -151,7 +151,7 @@ async fn the_read_tools_come_first_and_a_read_only_server_loads_no_change() {
     let names: Vec<&str> = listed
         .tools
         .iter()
-        .take(9)
+        .take(10)
         .map(|tool| tool.name.as_ref())
         .collect();
     assert_eq!(
@@ -164,6 +164,7 @@ async fn the_read_tools_come_first_and_a_read_only_server_loads_no_change() {
             "pg_explain",
             "pg_health",
             "pg_doctor",
+            "pg_guide",
             "pg_masking_rules",
             "pg_triage"
         ]
@@ -183,8 +184,8 @@ async fn the_read_tools_come_first_and_a_read_only_server_loads_no_change() {
         ]
         .contains(&tool.name.as_ref());
         assert_eq!(
-            annotations.read_only_hint,
-            Some(!writes_a_file),
+            annotations.read_only_hint.unwrap_or(false),
+            !writes_a_file,
             "{}",
             tool.name
         );
@@ -830,13 +831,13 @@ async fn health_and_doctor_report_without_secrets() {
         structured["features"]["pg_stat_io"],
         scratch.major().await >= 16
     );
-    let password = structured["settings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|line| line["name"] == "password")
-        .expect("the password line");
-    assert!(["set", "unset"].contains(&password["text"].as_str().unwrap()));
+    let settings = structured["settings"].as_array().unwrap();
+    assert!(settings.iter().any(|line| line["name"] == "schema"));
+    for line in settings {
+        assert_ne!(line["origin"], "built-in default", "{line}");
+        assert!(line["name"] != "password" || line["text"] == "set");
+    }
+    assert!(structured["settings_on_default"].as_u64().unwrap() > 20);
     rig.finish().await;
 }
 

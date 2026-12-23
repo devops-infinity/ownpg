@@ -24,7 +24,38 @@ fn program() -> std::process::Command {
             command.env_remove(&name);
         }
     }
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("home-of-the-tests");
+    for (name, folder) in home_variables(&home) {
+        command.env(name, folder);
+    }
     command
+}
+
+fn home_variables(root: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {
+    vec![
+        ("HOME", root.to_path_buf()),
+        ("USERPROFILE", root.to_path_buf()),
+        ("XDG_CONFIG_HOME", root.join("config")),
+        ("XDG_DATA_HOME", root.join("data")),
+        ("XDG_CACHE_HOME", root.join("cache")),
+        ("XDG_STATE_HOME", root.join("state")),
+        ("APPDATA", root.join("AppData").join("Roaming")),
+        ("LOCALAPPDATA", root.join("AppData").join("Local")),
+    ]
+}
+
+#[test]
+fn no_test_runs_the_program_on_the_real_data_folder() {
+    let answer = ownpg()
+        .args(["config", "path"])
+        .output()
+        .expect("the command runs");
+    let text = String::from_utf8_lossy(&answer.stdout).into_owned();
+    let own_folders: Vec<&str> = text.lines().filter(|line| line.contains('/')).collect();
+    assert!(!own_folders.is_empty(), "{text}");
+    for line in own_folders {
+        assert!(line.contains(env!("CARGO_TARGET_TMPDIR")), "{line}");
+    }
 }
 
 fn clean_program() -> std::process::Command {
@@ -68,17 +99,7 @@ impl Home {
     }
 
     fn env_vars(&self) -> Vec<(&'static str, std::path::PathBuf)> {
-        let root = self.directory.path();
-        vec![
-            ("HOME", root.to_path_buf()),
-            ("USERPROFILE", root.to_path_buf()),
-            ("XDG_CONFIG_HOME", root.join("config")),
-            ("XDG_DATA_HOME", root.join("data")),
-            ("XDG_CACHE_HOME", root.join("cache")),
-            ("XDG_STATE_HOME", root.join("state")),
-            ("APPDATA", root.join("AppData").join("Roaming")),
-            ("LOCALAPPDATA", root.join("AppData").join("Local")),
-        ]
+        home_variables(self.directory.path())
     }
 
     fn apply(&self, command: &mut Command) {
@@ -1660,4 +1681,79 @@ fn doctor_keeps_what_failed_with_its_count_and_its_version_also_in_json() {
         .assert()
         .code(1)
         .stdout(predicate::str::contains("database.unreachable (failed)"));
+}
+
+#[test]
+fn doctor_says_that_an_old_start_fault_may_be_solved() {
+    let home = Home::new();
+    at_home(&home, &["serve", "--databse", "app"])
+        .assert()
+        .code(2);
+    let answer = at_home(
+        &home,
+        &["doctor", "-d", "app", "--host", "127.0.0.1", "--port", "1"],
+    )
+    .output()
+    .expect("the command runs");
+    let text = [answer.stdout, answer.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(text.contains("--databse"), "{text}");
+    assert!(text.contains("That process has ended since"), "{text}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tied_program_ends_with_the_process_that_wanted_it() {
+    use std::io::{BufRead as _, Read as _};
+
+    let is_there = |pid: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    let own = assert_cmd::cargo::cargo_bin("ownpg");
+    let mut parent = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "\"$0\" start-tied-program $$ \"$1\" 300 & echo $!; wait",
+        ])
+        .arg(&own)
+        .arg("/bin/sleep")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the parent starts");
+    let mut line = String::new();
+    std::io::BufReader::new(parent.stdout.take().expect("a pipe"))
+        .read_line(&mut line)
+        .expect("the number of the process");
+    let pid = line.trim().to_owned();
+    let wait_for = |what: &str, is_reached: &dyn Fn() -> bool| {
+        for _ in 0..200 {
+            if is_reached() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("{what} did not happen");
+    };
+    wait_for("the start of sleep", &|| {
+        std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name == "sleep\n")
+    });
+    parent.kill().expect("a hard end");
+    parent.wait().expect("the end of the parent");
+    wait_for("the end of sleep", &|| !is_there(&pid));
+
+    let late = std::process::Command::new(&own)
+        .args(["start-tied-program", "1", "/bin/true"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the command starts");
+    let mut said = String::new();
+    let mut late = late;
+    late.stderr
+        .take()
+        .expect("a pipe")
+        .read_to_string(&mut said)
+        .expect("the text");
+    assert_eq!(late.wait().expect("an end").code(), Some(127));
+    assert!(said.contains("has ended"), "{said}");
 }

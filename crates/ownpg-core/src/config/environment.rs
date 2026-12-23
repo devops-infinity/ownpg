@@ -77,6 +77,20 @@ impl Environment {
             .filter(|env_value| !env_value.trim().is_empty())
     }
 
+    pub(super) fn names_with_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        self.vars
+            .iter()
+            .filter(|(_, env_value)| !env_value.trim().is_empty())
+            .map(|(name, _)| name.as_str())
+            .filter(move |name| {
+                name.get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            })
+    }
+
     #[must_use]
     pub fn home(&self) -> Option<&Path> {
         self.home.as_deref()

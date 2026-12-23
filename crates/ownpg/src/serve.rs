@@ -201,6 +201,7 @@ fn serve_http(
             server.bind_self();
             server.note_skill_install(&skill_problems);
             server.note_settings(&warnings);
+            server.note_updated_settings();
             if let Some(program) = program_file() {
                 server.follow_the_program(program);
             }

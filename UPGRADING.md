@@ -2,6 +2,21 @@
 
 OwnPG 2.0.0 is the supported baseline. Releases before 2.0.0 are retired: they receive no security fixes and have no supported upgrade path.
 
+## From 6.0.0 to 7.0.0
+
+Look at your backups first when you used `pg_backup_run`. From 2.0.0 to 6.0.0 it saved only one schema, `public` unless the call or the settings named another, and the kept count could delete an older backup that held more. Take a new backup with `pg_backup_run`, which saves the whole database now, before you delete any old one.
+
+Nothing has to be set, and no file has to be edited by hand. The first start brings the profile file, `callers.json`, and `backup-policy.json` up to date by itself, keeps the old file beside each new one for 30 days, and says what changed. That covers `rate_limit_per_minute`, which 6.0.0 asked you to remove, and the names that changed in 1.0.0. Remove `OWNPG_RATE_LIMIT_PER_MINUTE` from a client entry or a service file yourself, because OwnPG does not edit the files of other programs.
+
+- `pg_backup_run` and `pg_dump` save the whole database. Name `schema` for one schema, as every call did before. A stored backup policy covers the whole database too; store it again with `schema` to keep it to one. The database role has to be allowed to read every table.
+- Leave `whole_database` out of a call of `pg_dump`. The argument is gone, because a dump holds everything unless `schema` or `tables` is named. Without `format`, a dump is a custom archive, and plain SQL only when the file name ends in `.sql`.
+- Expect more backups in the folder than the kept count while old ones hold more tables than new ones. The answer names them, and you delete them.
+- Send `checkpoint: spread` to `pg_basebackup` on a busy server. The default is the fast checkpoint now.
+- Send `pattern: "%"` to `pg_settings` for every setting. Without a pattern it lists those that differ from their default.
+- Read `settings` of `pg_doctor` as the settings that are not on their default. `ownpg config show --format json` lists every one.
+- A client that shows the titles of the tools shows their names now, because the short tool list leaves the titles out. `GET /v1/tools/NAME` still has them.
+- Use SCRAM on the new server of `pg_upgrade` with `transfer`, or a checked certificate, or its local socket. A server that asks for the password in clear text or as MD5 is refused.
+
 ## From 5.0.0 to 6.0.0
 
 Nothing has to be set, and no file has to be moved. [CHANGELOG.md](CHANGELOG.md) lists every change.

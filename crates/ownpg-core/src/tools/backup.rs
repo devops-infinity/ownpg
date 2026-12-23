@@ -6,13 +6,14 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::backup_contents::{self, Scope};
 use super::{Call, DIRECTORY_WALK_DEPTH, Outcome, Route, ToolOutput, route, tail_lines};
 use crate::error::{Error, Result};
 use crate::render::append_indented_lines;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const LIST_DESCRIPTION: &str = "List the backups in the configured output_dir with their kind, size, and age, newest first, and, with a stored backup policy, say when the newest one is older than the policy allows. It reads the directory only and changes nothing. Use it to see which files pg_restore and pg_recovery can start from.";
+const LIST_DESCRIPTION: &str = "List the backups in the configured output_dir with their kind, size, age, and what OwnPG put into them, newest first, and, with a stored backup policy, say when the newest one is older than the policy allows. It reads the directory only and changes nothing. Use it to see which files pg_restore and pg_recovery can start from.";
 
 const CHECK_DESCRIPTION: &str = "Check that a backup file or directory inside output_dir is a readable archive and report what it holds: the object count by type for a pg_restore archive, the file count and size for a directory-format archive or a physical base backup. It reads the archive with pg_restore --list and changes nothing. A plain SQL dump cannot be listed and is reported as unreadable by this check; pg_restore with new_database brings it back. This proves the archive is readable, not that a restore succeeds.";
 
@@ -25,6 +26,8 @@ pub struct BackupEntry {
     pub name: String,
     pub kind: String,
     pub is_backup: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holds: Option<String>,
     pub size_bytes: u64,
     pub modified_seconds_ago: u64,
 }
@@ -49,11 +52,16 @@ impl BackupListing {
         );
         for backup_entry in &self.backup_entries {
             text.push_str(&format!(
-                "{}  {}  {} bytes  {} s ago\n",
+                "{}  {}  {} bytes  {} s ago{}\n",
                 backup_entry.kind,
                 backup_entry.name,
                 backup_entry.size_bytes,
-                backup_entry.modified_seconds_ago
+                backup_entry.modified_seconds_ago,
+                backup_entry
+                    .holds
+                    .as_ref()
+                    .map(|holds| format!("  {holds}"))
+                    .unwrap_or_default()
             ));
         }
         if !self.note.is_empty() {
@@ -169,10 +177,16 @@ fn holds_a_backup(path: &Path, is_directory: bool) -> bool {
                 .any(|window| window == SQL_DUMP_START))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct Wanted {
+    pub(crate) scope: Scope,
+    pub(crate) due_after_seconds: u64,
+}
+
 pub(crate) fn list_backups(
     directory: &Path,
     cap: usize,
-    due_after_seconds: Option<u64>,
+    wanted: Option<&Wanted>,
 ) -> Result<BackupListing> {
     let directory_entries =
         std::fs::read_dir(directory).map_err(|source| Error::ConfigUnreadable {
@@ -182,6 +196,7 @@ pub(crate) fn list_backups(
     let mut backup_entries = Vec::new();
     let mut total_bytes = 0_u64;
     let mut unread = 0;
+    let mut newest_seconds_ago: Option<u64> = None;
     for directory_entry in directory_entries {
         let Ok(directory_entry) = directory_entry else {
             unread += 1;
@@ -207,12 +222,27 @@ pub(crate) fn list_backups(
             ("file", metadata.len())
         };
         total_bytes = total_bytes.saturating_add(size);
+        let is_backup = holds_a_backup(&directory_entry.path(), metadata.is_dir());
+        let contents = backup_contents::read(&directory_entry.path());
+        let modified_seconds_ago = age_seconds(metadata.modified().ok());
+        let is_wanted = wanted.is_none_or(|wanted| {
+            contents
+                .as_ref()
+                .is_none_or(|contents| contents.answers(&wanted.scope))
+        });
+        if is_backup && is_wanted {
+            newest_seconds_ago = Some(
+                newest_seconds_ago
+                    .map_or(modified_seconds_ago, |age| age.min(modified_seconds_ago)),
+            );
+        }
         backup_entries.push(BackupEntry {
             name,
             kind: kind.to_owned(),
-            is_backup: holds_a_backup(&directory_entry.path(), metadata.is_dir()),
+            is_backup,
+            holds: contents.map(|contents| contents.shown()),
             size_bytes: size,
-            modified_seconds_ago: age_seconds(metadata.modified().ok()),
+            modified_seconds_ago,
         });
     }
     backup_entries.sort_by(|left, right| {
@@ -220,20 +250,24 @@ pub(crate) fn list_backups(
             .cmp(&right.modified_seconds_ago)
             .then_with(|| left.name.cmp(&right.name))
     });
-    let newest_seconds_ago = backup_entries
-        .iter()
-        .find(|backup_entry| backup_entry.is_backup)
-        .map(|backup_entry| backup_entry.modified_seconds_ago);
     let skipped = backup_entries.len().saturating_sub(cap);
     backup_entries.truncate(cap);
     let note = if newest_seconds_ago.is_none() {
         if backup_entries.is_empty() {
             "no backup file or directory is in output_dir".to_owned()
+        } else if let Some(wanted) = wanted
+            && backup_entries
+                .iter()
+                .any(|backup_entry| backup_entry.is_backup)
+        {
+            format!("no backup in output_dir holds {}", wanted.scope.shown())
         } else {
             "output_dir holds files, and none of them is a dump or a base backup".to_owned()
         }
-    } else if let (Some(age), Some(limit)) = (newest_seconds_ago, due_after_seconds)
-        && age > limit
+    } else if let (Some(age), Some(limit)) = (
+        newest_seconds_ago,
+        wanted.map(|wanted| wanted.due_after_seconds),
+    ) && age > limit
     {
         "the newest backup is older than the stored backup policy allows".to_owned()
     } else if skipped > 0 {
@@ -353,13 +387,14 @@ fn physical_backup(path: &Path) -> BackupCheck {
 pub fn backup_list(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = super::host::output_dir(&call)?;
-        let due_after = super::backup_lifecycle::read_policy(
+        let wanted = super::backup_lifecycle::read_policy(
             &call.settings().paths.data_dir,
             &call.context.notices,
         )?
-        .map(|policy| policy.due_after_seconds());
+        .map(|policy| policy.wanted(call.settings()));
         let listing =
-            super::off_the_runtime(move || list_backups(&directory, LIST_CAP, due_after)).await??;
+            super::off_the_runtime(move || list_backups(&directory, LIST_CAP, wanted.as_ref()))
+                .await??;
         let text = listing.render();
         Ok(ToolOutput::structured(&listing, text)?.into())
     })
@@ -369,7 +404,7 @@ pub fn backup_check(call: Call, args: CheckArgs) -> BoxFuture<'static, Outcome> 
     Box::pin(async move {
         let directory = super::host::output_dir(&call)?;
         let name = super::host::output_name("file", &args.file)?;
-        let path = super::host::existing_input(&directory, &name)?;
+        let path = super::host::existing_input(&directory, "file", &name)?;
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|source| Error::ConfigUnreadable {
                 path: path.clone(),
@@ -459,6 +494,60 @@ pub fn routes() -> Result<Vec<Route>> {
 mod tests {
     use super::*;
 
+    fn wanted_after(due_after_seconds: u64) -> Wanted {
+        Wanted {
+            scope: Scope {
+                server: "local_5432".to_owned(),
+                database: "app".to_owned(),
+                schema: None,
+            },
+            due_after_seconds,
+        }
+    }
+
+    #[test]
+    fn only_a_backup_of_what_the_policy_wants_counts_as_the_newest() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("some.dump");
+        std::fs::write(&path, b"PGDMP").unwrap();
+        let wanted = wanted_after(3_600);
+        let newest = || {
+            list_backups(directory.path(), LIST_CAP, Some(&wanted))
+                .unwrap()
+                .newest_seconds_ago
+        };
+        assert!(newest().is_some(), "a file of another program counts");
+        let mut contents = backup_contents::Contents {
+            scope: wanted.scope.clone(),
+            table_count: Some(3),
+            has_missed_tables: false,
+            is_part: false,
+        };
+        backup_contents::write(&path, &contents).unwrap();
+        assert!(newest().is_some());
+        contents.table_count = Some(0);
+        backup_contents::write(&path, &contents).unwrap();
+        assert!(
+            newest().is_some(),
+            "a database without a table is saved too"
+        );
+        contents.has_missed_tables = true;
+        backup_contents::write(&path, &contents).unwrap();
+        assert_eq!(newest(), None);
+        contents.has_missed_tables = false;
+        contents.table_count = Some(3);
+        contents.scope.schema = Some("app".to_owned());
+        backup_contents::write(&path, &contents).unwrap();
+        let listing = list_backups(directory.path(), LIST_CAP, Some(&wanted)).unwrap();
+        assert_eq!(listing.newest_seconds_ago, None);
+        assert!(listing.note.contains("the whole database `app`"));
+        assert!(
+            listing
+                .render()
+                .contains("the schema `app` of `app`, 3 table(s)")
+        );
+    }
+
     #[test]
     fn a_long_listing_still_finds_the_newest_backup() {
         let directory = tempfile::tempdir().unwrap();
@@ -506,7 +595,8 @@ mod tests {
         std::fs::write(directory.path().join("half.dump.ownpg-partial"), b"x").unwrap();
         std::fs::create_dir(directory.path().join("basebackup")).unwrap();
         std::fs::write(directory.path().join("basebackup/PG_VERSION"), b"18").unwrap();
-        let listing = list_backups(directory.path(), LIST_CAP, Some(604_800)).unwrap();
+        let listing =
+            list_backups(directory.path(), LIST_CAP, Some(&wanted_after(604_800))).unwrap();
         assert_eq!(listing.backup_entries.len(), 3);
         assert_eq!(listing.total_bytes, 9 + 2);
         assert!(
@@ -539,7 +629,7 @@ mod tests {
             .unwrap();
         let without = list_backups(directory.path(), LIST_CAP, None).unwrap();
         assert_eq!(without.note, "");
-        let with = list_backups(directory.path(), LIST_CAP, Some(3_600)).unwrap();
+        let with = list_backups(directory.path(), LIST_CAP, Some(&wanted_after(3_600))).unwrap();
         assert!(with.note.contains("stored backup policy"), "{}", with.note);
     }
 
@@ -554,7 +644,7 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir(place("upgrade-to-19-1")).unwrap();
-        let listing = list_backups(directory.path(), LIST_CAP, Some(3_600)).unwrap();
+        let listing = list_backups(directory.path(), LIST_CAP, Some(&wanted_after(3_600))).unwrap();
         assert_eq!(listing.newest_seconds_ago, None);
         assert!(listing.note.contains("none of them"), "{}", listing.note);
         std::fs::create_dir(place("folder")).unwrap();
@@ -575,7 +665,8 @@ mod tests {
     #[test]
     fn an_empty_directory_is_named_as_empty() {
         let directory = tempfile::tempdir().unwrap();
-        let listing = list_backups(directory.path(), LIST_CAP, Some(604_800)).unwrap();
+        let listing =
+            list_backups(directory.path(), LIST_CAP, Some(&wanted_after(604_800))).unwrap();
         assert!(listing.backup_entries.is_empty());
         assert!(listing.note.contains("no backup file"));
         assert!(listing.newest_seconds_ago.is_none());

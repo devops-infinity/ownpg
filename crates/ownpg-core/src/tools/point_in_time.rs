@@ -910,10 +910,59 @@ fn backup_path(call: &Call, text: &str) -> Result<PathBuf> {
     if path.is_absolute() {
         return Ok(path);
     }
-    super::host::existing_input(
-        &output_dir(call)?,
-        &super::host::output_name("backup", text)?,
-    )
+    let name = super::host::output_name("backup", text)?;
+    let own = output_dir(call)?;
+    let folder = base_backup_folders(call)
+        .into_iter()
+        .find(|folder| folder.join(&name).exists())
+        .unwrap_or(own);
+    super::host::existing_input(&folder, "backup", &name)
+}
+
+fn base_backup_folders(call: &Call) -> Vec<PathBuf> {
+    let served = call.context.databases.served();
+    let mut folders: Vec<PathBuf> = [
+        output_dir(call),
+        super::host::output_dir_of(served.settings()),
+    ]
+    .into_iter()
+    .filter_map(std::result::Result::ok)
+    .collect();
+    folders.dedup();
+    folders
+}
+
+async fn note_of_a_short_archive(
+    call: &Call,
+    args: &RecoveryArgs,
+    target: Option<&Target>,
+) -> Option<String> {
+    if !args.restore_command.trim().is_empty()
+        || !args.archive_directory.trim().is_empty()
+        || args.stop_when_consistent
+    {
+        return None;
+    }
+    let target = target?;
+    let is_past_the_target = if target.setting == "recovery_target_time" {
+        format!(
+            "last_archived_time > {}::pg_catalog.timestamptz",
+            quote_literal(&target.value)
+        )
+    } else {
+        "false".to_owned()
+    };
+    let sql = format!(
+        "SELECT CASE WHEN {is_past_the_target} THEN 'past' ELSE coalesce('at ' || last_archived_time::text, 'never') END \
+         FROM pg_catalog.pg_stat_archiver"
+    );
+    let archived = change::fetch_text(call, &sql, "").await.ok().flatten()?;
+    (archived != "past").then(|| {
+        format!(
+            "the running server archived its last WAL file {archived}, so the archive may end before {}; run SELECT pg_switch_wal() with pg_run_write before the start, because without that WAL the new server stops with `recovery ended before configured recovery target was reached`",
+            target.shown
+        )
+    })
 }
 
 async fn restore_command_for(
@@ -1022,6 +1071,7 @@ async fn prepare(call: &Call, args: &RecoveryArgs) -> Outcome {
         ));
     }
     let command = restore_command_for(call, args, &backup, &mut notes).await?;
+    let short_archive = note_of_a_short_archive(call, args, target.as_ref()).await;
     let port = free_port(&args.port)?;
     let settings = recovery_settings(args, target.as_ref(), timeline, &command, port);
     let bindir = find_program(call.settings(), "pg_ctl")
@@ -1119,13 +1169,20 @@ async fn prepare(call: &Call, args: &RecoveryArgs) -> Outcome {
         )),
         next_calls: next_call(
             call,
+            tool_specs::PG_RUN_WRITE.name,
+            json!({"sql": "SELECT pg_switch_wal()"}),
+            "puts the WAL up to now into the archive, before the new server starts",
+        )
+        .filter(|_| short_archive.is_some())
+        .into_iter()
+        .chain(next_call(
+            call,
             tool_specs::PG_RECOVERY.name,
             json!({"operation": "status"}),
             "see the archive and the backups again",
-        )
-        .into_iter()
+        ))
         .collect(),
-        notes,
+        notes: notes.into_iter().chain(short_archive).collect(),
         details,
         notice: UNTRUSTED_NOTICE,
     };
@@ -1158,13 +1215,10 @@ async fn write_data_folder(
 }
 
 fn physical_backups(call: &Call) -> Vec<Value> {
-    let Ok(directory) = output_dir(call) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return Vec::new();
-    };
-    let mut backups: Vec<Value> = entries
+    let mut backups: Vec<Value> = base_backup_folders(call)
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
         .filter_map(std::result::Result::ok)
         .filter(|directory_entry| directory_entry.path().is_dir())
         .filter_map(|directory_entry| {
@@ -1179,6 +1233,20 @@ fn physical_backups(call: &Call) -> Vec<Value> {
         .collect();
     backups.sort_by_key(|backup| std::cmp::Reverse(backup["started_at"].to_string()));
     backups
+}
+
+const fn archive_reach(has_backup: bool, has_archived: bool) -> &'static str {
+    match (has_backup, has_archived) {
+        (true, true) => {
+            "a point in time can be reached from the start of a base backup up to the newest archived WAL file; SELECT pg_switch_wal() with pg_run_write archives what was written since then"
+        }
+        (true, false) => {
+            "no WAL file was archived yet, so only the end of a base backup can be reached; SELECT pg_switch_wal() with pg_run_write archives the current one, and failed_count counts what went wrong"
+        }
+        (false, _) => {
+            "no base backup is in the backup folder, so no point in time can be reached yet; pg_basebackup takes one, and every moment after it can be reached"
+        }
+    }
 }
 
 async fn status(call: &Call) -> Outcome {
@@ -1204,8 +1272,11 @@ async fn status(call: &Call) -> Outcome {
             json!(folder.as_ref().map(|folder| folder.display().to_string())),
         );
         let backups = physical_backups(call);
+        let has_archived = row
+            .get("last_archived_wal")
+            .is_some_and(|wal| !wal.is_null());
         if is_archiving {
-            notes.push("a point in time can be reached from the start of a base backup up to the newest archived WAL file".to_owned());
+            notes.push(archive_reach(!backups.is_empty(), has_archived).to_owned());
         } else {
             notes.push("the server does not archive its WAL, so only the end of a base backup can be reached; pg_configure sets archive_mode to on (needs a restart) and archive_command, for example test ! -f /absolute/archive/%f && cp %p /absolute/archive/%f".to_owned());
         }
@@ -1320,6 +1391,15 @@ mod tests {
         }
         assert!(parsed_time("yesterday").is_none());
         assert!(parsed_time("2026-01-02").is_none());
+    }
+
+    #[test]
+    fn a_point_in_time_is_promised_only_with_a_backup_and_an_archive() {
+        assert!(archive_reach(true, true).starts_with("a point in time can be reached"));
+        assert!(archive_reach(true, false).contains("no WAL file was archived yet"));
+        for has_archived in [true, false] {
+            assert!(archive_reach(false, has_archived).starts_with("no base backup"));
+        }
     }
 
     #[test]

@@ -138,6 +138,14 @@ pub static BACKUP: ProblemKind = kind(
     "a loss now would cost everything since the last backup",
     "run the backup that the stored policy asks for",
 );
+pub static BACKUP_EMPTY: ProblemKind = kind(
+    "backup.empty",
+    "backups",
+    Failed,
+    Agent,
+    "the newest backup brings no table back; older backups were kept",
+    "take a backup of the whole database, or name the schema that holds the tables",
+);
 pub static BACKUP_FOLDER: ProblemKind = kind(
     "backup.folder_unreadable",
     "backups",
@@ -258,7 +266,7 @@ pub static MASKING_RULES: ProblemKind = kind(
     "masking",
     Damaged,
     Operator,
-    "no column is shown that was masked before",
+    "the last good rules stay in force; when none were read since the start, every read is refused",
     "correct the file named here, or write the rules anew with pg_masking_rules_set",
 );
 pub static METRICS_EXPORT: ProblemKind = kind(
@@ -334,6 +342,14 @@ pub static SESSION_SWEEP: ProblemKind = kind(
     "an expired cursor or transaction can hold its locks a little longer",
     "nothing has to be done; the next sweep tries again",
 );
+pub static ACCESS_SETTINGS: ProblemKind = kind(
+    "settings.access_ignored",
+    "settings",
+    Failed,
+    Operator,
+    "a limit or a sign-in that the operator set is not in force, so callers can have more access than he meant",
+    "correct the name of the variable, or remove it, then reconnect; pg_doctor shows the mode and schema that count now",
+);
 pub static SETTINGS: ProblemKind = kind(
     "settings.ignored",
     "settings",
@@ -341,6 +357,17 @@ pub static SETTINGS: ProblemKind = kind(
     Operator,
     "OwnPG works without the settings named here",
     "correct or remove them, then reconnect",
+);
+pub static SETTINGS_UPDATED: ProblemKind = lasting(
+    kind(
+        "settings.updated",
+        "settings",
+        ProblemLevel::Recovered,
+        ToolItself,
+        "every other line stays as it was",
+        "nothing has to be done; the old file lies beside the new one",
+    ),
+    Lifetime::Hours(24 * 7),
 );
 pub static SHUTDOWN: ProblemKind = kind(
     "shutdown.unfinished",
@@ -399,12 +426,14 @@ pub static WORK: ProblemKind = kind(
     "look at what is there, then go on from it",
 );
 
-pub static KINDS: [&ProblemKind; 36] = [
+pub static KINDS: [&ProblemKind; 39] = [
+    &ACCESS_SETTINGS,
     &ALERT_RULES,
     &AUDIT_FILE_GONE,
     &AUDIT_LOG,
     &AUDIT_UPKEEP,
     &BACKUP,
+    &BACKUP_EMPTY,
     &BACKUP_FOLDER,
     &BACKUP_POLICY,
     &CALLER_POLICY,
@@ -429,6 +458,7 @@ pub static KINDS: [&ProblemKind; 36] = [
     &SAVED_TABLES,
     &SESSION_SWEEP,
     &SETTINGS,
+    &SETTINGS_UPDATED,
     &SHUTDOWN,
     &SKILL_INSTALL,
     &START,

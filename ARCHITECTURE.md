@@ -35,9 +35,11 @@ OwnPG serves a PostgreSQL server to an AI client, with one default database and 
 Each fact lives in one place, and every surface reads it from there.
 
 - Tools: `TOOLS` in `crates/ownpg-core/src/tool_specs.rs`. It holds the name, title, group, modes, scope, and the read-only, destructive, and repeat-safety flags.
-- Short texts of the tool list: `summary` in `crates/ownpg-core/src/tool_summaries.rs`. `tools/brief.rs` makes the short schema from the full one, so an argument is described once.
+- Short texts of the tool list: `summary` in `crates/ownpg-core/src/tool_summaries.rs`. `tools/brief.rs` makes the short schema from the full one, so an argument is described once. It keeps the texts of the arguments only for the tools in `EXPLAINED_TOOLS`; `pg_guide` (`tools/guide.rs`) gives the full guide of the others. A test holds the list to a size.
 - Tool schemas: `tools::route` builds the input schema from the handler's argument type and the output schema from its result type.
 - Error codes: `ErrorId` and `Error::remedy` in `crates/ownpg-core/src/error.rs`.
+- Old forms of the settings: `config/upkeep/table.rs`, the keys that are gone and the defaults that changed. A test compares the keys and defaults of today with `every_default.txt`, so a change without its entry fails.
+- Names of the variables: `VARIABLES` in `config/variables.rs`, which also finds the nearest name for an unknown one.
 - Settings: `config/resolve.rs` and `config/http.rs`. `ownpg man` lists every setting and its environment variable, and a test keeps that list complete.
 - Skill text: `crates/ownpg-core/skill/SKILL.md`, embedded with `include_str!` in `skill/mod.rs`.
 - AI tool folders that receive the skill: `SkillClient` in `skill/copy.rs`, which the install, the startup install, and `ownpg doctor` read.
@@ -56,6 +58,7 @@ Each fact lives in one place, and every surface reads it from there.
   - `GET /v1/openapi.json` publishes the OpenAPI 3.1 document built from the registry.
   - `GET /v1/capabilities` reports the version, protocol versions, and routes.
   - `GET /v1/skill` returns the agent skill as Markdown.
+  - `GET /v1/prompts/{name}` returns the plan of one prompt as Markdown, the same text as the resource `ownpg://prompts/{name}`.
 - Skills: MCP `skills/list` and `skills/get`, the resource `skill://ownpg/SKILL.md`, the REST route, and `ownpg skill`.
 - Command line: `serve`, `doctor`, `health`, `config`, `audit`, `man`, `skill`, `sbom`, `update`, `completions`, and `version`.
 
@@ -80,6 +83,10 @@ Each fact lives in one place, and every surface reads it from there.
 ### Configuration
 
 Flags beat environment variables, which beat the profile file, which beat the libpq environment and files, which beat defaults. Every resolved setting records its origin, and `config show` prints it with secrets masked.
+
+### Upkeep of the settings files
+
+`config/upkeep/` runs before the settings are read, at the start of every command that uses them. `toml_edit_in_place.rs` and `json_edit_in_place.rs` take text and give text: they cut or rename only what the table names, and a result that does not read back as the wanted settings is never written. `mod.rs` does the file work under a lock, keeps the old file, and remembers in `settings-upkeep.json` in the data directory which version looked at which file, with a fingerprint. A value that equals an old default goes only when the file is older than that change, or when the version that looked last still had it. A key that opens or closes something, or whose removal deletes data, stays: `KEYS_THAT_STAY` in `table.rs` names them with the reason.
 
 ### Databases and schemas
 
@@ -139,6 +146,14 @@ Report a new background failure with a kind of its own: `notices.failing(KIND.re
 ### Statements newer than the parser
 
 `pg_query` reads the grammar of PostgreSQL 18. `newer_syntax.rs` is the one entrance to it for the classifier, the masking, and SQL files. When a statement does not parse, it replaces the words that PostgreSQL 19 added with older ones of the same effect and parses that. `REPACK` becomes `CLUSTER`, for example. Only the tree comes from the replaced text: PostgreSQL gets the statement as written, and so does the audit line, without its constants. Remove a rule once a release of `pg_query` reads its statement.
+
+### Programs that end with OwnPG
+
+`tied_programs.rs` starts `pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, and `psql`. On Linux it starts them through OwnPG itself, with the hidden first word `start-tied-program`: that process asks the kernel for SIGTERM at the death of its parent and then becomes the program. The kernel means the thread that started it, so one thread that lasts as long as the process starts them all. `pg_upgrade` is never tied, because a half-moved folder is worse than a program that goes on. `NoticeBoard::program_started` writes the process id and its start time beside the running call, and `Record::follow_its_program` says after a hard end whether the program ended too, still runs, or went on and has ended since.
+
+### What a backup holds
+
+`tools/backup_contents.rs` writes a hidden description beside each dump: the server, the database, the schema or none for the whole database, the number of tables, whether it missed the tables of the database, and whether it is a part. The reminder of a due backup, the list of backups, and the kept count read it. `beyond_the_kept` decides what a run may delete: only a backup that enough newer ones cover with at least as many tables. A dump of an earlier version gets its description from `pg_restore --list` at the next run.
 
 ### Files of a dead run
 

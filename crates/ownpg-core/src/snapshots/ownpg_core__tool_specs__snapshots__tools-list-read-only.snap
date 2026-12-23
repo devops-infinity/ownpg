@@ -5,13 +5,10 @@ expression: tools
 [
   {
     "name": "pg_list_objects",
-    "title": "List the objects of a schema",
     "description": "List the objects of a schema (tables, views, routines, types, indexes) and the extensions, publications, event triggers, and schemas of the database. Start here when you do not know a name.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "cursor": {
-          "description": "Cursor from a previous truncated result. Leave empty for the first page.",
           "type": "string"
         },
         "database": {
@@ -63,10 +60,8 @@ expression: tools
   },
   {
     "name": "pg_describe",
-    "title": "Describe one database object",
     "description": "Describe one object: the columns, constraints, indexes, triggers, policies, and size of a table, every overload of a routine, a type, a sequence, an extension, a role, or the grants on a relation.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -104,17 +99,14 @@ expression: tools
   },
   {
     "name": "pg_run_query",
-    "title": "Run one read statement",
     "description": "Run one read statement and return the rows, 100 by default. A truncated answer carries `cursor`; pass it back without sql for the next page.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "close": {
           "description": "With a cursor, true closes it instead of reading the next page and releases its connection.",
           "type": "boolean"
         },
         "cursor": {
-          "description": "Cursor from a previous truncated result. Leave empty to run sql.",
           "type": "string"
         },
         "database": {
@@ -122,14 +114,12 @@ expression: tools
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         },
         "schema": {
           "type": "string"
         },
         "sql": {
-          "description": "The single read statement to run. Leave empty when passing a cursor.",
           "type": "string"
         }
       },
@@ -142,10 +132,8 @@ expression: tools
   },
   {
     "name": "pg_count",
-    "title": "Count rows in a table",
     "description": "Count rows: the planner's estimate at once, or the true count with exact.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -177,17 +165,14 @@ expression: tools
   },
   {
     "name": "pg_explain",
-    "title": "Explain a statement's plan",
     "description": "Show the plan of one statement. analyze runs it and measures; a statement that writes is rolled back.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "analyze": {
           "description": "Run the statement and report actual timing. A statement that writes is rolled back.",
           "type": "boolean"
         },
         "buffers": {
-          "description": "Add buffer usage (needs analyze on PostgreSQL 16 and older).",
           "type": "boolean"
         },
         "database": {
@@ -195,7 +180,6 @@ expression: tools
         },
         "format": {
           "default": "text",
-          "description": "text or json.",
           "enum": [
             "text",
             "json"
@@ -230,7 +214,6 @@ expression: tools
           "type": "boolean"
         },
         "sql": {
-          "description": "The statement to explain, alone or with EXPLAIN and its options in front.",
           "type": "string"
         },
         "wal": {
@@ -250,10 +233,8 @@ expression: tools
   },
   {
     "name": "pg_health",
-    "title": "Summarize server health",
     "description": "Summarize connections, cache, transaction age, idle transactions, indexes, bloat, replication, and size, each as ok, warning, or critical.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -271,10 +252,8 @@ expression: tools
   },
   {
     "name": "pg_doctor",
-    "title": "Report the connection and its settings",
     "description": "Report how OwnPG is connected and set up: role, TLS, version, mode, limits, server features, and the host programs it found.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -291,11 +270,29 @@ expression: tools
     }
   },
   {
+    "name": "pg_guide",
+    "description": "Read the full guide of a tool, with every argument, or the plan of a whole job. The list explains the arguments of the everyday tools only.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "description": "A tool such as pg_subscription, a plan such as restore_after_loss, or skill.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "pg_masking_rules",
-    "title": "Read the column masking rules",
     "description": "Read the column masking rules.",
     "inputSchema": {
-      "additionalProperties": false,
       "type": "object"
     },
     "annotations": {
@@ -305,10 +302,8 @@ expression: tools
   },
   {
     "name": "pg_triage",
-    "title": "Diagnose the database with a bounded check plan",
     "description": "Find out what is wrong: a bounded set of read-only checks, one verdict, and the calls that go deeper. Start here for a slow or sick database. focus lifecycle names the step that is missing in the life of the database.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -347,10 +342,8 @@ expression: tools
   },
   {
     "name": "pg_vacuum_needs",
-    "title": "Report tables that need a vacuum",
     "description": "List the tables that need a vacuum or an analyze, most dead rows first.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -368,10 +361,8 @@ expression: tools
   },
   {
     "name": "pg_activity",
-    "title": "List running sessions",
     "description": "List the running sessions with their statement, wait, and age.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -381,12 +372,10 @@ expression: tools
         },
         "min_duration_seconds": {
           "default": 0,
-          "description": "Keep statements running at least this many seconds; 0 keeps every one.",
           "type": "integer"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         }
       },
@@ -399,17 +388,14 @@ expression: tools
   },
   {
     "name": "pg_locks",
-    "title": "List lock waits and blockers",
     "description": "List who waits for a lock and who blocks them.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         }
       },
@@ -422,10 +408,8 @@ expression: tools
   },
   {
     "name": "pg_replication",
-    "title": "Report replication state",
     "description": "Report standbys, slots, and publications with state and lag.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -443,10 +427,8 @@ expression: tools
   },
   {
     "name": "pg_wal",
-    "title": "Report WAL and checkpoint activity",
     "description": "Report WAL, checkpoint, and I/O activity.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -461,10 +443,8 @@ expression: tools
   },
   {
     "name": "pg_indexes_health",
-    "title": "Find invalid, duplicate, and unused indexes",
     "description": "Find invalid, duplicate, and unused indexes.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -482,21 +462,17 @@ expression: tools
   },
   {
     "name": "pg_bloat",
-    "title": "Estimate table and index bloat",
     "description": "Estimate the wasted space of tables and indexes, or measure one table with exact_table.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "exact_table": {
-          "description": "A table in the schema of the call to measure exactly with pgstattuple, which scans the table and its B-tree indexes; empty runs the estimator over the whole schema.",
           "type": "string"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         },
         "schema": {
@@ -512,25 +488,22 @@ expression: tools
   },
   {
     "name": "pg_settings",
-    "title": "List server settings",
     "description": "List server settings with value, source, and pending restarts. pg_configure changes them.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "changed_only": {
-          "description": "Keep only settings whose value differs from the default.",
+          "description": "With pattern: keep only settings whose value differs from the default.",
           "type": "boolean"
         },
         "database": {
           "type": "string"
         },
         "pattern": {
-          "description": "LIKE pattern on the setting name; empty means every setting.",
+          "description": "LIKE pattern on the setting name, such as `autovacuum%`; `%` is every setting, and empty is those that differ from their default.",
           "type": "string"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         }
       },
@@ -543,10 +516,8 @@ expression: tools
   },
   {
     "name": "pg_top_queries",
-    "title": "List the most expensive statements",
     "description": "List the statements that cost the most, from pg_stat_statements.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -562,7 +533,6 @@ expression: tools
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page. 0 uses the configured default (100). The maximum is 1000.",
           "type": "integer"
         }
       },
@@ -575,14 +545,11 @@ expression: tools
   },
   {
     "name": "pg_pool_status",
-    "title": "Report PgBouncer connection-pool status",
     "description": "Report the pools of PgBouncer from its admin console, when OwnPG connects through one.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "command": {
           "default": "pools",
-          "description": "The PgBouncer SHOW report to run. Default: pools.",
           "enum": [
             "pools",
             "stats",
@@ -603,13 +570,10 @@ expression: tools
   },
   {
     "name": "pg_dump",
-    "title": "Dump a schema, tables, or a database with pg_dump",
-    "description": "Write a dump of the schema, of named tables, or of the whole database into the backup folder. It holds the real values, also of masked columns.",
+    "description": "Write a dump into the backup folder: the whole database, or with schema or tables a part of it. It holds the real values, also of masked columns.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "compress": {
-          "description": "Compression as a level (6) or method:level (zstd:3); empty keeps the default.",
           "type": "string"
         },
         "data_only": {
@@ -633,7 +597,6 @@ expression: tools
           "type": "string"
         },
         "format": {
-          "default": "plain",
           "enum": [
             "plain",
             "custom",
@@ -642,7 +605,6 @@ expression: tools
           ]
         },
         "jobs": {
-          "description": "Parallel jobs for the directory format as text; empty keeps one.",
           "type": "string"
         },
         "no_owner": {
@@ -652,7 +614,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -662,7 +623,7 @@ expression: tools
           "type": "boolean"
         },
         "tables": {
-          "description": "Tables in the schema of the call to include; empty dumps the whole schema.",
+          "description": "Tables in the schema of the call to include; empty takes every table.",
           "items": {
             "type": "string"
           },
@@ -671,10 +632,6 @@ expression: tools
         "timeout_seconds": {
           "default": 3600,
           "type": "integer"
-        },
-        "whole_database": {
-          "description": "Dump every schema and extension of the database, not only the one schema.",
-          "type": "boolean"
         }
       },
       "required": [
@@ -683,7 +640,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -691,10 +647,8 @@ expression: tools
   },
   {
     "name": "pg_dumpall_globals",
-    "title": "Dump roles and tablespaces with pg_dumpall",
     "description": "Write the roles and tablespaces of the server into a file in the backup folder.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -703,16 +657,13 @@ expression: tools
           "type": "boolean"
         },
         "file": {
-          "description": "File name inside output_dir.",
           "type": "string"
         },
         "no_role_passwords": {
           "default": true,
-          "description": "Leave password hashes out of the role definitions (default true). A stored hash works as a login credential for MD5 roles and is needed for nothing but a full cluster copy; false writes the hashes into an owner-only file, and needs a role allowed to read them.",
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -726,7 +677,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -734,24 +684,20 @@ expression: tools
   },
   {
     "name": "pg_basebackup",
-    "title": "Take a base backup with pg_basebackup",
     "description": "Copy the whole server into the backup folder, the start for pg_recovery. The role needs REPLICATION.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "checkpoint": {
-          "default": "spread",
+          "default": "fast",
           "enum": [
-            "spread",
-            "fast"
+            "fast",
+            "spread"
           ]
         },
         "compress": {
-          "description": "Compression as a level (6) or method:level (zstd:3); empty keeps none.",
           "type": "string"
         },
         "directory": {
-          "description": "New directory name inside output_dir that receives the backup.",
           "type": "string"
         },
         "dry_run": {
@@ -765,11 +711,9 @@ expression: tools
           ]
         },
         "label": {
-          "description": "Backup label written into the backup; empty keeps the default.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -791,7 +735,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -799,16 +742,13 @@ expression: tools
   },
   {
     "name": "pg_upgrade_check",
-    "title": "Check an upgrade with pg_upgrade --check",
     "description": "Run pg_upgrade --check on two data folders. pg_upgrade plan gives the whole way.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "dry_run": {
           "type": "boolean"
         },
         "jobs": {
-          "description": "Parallel jobs as text; empty keeps one.",
           "type": "string"
         },
         "method": {
@@ -822,31 +762,24 @@ expression: tools
           ]
         },
         "new_bindir": {
-          "description": "Absolute path of the new binary directory; empty uses the directory that holds pg_upgrade.",
           "type": "string"
         },
         "new_datadir": {
-          "description": "Absolute path of the new, initialized data directory.",
           "type": "string"
         },
         "new_port": {
-          "description": "Port for the new cluster as text; empty keeps the default.",
           "type": "string"
         },
         "old_bindir": {
-          "description": "Absolute path of the old cluster's binary directory.",
           "type": "string"
         },
         "old_datadir": {
-          "description": "Absolute path of the old data directory.",
           "type": "string"
         },
         "old_port": {
-          "description": "Port for the old cluster as text; empty keeps the default.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -862,7 +795,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -870,10 +802,8 @@ expression: tools
   },
   {
     "name": "pg_backup_list",
-    "title": "List backups in output_dir",
     "description": "List the files in the backup folder with kind, size, and age.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -888,16 +818,13 @@ expression: tools
   },
   {
     "name": "pg_backup_check",
-    "title": "Check that a backup archive is readable",
     "description": "Check that a dump or base backup can be read, and what it holds. pg_restore_rehearsal proves that it restores.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "file": {
-          "description": "File or directory name inside output_dir, as pg_dump or pg_basebackup wrote it.",
           "type": "string"
         }
       },
@@ -913,10 +840,8 @@ expression: tools
   },
   {
     "name": "pg_topology",
-    "title": "Report the cluster topology and failover readiness",
     "description": "Report primary, standbys, slots, and whether a failover target exists.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -931,10 +856,8 @@ expression: tools
   },
   {
     "name": "pg_migration_status",
-    "title": "Compare migration files with the applied history",
     "description": "Compare a folder of migration files with the applied history: applied, pending, changed, or missing.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -959,10 +882,8 @@ expression: tools
   },
   {
     "name": "pg_backup_status",
-    "title": "Report the backup policy, the newest backup, and WAL archiving",
     "description": "Report the backup policy, the newest backup, and the WAL archive.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -977,10 +898,8 @@ expression: tools
   },
   {
     "name": "pg_backup_run",
-    "title": "Take a dump under the backup policy",
-    "description": "Take a dump under the policy and remove the oldest of its own dumps beyond the kept count.",
+    "description": "Save the whole database under the policy, or with schema one schema, and remove older backups of the same content beyond the kept count.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -992,7 +911,6 @@ expression: tools
           "type": "boolean"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "schema": {
@@ -1006,17 +924,13 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_migration_plan",
-    "title": "List the migration files that are not applied",
     "description": "List the pending migration files with their statements and checksums.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -1041,16 +955,13 @@ expression: tools
   },
   {
     "name": "pg_migration_drift",
-    "title": "Compare the live schema with the fingerprint recorded at apply",
     "description": "Tell whether the live schema changed since the last migration.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "directory": {
-          "description": "Absolute path to the directory that holds the .sql migration files.",
           "type": "string"
         },
         "schema": {
@@ -1069,10 +980,8 @@ expression: tools
   },
   {
     "name": "pg_alerts",
-    "title": "Evaluate the alert rules against the database",
     "description": "Evaluate the rules in alerts.json: replication lag, connections, idle and long transactions.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -1087,22 +996,18 @@ expression: tools
   },
   {
     "name": "pg_sample",
-    "title": "Sample rows from a table with masking applied",
     "description": "Return a few rows of a table with masking applied.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
         },
         "limit": {
           "default": 0,
-          "description": "Rows to return, 1 to 1000; 0 uses 100.",
           "type": "integer"
         },
         "row_cap": {
           "default": 0,
-          "description": "Rows per page; 0 uses the configured default.",
           "type": "integer"
         },
         "schema": {
@@ -1124,10 +1029,8 @@ expression: tools
   },
   {
     "name": "pg_compliance_report",
-    "title": "Report the security-relevant settings and their state",
     "description": "Check password storage, TLS, logging, superusers, row level security, public grants, and checksums.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -1145,10 +1048,8 @@ expression: tools
   },
   {
     "name": "pg_capacity",
-    "title": "Report sizes, connections, and the oldest transaction",
     "description": "Report database size, largest tables, connections, temporary and WAL bytes, and the oldest transaction.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "database": {
           "type": "string"
@@ -1166,21 +1067,16 @@ expression: tools
   },
   {
     "name": "pg_recovery",
-    "title": "Prepare a recovery to a point in time",
     "description": "Bring the server back to a point in time, in a new folder: status shows the WAL archive and base backups, create_restore_point names a moment, prepare builds the folder and gives the start command. It starts nothing.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "archive_directory": {
-          "description": "The folder with the archived WAL files. Empty finds it from archive_command.",
           "type": "string"
         },
         "backup": {
-          "description": "prepare: a base backup in output_dir, or the absolute path of one.",
           "type": "string"
         },
         "data_directory": {
-          "description": "prepare: the absolute path of a new or empty folder on this host.",
           "type": "string"
         },
         "database": {
@@ -1197,24 +1093,19 @@ expression: tools
           ]
         },
         "port": {
-          "description": "The port of the new server; empty picks a free one.",
           "type": "string"
         },
         "restore_command": {
-          "description": "A restore_command of your own, with %f and %p, in place of the folder.",
           "type": "string"
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "stop_when_consistent": {
-          "description": "Stop as soon as the backup is consistent, without any later change.",
           "type": "boolean"
         },
         "target_action": {
           "default": "pause",
-          "description": "pause (default) lets you look first; promote opens the server for writes.",
           "enum": [
             "pause",
             "promote",
@@ -1222,7 +1113,6 @@ expression: tools
           ]
         },
         "target_inclusive": {
-          "description": "off stops just before the target (default on).",
           "enum": [
             "on",
             "off"
@@ -1232,15 +1122,12 @@ expression: tools
           "type": "string"
         },
         "target_name": {
-          "description": "create_restore_point: the name to write. prepare: the restore point to stop at.",
           "type": "string"
         },
         "target_time": {
-          "description": "Such as 2026-12-22 14:05:00+06; without an offset it is UTC.",
           "type": "string"
         },
         "target_timeline": {
-          "description": "latest (default), current, or a number.",
           "type": "string"
         },
         "target_xid": {
@@ -1253,17 +1140,14 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "pg_upgrade",
-    "title": "Plan and run the move to a new major version",
     "description": "Move the server to a new major version: plan gives the steps, prepare makes the new folder, run or transfer moves the data, verify checks the result. It starts and stops no server.",
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "confirm": {
           "type": "boolean"
@@ -1272,7 +1156,6 @@ expression: tools
           "type": "string"
         },
         "databases": {
-          "description": "transfer: only these databases; empty takes every one.",
           "items": {
             "type": "string"
           },
@@ -1282,12 +1165,10 @@ expression: tools
           "type": "boolean"
         },
         "jobs": {
-          "description": "Parallel jobs as text; empty keeps one.",
           "type": "string"
         },
         "method": {
           "default": "copy",
-          "description": "run: how the data files reach the new folder; copy and clone keep the old one usable.",
           "enum": [
             "copy",
             "link",
@@ -1297,27 +1178,21 @@ expression: tools
           ]
         },
         "new_bindir": {
-          "description": "The program folder of the new version; empty takes the one on the PATH.",
           "type": "string"
         },
         "new_datadir": {
-          "description": "The new data folder. prepare: a new or empty folder.",
           "type": "string"
         },
         "new_host": {
-          "description": "transfer: the host or socket folder of the new server; empty takes the socket of the server in new_datadir, else the host of the old one.",
           "type": "string"
         },
         "new_port": {
-          "description": "transfer: the port of the new server; empty reads it from new_datadir.",
           "type": "string"
         },
         "old_bindir": {
-          "description": "The program folder of the old version; empty reads it from the old data folder.",
           "type": "string"
         },
         "old_datadir": {
-          "description": "The old data folder; empty asks the connected server.",
           "type": "string"
         },
         "operation": {
@@ -1330,7 +1205,6 @@ expression: tools
           ]
         },
         "run_once_key": {
-          "description": "Same key, same answer: makes a retry safe.",
           "type": "string"
         },
         "timeout_seconds": {
@@ -1338,7 +1212,6 @@ expression: tools
           "type": "integer"
         },
         "user": {
-          "description": "The first superuser of the cluster for prepare and run, or the login on the new server for transfer; empty finds it.",
           "type": "string"
         }
       },
@@ -1348,8 +1221,6 @@ expression: tools
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
-      "destructiveHint": true,
       "openWorldHint": false
     }
   }

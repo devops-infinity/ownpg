@@ -1,5 +1,6 @@
 use futures_util::future::BoxFuture;
 
+use super::backup_contents::Scope;
 use super::change::{
     RequiredPrivilege, connected_role, fetch_text, is_missing_privilege, membership_privilege,
 };
@@ -580,7 +581,7 @@ fn is_wal_sender_refusal(status: &str) -> bool {
 }
 
 fn program_error_message(status: &str) -> Option<&str> {
-    let message = status.rsplit("ERROR:").next()?.trim();
+    let message = status.rsplit("ERROR:").next()?.split("; ").next()?.trim();
     [
         "permission denied for ",
         "must be owner of ",
@@ -606,6 +607,19 @@ async fn program_privilege_error(call: &Call, failure: &ToolFailure) -> Option<E
     }
     let message = program_error_message(status)?;
     let role = connected_role(call).await;
+    let is_whole_dump = program == "pg_dump"
+        && message.starts_with("permission denied for ")
+        && !call.arguments.contains_key("tables")
+        && Scope::of_call(call, None).schema.is_none();
+    if is_whole_dump {
+        return Some(Error::PrivilegeMissing {
+            statement: format!("GRANT pg_read_all_data TO {}", quote_identifier(&role)),
+            role,
+            privilege: format!(
+                "the right to read every table, which a dump of the whole database needs ({message}); `schema` saves one schema"
+            ),
+        });
+    }
     let kind = if program == "pg_dump" {
         "SelectStmt"
     } else {
@@ -699,6 +713,12 @@ mod tests {
         assert_eq!(
             program_error_message("code 1: pg_dump: ERROR:  permission denied for table t"),
             Some("permission denied for table t")
+        );
+        assert_eq!(
+            program_error_message(
+                "exit 1: pg_dump: error: query failed: ERROR:  permission denied for schema app; pg_dump: detail: Query was: LOCK TABLE app.t"
+            ),
+            Some("permission denied for schema app")
         );
     }
 

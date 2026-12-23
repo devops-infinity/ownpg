@@ -557,12 +557,11 @@ async fn damaged_files_in_the_data_folder_name_the_tool_that_mends_them() {
         dump["notes"].to_string().contains("cannot be read"),
         "{dump}"
     );
-    let found = rig.done("pg_triage", json!({"focus": "lifecycle"})).await;
     assert!(
-        found["notes"]
+        dump["notes"]
             .to_string()
             .contains("the backup policy was damaged"),
-        "{found}"
+        "{dump}"
     );
     assert!(!place("backup-policy.json").exists());
     rig.done(

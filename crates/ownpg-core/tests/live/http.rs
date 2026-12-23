@@ -467,6 +467,23 @@ async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
             .starts_with("text/markdown")
     );
     assert!(skill.text().await.unwrap().contains("# OwnPG"));
+    for (name, status) in [
+        ("diagnose_slow_query", 200),
+        ("retire_database", 404),
+        ("nope", 404),
+    ] {
+        let plan = remote
+            .client
+            .get(format!("{base}/v1/prompts/{name}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plan.status(), status, "{name}");
+        assert_eq!(
+            plan.text().await.unwrap().contains("Call pg_explain"),
+            status == 200
+        );
+    }
 
     let openapi: Value = remote
         .client

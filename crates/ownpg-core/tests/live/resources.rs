@@ -160,7 +160,8 @@ async fn resources_mirror_the_catalog_tools_and_refuse_foreign_uris() {
         [
             "postgres://{database}/{schema}",
             "postgres://{database}/{schema}/{table}",
-            "ownpg://tools/{name}"
+            "ownpg://tools/{name}",
+            "ownpg://prompts/{name}"
         ]
     );
     assert_eq!(templates.ttl_ms, None);
@@ -273,6 +274,17 @@ async fn prompts_render_with_arguments_and_complete_names() {
         "{plan}"
     );
     assert!(!plan.to_ascii_lowercase().contains("backup"), "{plan}");
+    let read = |uri: &str| {
+        rig.client
+            .read_resource(ReadResourceRequestParams::new(uri))
+    };
+    let same_plan = read("ownpg://prompts/retire_database").await.unwrap();
+    let same_plan = serde_json::to_string(&same_plan.contents[0]).unwrap();
+    assert!(
+        same_plan.contains("`NAME`") && same_plan.contains("pg_database"),
+        "{same_plan}"
+    );
+    assert!(read("ownpg://prompts/nope").await.is_err());
 
     let mut request = GetPromptRequestParams::new("review_indexes");
     request.arguments = Some(json!({"table": "orders"}).as_object().cloned().unwrap());

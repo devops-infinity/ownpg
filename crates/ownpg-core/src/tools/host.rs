@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -11,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use super::approvals::APPROVALS_TABLE;
+use super::backup_contents::{self, Contents, Scope};
 use super::change::{self, AddedReport, WithChange, next_call};
 use super::confirm::Verdict;
 use super::ddl::{Toggle, parse_integer, scoped_name};
@@ -23,9 +25,11 @@ use crate::config::{Mode, Settings};
 use crate::connect::{Endpoint, Via};
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
+use crate::notices::{NotedProgram, NoticeBoard};
 use crate::render::{append_indented_lines, quote_identifier, quote_literal};
 use crate::secrets::quoted_connection_value;
 use crate::shape::UNTRUSTED_NOTICE;
+use crate::tied_programs::{self, StartedProgram};
 use crate::tool_specs;
 
 pub const PROGRAMS: [&str; 5] = [
@@ -40,10 +44,10 @@ pub const PROGRESS_LINES: usize = 1_000;
 const FAILURE_LINES: usize = 6;
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
-const DUMP_DESCRIPTION: &str = "Run pg_dump on the host against the connected database, of one schema, of named tables, or with whole_database of every schema and extension, and write the archive into the configured output_dir with mode 0600. Choose the plain, custom, directory, or tar format, restrict it to named tables, and dump only the data or only the definitions. Progress comes from the program's own verbose output when the client sends a progress token. The password never reaches the command line.";
+const DUMP_DESCRIPTION: &str = "Run pg_dump on the host against the connected database and write the archive into the configured output_dir with mode 0600. It holds every schema and extension of the database; name `schema` for one schema only, or `tables` for some tables of it. On a server that the operator limited to one schema it holds that schema. Choose the custom, directory, tar, or plain format, and dump only the data or only the definitions. Progress comes from the program's own verbose output when the client sends a progress token. The password never reaches the command line.";
 const DUMPALL_DESCRIPTION: &str = "Run pg_dumpall --globals-only on the host to dump roles and tablespaces (no database contents) into the configured output_dir with mode 0600. Role password hashes are left out unless no_role_passwords is false. The maintenance connection uses the connected database.";
 const RESTORE_DESCRIPTION: &str = "Load a dump from the backup folder with pg_restore, or with psql when it is a plain SQL file. Without new_database it goes into the database of the call, limited to one schema. new_database makes a database of that name first and restores the whole archive into it, or only the parts in schemas or tables; when the restore fails or is cancelled, the new database is dropped again. from_database names the database whose backup folder holds the file. It runs as one transaction by default, so a failed restore leaves the database untouched; parallel jobs or transaction_size switch that off and stop at the first error instead. clean drops the objects first (skipping ones that do not exist yet) and needs confirm or a confirmation prompt. A new database gets no subscription of the archive, and with only parts of it no publication; the notes say so. The ownpg_approvals table never comes back: an archive is restored without it, a new database made from a plain SQL dump loses it before the answer, and a plain SQL dump that holds it goes only into a new database. A restore that starts and ends without a clear answer reports commit.outcome_unknown, because part of it may be committed. Runs only in a write mode.";
-const BASEBACKUP_DESCRIPTION: &str = "Run pg_basebackup on the host to take a physical copy of the whole cluster into a new directory under the configured output_dir (mode 0700). The connected role needs the REPLICATION attribute. Progress comes from the program's own progress output when the client sends a progress token.";
+const BASEBACKUP_DESCRIPTION: &str = "Run pg_basebackup on the host to take a physical copy of the whole cluster into a new directory under the configured output_dir (mode 0700). The connected role needs the REPLICATION attribute, and pg_hba.conf a line for replication from this host. It asks for a fast checkpoint, so the copy starts at once after a burst of writes that a busy server feels for some seconds; checkpoint spread writes gently and can wait for minutes, also on a small server. Progress comes from the program's own progress output when the client sends a progress token.";
 const UPGRADE_CHECK_DESCRIPTION: &str = "Run pg_upgrade --check on the host to test whether the old cluster can be upgraded to the new binaries without changing anything. Both data directories and the old binary directory must be absolute paths on this host; the new binary directory defaults to the one that holds pg_upgrade. pg_upgrade 15 and later write their logs to pg_upgrade_output.d inside the new data directory and remove them when the check passes; earlier versions write them to the configured output_dir, where the check runs.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -137,7 +141,7 @@ pub(crate) async fn capture_on_other_server(
         path,
         arguments,
         folder,
-        Some(&call.cancel),
+        Watch::of(call, true),
         timeout,
     )
     .await
@@ -157,7 +161,15 @@ pub(crate) async fn capture_with_login(
             command.env(key, variable_value);
         }
     }
-    capture(command, path, arguments, Some(folder), None, timeout).await
+    capture(
+        command,
+        path,
+        arguments,
+        Some(folder),
+        Watch::of(call, false),
+        timeout,
+    )
+    .await
 }
 
 pub(crate) async fn capture_offline(
@@ -167,7 +179,11 @@ pub(crate) async fn capture_offline(
     cancel: Option<&CancellationToken>,
     timeout: Duration,
 ) -> Result<Captured> {
-    capture(base_command(path), path, arguments, folder, cancel, timeout).await
+    let watch = Watch {
+        cancel,
+        notices: None,
+    };
+    capture(base_command(path), path, arguments, folder, watch, timeout).await
 }
 
 async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
@@ -177,12 +193,36 @@ async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Watch<'a> {
+    cancel: Option<&'a CancellationToken>,
+    notices: Option<&'a Arc<NoticeBoard>>,
+}
+
+impl<'a> Watch<'a> {
+    fn of(call: &'a Call, can_be_cancelled: bool) -> Self {
+        Self {
+            cancel: can_be_cancelled.then_some(&call.cancel),
+            notices: Some(&call.context.notices),
+        }
+    }
+}
+
+fn noted_program(
+    notices: &Arc<NoticeBoard>,
+    name: &str,
+    child: &tokio::process::Child,
+) -> Option<NotedProgram> {
+    let call = crate::engine::current_call()?;
+    Some(notices.program_started(call, StartedProgram::of(name, child)?))
+}
+
 async fn capture(
     mut command: tokio::process::Command,
     path: &Path,
     arguments: &[String],
     folder: Option<&Path>,
-    cancel: Option<&CancellationToken>,
+    watch: Watch<'_>,
     timeout: Duration,
 ) -> Result<Captured> {
     let program = path
@@ -195,10 +235,15 @@ async fn capture(
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command.kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| Error::SubprocessFailed {
-        program: program.clone(),
-        status: error.to_string(),
-    })?;
+    let mut child = tied_programs::start(&program, command)
+        .await
+        .map_err(|error| Error::SubprocessFailed {
+            program: program.clone(),
+            status: error.to_string(),
+        })?;
+    let _noted = watch
+        .notices
+        .and_then(|notices| noted_program(notices, &program, &child));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let collect = async {
@@ -223,7 +268,7 @@ async fn capture(
         let collected = tokio::time::timeout(timeout, collect);
         tokio::select! {
             collected = collected => Some(collected),
-            () = wait_for_cancel(cancel) => None,
+            () = wait_for_cancel(watch.cancel) => None,
         }
     };
     let Some(ended) = ended else {
@@ -668,15 +713,15 @@ fn split_prepared(
     }
 }
 
-pub(crate) fn existing_input(directory: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn existing_input(directory: &Path, argument: &str, name: &str) -> Result<PathBuf> {
     let path = directory.join(name);
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| Error::ArgumentInvalid {
-        argument: "file".to_owned(),
+        argument: argument.to_owned(),
         detail: format!("{} does not exist inside output_dir", path.display()),
     })?;
     if metadata.file_type().is_symlink() {
         return Err(Error::ArgumentInvalid {
-            argument: "file".to_owned(),
+            argument: argument.to_owned(),
             detail: format!(
                 "{} is a symbolic link; restore reads only files that live inside output_dir",
                 path.display()
@@ -1250,15 +1295,18 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     let env = connection_env(call, SignIn::At(&[]))
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
-    let mut command = configured_command(&path, &job, &env);
+    let command = configured_command(&path, &job, &env);
     let started = Instant::now();
-    let mut child = command.spawn().map_err(|error| {
-        ToolFailure::from(Error::SubprocessFailed {
-            program: job.program.to_owned(),
-            status: format!("could not start: {error}"),
-        })
-        .with_facts(facts.clone())
-    })?;
+    let mut child = tied_programs::start(job.program, command)
+        .await
+        .map_err(|error| {
+            ToolFailure::from(Error::SubprocessFailed {
+                program: job.program.to_owned(),
+                status: format!("could not start: {error}"),
+            })
+            .with_facts(facts.clone())
+        })?;
+    let noted = noted_program(&call.context.notices, job.program, &child);
     let supervised = supervise_child(
         &mut child,
         job.program,
@@ -1267,6 +1315,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
         is_output_withheld,
     )
     .await;
+    drop(noted);
     drop(env);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let has_succeeded = supervised
@@ -1382,6 +1431,7 @@ const fn default_program_timeout() -> u64 {
 #[serde(rename_all = "snake_case")]
 pub enum DumpFormat {
     #[default]
+    Unset,
     Plain,
     Custom,
     Directory,
@@ -1389,10 +1439,21 @@ pub enum DumpFormat {
 }
 
 impl DumpFormat {
+    fn or_for_file(self, name: &str) -> Self {
+        let is_sql = Path::new(name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("sql"));
+        match self {
+            Self::Unset if is_sql => Self::Plain,
+            Self::Unset => Self::Custom,
+            named => named,
+        }
+    }
+
     const fn format_value(self) -> &'static str {
         match self {
             Self::Plain => "plain",
-            Self::Custom => "custom",
+            Self::Unset | Self::Custom => "custom",
             Self::Directory => "directory",
             Self::Tar => "tar",
         }
@@ -1407,20 +1468,18 @@ pub struct DumpArgs {
     )]
     pub file: String,
     #[serde(default)]
+    #[schemars(
+        description = "Leave it out for custom, which pg_restore reads whole or in parts, or for plain SQL when the file name ends in .sql."
+    )]
     pub format: DumpFormat,
     #[serde(default)]
     #[schemars(
-        description = "Tables in the schema of the call to include; empty dumps the whole schema."
+        description = "Tables in the schema of the call to include; empty takes every table."
     )]
     pub tables: Vec<String>,
     #[serde(default)]
     #[schemars(description = "Tables in the schema of the call to leave out.")]
     pub exclude_tables: Vec<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Dump every schema and extension of the database, not only the one schema."
-    )]
-    pub whole_database: bool,
     #[serde(default)]
     pub data_only: bool,
     #[serde(default)]
@@ -1492,6 +1551,88 @@ async fn file_report(call: &Call, outcome: &Outcome, what: &str, name: &str) -> 
     .next(next)
 }
 
+const LISTED_SCHEMAS: usize = 10;
+
+const SCHEMAS_WITH_TABLES_SQL: &str = "SELECT n.nspname::text \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relkind IN ('r', 'p', 'm') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' \
+       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+                       WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e') \
+     GROUP BY 1 ORDER BY 1";
+
+fn left_out_note(schema: &str, filled_schemas: &[String]) -> Option<String> {
+    let others: Vec<String> = filled_schemas
+        .iter()
+        .filter(|name| *name != schema)
+        .map(|name| format!("`{name}`"))
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    let listed = others
+        .iter()
+        .take(LISTED_SCHEMAS)
+        .cloned()
+        .collect::<Vec<String>>()
+        .join(", ");
+    let more = match others.len().saturating_sub(LISTED_SCHEMAS) {
+        0 => String::new(),
+        count => format!(" and {count} more"),
+    };
+    let own = if filled_schemas.iter().any(|name| name == schema) {
+        ""
+    } else {
+        ", which has no table"
+    };
+    Some(format!(
+        "the file holds only the schema `{schema}`{own}; the tables of {listed}{more} are not in it: leave `schema` out to take the whole database"
+    ))
+}
+
+pub(super) async fn schemas_with_tables(call: &Call) -> Vec<String> {
+    match call
+        .engine()
+        .catalog_rows(SCHEMAS_WITH_TABLES_SQL, &[])
+        .await
+    {
+        Ok(rows) => rows
+            .iter()
+            .filter_map(|row| super::catalog::read_column::<String>(row, 0).ok())
+            .collect(),
+        Err(error) => {
+            tracing::debug!(%error, "the schemas with tables could not be read");
+            Vec::new()
+        }
+    }
+}
+
+pub(super) async fn note_of_the_scope(call: &Call, scope: &Scope) -> Option<String> {
+    let schema = scope.schema.as_deref()?;
+    if call.settings().reach().is_limit {
+        return Some(format!(
+            "the operator limited this server to the schema `{schema}`, so the file holds only that one"
+        ));
+    }
+    left_out_note(schema, &schemas_with_tables(call).await)
+}
+
+pub(super) async fn table_count_of(call: &Call, path: &Path, is_plain: bool) -> Option<u64> {
+    if is_plain {
+        let path = path.to_path_buf();
+        return super::off_the_runtime(move || backup_contents::tables_of_a_plain_dump(&path))
+            .await
+            .ok()
+            .flatten();
+    }
+    match archive_listing(call, path).await {
+        Ok(listing) => Some(listed_tables(&listing).len() as u64),
+        Err(error) => {
+            tracing::debug!(%error, "the tables of a dump could not be counted");
+            None
+        }
+    }
+}
+
 pub(crate) fn refuse_beyond_the_limit(settings: &Settings) -> Result<()> {
     let reach = settings.reach();
     if !reach.is_limit {
@@ -1509,7 +1650,12 @@ pub(crate) fn refuse_beyond_the_limit(settings: &Settings) -> Result<()> {
 
 pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let notes = super::masking::file_notes(&call);
+        let mut notes = super::masking::file_notes(&call);
+        let named = (!args.tables.is_empty()).then(|| call.settings().schema.value.clone());
+        let scope = Scope::of_call(&call, named.as_deref());
+        if args.tables.is_empty() {
+            notes.extend(note_of_the_scope(&call, &scope).await);
+        }
         if args.data_only && args.schema_only {
             return Err(Error::ArgumentInvalid {
                 argument: "data_only".to_owned(),
@@ -1519,19 +1665,14 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         }
         let directory = output_dir(&call)?;
         let name = output_name("file", &args.file)?;
-        let settings = call.settings();
+        let format = args.format.or_for_file(&name);
         let mut arguments = vec![
-            connect_to(&settings.database.value),
-            format!("--format={}", args.format.format_value()),
+            connect_to(&scope.database),
+            format!("--format={}", format.format_value()),
             "--no-password".to_owned(),
         ];
-        if args.whole_database {
-            refuse_beyond_the_limit(settings)?;
-        } else {
-            arguments.insert(
-                1,
-                format!("--schema={}", quote_identifier(&settings.schema.value)),
-            );
+        if let Some(schema) = &scope.schema {
+            arguments.insert(1, format!("--schema={}", quote_identifier(schema)));
         }
         for table in table_patterns(&call, "tables", &args.tables)? {
             arguments.push(format!("--table={table}"));
@@ -1555,7 +1696,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
             arguments.push(format!("--compress={compress}"));
         }
         if let Some(jobs) = parse_integer("jobs", &args.jobs)? {
-            if args.format != DumpFormat::Directory {
+            if format != DumpFormat::Directory {
                 return Err(Error::ArgumentInvalid {
                     argument: "jobs".to_owned(),
                     detail: "parallel jobs need the directory format".to_owned(),
@@ -1569,7 +1710,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         }
         let prepared = if args.dry_run {
             None
-        } else if args.format == DumpFormat::Directory {
+        } else if format == DumpFormat::Directory {
             Some(prepared_directory(&directory, &name)?)
         } else {
             Some(prepared_file(&directory, &name)?)
@@ -1579,6 +1720,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
             "--file={}",
             staging.as_deref().unwrap_or(&output).display()
         ));
+        let written = output.clone();
         let outcome = run_program(
             &call,
             Job {
@@ -1588,7 +1730,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
                 arguments,
                 output: Some(output),
                 staging,
-                is_output_directory: args.format == DumpFormat::Directory,
+                is_output_directory: format == DumpFormat::Directory,
                 cwd: None,
                 bindir: None,
                 dry_run: args.dry_run,
@@ -1600,7 +1742,23 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         )
         .await;
         drop(in_use);
-        let what = if args.format == DumpFormat::Plain {
+        if outcome.is_ok() && !args.dry_run {
+            let table_count = table_count_of(&call, &written, format == DumpFormat::Plain).await;
+            let contents = Contents {
+                has_missed_tables: table_count == Some(0)
+                    && super::backup_lifecycle::tables_there(&call, None).await > Some(0),
+                table_count,
+                is_part: !args.tables.is_empty()
+                    || !args.exclude_tables.is_empty()
+                    || args.data_only
+                    || args.schema_only,
+                scope,
+            };
+            if let Err(error) = backup_contents::write(&written, &contents) {
+                tracing::warn!(%error, "what a dump holds could not be noted");
+            }
+        }
+        let what = if format == DumpFormat::Plain {
             "plain dump"
         } else {
             "dump"
@@ -1998,7 +2156,7 @@ fn lists_kind(listing: &str, kind: &str) -> bool {
         .any(|(_, line)| line.split_whitespace().nth(2) == Some(kind))
 }
 
-fn listed_tables(listing: &str) -> Vec<(String, String)> {
+pub(super) fn listed_tables(listing: &str) -> Vec<(String, String)> {
     listing
         .lines()
         .filter(|line| !line.starts_with(';'))
@@ -2055,7 +2213,7 @@ fn archive_path(call: &Call, args: &RestoreArgs) -> Result<PathBuf> {
         crate::render::validate_identifier("from_database", from)?;
         output_dir_of(&call.settings().for_database(from)?)?
     };
-    existing_input(&directory, &output_name("file", &args.file)?)
+    existing_input(&directory, "file", &output_name("file", &args.file)?)
 }
 
 fn psql_restore_arguments(database: &str, path: &Path) -> Vec<String> {
@@ -2651,8 +2809,21 @@ pub enum WalMethod {
 #[serde(rename_all = "snake_case")]
 pub enum Checkpoint {
     #[default]
-    Spread,
     Fast,
+    Spread,
+}
+
+impl Checkpoint {
+    const fn note(self) -> &'static str {
+        match self {
+            Self::Fast => {
+                "the checkpoint at the start is a fast one: PostgreSQL writes all changed pages at once, which slows a busy server for some seconds; send `checkpoint: spread` for a gentle one, which can take minutes"
+            }
+            Self::Spread => {
+                "the copy waits for a gentle checkpoint, which can take minutes; `checkpoint: fast` starts at once"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -2683,7 +2854,8 @@ pub struct BasebackupArgs {
 
 pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let notes = super::masking::file_notes(&call);
+        let mut notes = super::masking::file_notes(&call);
+        notes.push(args.checkpoint.note().to_owned());
         let directory = output_dir(&call)?;
         let name = output_name("directory", &args.directory)?;
         let mut arguments = vec![
@@ -2960,6 +3132,33 @@ pub fn routes() -> Result<Vec<Route>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_of_one_schema_names_the_others_that_hold_tables() {
+        let named = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert_eq!(left_out_note("app", &named(&["app"])), None);
+        assert_eq!(left_out_note("app", &[]), None);
+        let note = left_out_note("public", &named(&["app", "audit"])).unwrap();
+        assert!(note.contains("`public`, which has no table"), "{note}");
+        assert!(note.contains("`app`, `audit` are not in it"), "{note}");
+        let many: Vec<String> = (0..13).map(|number| format!("s{number}")).collect();
+        let note = left_out_note("s0", &many).unwrap();
+        assert!(note.contains(" and 2 more"), "{note}");
+        assert!(!note.contains("no table"), "{note}");
+    }
+
+    #[test]
+    fn a_dump_without_a_format_takes_it_from_the_file_name() {
+        for (given, name, expected) in [
+            (DumpFormat::Unset, "a.dump", DumpFormat::Custom),
+            (DumpFormat::Unset, "a.SQL", DumpFormat::Plain),
+            (DumpFormat::Tar, "a.sql", DumpFormat::Tar),
+        ] {
+            assert_eq!(given.or_for_file(name), expected, "{name}");
+        }
+    }
 
     #[test]
     fn a_staging_file_is_removed_when_the_run_stops_early() {

@@ -74,8 +74,10 @@ const XID_AGE_SQL: &str = "SELECT age(datfrozenxid)::int8 FROM pg_catalog.pg_dat
      WHERE datname = current_database()";
 
 const CACHE_HIT_SQL: &str = "SELECT COALESCE(sum(blks_hit)::float8 * 100.0 \
-     / NULLIF(sum(blks_hit + blks_read), 0), 100.0)::float8 \
+     / NULLIF(sum(blks_hit + blks_read), 0), 100.0)::float8, COALESCE(sum(blks_hit + blks_read), 0)::int8, \
+     (EXTRACT(EPOCH FROM (now() - pg_catalog.pg_postmaster_start_time())) < 3600) \
      FROM pg_catalog.pg_stat_database WHERE datname = current_database()";
+const CACHE_BLOCKS_TO_JUDGE: i64 = 100_000;
 
 const TABLE_SQL: &str = "SELECT n_live_tup::int8, n_dead_tup::int8, \
      COALESCE(EXTRACT(EPOCH FROM (now() - last_analyze))::int8, -1), \
@@ -702,7 +704,11 @@ async fn cache_hit(call: &Call) -> Result<Check, String> {
     let rows = run_rows(call, CACHE_HIT_SQL, &[]).await?;
     let row = rows.first().ok_or("the check returned no row")?;
     let percent = column_f64(row, 0)?;
-    let status = if percent < 95.0 {
+    let is_new_to_the_data = column_i64(row, 1)? < CACHE_BLOCKS_TO_JUDGE
+        || super::catalog::read_column::<bool>(row, 2).unwrap_or_default();
+    let status = if is_new_to_the_data {
+        CheckStatus::Ok
+    } else if percent < 95.0 {
         CheckStatus::Critical
     } else if percent < 99.0 {
         CheckStatus::Warn
@@ -713,7 +719,13 @@ async fn cache_hit(call: &Call) -> Result<Check, String> {
         name: CheckKind::CacheHit.name().to_owned(),
         status,
         measured: Some(format!("{percent:.2}%")),
-        detail: format!("buffer cache hit ratio is {percent:.2}%"),
+        detail: if is_new_to_the_data {
+            format!(
+                "buffer cache hit ratio is {percent:.2}%; it says little yet, because the server has just started or read little"
+            )
+        } else {
+            format!("buffer cache hit ratio is {percent:.2}%")
+        },
         next: None,
     })
 }
@@ -729,9 +741,10 @@ async fn table_check(call: &Call, schema: &str, table: &str) -> Check {
         let analyzed = column_i64(row, 2)?;
         let autoanalyzed = column_i64(row, 3)?;
         let ratio = dead as f64 / (live + dead).max(1) as f64;
+        let has_no_statistics = analyzed < 0 && autoanalyzed < 0;
         let status = if ratio >= 0.30 && dead >= 10_000 {
             CheckStatus::Critical
-        } else if (ratio >= 0.10 && dead >= 1_000) || (analyzed < 0 && autoanalyzed < 0) {
+        } else if (ratio >= 0.10 && dead >= 1_000) || has_no_statistics {
             CheckStatus::Warn
         } else {
             CheckStatus::Ok
@@ -741,10 +754,24 @@ async fn table_check(call: &Call, schema: &str, table: &str) -> Check {
             status,
             measured: Some(format!("{dead}")),
             detail: format!(
-                "{table}: {live} live rows, {dead} dead rows, {:.1}% dead",
-                ratio * 100.0
+                "{table}: {live} live rows, {dead} dead rows, {:.1}% dead{}",
+                ratio * 100.0,
+                if has_no_statistics {
+                    "; it was never analyzed, so the planner guesses its rows"
+                } else {
+                    ""
+                }
             ),
-            next: None,
+            next: has_no_statistics
+                .then(|| {
+                    super::change::next_call(
+                        call,
+                        "pg_analyze",
+                        json!({"tables": [table]}),
+                        "collect the statistics that the planner has none of",
+                    )
+                })
+                .flatten(),
         })
     }
     .await;
@@ -849,7 +876,22 @@ fn next_calls(
     offer: Offer<'_>,
 ) -> Vec<NextCall> {
     if verdict == Verdict::Healthy {
-        return Vec::new();
+        if args.focus != TriageFocus::Overall {
+            return Vec::new();
+        }
+        return offer(
+            "pg_top_queries",
+            json!({}),
+            "nothing stands out here; when something is slow all the same, see the statements that cost the most",
+        )
+        .map(|call| NextCall {
+                tool: call.tool,
+                arguments: Value::Object(call.arguments),
+                reason: call.reason,
+                after_secs: None,
+            })
+            .into_iter()
+            .collect();
     }
     let mut calls: Vec<NextCall> = Vec::new();
     let mut add = |call: Option<TypedCall>| {
@@ -1022,6 +1064,25 @@ mod tests {
         );
         let tools: Vec<&str> = calls.iter().map(|call| call.tool.as_str()).collect();
         assert_eq!(tools, ["pg_locks", "pg_vacuum_needs"]);
+    }
+
+    #[test]
+    fn a_healthy_server_that_feels_slow_leads_to_the_costly_statements() {
+        let offered = |focus: TriageFocus| {
+            let args = TriageArgs {
+                focus,
+                table: String::new(),
+                plan_only: false,
+            };
+            next_calls(
+                &[check("connections", CheckStatus::Ok)],
+                Verdict::Healthy,
+                &args,
+                &open_to_all,
+            )
+        };
+        assert_eq!(offered(TriageFocus::Overall)[0].tool, "pg_top_queries");
+        assert!(offered(TriageFocus::Lifecycle).is_empty());
     }
 
     #[test]

@@ -7,6 +7,7 @@ use super::keychain::{self, Target};
 use super::libpq::{self, LibpqLayer, PasswordFileOutcome};
 use super::presets;
 use super::profile::{ProfileEntry, ProfileFile};
+use super::variables::{UNKNOWN_ACCESS_VARIABLE, UNKNOWN_VARIABLE, unknown_variables};
 use super::{
     AppPaths, AuditFailure, AuditSettings, ChannelBinding, ConnectionSettings,
     DEFAULT_AUDIT_KEEP_DAYS, DEFAULT_AUDIT_KEEP_FILE_COUNT, DEFAULT_AUDIT_MAX_BYTES,
@@ -59,7 +60,13 @@ impl Warning {
                 | "password_file_ignored"
                 | "removed_setting_ignored"
                 | "variable_unreadable"
+                | UNKNOWN_VARIABLE
         )
+    }
+
+    #[must_use]
+    pub fn is_about_ignored_access(&self) -> bool {
+        self.code == UNKNOWN_ACCESS_VARIABLE
     }
 }
 
@@ -563,6 +570,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
         });
     }
     warnings.extend(removed_request_limit(env, &profile));
+    warnings.extend(unknown_variables(env));
     if let (Some(address), Some(host)) = (&hostaddr, &host)
         && address.value.parse::<std::net::IpAddr>().is_err()
     {
@@ -2065,6 +2073,26 @@ mod tests {
             .map(|warning| warning.code)
             .collect();
         assert_eq!(codes, ["hostaddr_ignored", "variable_unreadable"]);
+        let misspelt = env
+            .with_var(&["OWNPG_MODE", "E"].concat(), "read-only")
+            .with_var(&["OWNPG_POOL", "SIZE"].concat(), "9");
+        let (_, warnings) = resolve_with(
+            FlagLayer::default(),
+            &misspelt,
+            paths_under(directory.path()),
+        )
+        .unwrap();
+        let about_access: Vec<&str> = warnings
+            .iter()
+            .filter(|warning| warning.is_about_ignored_access())
+            .map(|warning| warning.message.as_str())
+            .collect();
+        assert_eq!(about_access.len(), 1);
+        assert!(about_access[0].contains("did you mean OWNPG_MODE?"));
+        assert!(warnings.iter().any(|warning| {
+            warning.is_about_an_ignored_setting()
+                && warning.message.contains("did you mean OWNPG_POOL_SIZE?")
+        }));
     }
 
     #[test]

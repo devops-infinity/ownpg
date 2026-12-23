@@ -493,9 +493,9 @@ fn resolve_http_auth(
             let has_environment_tokens = env.var("OWNPG_BEARER_TOKENS").is_some();
             if tokens_file.is_none() && !has_environment_tokens {
                 return Err(invalid(
-                    "auth",
-                    "bearer",
-                    "bearer mode needs OWNPG_BEARER_TOKENS_FILE (or http.tokens_file) or OWNPG_BEARER_TOKENS",
+                    "http.tokens_file",
+                    "",
+                    "bearer mode needs a file of tokens, or the tokens themselves in OWNPG_BEARER_TOKENS",
                 ));
             }
             AuthSettings::Bearer {

@@ -14,10 +14,7 @@ async fn a_whole_database_goes_into_a_new_one_from_every_kind_of_dump() {
     let rig = plain(&scratch).await;
     for (format, file) in [("custom", "whole.dump"), ("plain", "whole.sql")] {
         let dumped = rig
-            .changed(
-                "pg_dump",
-                json!({"file": file, "format": format, "whole_database": true}),
-            )
+            .changed("pg_dump", json!({"file": file, "format": format}))
             .await;
         assert!(dumped["nextCalls"][0]["tool"].is_string(), "{dumped}");
         let name = scratch.other_database(&format!("from_{format}"));
@@ -227,11 +224,8 @@ async fn a_published_table_restores_in_parts_and_in_a_rehearsal() {
         )
         .await;
     assert_eq!(published["undo"]["call"]["arguments"]["name"], "out");
-    rig.changed(
-        "pg_dump",
-        json!({"file": "whole.dump", "format": "custom", "whole_database": true}),
-    )
-    .await;
+    rig.changed("pg_dump", json!({"file": "whole.dump", "format": "custom"}))
+        .await;
     let rehearsed = rig
         .changed("pg_restore_rehearsal", json!({"file": "whole.dump"}))
         .await;

@@ -684,7 +684,7 @@ async fn start_real_server(folder: &std::path::Path, keys: &[PathBuf]) -> Option
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ecdsa_keys_sign_in_on_their_own_and_rsa_keys_through_the_ssh_program() {
+async fn keys_of_every_usual_type_sign_in_without_the_ssh_program() {
     let Some(scratch) = support::scratch().await else {
         return;
     };
@@ -699,8 +699,9 @@ async fn ecdsa_keys_sign_in_on_their_own_and_rsa_keys_through_the_ssh_program() 
         ("ecdsa", "256", ""),
         ("ecdsa", "384", ""),
         ("ecdsa", "521", "a phrase"),
-        ("rsa", "3072", ""),
+        ("rsa", "2048", ""),
         ("rsa", "3072", "a phrase"),
+        ("rsa", "4096", ""),
     ];
     let keys: Vec<PathBuf> = kinds
         .iter()
@@ -766,11 +767,7 @@ async fn ecdsa_keys_sign_in_on_their_own_and_rsa_keys_through_the_ssh_program() 
                 panic!("{what}: {error}\n{}", log.unwrap_or_default())
             });
         let target = &session.details.target;
-        assert_eq!(
-            target.contains("(system ssh)"),
-            *kind == "rsa",
-            "{what}: {target}"
-        );
+        assert!(!target.contains("(system ssh)"), "{what}: {target}");
         let one: i32 = session
             .client
             .query_one("SELECT 1", &[])

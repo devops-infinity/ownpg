@@ -292,9 +292,10 @@ async fn plan(call: &Call, args: &SchemaArgs) -> Result<(Statement, RequiredPriv
                         next_call(
                             call,
                             tool_specs::PG_GRANT.name,
-                            json!({"operation": "grant", "target": "schema", "privileges": ["USAGE"], "roles": ["app"], "schema": name}),
+                            json!({"operation": "grant", "target": "schema", "privileges": ["USAGE"], "roles": ["ROLE"], "schema": name}),
                             "let the role of the application use it",
-                        ),
+                        )
+                        .filter(|_| owner.is_empty()),
                     ],
                 ),
             )

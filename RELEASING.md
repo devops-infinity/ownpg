@@ -69,6 +69,8 @@ scripts/release.sh prepare -- --patch
 
 Use `--minor`, `--major`, or `--version X.Y.Z` in place of `--patch` as needed. `prepare` sets the version in `Cargo.toml`, `crates/ownpg/Cargo.toml`, `Cargo.lock`, `mcpb/manifest.json`, and `server.json`. It adds a dated `## [X.Y.Z] - YYYY-MM-DD` heading to `CHANGELOG.md`, adds the version link to the release tag, and moves the `[Unreleased]` compare link. In `UPGRADING.md` it writes the version in place of "the next release". Write the entries under the new changelog heading, because the release refuses an empty section. Then commit, push, open a pull request, and squash-merge it.
 
+A setting that lost its key, got a new name, or got another default since the last release needs its entry in `crates/ownpg-core/src/config/upkeep/table.rs`, with the version and the time of the change, so that the first start of the new version brings old files up to date. A tool that is gone belongs into `GONE_TOOLS` there. The test `a_changed_key_or_default_has_its_entry_in_the_table` fails until `every_default.txt` beside it holds the keys and defaults of today; write that file anew only after the entry stands. A key that opens access, or whose removal deletes data, goes into `KEYS_THAT_STAY` instead.
+
 For a hotfix cut from a release tag, make the branch from the tag, run `prepare` with `--branch NAME`, commit the bump on that branch, and push it. Then do the steps below on that branch, with `--branch NAME` after the version.
 
 ### 2. Verify and rehearse on main

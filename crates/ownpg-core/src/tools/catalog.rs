@@ -829,7 +829,14 @@ pub async fn describe_privileges(
         .catalog_rows(
             "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee)::text END, a.privilege_type::text, a.is_grantable, pg_catalog.pg_get_userbyid(a.grantor)::text \
              FROM pg_catalog.pg_class c, pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault(CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END::\"char\", c.relowner))) a \
-             WHERE c.oid = $1::oid ORDER BY 1, 2",
+             WHERE c.oid = $1::oid \
+             UNION ALL \
+             SELECT CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(g.grantee)::text END, \
+                    g.privilege_type::text || ' (' || string_agg(pg_catalog.quote_ident(t.attname), ', ' ORDER BY t.attnum) || ')', \
+                    g.is_grantable, pg_catalog.pg_get_userbyid(g.grantor)::text \
+             FROM pg_catalog.pg_attribute t, pg_catalog.aclexplode(t.attacl) g \
+             WHERE t.attrelid = $1::oid AND t.attnum > 0 AND NOT t.attisdropped \
+             GROUP BY g.grantee, g.privilege_type, g.is_grantable, g.grantor ORDER BY 1, 2",
             &[&relation.oid],
         )
         .await?

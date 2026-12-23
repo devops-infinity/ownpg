@@ -703,11 +703,8 @@ async fn a_dump_with_approvals_comes_back_without_them() {
     )
     .await;
     for (format, file) in [("plain", "a.sql"), ("custom", "a.dump")] {
-        rig.changed(
-            "pg_dump",
-            json!({"file": file, "format": format, "whole_database": true}),
-        )
-        .await;
+        rig.changed("pg_dump", json!({"file": file, "format": format}))
+            .await;
         let name = scratch.other_database(format);
         let restored = rig
             .changed("pg_restore", json!({"file": file, "new_database": name}))

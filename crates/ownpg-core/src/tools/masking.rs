@@ -211,7 +211,12 @@ pub(crate) fn watch_rules(
                 read_rules(&folder).map(|rules| Some(StoredRules::Known(rules)))
             }
         },
-        Some(|error| StoredRules::Unreadable(error.to_string())),
+        Some(|error| {
+            StoredRules::Unreadable(match error {
+                Error::ConfigInvalid { detail, .. } => detail.clone(),
+                other => other.to_string(),
+            })
+        }),
     )
 }
 
@@ -1357,6 +1362,7 @@ mod tests {
         let shown = guard(true).shown(failed()).to_string();
         assert!(!shown.contains("alice"), "{shown}");
         assert!(shown.contains("22P02"), "{shown}");
+        assert!(WITHHELD.starts_with(crate::error::MESSAGE_WITHHELD));
         assert!(guard(false).shown(failed()).to_string().contains("alice"));
         let lost = guard(true).shown(Error::CommitOutcomeUnknown {
             operation: "COMMIT".to_owned(),

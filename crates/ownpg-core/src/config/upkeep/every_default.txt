@@ -1,0 +1,76 @@
+profiles.*.allow_masking_changes = true
+profiles.*.application_name = ownpg/VERSION
+profiles.*.audit = true
+profiles.*.audit_keep_days = 7
+profiles.*.audit_keep_file_count = 30
+profiles.*.audit_max_bytes = 52428800
+profiles.*.audit_on_failure = continue
+profiles.*.audit_path = unset
+profiles.*.byte_cap = 262144
+profiles.*.channel_binding = prefer
+profiles.*.connect_timeout_seconds = 10000 ms
+profiles.*.cursor_expiry_seconds = 30 s
+profiles.*.database = app
+profiles.*.dsn = unset
+profiles.*.handle_expiry_seconds = 60 s
+profiles.*.host = unset
+profiles.*.hostaddr = unset
+profiles.*.http
+profiles.*.http.allow_older_client_sessions = false
+profiles.*.http.allowed_hosts = localhost,127.0.0.1,::1,[::1],127.0.0.1:8765,localhost:8765,[::1]:8765
+profiles.*.http.allowed_origins = http://localhost:8765,http://127.0.0.1:8765,http://[::1]:8765
+profiles.*.http.auth = none
+profiles.*.http.bind = 127.0.0.1:8765
+profiles.*.http.body_cap_bytes = 1048576
+profiles.*.http.max_connections = 256
+profiles.*.http.oauth_audience
+profiles.*.http.oauth_issuer
+profiles.*.http.oauth_jwks_url
+profiles.*.http.otel_endpoint = unset
+profiles.*.http.pool_size = 4
+profiles.*.http.public_url = http://127.0.0.1:8765/mcp
+profiles.*.http.shutdown_seconds = 10000 ms
+profiles.*.http.state_key_file = unset
+profiles.*.http.tokens_file
+profiles.*.http.trusted_proxies
+profiles.*.keychain_scope = file
+profiles.*.lock_timeout_seconds = 5000 ms
+profiles.*.mode = read-write
+profiles.*.no_input = false
+profiles.*.options = unset
+profiles.*.output_dir = /d/output/local_5432/app
+profiles.*.password = unset
+profiles.*.password_env
+profiles.*.password_keychain
+profiles.*.pg_bindir = unset
+profiles.*.pooled = auto
+profiles.*.port = 5432
+profiles.*.require_migration_approval = false
+profiles.*.result_text = full
+profiles.*.row_cap = 100
+profiles.*.schema = public
+profiles.*.service = unset
+profiles.*.ssh
+profiles.*.ssh.agent = true
+profiles.*.ssh.config_file = unset
+profiles.*.ssh.connect_timeout_seconds = 10000 ms
+profiles.*.ssh.host = bastion
+profiles.*.ssh.jump = none
+profiles.*.ssh.key_file = unset
+profiles.*.ssh.known_hosts = unset
+profiles.*.ssh.passphrase_keychain
+profiles.*.ssh.password_env
+profiles.*.ssh.port = 22
+profiles.*.ssh.transport = in-process
+profiles.*.ssh.trust_new_host = false
+profiles.*.ssh.user = me
+profiles.*.sslcert = unset
+profiles.*.sslkey = unset
+profiles.*.sslmode = prefer
+profiles.*.sslnegotiation = postgres
+profiles.*.sslrootcert = unset
+profiles.*.statement_timeout_seconds = 30000 ms
+profiles.*.strict_role = false, on with --http
+profiles.*.tools = write,transactions,ddl,roles,maintenance,monitoring,host
+profiles.*.transaction_timeout_seconds = 300000 ms
+profiles.*.user = postgres

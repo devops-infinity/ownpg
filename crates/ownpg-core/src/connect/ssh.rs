@@ -17,6 +17,7 @@ use crate::local_network::{is_local_name, reaches_a_local_address};
 use crate::notices::{HOST_KEY, failing_outside, recovered_outside};
 
 use super::TunnelStream;
+use super::rsa_signer::RsaSigner;
 
 const DEFAULT_KEY_FILES: [&str; 3] = [".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_rsa"];
 
@@ -367,7 +368,7 @@ pub async fn open(
     };
     tracing::info!(
         first_failure = failure.map(|error| error.to_string()),
-        "an RSA key signs in through the ssh program of the system"
+        "an RSA key of an unusual form signs in through the ssh program of the system"
     );
     open_system(settings, &hops, rsa_key, target_host, target_port).await
 }
@@ -392,7 +393,7 @@ struct RsaKey {
 fn rsa_key_of(hop: &Hop, keys: &LoadedKeys) -> Option<RsaKey> {
     hop.key_files.iter().find_map(|file| {
         let loaded = keys.get(file)?.as_ref().ok()?;
-        loaded.key.algorithm().is_rsa().then(|| RsaKey {
+        (!loaded.signs_here()).then(|| RsaKey {
             file: file.clone(),
             key: Arc::clone(&loaded.key),
             is_locked: loaded.has_passphrase,
@@ -408,9 +409,9 @@ fn has_another_way_in(
 ) -> bool {
     let has_agent = settings.agent.value && hints.agent_socket.is_some();
     let has_other_key = |hop: &Hop| {
-        hop.key_files.iter().any(
-            |file| matches!(keys.get(file), Some(Ok(loaded)) if !loaded.key.algorithm().is_rsa()),
-        )
+        hop.key_files
+            .iter()
+            .any(|file| matches!(keys.get(file), Some(Ok(loaded)) if loaded.signs_here()))
     };
     has_agent || settings.password.is_some() || hops.iter().all(has_other_key)
 }
@@ -569,7 +570,22 @@ fn host_key_error(
 #[derive(Debug)]
 struct LoadedKey {
     key: Arc<PrivateKey>,
+    rsa_signer: Option<RsaSigner>,
     has_passphrase: bool,
+}
+
+impl LoadedKey {
+    fn new(key: PrivateKey, has_passphrase: bool) -> Self {
+        Self {
+            rsa_signer: RsaSigner::of(&key),
+            key: Arc::new(key),
+            has_passphrase,
+        }
+    }
+
+    fn signs_here(&self) -> bool {
+        !self.key.algorithm().is_rsa() || self.rsa_signer.is_some()
+    }
 }
 
 type LoadedKeys = HashMap<PathBuf, std::result::Result<LoadedKey, String>>;
@@ -583,14 +599,10 @@ fn decode_private_key(
     text: &str,
     passphrase: Option<&str>,
 ) -> std::result::Result<LoadedKey, String> {
-    let loaded = |key: PrivateKey, has_passphrase: bool| LoadedKey {
-        key: Arc::new(key),
-        has_passphrase,
-    };
     match (decode_secret_key(text, None), passphrase) {
-        (Ok(key), _) => Ok(loaded(key, false)),
+        (Ok(key), _) => Ok(LoadedKey::new(key, false)),
         (Err(first), Some(phrase)) => decode_secret_key(text, Some(phrase))
-            .map(|key| loaded(key, true))
+            .map(|key| LoadedKey::new(key, true))
             .map_err(|_| first.to_string()),
         (Err(first), None) => Err(first.to_string()),
     }
@@ -700,15 +712,15 @@ async fn authenticate(
     }
 
     for key_file in &hop.key_files {
-        let key = match keys.get(key_file) {
-            Some(Ok(loaded)) if loaded.key.algorithm().is_rsa() => {
+        let loaded = match keys.get(key_file) {
+            Some(Ok(loaded)) if !loaded.signs_here() => {
                 tried_addresses.push(format!(
-                    "{} (an RSA key, which signs in through the ssh program of the system)",
+                    "{} (an RSA key of an unusual form, which signs in through the ssh program of the system)",
                     key_file.display()
                 ));
                 continue;
             }
-            Some(Ok(loaded)) => Arc::clone(&loaded.key),
+            Some(Ok(loaded)) => loaded,
             Some(Err(error)) => {
                 tried_addresses.push(format!("{} ({error})", key_file.display()));
                 continue;
@@ -718,18 +730,33 @@ async fn authenticate(
                 continue;
             }
         };
-        let outcome = tokio::time::timeout(
-            timeout,
-            handle.authenticate_publickey(
-                hop.user.clone(),
-                PrivateKeyWithHashAlg::new(key, hash_alg),
-            ),
-        )
-        .await;
-        match outcome {
+        let signing = async {
+            match &loaded.rsa_signer {
+                Some(signer) => signer
+                    .sign_in(handle, &hop.user, &loaded.key, hash_alg)
+                    .await
+                    .map_err(|error| error.to_string()),
+                None => handle
+                    .authenticate_publickey(
+                        hop.user.clone(),
+                        PrivateKeyWithHashAlg::new(Arc::clone(&loaded.key), hash_alg),
+                    )
+                    .await
+                    .map_err(|error| error.to_string()),
+            }
+        };
+        match tokio::time::timeout(timeout, signing).await {
             Ok(Ok(AuthResult::Success)) => return Ok(()),
             Ok(Ok(AuthResult::Failure { .. })) => {
-                tried_addresses.push(key_file.display().to_string())
+                let is_old_server = loaded.rsa_signer.is_some() && hash_alg.is_none();
+                tried_addresses.push(if is_old_server {
+                    format!(
+                        "{} (the server names no SHA-2 signature for RSA keys; `--ssh-transport system` can use an older one)",
+                        key_file.display()
+                    )
+                } else {
+                    key_file.display().to_string()
+                });
             }
             Ok(Err(error)) => tried_addresses.push(format!("{} ({error})", key_file.display())),
             Err(_) => return Err(ssh_error(&hop.host, "no answer during key authentication")),
@@ -878,7 +905,7 @@ fn system_ssh_error(host: &str, rsa_key: Option<&RsaKey>, error: &openssh::Error
     let why = rsa_key
         .map(|rsa_key| {
             format!(
-                "the RSA key {} signs in through the program `ssh`",
+                "the RSA key {} has an unusual form, so it signs in through the program `ssh`",
                 rsa_key.file.display()
             )
         })
@@ -1088,7 +1115,7 @@ async fn open_system(
         &settings.host.value,
         match rsa_key {
             Some(rsa_key) => format!(
-                "the RSA key {} signs in through the program `ssh`, which OwnPG runs on macOS and Linux only; use an Ed25519 or ECDSA key",
+                "the RSA key {} has an unusual form and signs in through the program `ssh`, which OwnPG runs on macOS and Linux only; use an RSA key of 2048 to 4096 bits, or an Ed25519 or ECDSA key",
                 rsa_key.file.display()
             ),
             None => "the system ssh transport is available on macOS and Linux only; use the in-process transport".to_owned(),

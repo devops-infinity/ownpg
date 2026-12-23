@@ -898,6 +898,36 @@ pub struct BackendArgs {
     pub confirm: bool,
 }
 
+async fn idle_state(call: &Call, pid: i32) -> Option<String> {
+    let sql = format!(
+        "SELECT state FROM pg_catalog.pg_stat_activity WHERE pid = {pid} AND state LIKE 'idle%'"
+    );
+    change::fetch_text(call, &sql, "").await.ok().flatten()
+}
+
+fn nothing_to_cancel(call: &Call, pid: i32, state: &str) -> AddedReport {
+    let holds_a_transaction = state != "idle";
+    let kept = if holds_a_transaction {
+        "; its open transaction and the locks of it stay"
+    } else {
+        ""
+    };
+    AddedReport::new(
+        format!("the backend {pid} runs no statement now, so there was nothing to cancel{kept}"),
+        change::known_check(false, format!("the state of the backend is `{state}`")),
+        change::no_undo("nothing changed, so there is nothing to undo"),
+    )
+    .next(
+        change::next_call(
+            call,
+            tool_specs::PG_BACKEND.name,
+            serde_json::json!({"operation": "terminate", "pid": pid}),
+            "ends the session, which rolls its transaction back and frees its locks",
+        )
+        .filter(|_| holds_a_transaction),
+    )
+}
+
 pub fn backend(call: Call, args: BackendArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         if args.pid <= 0 {
@@ -937,6 +967,12 @@ pub fn backend(call: Call, args: BackendArgs) -> BoxFuture<'static, Outcome> {
         };
         let mut facts = facts_for(&classification);
         facts.decision = Some(decision);
+        let is_end = args.operation == BackendOperation::Terminate;
+        let idle = if is_end {
+            None
+        } else {
+            idle_state(&call, args.pid).await
+        };
         let rows: ResultSet = call
             .engine()
             .run_write(&sql, call.caps(1), &call.principal, None, false)
@@ -949,7 +985,10 @@ pub fn backend(call: Call, args: BackendArgs) -> BoxFuture<'static, Outcome> {
         let outcome = Ok(ToolOutput::structured(&rows, text)?
             .with_facts(facts)
             .into());
-        let is_end = args.operation == BackendOperation::Terminate;
+        if let Some(state) = idle.filter(|_| was_reached) {
+            let added_report = nothing_to_cancel(&call, args.pid, &state);
+            return change::add_report(&call, outcome, "", added_report).await;
+        }
         let added_report = AddedReport::new(
             format!(
                 "asked PostgreSQL to {} the backend {}",

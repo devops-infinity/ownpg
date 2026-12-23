@@ -1091,6 +1091,66 @@ expression: schemas
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "name": {
+          "description": "A tool such as pg_subscription, a plan such as restore_after_loss, or skill.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "pg_guide",
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "nextCalls": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
         "close": {
           "default": false,
           "description": "With a cursor, true closes it instead of reading the next page and releases its connection.",
@@ -1956,6 +2016,11 @@ expression: schemas
           },
           "type": "array"
         },
+        "settings_on_default": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "target": {
           "type": "string"
         },
@@ -1996,6 +2061,7 @@ expression: schemas
         "loaded_groups",
         "tools",
         "settings",
+        "settings_on_default",
         "attempts",
         "problems",
         "open_cursor_count",
@@ -8933,6 +8999,14 @@ expression: schemas
           "description": "revoke: also revoke dependent grants.",
           "type": "boolean"
         },
+        "columns": {
+          "default": [],
+          "description": "table: only these columns, with SELECT, INSERT, UPDATE, REFERENCES, or ALL. Empty means the whole table.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "confirm": {
           "default": false,
           "type": "boolean"
@@ -11616,6 +11690,7 @@ expression: schemas
       "$defs": {
         "DumpFormat": {
           "enum": [
+            "unset",
             "plain",
             "custom",
             "directory",
@@ -11658,7 +11733,8 @@ expression: schemas
         },
         "format": {
           "$ref": "#/$defs/DumpFormat",
-          "default": "plain"
+          "default": "unset",
+          "description": "Leave it out for custom, which pg_restore reads whole or in parts, or for plain SQL when the file name ends in .sql."
         },
         "jobs": {
           "default": "",
@@ -11687,7 +11763,7 @@ expression: schemas
         },
         "tables": {
           "default": [],
-          "description": "Tables in the schema of the call to include; empty dumps the whole schema.",
+          "description": "Tables in the schema of the call to include; empty takes every table.",
           "items": {
             "type": "string"
           },
@@ -11699,11 +11775,6 @@ expression: schemas
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
-        },
-        "whole_database": {
-          "default": false,
-          "description": "Dump every schema and extension of the database, not only the one schema.",
-          "type": "boolean"
         }
       },
       "required": [
@@ -12219,8 +12290,8 @@ expression: schemas
         },
         "Checkpoint": {
           "enum": [
-            "spread",
-            "fast"
+            "fast",
+            "spread"
           ],
           "type": "string"
         },
@@ -12238,7 +12309,7 @@ expression: schemas
       "properties": {
         "checkpoint": {
           "$ref": "#/$defs/Checkpoint",
-          "default": "spread"
+          "default": "fast"
         },
         "compress": {
           "default": "",
@@ -13603,7 +13674,7 @@ expression: schemas
       "properties": {
         "changed_only": {
           "default": false,
-          "description": "Keep only settings whose value differs from the default.",
+          "description": "With pattern: keep only settings whose value differs from the default.",
           "type": "boolean"
         },
         "database": {
@@ -13612,7 +13683,7 @@ expression: schemas
         },
         "pattern": {
           "default": "",
-          "description": "LIKE pattern on the setting name; empty means every setting.",
+          "description": "LIKE pattern on the setting name, such as `autovacuum%`; `%` is every setting, and empty is those that differ from their default.",
           "type": "string"
         },
         "row_cap": {
@@ -14504,6 +14575,12 @@ expression: schemas
       "$defs": {
         "BackupEntry": {
           "properties": {
+            "holds": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "is_backup": {
               "type": "boolean"
             },
@@ -14722,11 +14799,11 @@ expression: schemas
       "additionalProperties": false,
       "properties": {
         "format": {
-          "description": "pg_dump format: plain, custom, directory, or tar.",
+          "description": "pg_dump format: custom, directory, tar, or plain.",
           "type": "string"
         },
         "keep": {
-          "description": "How many recent backups to keep.",
+          "description": "How many recent backups to keep of each database and content; 0 keeps all.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -14740,6 +14817,11 @@ expression: schemas
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "schema": {
+          "default": "",
+          "description": "Save only this schema; empty saves the whole database.",
+          "type": "string"
         }
       },
       "required": [
@@ -14766,12 +14848,20 @@ expression: schemas
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
             "schedule_hours",
             "keep",
-            "format"
+            "format",
+            "schema"
           ],
           "type": "object"
         }
@@ -14879,12 +14969,20 @@ expression: schemas
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
             "schedule_hours",
             "keep",
-            "format"
+            "format",
+            "schema"
           ],
           "type": "object"
         }
@@ -15032,6 +15130,9 @@ expression: schemas
         "format": {
           "type": "string"
         },
+        "holds": {
+          "type": "string"
+        },
         "nextCalls": {
           "type": "array"
         },
@@ -15065,6 +15166,14 @@ expression: schemas
           },
           "type": "array"
         },
+        "table_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "undo": {
           "type": "object"
         },
@@ -15077,6 +15186,8 @@ expression: schemas
       },
       "required": [
         "file",
+        "holds",
+        "table_count",
         "bytes",
         "sha256",
         "exit_code",

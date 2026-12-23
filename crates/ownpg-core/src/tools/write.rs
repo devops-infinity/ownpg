@@ -7,7 +7,9 @@ use super::change::{self, WithChange};
 use super::confirm::{Verdict, ask};
 use super::ddl::scoped_name;
 use super::read::{classify_checked, facts_for, require_scope_for_rows};
-use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, added_reports, route};
+use super::{
+    AuditFacts, Call, Outcome, Reply, Route, ToolFailure, ToolOutput, added_reports, route,
+};
 use crate::audit::Decision;
 use crate::classify::{self, Classification, SchemaScope, StatementClass};
 use crate::config::Mode;
@@ -595,7 +597,16 @@ async fn add_rows_report(
         return outcome;
     }
     let row_count = added_reports::rows::affected(&outcome);
-    let added_report = added_reports::rows::rows(call, verb, Some(table), row_count, transaction);
+    let does_show_old_rows = matches!(&outcome, Ok(Reply::Output(output))
+        if output.structured.pointer("/columns/0/name").is_some_and(|name| name == "old_row"));
+    let added_report = added_reports::rows::rows(
+        call,
+        verb,
+        Some(table),
+        row_count,
+        transaction,
+        does_show_old_rows,
+    );
     change::add_report(call, outcome, transaction, added_report).await
 }
 
@@ -926,7 +937,7 @@ pub fn run_write(call: Call, args: RunWriteArgs) -> BoxFuture<'static, Outcome> 
             }
             StatementClass::Ddl | StatementClass::Roles | StatementClass::Maintenance => {
                 return Err(refuse(format!(
-                    "pg_run_write runs data statements; a {} statement ({}) belongs to the {} tools",
+                    "pg_run_write runs data statements; a {} statement ({}) belongs to the {} tools, and one that none of them takes runs in a migration file (pg_migration_create, then pg_migration_apply)",
                     classification.class, classification.kind, classification.class
                 )));
             }

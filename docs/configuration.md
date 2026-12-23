@@ -21,6 +21,20 @@ Two switches belong to the operator. A caller cannot change either.
 
 A profile covers the mode, the database, the schema, the connection string, TLS, timeouts, row and byte caps, the strict-role check, the extra tool groups, the audit log, and SSH. `ownpg man` lists every key.
 
+### Upkeep of the settings files
+
+The first start of a new version brings the profile file, `callers.json`, and `backup-policy.json` up to date by itself. It removes a key that is gone, gives a renamed key its new name with its value, removes a value that only wrote down the default of an earlier version, and takes a tool that is gone out of the lists of `callers.json`. Every other line, its comments, and its order stay.
+
+- It looks at a file once per version. A value that you write again after that stays.
+- It never opens access: the mode, the sign-in, the schema, the masking switch, the audit rules, and paths keep their value, also when it was a default once.
+- The old file lies beside the new one for 30 days, as `profiles.2026-12-23.toml` for example.
+- A file that cannot be parsed, belongs to another user, is read-only, or was written by a newer version is not touched.
+- The next answer names what changed and why, and `ownpg doctor` lists it.
+
+### Names that OwnPG does not know
+
+A misspelled `OWNPG_` variable does nothing. OwnPG names it, with the nearest right name and never with its value, in the log, in `ownpg doctor`, and in the next answer. When it is about access, such as `OWNPG_MOD` or `OWNPG_READ_ONLY`, it is the problem `settings.access_ignored`, told in every new session until it is corrected.
+
 ## Secrets
 
 - A password comes from `OWNPG_PASSWORD`, a whole connection string in `OWNPG_DSN`, a profile stored in the OS keychain, or the libpq sources. Never pass a password as a flag.
@@ -36,7 +50,7 @@ A profile covers the mode, the database, the schema, the connection string, TLS,
 - A call with `database` opens connections to that database of the same server on demand, with the same role. At most eight databases stay open beside the served one, and one without work is closed after two minutes. A password file is read again for the line of that database.
 - `--host`, `--port`, and `--user` set the server and the role. A whole libpq connection string in `OWNPG_DSN` fills in what no flag, `OWNPG_*` variable, or profile key sets, and wins over the libpq variables and files.
 - `--sslmode` takes the libpq meaning of each value and defaults to `prefer`. `--sslrootcert` takes a file or `system` for the platform trust store. A connection to a loopback address or a Unix socket logs no TLS warning; a remote host with an unverified or unencrypted connection logs one.
-- `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion, with the built-in client or the system `ssh` command. The built-in client signs in with Ed25519 and ECDSA keys, with or without a passphrase. An RSA key goes through the system `ssh` command on its own, on macOS and Linux; the error names that program when it is missing. A host on a local address (as defined under [HTTP settings](#http-settings)) has its key recorded in the known hosts file on first use; `--ssh-trust-new-host` does the same for a public host. A key that differs from the recorded one is always refused.
+- `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion, with the built-in client or the system `ssh` command. The built-in client signs in with Ed25519 and ECDSA keys and with RSA keys of 2048 to 4096 bits, with or without a passphrase. An RSA key of another size goes through the system `ssh` command on its own, on macOS and Linux; the error names that program when it is missing. A host on a local address (as defined under [HTTP settings](#http-settings)) has its key recorded in the known hosts file on first use; `--ssh-trust-new-host` does the same for a public host. A key that differs from the recorded one is always refused.
 - `--strict-role` refuses to start as a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`. It is on by default with `--http`.
 
 ## Tool groups
