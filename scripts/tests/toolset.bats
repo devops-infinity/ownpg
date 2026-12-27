@@ -764,6 +764,21 @@ STUB
 	[ "$output" = "src/snapshots/demo__gone.snap" ]
 }
 
+@test "each workflow job that runs dist build gets the folders that every archive includes" {
+	run python3 - "$REPO_ROOT/.github/workflows/release-platforms.yml" <<'CHECK'
+import re, sys
+text = open(sys.argv[1]).read().split("\njobs:\n", 1)[1]
+jobs = dict(zip(*[iter(re.split(r"^  ([a-z-]+):\n", text, flags=re.M)[1:])] * 2))
+builds = [name for name, body in jobs.items() if "dist build" in body]
+assert builds == ["build", "publish"], builds
+for name in builds:
+    before = jobs[name].split("dist build", 1)[0]
+    assert re.search(r"download-artifact@\w+\n        with:\n          name: shell-help\n", before), name
+    assert "third-party-notices.py" in before, name
+CHECK
+	[ "$status" -eq 0 ] || { echo "$output" && return 1; }
+}
+
 @test "every release step that reaches a registry is manual and remote" {
 	run python3 -c 'import sys, tomllib; print(*sorted(step["name"] for step in tomllib.load(open(sys.argv[1], "rb"))["release"] if step.get("effect") == "remote" and step.get("manual")))' "$REPO_ROOT/scripts/devkit.toml"
 	[ "$status" -eq 0 ]
