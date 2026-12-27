@@ -20,7 +20,7 @@ Install a named version from the same place as before:
 
 Then reconnect each client, or restart `ownpg serve --http`.
 
-## From 7.0.1 to the next release
+## From 7.0.1 to 8.0.0
 
 Look at these first:
 
@@ -31,9 +31,10 @@ What can need a change:
 
 - `ownpg serve --http` with `--auth none` behind a public name answers 403 on `/v1` and `/metrics` now. Turn on `--auth bearer` or `--auth oauth`.
 - A remote PostgreSQL server that offers no TLS and asks for the password in clear text (`password`, `ldap`, `pam`, or `radius` in `pg_hba.conf`) no longer gets it by default. Turn TLS on there and set `sslmode=require` or `verify-full`, or use `scram-sha-256`. `sslmode=disable` keeps the old way, without protection.
-- Send `replaces` with `pg_masking_rules_set` when a list leaves out a stored rule. The dry run gives you the whole call.
+- Send `replaces` with `pg_masking_rules_set` when a list leaves out a stored rule or gives its column a weaker mask. The dry run gives you the whole call.
 - Read `is_update_available` in place of `updateAvailable` in the JSON of `ownpg update`.
 - Read the new codes in a client of your own: `policy.budget_spent`, `approval.required`, `confirmation.declined`, `tool.not_loaded`, and `prompt.not_loaded`. A spent budget answers 429 over REST.
+- A remote server without TLS needs `pg_dump` and the other programs of PostgreSQL 16 or newer, because older ones cannot refuse to send the password in clear text.
 - A migration that stopped halfway outside a transaction is `unfinished`. Send `pg_migration_apply` with `unfinished` set to `run_again` or `mark_applied`.
 - A service name in `service` or `PGSERVICE` needs its section in the service file. It was ignored before when it was missing.
 - When a profile sets both `host` and `hostaddr`, and you name another host with `--host` or `OWNPG_HOST`, OwnPG goes to that host now. Before, it still went to the `hostaddr`.

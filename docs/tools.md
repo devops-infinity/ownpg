@@ -45,7 +45,7 @@ A call asks only when it drops or destroys something, when nobody can see before
 - `pg_cluster_action`: every session on the old primary ends, and transactions that the new primary does not have yet can be lost.
 - `pg_policy` with `disable_rls`, also as `ALTER TABLE ... DISABLE ROW LEVEL SECURITY` in a migration: every role with a right on the table sees every row.
 - `pg_policy` with `no_force_rls`, also as `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` in a migration: the owner of the table sees every row.
-- `pg_masking_rules_set`: values that were hidden can become readable. The dry run names each rule that the list leaves out and offers the call with `replaces`, the rules that are stored now. A list that leaves out a rule is refused without it, and also when somebody changed the stored rules in between.
+- `pg_masking_rules_set`: values that were hidden can become readable. The dry run names each rule that the list leaves out and offers the call with `replaces`, the rules that are stored now. A list that leaves out a rule or weakens one is refused without it, and also when somebody changed the stored rules in between.
 
 ## What masking does
 

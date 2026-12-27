@@ -3755,6 +3755,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_program_that_cannot_refuse_a_clear_text_password_does_not_run_in_the_open() {
+        for (needs_a_refusal, client_major, is_stopped) in [
+            (true, Some(14), true),
+            (true, Some(15), true),
+            (true, None, true),
+            (true, Some(16), false),
+            (true, Some(19), false),
+            (false, Some(14), false),
+            (false, None, false),
+        ] {
+            assert_eq!(
+                sends_what_is_asked(needs_a_refusal, client_major),
+                is_stopped,
+                "{needs_a_refusal} {client_major:?}"
+            );
+        }
+        let at = |names: &[&'static str]| {
+            let changed: Vec<(&str, String)> =
+                names.iter().map(|name| (*name, String::new())).collect();
+            SignIn::At(&changed).is_at_the_connected_server()
+        };
+        assert!(at(&[]) && at(&["PGUSER"]));
+        assert!(!at(&["PGPORT"]) && !at(&["PGHOST", "PGUSER"]));
+    }
+
+    #[test]
     fn a_file_of_one_schema_names_the_others_that_hold_tables() {
         let named = |names: &[&str]| -> Vec<String> {
             names.iter().map(|name| (*name).to_owned()).collect()
