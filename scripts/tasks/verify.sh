@@ -254,7 +254,7 @@ if command -v cargo-llvm-cov >/dev/null 2>&1; then
 	COVERAGE_KEY=(--exclude "$NOT_READ_BY_RUST" --max-age-days 1 --env RUSTFLAGS --env OWNPG_TEST_DSN --env OWNPG_TEST_PG_BINDIR
 		--key-command "rustc -V" --key-command "cargo llvm-cov --version" --key-command "pg_dump --version || true")
 	if [[ $LIVE_TESTS -eq 1 ]]; then
-		run_unless_passed coverage "coverage" "line coverage is below the 80 percent floor; add a test for the changed code" \
+		run_unless_passed coverage "coverage" "a test failed in the coverage run, as the log above names, or line coverage is below the 80 percent floor" \
 			"${COVERAGE_KEY[@]}" -- \
 			cargo llvm-cov --workspace --all-features --locked --fail-under-lines 80 --summary-only
 		say SUCCESS "coverage"
