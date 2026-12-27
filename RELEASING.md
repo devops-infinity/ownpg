@@ -1,12 +1,12 @@
 # Releasing OwnPG
 
-This is the checklist for shipping an OwnPG release from a machine with the tools and accounts below. One release puts the same version on crates.io, on the GitHub release pages of `devops-infinity/ownpg` and `devops-infinity/ownpg-releases`, in the Homebrew tap, on npm, in the container registry, and in the MCP Registry, with `THIRD_PARTY_NOTICES` and a CycloneDX 1.7 SBOM beside the archives. `scripts/rehearse.sh` builds and tests the files, `scripts/release.sh` sends them, and you publish to the MCP Registry by hand at the end.
+This is the checklist for shipping an OwnPG release from a machine with the tools and accounts below. One release puts the same version on crates.io, on the GitHub release pages of `devops-infinity/ownpg` and `devops-infinity/ownpg-releases`, in the Homebrew tap, on npm, in the container registry, and in the MCP Registry, with `THIRD_PARTY_NOTICES` and a CycloneDX 1.7 SBOM beside the archives. `scripts/rehearse.sh` builds and tests the files, `scripts/release.sh` sends them, and `release-platforms.yml` builds the macOS and Windows files on GitHub and lists the release in the MCP Registry.
 
 A release takes about an hour. Most of that is the rehearsal, which builds the eight prebuilt binaries before anything is public.
 
 ## One-time setup
 
-Do this once per machine. `scripts/rehearse.sh` checks the build tools, the `dist` version, and the LLVM tools, and `scripts/release.sh` checks the tools it invokes, the logins, and the minisign key before it publishes anything. Install the cross targets, `zig`, and `mcp-publisher` by hand: a target with a missing cross toolchain is skipped, and `mcp-publisher` runs outside the script.
+Do this once per machine. `scripts/rehearse.sh` checks the build tools, the `dist` version, and the LLVM tools, and `scripts/release.sh` checks the tools it invokes, the logins, and the minisign key before it publishes anything. Install the cross targets and `zig` by hand, because a target with a missing cross toolchain is skipped.
 
 ### Tools
 
@@ -20,7 +20,7 @@ Do this once per machine. `scripts/rehearse.sh` checks the build tools, the `dis
 - Homebrew packages:
 
   ```bash
-  brew install zig jq minisign gh mcp-publisher gitleaks shellcheck shfmt bats-core python3
+  brew install zig jq minisign gh gitleaks shellcheck shfmt bats-core python3
   ```
 
 - Cargo tools. `dist` has to match `cargo-dist-version` in `Cargo.toml` exactly, which is 0.34.0:
@@ -142,26 +142,15 @@ minisign -V -p minisign.pub -m target/registry/sha256.sum -x target/registry/sha
 npm publish target/registry/ownpg-npm-package.tar.gz --access public
 ```
 
-Do step 4 in `target/registry` instead of `target/distrib`.
-
 The workflow builds the Linux binaries on `ubuntu-22.04` and `ubuntu-22.04-arm`, because they have to run on glibc 2.35. GitHub retires both runners on April 17, 2027, and lets their jobs fail on purpose on March 23, March 30, April 6, and April 13, 2027. Before that, move these jobs to `ubuntu-24.04` runners with an `ubuntu:22.04` container, which keeps glibc 2.35. Both macOS binaries are built on `macos-15-intel`, so no step may run the Apple Silicon one there.
 
-### 4. Publish to the MCP Registry
+### 4. The MCP Registry
 
-Do this by hand after the release. The browser login (`mcp-publisher login github` on its own) grants only your personal namespace, so it cannot publish `io.github.devops-infinity/ownpg`. Log in with a token instead:
+The last job of the workflow lists the release in the MCP Registry. It signs in with the identity of the GitHub run, so no token is needed. It reads `server.json` from the public release, and it does nothing when the version is listed already. When only this job failed, run it alone:
 
-1. Create a classic token with only `read:org` and a short expiry: <https://github.com/settings/tokens/new?scopes=read:org&description=mcp-registry-publish>
-2. Copy it, run these lines, and paste the token when `read` waits for it. It is not shown, and it stays out of the command line and the shell history:
-
-   ```bash
-   cd target/distrib
-   read -rs MCP_GITHUB_TOKEN && export MCP_GITHUB_TOKEN
-   mcp-publisher login github
-   mcp-publisher publish
-   unset MCP_GITHUB_TOKEN
-   ```
-
-3. Delete the token on the same GitHub page.
+```bash
+gh workflow run release-platforms.yml --repo devops-infinity/ownpg --ref main -f tag=vX.Y.Z -f registry_only=true
+```
 
 The registry lists the crates.io install only because the crate README shows `mcp-name: io.github.devops-infinity/ownpg`. The Status section of `README.md` carries that line, so keep it.
 
@@ -209,8 +198,7 @@ After a deployment, `scripts/smoke.sh -- [base-url]` probes the running server: 
 - A target was skipped for a missing cross toolchain: install it and rehearse again. `OWNPG_ALLOW_PARTIAL=1`, set for the rehearsal and for the release, publishes the targets that did build, but the installers still offer every target. A target that fails for any other reason stops the rehearsal, because that's a real build error.
 - "the llvm-tools component is missing": run `rustup component add llvm-tools`.
 - "npm is not logged in", or npm asks for a one-time password: the bypass token in `~/.npmrc` is missing, expired, or was replaced by `npm login`. Put a bypass token there and resume.
-- The MCP Registry answers 403 and names your personal namespace in the message: you logged in through the browser. Log in again with `MCP_GITHUB_TOKEN` set, as in step 4.
-- The MCP Registry answers 400: fix `target/distrib/server.json`, check it with `mcp-publisher validate`, and publish again.
+- The MCP Registry job fails: check the `server.json` of the release with `mcp-publisher validate FILE`, upload a corrected one with `gh release upload vX.Y.Z server.json --clobber --repo devops-infinity/ownpg-releases`, and run the job alone, as in step 4. `sha256.sum` then no longer fits that one file, so the next release corrects it.
 - A published version is broken: take it out of every channel, then ship the fix as the next version.
   - npm: `npm deprecate '@devops-infinity/ownpg@X.Y.Z' 'use X.Y.W'`, and `npm dist-tag add @devops-infinity/ownpg@X.Y.W latest` for the earlier version.
   - Homebrew: revert the commit of that version in `devops-infinity/homebrew-tap`.
