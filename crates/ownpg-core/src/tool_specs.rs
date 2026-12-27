@@ -1,6 +1,7 @@
 use rmcp::model::ToolAnnotations;
 
 use crate::config::{Mode, Settings, ToolGroup};
+use crate::error::{Error, ErrorId};
 
 pub const SCOPE_READ: &str = "ownpg:read";
 pub const SCOPE_WRITE: &str = "ownpg:write";
@@ -31,6 +32,71 @@ pub enum TargetLevel {
     Server,
     Database,
     Schema,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Absence {
+    Mode,
+    Group(ToolGroup),
+    MaskingSwitch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Open,
+    NotLoaded(Absence),
+    DeniedByPolicy,
+    NoScope(&'static str),
+}
+
+impl Standing {
+    #[must_use]
+    pub const fn of(
+        absence: Option<Absence>,
+        is_permitted: bool,
+        missing_scope: Option<&'static str>,
+    ) -> Self {
+        match (absence, is_permitted, missing_scope) {
+            (Some(absence), ..) => Self::NotLoaded(absence),
+            (None, false, _) => Self::DeniedByPolicy,
+            (None, true, Some(scope)) => Self::NoScope(scope),
+            (None, true, None) => Self::Open,
+        }
+    }
+}
+
+pub const TOOL_NOT_LOADED: &str = "tool.not_loaded";
+pub const TOOL_NOT_FOUND: &str = "tool.not_found";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Obstacle {
+    pub standing: Standing,
+    pub code: &'static str,
+    pub reason: String,
+    pub remedy: String,
+}
+
+impl Obstacle {
+    #[must_use]
+    pub fn sentence(&self) -> String {
+        format!("{}. {}", self.reason, self.remedy)
+    }
+
+    #[must_use]
+    pub fn into_error(self, argument: &str) -> Error {
+        match self.standing {
+            Standing::NoScope(scope) => Error::ScopeInsufficient {
+                scope: scope.to_owned(),
+            },
+            Standing::DeniedByPolicy => Error::PolicyRefused {
+                reason: self.reason,
+            },
+            Standing::NotLoaded(_) | Standing::Open => Error::ArgumentInvalid {
+                argument: argument.to_owned(),
+                detail: self.sentence(),
+            },
+        }
+    }
 }
 
 #[must_use]
@@ -66,16 +132,94 @@ impl ToolSpec {
 
     #[must_use]
     pub fn loads_for(&self, settings: &Settings) -> bool {
-        let mode = settings.mode.value;
-        if !self.allowed_in(mode) {
-            return false;
+        self.absence(settings).is_none()
+    }
+
+    #[must_use]
+    pub fn absence(&self, settings: &Settings) -> Option<Absence> {
+        if !self.allowed_in(settings.mode.value) {
+            return Some(Absence::Mode);
         }
         if self.name == PG_MASKING_RULES_SET.name && !settings.allow_masking_changes.value {
-            return false;
+            return Some(Absence::MaskingSwitch);
         }
-        match self.group {
-            None => true,
-            Some(group) => settings.loaded_groups().contains(&group),
+        self.group
+            .filter(|group| !settings.loaded_groups().contains(group))
+            .map(Absence::Group)
+    }
+
+    #[must_use]
+    pub fn needed_scope(&self) -> Option<&'static str> {
+        (self.name != PG_GUIDE.name).then_some(self.scope)
+    }
+
+    #[must_use]
+    pub fn obstacle(&self, standing: Standing, mode: Mode) -> Option<Obstacle> {
+        let name = self.name;
+        let (code, reason, remedy) = match standing {
+            Standing::Open => return None,
+            Standing::NotLoaded(absence) => {
+                let (reason, change) = self.absence_texts(absence, mode);
+                (
+                    TOOL_NOT_LOADED,
+                    reason,
+                    format!(
+                        "The operator of this server can {change} and start it again; until then, go on without this tool."
+                    ),
+                )
+            }
+            Standing::DeniedByPolicy => (
+                ErrorId::PolicyRefused.as_str(),
+                format!("the caller policy of this server does not allow `{name}` for this caller"),
+                format!(
+                    "The operator of this server can add `{name}` to the tools of this caller in callers.json; it counts at the next call."
+                ),
+            ),
+            Standing::NoScope(scope) => (
+                ErrorId::ScopeInsufficient.as_str(),
+                format!("`{name}` needs the scope `{scope}`, which the token does not carry"),
+                Error::ScopeInsufficient {
+                    scope: scope.to_owned(),
+                }
+                .remedy(),
+            ),
+        };
+        Some(Obstacle {
+            standing,
+            code,
+            reason,
+            remedy,
+        })
+    }
+
+    fn absence_texts(&self, absence: Absence, mode: Mode) -> (String, String) {
+        let name = self.name;
+        match absence {
+            Absence::Mode => {
+                let modes: Vec<&str> = self.modes.iter().map(|mode| mode.as_str()).collect();
+                let modes = modes.join(" or ");
+                (
+                    format!(
+                        "the tool `{name}` exists, and this server does not load it: it works in {modes} mode, and this server runs in {mode} mode"
+                    ),
+                    "choose another mode with `--mode` or OWNPG_MODE".to_owned(),
+                )
+            }
+            Absence::Group(group) => {
+                let group = group.as_str();
+                (
+                    format!(
+                        "the tool `{name}` exists, and this server does not load it: it belongs to the group `{group}`, which is left out"
+                    ),
+                    format!("add `{group}` to `--tools` or OWNPG_TOOLS"),
+                )
+            }
+            Absence::MaskingSwitch => (
+                format!(
+                    "the tool `{name}` exists, and this server does not load it: the operator turned changes of the masking rules off"
+                ),
+                "set OWNPG_ALLOW_MASKING_CHANGES to true".to_owned(),
+            ),
         }
     }
 }
@@ -728,6 +872,27 @@ pub fn spec(name: &str) -> Option<&'static ToolSpec> {
 }
 
 #[must_use]
+pub fn why_absent(name: &str, settings: &Settings) -> Obstacle {
+    let known = spec(name).and_then(|spec| {
+        spec.obstacle(
+            Standing::NotLoaded(spec.absence(settings)?),
+            settings.mode.value,
+        )
+    });
+    known.unwrap_or_else(|| {
+        let shown = crate::shape::cut_graphemes(name, SHOWN_NAME_CHARS);
+        Obstacle {
+            standing: Standing::Open,
+            code: TOOL_NOT_FOUND,
+            reason: format!("tool not found: no tool is named `{shown}`"),
+            remedy: "The tool list of this server names every tool it answers.".to_owned(),
+        }
+    })
+}
+
+const SHOWN_NAME_CHARS: usize = 64;
+
+#[must_use]
 pub fn loaded(settings: &Settings) -> Vec<&'static ToolSpec> {
     TOOLS
         .iter()
@@ -898,6 +1063,49 @@ mod tests {
     }
 
     #[test]
+    fn every_state_of_a_tool_for_a_caller_has_one_standing_with_a_reason_and_a_mover() {
+        let absences = [None, Some(Absence::Mode), Some(Absence::MaskingSwitch)]
+            .into_iter()
+            .chain(ToolGroup::ALL.map(|group| Some(Absence::Group(group))));
+        for absence in absences {
+            for is_permitted in [true, false] {
+                for missing_scope in [None, Some(SCOPE_DDL)] {
+                    let standing = Standing::of(absence, is_permitted, missing_scope);
+                    let is_open = absence.is_none() && is_permitted && missing_scope.is_none();
+                    assert_eq!(standing == Standing::Open, is_open, "{standing:?}");
+                    let found = PG_TABLE.obstacle(standing, Mode::ReadOnly);
+                    assert_eq!(found.is_none(), is_open, "{standing:?}");
+                    let Some(found) = found else { continue };
+                    assert!(found.reason.contains("`pg_table`"), "{found:?}");
+                    assert!(found.remedy.contains("operator"), "{found:?}");
+                    let code = match standing {
+                        Standing::NotLoaded(_) => TOOL_NOT_LOADED,
+                        Standing::DeniedByPolicy => "policy.refused",
+                        _ => "scope.insufficient",
+                    };
+                    assert_eq!(found.code, code);
+                    let error = found.into_error("name");
+                    assert_eq!(
+                        error.id() == ErrorId::ArgumentInvalid,
+                        code == TOOL_NOT_LOADED,
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_guide_needs_no_scope() {
+        let open: Vec<&str> = TOOLS
+            .iter()
+            .filter(|tool| tool.needed_scope().is_none())
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(open, ["pg_guide"]);
+    }
+
+    #[test]
     fn default_tools_are_read_only_and_closed_world() {
         for tool in TOOLS.iter().filter(|tool| tool.group.is_none()) {
             let annotations = tool.annotations();
@@ -1027,6 +1235,35 @@ mod snapshots {
         assert!(names(&locked).contains(&"pg_masking_rules"));
         assert!(!names(&locked).contains(&"pg_masking_rules_set"));
         assert_eq!(spec("pg_masking_rules_set").unwrap().scope, SCOPE_WRITE);
+    }
+
+    #[test]
+    fn a_tool_that_is_not_loaded_is_told_with_its_cause_and_never_as_unknown() {
+        let mut locked = settings_for(Mode::ReadWrite, "write");
+        locked.allow_masking_changes.value = false;
+        for settings in [
+            settings_for(Mode::ReadOnly, ""),
+            settings_for(Mode::WriteOnly, ""),
+            settings_for(Mode::ReadWrite, "write"),
+            locked,
+        ] {
+            for tool in TOOLS.iter().filter(|tool| !tool.loads_for(&settings)) {
+                let absent = why_absent(tool.name, &settings);
+                assert_eq!(absent.code, TOOL_NOT_LOADED, "{}", tool.name);
+                assert!(absent.reason.contains("exists"), "{absent:?}");
+            }
+        }
+        let grouped = settings_for(Mode::ReadWrite, "write");
+        let locks = why_absent("pg_locks", &grouped);
+        assert!(locks.reason.contains("`monitoring`"), "{locks:?}");
+        assert!(locks.remedy.contains("OWNPG_TOOLS"), "{locks:?}");
+        let reading = settings_for(Mode::ReadOnly, "");
+        let restore = why_absent("pg_restore", &reading);
+        assert!(restore.reason.contains("read-only mode"), "{restore:?}");
+        assert!(restore.remedy.contains("OWNPG_MODE"), "{restore:?}");
+        let unknown = why_absent("pg_nope", &reading);
+        assert_eq!(unknown.code, TOOL_NOT_FOUND);
+        assert!(!unknown.reason.contains("exists"), "{unknown:?}");
     }
 
     #[test]

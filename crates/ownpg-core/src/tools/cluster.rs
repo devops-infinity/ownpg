@@ -4,11 +4,12 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::change::{self, AddedReport, WithChange, next_call};
-use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
+use super::change::{self, AddedReport, TypedCall, WithChange, next_call};
+use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::config::Settings;
 use crate::error::{Error, Result};
+use crate::secrets::text_without_secrets;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
@@ -20,7 +21,9 @@ const CANDIDATE_DETAIL: &str = "name the member that should take over";
 const RPO_DETAIL: &str = "state the data loss you accept; a cluster action can lose WAL";
 const BASE_URL_DETAIL: &str =
     "set it to the Patroni REST API base, for example http://127.0.0.1:8009";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const READ_CAP: usize = 65_536;
 const BODY_CAP: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -144,17 +147,79 @@ fn reply(action: &ClusterAction, decision: Decision) -> Outcome {
         .into())
 }
 
-fn request_failure(error: &reqwest::Error, base: &str, url: &str, operation: &str) -> Error {
+fn shown_cause(error: &reqwest::Error) -> String {
+    text_without_secrets(&crate::server::http::with_causes(error))
+}
+
+fn request_failure(error: &reqwest::Error, base: &str, operation: &str) -> Error {
     if error.is_connect() || error.is_builder() {
         return Error::ConfigInvalid {
             setting: BASE_URL_VARIABLE.to_owned(),
-            value: base.to_owned(),
-            detail: format!("the Patroni request to {url} failed: {error}"),
+            value: text_without_secrets(base),
+            detail: format!(
+                "the {operation} request did not reach Patroni: {}",
+                shown_cause(error)
+            ),
         };
     }
     Error::CommitOutcomeUnknown {
         operation: format!("the {operation} request to Patroni"),
     }
+}
+
+fn see_the_members(call: &Call) -> Option<TypedCall> {
+    next_call(
+        call,
+        tool_specs::PG_TOPOLOGY.name,
+        serde_json::json!({}),
+        "see which member is primary now",
+    )
+}
+
+fn with_the_way_on(call: &Call, error: Error) -> ToolFailure {
+    if !error.leaves_outcome_unknown() {
+        return error.into();
+    }
+    ToolFailure::from(error)
+        .with_note("Patroni goes on with a request that it took. Look at the members now and again in a minute, here or with `patronictl list`, before you ask for the action again.")
+        .with_next_calls(change::as_values([see_the_members(call)]))
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+    ANNOUNCED.call_once(|| crate::server::http::announce_proxy("Patroni"));
+    crate::connect::tls::ensure_tls_provider();
+    reqwest::Client::builder()
+        .user_agent(format!("ownpg/{}", crate::VERSION))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| Error::ProtocolFailed {
+            detail: format!(
+                "the HTTP client could not be built: {}",
+                shown_cause(&error)
+            ),
+        })
+}
+
+async fn capped_body(mut answer: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < READ_CAP {
+        match answer.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = READ_CAP.saturating_sub(body.len());
+                body.extend(chunk.iter().take(room));
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return format!(
+                    "the rest of the answer could not be read: {}",
+                    shown_cause(&error)
+                );
+            }
+        }
+    }
+    text_without_secrets(&String::from_utf8_lossy(&body))
 }
 
 pub fn cluster_action(call: Call, args: ClusterArgs) -> BoxFuture<'static, Outcome> {
@@ -168,29 +233,27 @@ pub fn cluster_action(call: Call, args: ClusterArgs) -> BoxFuture<'static, Outco
                 candidate: args.candidate.trim().to_owned(),
                 is_accepted: false,
                 status: 0,
-                body: format!("dry run: the request to {url} was not sent"),
+                body: format!(
+                    "dry run: the request to {} was not sent",
+                    text_without_secrets(&url)
+                ),
                 dry_run: true,
             };
             return reply(&action, Decision::DryRun);
         }
         require_confirm(&args, operation)?;
-        crate::connect::tls::ensure_tls_provider();
-        let client = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
-        let client = client.build();
-        let client = client.map_err(|error| Error::ConfigInvalid {
-            setting: BASE_URL_VARIABLE.to_owned(),
-            value: base.clone(),
-            detail: format!("the HTTP client could not be built: {error}"),
-        })?;
-        let mut request = client.post(&url).json(&payload(&args.candidate, operation));
+        let mut request = http_client()?
+            .post(&url)
+            .json(&payload(&args.candidate, operation));
         if let Some(token) = &call.settings().patroni.token {
             request = request.bearer_auth(token.value.expose());
         }
-        let answer = request.send().await;
-        let answer = answer.map_err(|error| request_failure(&error, &base, &url, operation))?;
+        let answer = request
+            .send()
+            .await
+            .map_err(|error| with_the_way_on(&call, request_failure(&error, &base, operation)))?;
         let status = answer.status();
-        let body = answer.text().await;
-        let body = body.map_err(|error| request_failure(&error, &base, &url, operation))?;
+        let body = capped_body(answer).await;
         let action = ClusterAction {
             operation: operation.to_owned(),
             candidate: args.candidate.trim().to_owned(),
@@ -207,12 +270,7 @@ pub fn cluster_action(call: Call, args: ClusterArgs) -> BoxFuture<'static, Outco
             ),
             change::no_undo("a second switchover, to the old primary, brings the old order back"),
         )
-        .next(next_call(
-            &call,
-            tool_specs::PG_TOPOLOGY.name,
-            serde_json::json!({}),
-            "see which member is primary now",
-        ));
+        .next(see_the_members(&call));
         let outcome = reply(&action, Decision::ConfirmedArgument);
         change::add_report(&call, outcome, "", added_report).await
     })
@@ -260,7 +318,7 @@ mod tests {
             .build()
             .unwrap();
         let error = client.post(url).send().await.unwrap_err();
-        request_failure(&error, url, url, "switchover")
+        request_failure(&error, url, "switchover")
     }
 
     #[tokio::test]
@@ -272,6 +330,39 @@ mod tests {
         drop(silent);
         let refused = failure_from(&format!("http://{address}/switchover")).await;
         assert_eq!(refused.id().as_str(), "config.invalid");
+        let shown = failure_from(&format!("http://admin:hunter2@{address}/switchover"))
+            .await
+            .to_string();
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("refused"), "the cause is named: {shown}");
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_is_read_up_to_the_cap() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1_024];
+            let _ = stream.read(&mut request).await.unwrap();
+            let length = READ_CAP * 2;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&vec![b'x'; length]).await;
+        };
+        let read = async {
+            crate::connect::tls::ensure_tls_provider();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let answer = client
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .unwrap();
+            capped_body(answer).await
+        };
+        let ((), body) = tokio::join!(serve, read);
+        assert_eq!(body.len(), READ_CAP);
     }
 
     #[test]

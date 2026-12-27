@@ -84,9 +84,11 @@ fn dispatch(args: Cli) -> Result<ExitClass> {
         Some(Command::Doctor(doctor_args)) => doctor::run(&args.global, &doctor_args, &process),
         Some(Command::Health(health_args)) => health::run(&health_args, &process),
         Some(Command::Config(config)) => config_cmd::run(&args.global, &config, &process),
-        Some(Command::Audit(crate::cli::AuditCommand::Verify { path })) => audit_cmd::verify(&path),
+        Some(Command::Audit(crate::cli::AuditCommand::Verify { path, output })) => {
+            audit_cmd::verify(&path, output.format)
+        }
         Some(Command::Audit(crate::cli::AuditCommand::Export(args))) => audit_cmd::export(&args),
-        Some(Command::Update(update_args)) => update::run(&update_args),
+        Some(Command::Update(update_args)) => update::run(&args.global, &update_args),
         Some(
             Command::Man { .. }
             | Command::Completions { .. }
@@ -123,9 +125,9 @@ fn show_version(args: &VersionArgs) -> Result<ExitClass> {
 }
 
 fn show_manual(command_words: &[String]) -> Result<ExitClass> {
-    let root = command(None);
-    let mut current = root.clone();
-    let mut walked_steps: Vec<String> = Vec::new();
+    let mut root = command(None);
+    root.build();
+    let mut current = &root;
     for step in command_words {
         let Some(found) = current
             .get_subcommands()
@@ -140,22 +142,12 @@ fn show_manual(command_words: &[String]) -> Result<ExitClass> {
                 known_names,
             });
         };
-        let next = found.clone();
-        current = next;
-        walked_steps.push(step.clone());
+        current = found;
     }
 
-    let walked_path = walked_steps.join(" ");
-    let page = if walked_steps.is_empty() {
-        root
-    } else {
-        let titled = format!("ownpg-{}", walked_steps.join("-"));
-        let leaked: &'static str = Box::leak(titled.into_boxed_str());
-        current.name(leaked).version(ownpg_core::VERSION)
-    };
-
     let mut rendered_pages = Vec::new();
-    crate::man::render(&page, &walked_path, &mut rendered_pages).map_err(stdout_error)?;
+    crate::man::render(current, &command_words.join(" "), &mut rendered_pages)
+        .map_err(stdout_error)?;
     show_raw(&rendered_pages)?;
     Ok(ExitClass::Success)
 }

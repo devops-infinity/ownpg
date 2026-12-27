@@ -7,7 +7,7 @@ A report is in scope when it affects OwnPG itself (the binary, published crates,
 - A statement running despite a disallowed access mode.
 - With `--schema` set, a statement or `DROP ... CASCADE` reaching an object outside that schema, in any database of the server, except where `docs/tools.md` says that the database role decides.
 - A destructive statement executing without confirmation.
-- An HTTP authorization bypass: a token or JWT accepted despite a failed audience, issuer, expiry, or signature check, `--auth none` outside loopback, a public `Host` or `Origin` on `/mcp` that is not listed, or a `Host` or `Origin` outside a list the operator set.
+- An HTTP authorization bypass: a token or JWT accepted despite a failed audience, issuer, expiry, or signature check, `--auth none` outside loopback, a public `Host` or `Origin` that is not listed on `/mcp`, or on any route with `--auth none`, or a `Host` or `Origin` outside a list the operator set.
 - A credential in a log, audit entry, or debug output.
 - A TLS or SSH host-key verification bypass the setting does not call for.
 - A compromised release artifact, or a checksum or signature mismatch.
@@ -20,6 +20,10 @@ A few tools reach further than one database, always within the rights of the rol
 - `pg_subscription`, `pg_foreign_server`, and `dblink` make the PostgreSQL server connect to an address that the caller names.
 - `pg_restore` loads a plain SQL dump with `psql`. OwnPG reads the file first and refuses a `psql` command that `pg_dump` does not write, because such a command can run a program on the host.
 - `pg_upgrade` with `transfer` copies the password hashes of the roles to the new server through a private temporary file, and `prepare` lets the operating system user that runs OwnPG sign in to the new server over its local socket. `transfer` never hands the stored password to a new server that has not proven who it is: SCRAM proves both sides, and so does a certificate that `sslmode verify-full` checked. A server that asks for the password in clear text or as MD5 gets nothing.
+
+The database password never goes in clear text over a remote connection without TLS, unless `sslmode` is `disable`. A server that somebody else answers for can still ask for it inside a TLS connection that `prefer` or `require` does not check, so use `sslmode verify-full` for a remote server.
+
+A token with `ownpg:ddl` names the folder that `pg_migration_apply` and `pg_migration_undo` read, and one with `ownpg:host` the folder or base backup of the other host tools. Both run with the rights of the operating system user of OwnPG. The two read only `.sql` files, and only in a folder that no other user can write to. Give these scopes to nobody who may not run SQL or read those files.
 
 A password for another server goes to PostgreSQL, which stores it in its catalog. OwnPG hides it in answers, dry runs, errors, and the audit log.
 
@@ -41,8 +45,8 @@ The layers and their order are in `ARCHITECTURE.md`.
 
 ## Supported versions
 
-- `2.0.0` and later releases: supported. Fixes ship in the next release; earlier releases get none.
-- Releases before `2.0.0`: unsupported.
+- The latest release: supported. A fix ships in the next release.
+- Every earlier release: no fixes. Upgrade to get them; there are steps from `2.0.0` on.
 
 ## How to report
 
@@ -70,7 +74,7 @@ Column masking helps an honest client avoid seeing values, and it is not a secur
 
 ## Verifying releases
 
-Each release signs its `sha256.sum` with minisign; the public key is in `minisign.pub`, and `README.md` gives the check commands. Release archives carry `THIRD_PARTY_NOTICES`, releases publish a CycloneDX 1.7 SBOM, and `ownpg sbom` prints one for the locked dependencies. Advisories are on the [release repository](https://github.com/devops-infinity/ownpg-releases/security/advisories).
+Each release signs its `sha256.sum` with minisign; the public key is in `minisign.pub`, and `README.md` gives the check commands. GitHub also holds an attestation of the workflow that published the files, which `gh attestation verify FILE --repo devops-infinity/ownpg` checks. Release archives carry `THIRD_PARTY_NOTICES`, releases publish a CycloneDX 1.7 SBOM, and `ownpg sbom` prints one for the locked dependencies. Advisories are on the [release repository](https://github.com/devops-infinity/ownpg-releases/security/advisories).
 
 ## Links
 

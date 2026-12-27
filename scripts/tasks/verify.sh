@@ -5,6 +5,7 @@ REPO="${DEVKIT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
 cd "$REPO"
 
 source "$REPO/scripts/tasks/lib.sh"
+source "$REPO/scripts/tasks/release-build-env.sh"
 require_bash 4.4 "$REPO/scripts/tasks/verify.sh" "$@"
 shopt -s inherit_errexit
 
@@ -50,6 +51,15 @@ run_check() {
 	fi
 }
 
+run_unless_passed() {
+	local name=$1 step=$2 hint=$3
+	shift 3
+	run_check "$step" "$hint" python3 "$REPO/scripts/tasks/gate_cache.py" --name "$name" "$@"
+	say INFO "$(sed -n 's/^\[INFO\] //p' "$LOG" | head -n 1)"
+}
+
+NOT_READ_BY_RUST='^(?:scripts|\.githooks|\.github|\.claude)/|^[^/]+\.md$'
+
 bash -n "${SHELL_FILES[@]}" || die "a shell script has a syntax error"
 say SUCCESS "syntax"
 
@@ -78,6 +88,28 @@ say SUCCESS "check"
 run_check "lint" "clippy found problems; run: cargo clippy --workspace --all-targets --all-features -- -D warnings" \
 	cargo clippy --workspace --all-targets --all-features --locked --color=never -- -D warnings
 say SUCCESS "lint"
+OTHER_SYSTEMS_KEY=(--exclude "$NOT_READ_BY_RUST" --env RUSTFLAGS --key-command "rustc -V" --key-command "cargo clippy -V")
+WINDOWS_TARGET=x86_64-pc-windows-msvc
+if command -v cargo-xwin >/dev/null 2>&1 && target_installed "$WINDOWS_TARGET"; then
+	run_unless_passed windows "lint for Windows" "clippy found problems in the Windows build; the log above names them" \
+		"${OTHER_SYSTEMS_KEY[@]}" --key-command "cargo xwin --version" -- \
+		env CFLAGS="$(c_flags_for "$WINDOWS_TARGET")" XWIN_CROSS_COMPILER="$(xwin_compiler_for "$WINDOWS_TARGET")" \
+		cargo xwin clippy --workspace --all-targets --all-features --locked --color=never --target "$WINDOWS_TARGET" -- -D warnings
+	say SUCCESS "lint for Windows"
+else
+	say WARNING "the Windows build was not checked; install it with: cargo install --locked cargo-xwin, then: rustup target add $WINDOWS_TARGET"
+fi
+MACOS_TARGET=aarch64-apple-darwin
+if [[ "$(uname -s)" == Darwin ]]; then
+	say INFO "this machine is a Mac, so the lint above covers macOS"
+elif command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1 && target_installed "$MACOS_TARGET"; then
+	run_unless_passed macos "lint for macOS" "clippy found problems in the macOS build; the log above names them" \
+		"${OTHER_SYSTEMS_KEY[@]}" --key-command "zig version" -- \
+		cargo-zigbuild clippy --workspace --all-targets --all-features --locked --color=never --target "$MACOS_TARGET" -- -D warnings
+	say SUCCESS "lint for macOS"
+else
+	say WARNING "the macOS build was not checked; install it with: brew install zig && cargo install --locked cargo-zigbuild, then: rustup target add $MACOS_TARGET"
+fi
 if command -v cargo-nextest >/dev/null 2>&1; then
 	run_check "tests" "tests failed; run: cargo nextest run --workspace --all-features" \
 		cargo nextest run --workspace --all-features --locked --no-tests=warn --color=never
@@ -90,17 +122,19 @@ say SUCCESS "tests"
 if [[ $LIVE_TESTS -eq 0 ]]; then
 	say WARNING "OWNPG_SKIP_LIVE_TESTS=1, so the live database tests were skipped"
 fi
-run_check "doc tests" "doc tests failed; run: cargo test --workspace --all-features --doc" \
+run_unless_passed doctest "doc tests" "doc tests failed; run: cargo test --workspace --all-features --doc" \
+	--exclude "$NOT_READ_BY_RUST" --env RUSTFLAGS --env RUSTDOCFLAGS --key-command "rustc -V" -- \
 	cargo test --workspace --all-features --locked --doc
 say SUCCESS "doc tests"
-MSRV_TOOLCHAIN="$(rustup toolchain list 2>/dev/null | sed -n 's/^\(1\.89[^[:space:]]*\).*/\1/p' | head -1)"
-if [[ -n "$MSRV_TOOLCHAIN" ]]; then
-	run_check "msrv" "the declared minimum Rust version does not build; fix the code or raise rust-version" \
-		rustup run "$MSRV_TOOLCHAIN" cargo check --workspace --all-targets --all-features --locked --color=never
-	say SUCCESS "msrv"
-else
-	say WARNING "Rust 1.89 is not installed, so the MSRV check was skipped"
-fi
+STEP="msrv"
+MSRV="$(declared_rust_version Cargo.toml)"
+[[ -n "$MSRV" ]] || die "no rust-version in [workspace.package] of Cargo.toml"
+MSRV_TOOLCHAIN="$(installed_toolchain "$MSRV")"
+[[ -n "$MSRV_TOOLCHAIN" ]] ||
+	die "Rust $MSRV, the declared minimum, is not installed; run: rustup toolchain install $MSRV --profile minimal"
+run_check "msrv" "the declared minimum Rust version $MSRV does not build; fix the code or raise rust-version" \
+	rustup run "$MSRV_TOOLCHAIN" cargo check --workspace --all-targets --all-features --locked --color=never
+say SUCCESS "msrv"
 run_check "docs" "the docs do not build; run: RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --all-features --no-deps" \
 	env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 say SUCCESS "docs"
@@ -108,8 +142,9 @@ for tool in cargo-audit cargo-deny cargo-machete; do
 	command -v "$tool" >/dev/null 2>&1 ||
 		die "$tool is not installed; install it with: cargo install --locked $tool"
 done
-run_check "advisories" "cargo audit found an advisory; run: cargo audit --deny warnings" \
-	cargo audit --deny warnings --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
+mapfile -t ADVISORY_IGNORES < <(advisory_ignores)
+run_check "advisories" "cargo audit found an advisory; run: cargo audit --deny warnings ${ADVISORY_IGNORES[*]}" \
+	cargo audit --deny warnings "${ADVISORY_IGNORES[@]}"
 say SUCCESS "advisories"
 STEP="dependency policy"
 DENY_CODE=0
@@ -127,6 +162,9 @@ say SUCCESS "dependency policy"
 run_check "suppression dates" "a deny.toml suppression is past its recheck date" \
 	python3 scripts/tasks/check-suppressions.py
 say SUCCESS "suppression dates"
+run_check "minimum versions" "Cargo.toml allows an older dependency than the one that was tested" \
+	python3 scripts/tasks/check-minimum-versions.py
+say SUCCESS "minimum versions"
 run_check "no unused dependency" "cargo machete found an unused dependency; run: cargo machete" \
 	cargo machete
 say SUCCESS "no unused dependency"
@@ -150,7 +188,7 @@ run_check "shell script tests" "the bats suite failed; run: bats scripts/tests" 
 	bats scripts/tests
 say SUCCESS "shell script tests"
 
-hits=$(git ls-files -z -- crates scripts ':(top,glob)*.md' ':(exclude)**/LICENSE-*' |
+hits=$(project_files crates scripts ':(top,glob)*.md' ':(exclude)**/LICENSE-*' |
 	xargs -0 grep -niIE 'legacy|backward.compat|inspired by|based on|ported from|fork of' 2>/dev/null |
 	grep -v '^scripts/tasks/verify\.sh:' |
 	grep -v -i 'with_legacy_session_mode' || true)
@@ -162,7 +200,7 @@ say SUCCESS "no banned wording"
 
 word_checker="$HOME/.claude/scripts/check_banned_words.py"
 if [[ -f "$word_checker" ]]; then
-	mapfile -d '' -t markdown_files < <(git ls-files -z -- ':(top,glob)*.md')
+	mapfile -d '' -t markdown_files < <(project_files ':(top,glob)*.md')
 	run_check "AI-footprint wording" "AI-footprint wording found in a markdown file; run: python3 \$HOME/.claude/scripts/check_banned_words.py ${markdown_files[*]}" \
 		check_banned_words "$word_checker" "${markdown_files[@]}"
 	say SUCCESS "no AI-footprint wording"
@@ -171,26 +209,33 @@ else
 fi
 
 em_dash="$(printf '\342\200\224')"
-hits=$(git ls-files -z -- crates scripts ':(top,glob)*.md' | xargs -0 grep -lI -- "$em_dash" 2>/dev/null || true)
+hits=$(project_files crates scripts ':(top,glob)*.md' | xargs -0 grep -lI -- "$em_dash" 2>/dev/null || true)
 if [[ -n "$hits" ]]; then
 	printf '%s\n' "$hits"
 	die "an em dash was found"
 fi
 say SUCCESS "no em dash"
 
-hits=$(git ls-files -z -- ':(top,glob)*.md' | xargs -0 grep -nE '^\s*\|.*\|\s*$' 2>/dev/null || true)
+hits=$(project_files ':(top,glob)*.md' | xargs -0 grep -nE '^\s*\|.*\|\s*$' 2>/dev/null || true)
 if [[ -n "$hits" ]]; then
 	printf '%s\n' "$hits"
 	die "a markdown table was found"
 fi
 say SUCCESS "no markdown table"
 
-hits=$(git ls-files -z -- '*.rs' | rust_comment_lines)
+hits=$(orphaned_snapshots)
+if [[ -n "$hits" ]]; then
+	printf '%s\n' "$hits"
+	die "a snapshot file belongs to no test; remove it, or correct the name in the test"
+fi
+say SUCCESS "no orphaned snapshot"
+
+hits=$(project_files '*.rs' | rust_comment_lines)
 if [[ -n "$hits" ]]; then
 	printf '%s\n' "$hits"
 	die "a code comment was found in Rust source"
 fi
-hits=$(git ls-files -z -- 'scripts/tasks/*.sh' '.githooks/*' '*.toml' '*.yml' '*.yaml' ':(glob).github/**/*.yml' Dockerfile |
+hits=$(project_files 'scripts/tasks/*.sh' '.githooks/*' '*.toml' '*.yml' '*.yaml' ':(glob).github/**/*.yml' Dockerfile |
 	hash_comment_lines)
 if [[ -n "$hits" ]]; then
 	printf '%s\n' "$hits"
@@ -206,12 +251,16 @@ run_check "secret scan (history)" "a credential pattern is in the commit history
 say SUCCESS "secret scan (history)"
 
 if command -v cargo-llvm-cov >/dev/null 2>&1; then
+	COVERAGE_KEY=(--exclude "$NOT_READ_BY_RUST" --max-age-days 1 --env RUSTFLAGS --env OWNPG_TEST_DSN --env OWNPG_TEST_PG_BINDIR
+		--key-command "rustc -V" --key-command "cargo llvm-cov --version" --key-command "pg_dump --version || true")
 	if [[ $LIVE_TESTS -eq 1 ]]; then
-		run_check "coverage" "line coverage is below the 80 percent floor; add a test for the changed code" \
+		run_unless_passed coverage "coverage" "a test failed in the coverage run, as the log above names, or line coverage is below the 80 percent floor" \
+			"${COVERAGE_KEY[@]}" -- \
 			cargo llvm-cov --workspace --all-features --locked --fail-under-lines 80 --summary-only
 		say SUCCESS "coverage"
 	else
-		run_check "coverage" "the coverage run failed" \
+		run_unless_passed coverage "coverage" "the coverage run failed" \
+			"${COVERAGE_KEY[@]}" -- \
 			cargo llvm-cov --workspace --all-features --locked --summary-only
 		say WARNING "the live tests were skipped, so the 80 percent floor was reported, not enforced; run the gate with OWNPG_TEST_DSN set to enforce it"
 	fi

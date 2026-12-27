@@ -15,7 +15,7 @@ use crate::notices::{Problem, RunningCall, StoredNotices};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const HEALTH_DESCRIPTION: &str = "Summarize the health of the connected server and database: connection use against max_connections, the buffer cache hit ratio, the transaction ID age of the database against autovacuum_freeze_max_age, the longest running transaction, sessions idle in a transaction, invalid and unused indexes in the schema of the call, estimated bloat in the schema of the call, replication lag and inactive slots, and the database size. Each check carries a status of ok, warning, or critical with the measured value and a short explanation. Checks are listed in that fixed order.";
+const HEALTH_DESCRIPTION: &str = "Summarize the health of the connected server and database: connection use against max_connections, the buffer cache hit ratio, the transaction ID age of the database against autovacuum_freeze_max_age, the longest running transaction, sessions idle in a transaction, invalid and unused indexes in the schema of the call, estimated bloat in the schema of the call, replication lag and inactive slots, and the database size. Each check carries a status of ok, warning, critical, or unknown with the measured value and a short explanation. Without pg_read_all_stats PostgreSQL shows a role its own sessions only: a check that needs the others is then unknown, or a warning at least as bad as what is seen, and names the GRANT. A standby that replayed all it received is ok, however long ago the last transaction came. Checks are listed in that fixed order.";
 
 const DOCTOR_DESCRIPTION: &str = "Report how this server is connected and configured: the target and transport, TLS state, server version, connected role and its attributes, database, schema, access mode, loaded tool groups, each setting of OwnPG that is not on its default with where it comes from, the audit log path and a warning when an entry could not be written, problems: what fails, was damaged, lost, or cut off, and what works again, each with its code, level, effect, count, first and last time, who can fix it, and the remedy, open cursor handles, the feature map for this server version, and the absolute path and version of each PostgreSQL host program (pg_dump, pg_dumpall, pg_restore, pg_basebackup, pg_upgrade) or that it was not found. Secrets are never included. It answers from memory while the database is away. Problem codes: alert_rules.unreadable, audit_log.gone, audit_log.unwritten, audit_log.upkeep, backup.due, backup.empty, backup.folder_unreadable, backup_policy.damaged, caller_policy.unknown_tool, caller_policy.unreadable, database.unreachable, files.left_behind, http.unaccepted, internal.error, key_set.unreachable, lock.caller_gone, lock.lost, log_file.unwritten, login.warned, masking_rules.unreadable, metrics.unsent, problems.damaged, problems.unwritten, program.replaced, run_once.damaged, run_once.unwritten, saved_tables.old_form, server.start_failed, sessions.unreleased, settings.access_ignored, settings.ignored, settings.updated, shutdown.unfinished, skill.not_installed, ssh.host_key_unrecorded, token_list.line_ignored, token_list.unreadable, traces.unsent, work.interrupted.";
 
@@ -27,6 +27,7 @@ pub struct NoArgs {}
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Ok,
+    Unknown,
     Warning,
     Critical,
 }
@@ -36,8 +37,18 @@ impl Status {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Unknown => "unknown",
             Self::Warning => "warning",
             Self::Critical => "critical",
+        }
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Unknown => 1,
+            Self::Warning => 2,
+            Self::Critical => 3,
         }
     }
 }
@@ -48,6 +59,26 @@ pub struct Check {
     pub status: Status,
     pub measured: String,
     pub detail: String,
+}
+
+impl Check {
+    fn limited_to_what_is_seen(self, hidden: Option<&str>) -> Self {
+        let Some(hidden) = hidden else {
+            return self;
+        };
+        if self.status == Status::Ok {
+            return Self {
+                name: self.name,
+                status: Status::Unknown,
+                measured: "unknown".to_owned(),
+                detail: hidden.to_owned(),
+            };
+        }
+        Self {
+            detail: format!("{}. It can be more: {hidden}", self.detail),
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -62,15 +93,11 @@ pub struct HealthReport {
 }
 
 fn worst(checks: &[Check]) -> Status {
-    let mut status = Status::Ok;
-    for check in checks {
-        status = match (status, check.status) {
-            (_, Status::Critical) | (Status::Critical, _) => Status::Critical,
-            (_, Status::Warning) | (Status::Warning, _) => Status::Warning,
-            (Status::Ok, Status::Ok) => Status::Ok,
-        };
-    }
-    status
+    checks
+        .iter()
+        .map(|check| check.status)
+        .max_by_key(|status| status.rank())
+        .unwrap_or(Status::Ok)
 }
 
 pub async fn public_schema_grants_create(engine: &Engine) -> Result<bool> {
@@ -91,18 +118,21 @@ pub async fn public_schema_grants_create(engine: &Engine) -> Result<bool> {
 pub async fn health_report(engine: &Engine) -> Result<HealthReport> {
     let details = engine.details();
     let scoped = engine.settings().schema.value.clone();
+    let hidden = monitoring::hidden_statistics(engine).await?;
+    let hidden = hidden.as_deref();
     let mut checks = Vec::new();
-    push(&mut checks, check_connections(engine).await?);
+    push(&mut checks, check_connections(engine, hidden).await?);
     push(&mut checks, check_cache_hit(engine).await?);
     push(&mut checks, check_xid_age(engine).await?);
     for check in checks_transactions(engine).await? {
-        checks.push(check);
+        checks.push(check.limited_to_what_is_seen(hidden));
     }
     push(&mut checks, check_invalid_indexes(engine, &scoped).await?);
     push(&mut checks, check_unused_indexes(engine, &scoped).await?);
     push(&mut checks, check_bloat(engine, &scoped).await?);
-    push(&mut checks, check_replication(engine).await?);
+    push(&mut checks, check_replication(engine, hidden).await?);
     push(&mut checks, check_database_size(engine).await?);
+    push(&mut checks, check_waiting_approvals(engine).await?);
 
     Ok(HealthReport {
         server_warning: engine.features().version_warning(&details.server_version),
@@ -120,7 +150,7 @@ fn push(checks: &mut Vec<Check>, check: Option<Check>) {
     }
 }
 
-async fn check_connections(engine: &Engine) -> Result<Option<Check>> {
+async fn check_connections(engine: &Engine, hidden: Option<&str>) -> Result<Option<Check>> {
     let rows = engine
         .catalog_rows(
             "SELECT (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend')::int8, pg_catalog.current_setting('max_connections')::int8, pg_catalog.current_setting('superuser_reserved_connections')::int8",
@@ -142,14 +172,15 @@ async fn check_connections(engine: &Engine) -> Result<Option<Check>> {
     } else {
         Status::Ok
     };
-    Ok(Some(Check {
+    let check = Check {
         name: "connections".to_owned(),
         status,
         measured: format!("{used} of {usable}"),
         detail: format!(
             "{used} client backends against max_connections {max} minus {reserved} reserved"
         ),
-    }))
+    };
+    Ok(Some(check.limited_to_what_is_seen(hidden)))
 }
 
 async fn check_cache_hit(engine: &Engine) -> Result<Option<Check>> {
@@ -260,10 +291,7 @@ async fn checks_transactions(engine: &Engine) -> Result<Vec<Check>> {
 
 async fn check_invalid_indexes(engine: &Engine, scoped: &str) -> Result<Option<Check>> {
     let rows = engine
-        .catalog_rows(
-            "SELECT count(*)::int8 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT i.indisvalid AND n.nspname = $1",
-            &[&scoped],
-        )
+        .catalog_rows(&monitoring::invalid_index_count_sql(scoped), &[])
         .await?;
     let Some(row) = rows.first() else {
         return Ok(None);
@@ -278,7 +306,7 @@ async fn check_invalid_indexes(engine: &Engine, scoped: &str) -> Result<Option<C
         },
         measured: invalid.to_string(),
         detail: format!(
-            "indexes in schema {scoped} left invalid by a failed concurrent build; reindex or drop them"
+            "indexes in schema {scoped} that a concurrent build left invalid, without those that are built now; pg_indexes_health says for each whether to rebuild it or to drop it"
         ),
     }))
 }
@@ -355,61 +383,129 @@ async fn check_bloat(engine: &Engine, scoped: &str) -> Result<Option<Check>> {
     }))
 }
 
-async fn check_replication(engine: &Engine) -> Result<Option<Check>> {
-    let rows = engine
-        .catalog_rows(
-            "SELECT pg_catalog.pg_is_in_recovery(), (CASE WHEN pg_catalog.pg_is_in_recovery() THEN COALESCE(pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_last_wal_receive_lsn(), pg_catalog.pg_last_wal_replay_lsn()), 0) ELSE 0 END)::int8, (CASE WHEN pg_catalog.pg_is_in_recovery() THEN COALESCE(EXTRACT(EPOCH FROM pg_catalog.now() - pg_catalog.pg_last_xact_replay_timestamp()), 0) ELSE 0 END)::float8, (SELECT count(*) FROM pg_catalog.pg_stat_replication)::int8, (SELECT COALESCE(max(pg_catalog.pg_wal_lsn_diff(sent_lsn, replay_lsn)), 0) FROM pg_catalog.pg_stat_replication)::int8, (SELECT count(*) FROM pg_catalog.pg_replication_slots WHERE NOT active)::int8, (SELECT COALESCE(max(CASE WHEN pg_catalog.pg_is_in_recovery() THEN 0 ELSE pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn) END), 0) FROM pg_catalog.pg_replication_slots WHERE NOT active)::int8",
-            &[],
+const REPLICATION_SQL: &str = "SELECT pg_catalog.pg_is_in_recovery(), \
+     (CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_last_wal_receive_lsn(), pg_catalog.pg_last_wal_replay_lsn()) END)::int8, \
+     (CASE WHEN pg_catalog.pg_is_in_recovery() THEN COALESCE(EXTRACT(EPOCH FROM pg_catalog.now() - pg_catalog.pg_last_xact_replay_timestamp()), 0) ELSE 0 END)::float8, \
+     (SELECT count(*) FROM pg_catalog.pg_stat_replication)::int8, \
+     (SELECT COALESCE(max(pg_catalog.pg_wal_lsn_diff(sent_lsn, replay_lsn)), 0) FROM pg_catalog.pg_stat_replication)::int8, \
+     (SELECT count(*) FROM pg_catalog.pg_replication_slots WHERE NOT active)::int8, \
+     (SELECT COALESCE(max(CASE WHEN pg_catalog.pg_is_in_recovery() THEN 0 ELSE pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn) END), 0) FROM pg_catalog.pg_replication_slots WHERE NOT active)::int8, \
+     EXISTS (SELECT 1 FROM pg_catalog.pg_stat_wal_receiver)";
+const WARN_WAL_BYTES: i64 = 64 * 1024 * 1024;
+const CRITICAL_WAL_BYTES: i64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StandbyFacts {
+    has_receiver: bool,
+    unreplayed_bytes: Option<i64>,
+    replay_age_seconds: f64,
+}
+
+fn standby_state(facts: StandbyFacts) -> (Status, String, String) {
+    let StandbyFacts {
+        has_receiver,
+        unreplayed_bytes,
+        replay_age_seconds: age,
+    } = facts;
+    let behind = unreplayed_bytes.unwrap_or(0).max(0);
+    let is_old = |seconds: f64| age >= seconds;
+    if !has_receiver && unreplayed_bytes.is_none() {
+        return (
+            Status::Warning,
+            "standby, no WAL receiver".to_owned(),
+            format!(
+                "this server is a standby and received no WAL from a primary since its start; one that is fed from an archive works like this, and any other needs `primary_conninfo` and a primary that answers. The last replayed transaction is {age:.0} s old"
+            ),
+        );
+    }
+    if !has_receiver {
+        return (
+            if is_old(300.0) {
+                Status::Critical
+            } else {
+                Status::Warning
+            },
+            "standby, no WAL receiver".to_owned(),
+            format!(
+                "this server is a standby and lost its primary: no WAL receiver runs, so nothing new arrives. The log of this server names the cause. {behind} bytes are received and not replayed, and the last replayed transaction is {age:.0} s old"
+            ),
+        );
+    }
+    let is_behind = behind > 0;
+    let status = if behind >= CRITICAL_WAL_BYTES || (is_behind && is_old(300.0)) {
+        Status::Critical
+    } else if behind >= WARN_WAL_BYTES || (is_behind && is_old(60.0)) {
+        Status::Warning
+    } else {
+        Status::Ok
+    };
+    let detail = if is_behind {
+        format!(
+            "this server is a standby; {behind} bytes received but not replayed, last replayed transaction {age:.0} s ago"
         )
-        .await?;
+    } else {
+        format!(
+            "this server is a standby and replayed all that it received; the last transaction came {age:.0} s ago"
+        )
+    };
+    (status, format!("standby, {behind} bytes behind"), detail)
+}
+
+async fn check_replication(engine: &Engine, hidden: Option<&str>) -> Result<Option<Check>> {
+    let rows = engine.catalog_rows(REPLICATION_SQL, &[]).await?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };
     let is_in_recovery: bool = catalog::read_column(row, 0)?;
-    let replay_lag: i64 = catalog::read_column(row, 1)?;
-    let replay_age: f64 = catalog::read_column(row, 2)?;
+    if is_in_recovery {
+        let (status, measured, detail) = standby_state(StandbyFacts {
+            unreplayed_bytes: catalog::read_column(row, 1)?,
+            replay_age_seconds: catalog::read_column(row, 2)?,
+            has_receiver: catalog::read_column(row, 7)?,
+        });
+        return Ok(Some(Check {
+            name: "replication".to_owned(),
+            status,
+            measured,
+            detail,
+        }));
+    }
     let standbys: i64 = catalog::read_column(row, 3)?;
     let standby_lag: i64 = catalog::read_column(row, 4)?;
     let inactive_slots: i64 = catalog::read_column(row, 5)?;
     let kept_wal_bytes: i64 = catalog::read_column(row, 6)?;
-    const WARN_BYTES: i64 = 64 * 1024 * 1024;
-    const CRITICAL_BYTES: i64 = 1024 * 1024 * 1024;
-    let (status, value, detail) = if is_in_recovery {
-        let status = if replay_lag >= CRITICAL_BYTES || replay_age >= 300.0 {
-            Status::Critical
-        } else if replay_lag >= WARN_BYTES || replay_age >= 60.0 {
-            Status::Warning
-        } else {
-            Status::Ok
-        };
-        (
-            status,
-            format!("standby, {replay_lag} bytes behind"),
-            format!(
-                "this server is a standby; {replay_lag} bytes received but not replayed, last replayed transaction {replay_age:.0} s ago"
-            ),
-        )
+    let status = if standby_lag >= CRITICAL_WAL_BYTES || kept_wal_bytes >= CRITICAL_WAL_BYTES {
+        Status::Critical
+    } else if inactive_slots > 0 || standby_lag >= WARN_WAL_BYTES {
+        Status::Warning
     } else {
-        let status = if standby_lag >= CRITICAL_BYTES || kept_wal_bytes >= CRITICAL_BYTES {
-            Status::Critical
-        } else if inactive_slots > 0 || standby_lag >= WARN_BYTES {
-            Status::Warning
-        } else {
-            Status::Ok
-        };
-        (
-            status,
-            format!("primary, {standbys} standbys"),
-            format!(
-                "{standbys} connected standbys with at most {standby_lag} bytes sent but not replayed; {inactive_slots} inactive replication slots holding {kept_wal_bytes} bytes of WAL; pg_replication lists each one"
-            ),
-        )
+        Status::Ok
     };
-    Ok(Some(Check {
+    let check = Check {
         name: "replication".to_owned(),
         status,
-        measured: value,
-        detail,
+        measured: format!("primary, {standbys} standbys"),
+        detail: format!(
+            "{standbys} connected standbys with at most {standby_lag} bytes sent but not replayed; {inactive_slots} inactive replication slots holding {kept_wal_bytes} bytes of WAL; pg_replication lists each one"
+        ),
+    };
+    Ok(Some(
+        check.limited_to_what_is_seen(hidden.filter(|_| standbys > 0)),
+    ))
+}
+
+async fn check_waiting_approvals(engine: &Engine) -> Result<Option<Check>> {
+    if !engine.settings().require_migration_approval.value {
+        return Ok(None);
+    }
+    let waiting = super::approvals::requests_waiting(engine).await?;
+    Ok(waiting.map(|(count, longest)| Check {
+        name: "waiting_approvals".to_owned(),
+        status: Status::Warning,
+        measured: count.to_string(),
+        detail: format!(
+            "{count} approval request(s) wait for a decision, the oldest for {longest}; pg_approval with operation list shows them"
+        ),
     }))
 }
 
@@ -554,8 +650,8 @@ pub async fn doctor_report(
         .collect();
     let tls = match (&details.tls, details.is_tls_used) {
         (None, _) => "not applicable (socket)".to_owned(),
-        (Some(plan), Some(true)) => format!("encrypted, {}", plan.describe()),
-        (Some(plan), _) => format!("not encrypted, {}", plan.describe()),
+        (Some(plan), true) => format!("encrypted, {}", plan.describe()),
+        (Some(_), false) => "not encrypted".to_owned(),
     };
     Ok(DoctorReport {
         target: details.target.clone(),
@@ -868,6 +964,63 @@ mod tests {
             ),
             "{degraded}"
         );
+    }
+
+    #[test]
+    fn a_role_that_sees_its_own_sessions_only_never_reads_ok() {
+        let hidden = Some("the role sees its own sessions only");
+        let seen = |status: Status| check(status).limited_to_what_is_seen(hidden);
+        assert_eq!(seen(Status::Ok).status, Status::Unknown);
+        assert!(seen(Status::Ok).detail.contains("own sessions only"));
+        for status in [Status::Warning, Status::Critical] {
+            let told = seen(status);
+            assert_eq!(told.status, status, "what is seen is true");
+            assert!(told.detail.contains("own sessions only"));
+        }
+        assert_eq!(
+            check(Status::Ok).limited_to_what_is_seen(None),
+            check(Status::Ok)
+        );
+        assert_eq!(
+            worst(&[check(Status::Ok), check(Status::Unknown)]),
+            Status::Unknown
+        );
+        assert_eq!(
+            worst(&[check(Status::Warning), check(Status::Unknown)]),
+            Status::Warning
+        );
+    }
+
+    #[test]
+    fn a_standby_is_judged_by_what_it_has_not_replayed() {
+        for has_receiver in [true, false] {
+            for unreplayed_bytes in [
+                None,
+                Some(0),
+                Some(1),
+                Some(WARN_WAL_BYTES),
+                Some(CRITICAL_WAL_BYTES),
+            ] {
+                for replay_age_seconds in [0.0, 60.0, 300.0, 90_000.0] {
+                    let facts = StandbyFacts {
+                        has_receiver,
+                        unreplayed_bytes,
+                        replay_age_seconds,
+                    };
+                    let (status, measured, detail) = standby_state(facts);
+                    let behind = unreplayed_bytes.unwrap_or(0);
+                    if !has_receiver {
+                        assert!(measured.contains("no WAL receiver"), "{facts:?}");
+                        assert_ne!(status, Status::Ok, "{facts:?}");
+                    } else if behind == 0 {
+                        assert_eq!(status, Status::Ok, "an idle primary: {facts:?}");
+                    } else if replay_age_seconds >= 300.0 || behind >= CRITICAL_WAL_BYTES {
+                        assert_eq!(status, Status::Critical, "{facts:?}");
+                    }
+                    assert!(!detail.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

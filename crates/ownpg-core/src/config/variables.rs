@@ -126,14 +126,23 @@ const SCRIPT_PREFIXES: [&str; 7] = [
 const BUNDLE_VARIABLE: &str = "OWNPG_BUNDLE";
 const OPTIONAL_IN_THE_BUNDLE: [&str; 2] = ["OWNPG_SCHEMA", "OWNPG_TOOLS"];
 
-const SCRIPT_VARIABLES: [&str; 8] = [
+const SCRIPT_VARIABLES: [&str; 17] = [
     "OWNPG_ALLOW_PARTIAL",
     "OWNPG_BASH_REEXEC",
     "OWNPG_CODESIGN_IDENTITY",
+    "OWNPG_DISABLE_UPDATE",
+    "OWNPG_DOWNLOAD_URL",
+    "OWNPG_GITHUB_TOKEN",
     "OWNPG_HOMEBREW_TAP",
+    "OWNPG_INSTALLER_GHE_BASE_URL",
+    "OWNPG_INSTALLER_GITHUB_BASE_URL",
     "OWNPG_INSTALL_DIR",
+    "OWNPG_NO_MODIFY_PATH",
+    "OWNPG_PRINT_QUIET",
+    "OWNPG_PRINT_VERBOSE",
     "OWNPG_PROTOCOL_VERSION",
     "OWNPG_STALE_DAYS",
+    "OWNPG_UNMANAGED_INSTALL",
     "OWNPG_VERSION",
 ];
 
@@ -272,6 +281,56 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].message.contains("OWNPG_MODE"));
         assert_eq!(unknown_variables(&bundle), Vec::new());
+    }
+
+    #[test]
+    fn every_name_that_the_installers_read_is_known() {
+        for name in [
+            "OWNPG_DISABLE_UPDATE",
+            "OWNPG_DOWNLOAD_URL",
+            "OWNPG_GITHUB_TOKEN",
+            "OWNPG_INSTALLER_GHE_BASE_URL",
+            "OWNPG_INSTALLER_GITHUB_BASE_URL",
+            "OWNPG_INSTALL_DIR",
+            "OWNPG_NO_MODIFY_PATH",
+            "OWNPG_PRINT_QUIET",
+            "OWNPG_PRINT_VERBOSE",
+            "OWNPG_UNMANAGED_INSTALL",
+        ] {
+            let env = Environment::default().with_var(name, "x");
+            assert_eq!(unknown_variables(&env), Vec::new(), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_variable_that_the_documents_tell_people_to_set_is_known() {
+        const MISSPELT_ON_PURPOSE: [&str; 2] = ["OWNPG_MOD", "OWNPG_READ_ONLY"];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut documents = vec![root.join("README.md")];
+        documents.extend(
+            std::fs::read_dir(root.join("docs"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|found| found.path())
+                .filter(|path| path.extension().is_some_and(|kind| kind == "md")),
+        );
+        for document in documents {
+            let Ok(text) = std::fs::read_to_string(&document) else {
+                continue;
+            };
+            for (start, _) in text.match_indices(PREFIX) {
+                let name: String = text[start..]
+                    .chars()
+                    .take_while(|letter| letter.is_ascii_alphanumeric() || *letter == '_')
+                    .collect();
+                assert!(
+                    name == PREFIX || is_known(&name) || MISSPELT_ON_PURPOSE.contains(&&*name),
+                    "{} names {name}",
+                    document.display()
+                );
+            }
+        }
     }
 
     #[test]

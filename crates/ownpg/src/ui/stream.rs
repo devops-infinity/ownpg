@@ -44,12 +44,15 @@ pub(crate) fn choose_color(
 ) -> ColorChoice {
     let is_set = |name: &str| variable(name).is_some_and(|setting| !setting.is_empty());
     let is_forced = is_set("CLICOLOR_FORCE") && variable("CLICOLOR_FORCE").as_deref() != Some("0");
+    let is_refused = variable("CLICOLOR").as_deref() == Some("0");
+    let is_dumb =
+        variable("TERM").as_deref() == Some("dumb") || (!cfg!(windows) && !is_set("TERM"));
     match requested {
         ColorWhen::Always => ColorChoice::Always,
         ColorWhen::Never => ColorChoice::Never,
         ColorWhen::Auto if is_set("NO_COLOR") => ColorChoice::Never,
         ColorWhen::Auto if is_forced => ColorChoice::Always,
-        ColorWhen::Auto if variable("TERM").as_deref() == Some("dumb") => ColorChoice::Never,
+        ColorWhen::Auto if is_refused || is_dumb => ColorChoice::Never,
         ColorWhen::Auto => ColorChoice::Auto,
     }
 }

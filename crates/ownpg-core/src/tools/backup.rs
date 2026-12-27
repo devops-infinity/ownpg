@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
@@ -13,13 +13,14 @@ use crate::render::append_indented_lines;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const LIST_DESCRIPTION: &str = "List the backups in the configured output_dir with their kind, size, age, and what OwnPG put into them, newest first, and, with a stored backup policy, say when the newest one is older than the policy allows. It reads the directory only and changes nothing. Use it to see which files pg_restore and pg_recovery can start from.";
+const LIST_DESCRIPTION: &str = "List the backups in the configured output_dir with their kind, size, age, and what OwnPG put into them, newest first, and, with a stored backup policy, say when the newest one is older than the policy allows. taken_seconds_ago counts from the time in the name of a backup that OwnPG took, from the start that a base backup notes, and else from the time of the file; modified_seconds_ago is always the time of the file. rehearsal is the last result of pg_restore_rehearsal for that file. It reads the directory only and changes nothing. Use it to see which files pg_restore and pg_recovery can start from.";
 
-const CHECK_DESCRIPTION: &str = "Check that a backup file or directory inside output_dir is a readable archive and report what it holds: the object count by type for a pg_restore archive, the file count and size for a directory-format archive or a physical base backup. It reads the archive with pg_restore --list and changes nothing. A plain SQL dump cannot be listed and is reported as unreadable by this check; pg_restore with new_database brings it back. This proves the archive is readable, not that a restore succeeds.";
+const CHECK_DESCRIPTION: &str = "Check that a backup file or directory inside output_dir can be read and report what it is: the object count by type for a pg_restore archive, which it reads with pg_restore --list, and the file count and size for a physical base backup, as files or in the tar format. A plain SQL dump and a dump of the roles are no archives: readable then says whether the file has its end mark, and detail names what brings it back. A compressed file has to be unpacked first. It changes nothing. This proves that the file can be read, not that a restore succeeds; pg_restore_rehearsal proves that.";
 
 const LIST_CAP: usize = 200;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 const STDERR_TAIL: usize = 12;
+const SHORT_LIST_BYTES: usize = 4 * 1_024 * 1_024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct BackupEntry {
@@ -29,13 +30,42 @@ pub struct BackupEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holds: Option<String>,
     pub size_bytes: u64,
+    pub taken_seconds_ago: u64,
     pub modified_seconds_ago: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rehearsal: Option<RehearsalResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RehearsalResult {
+    pub file: String,
+    pub is_restored: bool,
+    pub seconds_ago: u64,
+}
+
+impl RehearsalResult {
+    pub(super) fn shown(&self) -> String {
+        format!(
+            "{} {} s ago",
+            if self.is_restored {
+                "restored in a rehearsal"
+            } else {
+                "not restored by a rehearsal"
+            },
+            self.seconds_ago
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct BackupListing {
     pub directory: String,
     pub backup_entries: Vec<BackupEntry>,
+    pub backup_count: u64,
+    #[serde(skip)]
+    pub uncounted_backups: u64,
+    #[serde(skip)]
+    pub last_rehearsal: Option<RehearsalResult>,
     pub total_bytes: u64,
     pub newest_seconds_ago: Option<u64>,
     pub truncated: bool,
@@ -45,22 +75,25 @@ pub struct BackupListing {
 impl BackupListing {
     fn render(&self) -> String {
         let mut text = format!(
-            "{UNTRUSTED_NOTICE}\n{}\n{} backup item(s), {} bytes\n",
-            self.directory,
-            self.backup_entries.len(),
-            self.total_bytes
+            "{UNTRUSTED_NOTICE}\n{}\n{} backup(s), {} bytes in the folder\n",
+            self.directory, self.backup_count, self.total_bytes
         );
         for backup_entry in &self.backup_entries {
             text.push_str(&format!(
-                "{}  {}  {} bytes  {} s ago{}\n",
+                "{}  {}  {} bytes  {} s ago{}{}\n",
                 backup_entry.kind,
                 backup_entry.name,
                 backup_entry.size_bytes,
-                backup_entry.modified_seconds_ago,
+                backup_entry.taken_seconds_ago,
                 backup_entry
                     .holds
                     .as_ref()
                     .map(|holds| format!("  {holds}"))
+                    .unwrap_or_default(),
+                backup_entry
+                    .rehearsal
+                    .as_ref()
+                    .map(|rehearsal| format!("  {}", rehearsal.shown()))
                     .unwrap_or_default()
             ));
         }
@@ -147,37 +180,138 @@ fn recursive_size(path: &Path, depth: u32, unread: &mut usize) -> u64 {
     total_bytes
 }
 
-fn age_seconds(modified_at: Option<std::time::SystemTime>) -> u64 {
+fn age_seconds(modified_at: Option<SystemTime>) -> u64 {
     modified_at
         .and_then(|stamp| stamp.elapsed().ok())
         .map_or(0, |age| age.as_secs())
 }
 
-const SQL_DUMP_START: &[u8] = b"-- PostgreSQL database dump\n";
 const PEEK_BYTES: u64 = 512;
+const END_PEEK_BYTES: u64 = 4_096;
+const ONE_DAY: Duration = Duration::from_secs(86_400);
 
-fn holds_a_cluster(path: &Path) -> bool {
-    is_physical_backup(path)
-        || ["base.tar", "base.tar.gz", "base.tar.lz4", "base.tar.zst"]
-            .iter()
-            .any(|name| path.join(name).is_file())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileForm {
+    Archive,
+    PlainDump,
+    ClusterDump,
+    Packed(&'static str),
+}
+
+const FILE_STARTS: [(&[u8], FileForm); 5] = [
+    (b"PGDMP", FileForm::Archive),
+    (b"toc.dat", FileForm::Archive),
+    (&[0x1f, 0x8b], FileForm::Packed("gzip")),
+    (&[0x04, 0x22, 0x4d, 0x18], FileForm::Packed("lz4")),
+    (&[0x28, 0xb5, 0x2f, 0xfd], FileForm::Packed("zstd")),
+];
+const SQL_STARTS: [(&[u8], FileForm); 2] = [
+    (b"-- PostgreSQL database dump\n", FileForm::PlainDump),
+    (
+        b"-- PostgreSQL database cluster dump\n",
+        FileForm::ClusterDump,
+    ),
+];
+const PLAIN_DUMP_END: &[u8] = b"-- PostgreSQL database dump complete";
+const CLUSTER_DUMP_END: &[u8] = b"-- PostgreSQL database cluster dump complete";
+
+fn holds_bytes(text: &[u8], part: &[u8]) -> bool {
+    text.windows(part.len()).any(|window| window == part)
+}
+
+fn form_of(first_bytes: &[u8]) -> Option<FileForm> {
+    let by_start = FILE_STARTS
+        .iter()
+        .find(|(start, _)| first_bytes.starts_with(start));
+    by_start
+        .or_else(|| {
+            SQL_STARTS
+                .iter()
+                .find(|(start, _)| holds_bytes(first_bytes, start))
+        })
+        .map(|(_, form)| *form)
+}
+
+fn form_of_the_file(path: &Path) -> Option<FileForm> {
+    use std::io::Read as _;
+    let mut first_bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(PEEK_BYTES).read_to_end(&mut first_bytes))
+        .ok()?;
+    form_of(&first_bytes)
+}
+
+fn has_end_mark(path: &Path, size_bytes: u64, mark: &[u8]) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut last_bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        file.seek(SeekFrom::Start(size_bytes.saturating_sub(END_PEEK_BYTES)))?;
+        file.read_to_end(&mut last_bytes)
+    });
+    read.is_ok() && holds_bytes(&last_bytes, mark)
+}
+
+fn is_tar_of_a_cluster(path: &Path) -> bool {
+    ["base.tar", "base.tar.gz", "base.tar.lz4", "base.tar.zst"]
+        .iter()
+        .any(|name| path.join(name).is_file())
+}
+
+pub(super) fn holds_a_cluster(path: &Path) -> bool {
+    is_physical_backup(path) || is_tar_of_a_cluster(path)
 }
 
 fn holds_a_backup(path: &Path, is_directory: bool) -> bool {
-    use std::io::Read as _;
     if is_directory {
         return path.join("toc.dat").is_file() || holds_a_cluster(path);
     }
-    let mut first_bytes = Vec::new();
-    let read = std::fs::File::open(path)
-        .and_then(|file| file.take(PEEK_BYTES).read_to_end(&mut first_bytes));
-    read.is_ok()
-        && (first_bytes.starts_with(b"PGDMP")
-            || first_bytes.starts_with(b"toc.dat")
-            || first_bytes.starts_with(&[0x1f, 0x8b])
-            || first_bytes
-                .windows(SQL_DUMP_START.len())
-                .any(|window| window == SQL_DUMP_START))
+    matches!(
+        form_of_the_file(path),
+        Some(FileForm::Archive | FileForm::PlainDump | FileForm::Packed(_))
+    )
+}
+
+fn start_of_a_base_backup(label: &str) -> Option<(SystemTime, bool)> {
+    let start = label
+        .lines()
+        .find_map(|line| line.strip_prefix("START TIME: "))?
+        .trim();
+    if let Some(at) = super::point_in_time::parsed_time(start) {
+        return Some((at.into(), true));
+    }
+    let (moment, _) = start.rsplit_once(' ')?;
+    super::point_in_time::parsed_time(moment).map(|at| (at.into(), false))
+}
+
+fn taken_at(path: &Path, name: &str, changed_at: Option<SystemTime>) -> Option<SystemTime> {
+    let now = SystemTime::now();
+    let named = super::backup_lifecycle::backup_epoch(name)
+        .and_then(|nanoseconds| u64::try_from(nanoseconds).ok())
+        .and_then(|nanoseconds| {
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(nanoseconds))
+        })
+        .filter(|at| *at <= now);
+    if named.is_some() {
+        return named;
+    }
+    let label = std::fs::read_to_string(path.join("backup_label")).ok();
+    match label.as_deref().and_then(start_of_a_base_backup) {
+        Some((at, true)) if at <= now => Some(at),
+        Some((at, false))
+            if changed_at.is_none_or(|changed_at| {
+                changed_at
+                    .duration_since(at)
+                    .is_ok_and(|later| later > ONE_DAY)
+            }) =>
+        {
+            Some(at)
+        }
+        _ => changed_at,
+    }
+}
+
+pub(crate) fn is_due(newest_seconds_ago: Option<u64>, due_after_seconds: u64) -> bool {
+    newest_seconds_ago.is_none_or(|age| age >= due_after_seconds)
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +319,101 @@ pub(crate) struct Wanted {
     pub(crate) scope: Scope,
     pub(crate) takes_foreign_files: bool,
     pub(crate) due_after_seconds: u64,
+}
+
+struct Found {
+    backup_entry: BackupEntry,
+    is_wanted: bool,
+}
+
+fn look_at(
+    path: &Path,
+    name: String,
+    metadata: &std::fs::Metadata,
+    wanted: Option<&Wanted>,
+    unread: &mut usize,
+) -> Found {
+    let is_directory = metadata.is_dir();
+    let is_backup = holds_a_backup(path, is_directory);
+    let contents = backup_contents::read(path);
+    let is_wanted = wanted.is_none_or(|wanted| match &contents {
+        Some(contents) => contents.answers(&wanted.scope),
+        None if holds_a_cluster(path) => wanted
+            .scope
+            .may_be_of(super::backup_place::identity_of_a_base_backup(path).as_deref()),
+        None => wanted.takes_foreign_files && !name.starts_with(backup_contents::BACKUP_PREFIX),
+    });
+    let holds = contents.map(|contents| {
+        let is_of_another = wanted.is_some_and(|wanted| {
+            !wanted
+                .scope
+                .may_be_of(contents.scope.system_identifier.as_deref())
+        });
+        let server = if is_of_another {
+            ", another server"
+        } else {
+            ""
+        };
+        format!("{}{server}", contents.shown())
+    });
+    let changed_at = metadata.modified().ok();
+    let now = super::run_once::unix_seconds();
+    Found {
+        is_wanted: is_backup && is_wanted,
+        backup_entry: BackupEntry {
+            kind: if is_directory { "directory" } else { "file" }.to_owned(),
+            is_backup,
+            holds,
+            size_bytes: if is_directory {
+                recursive_size(path, 0, unread)
+            } else {
+                metadata.len()
+            },
+            modified_seconds_ago: age_seconds(changed_at),
+            taken_seconds_ago: age_seconds(taken_at(path, &name, changed_at)),
+            rehearsal: backup_contents::rehearsal_of(path).map(|rehearsed| RehearsalResult {
+                file: name.clone(),
+                is_restored: rehearsed.is_restored,
+                seconds_ago: now.saturating_sub(rehearsed.at_seconds),
+            }),
+            name,
+        },
+    }
+}
+
+fn note_of_the_list(
+    listing: &BackupListing,
+    skipped: usize,
+    unread: usize,
+    wanted: Option<&Wanted>,
+) -> String {
+    let is_too_old =
+        wanted.is_some_and(|wanted| is_due(listing.newest_seconds_ago, wanted.due_after_seconds));
+    let mut notes = Vec::new();
+    if listing.newest_seconds_ago.is_none() {
+        notes.push(match wanted {
+            _ if listing.backup_entries.is_empty() => {
+                "no backup file or directory is in output_dir".to_owned()
+            }
+            Some(wanted) if listing.backup_count > 0 => {
+                format!("no backup in output_dir holds {}", wanted.scope.shown())
+            }
+            _ => "output_dir holds files, and none of them is a dump or a base backup".to_owned(),
+        });
+    } else if is_too_old {
+        notes.push("the newest backup is older than the stored backup policy allows".to_owned());
+    }
+    if skipped > 0 {
+        notes.push(format!(
+            "{skipped} more item(s) are in output_dir and not shown"
+        ));
+    }
+    if unread > 0 {
+        notes.push(format!(
+            "{unread} item(s) could not be read, so they are missing in the list or in the sizes"
+        ));
+    }
+    notes.join("; ")
 }
 
 pub(crate) fn list_backups(
@@ -197,10 +426,18 @@ pub(crate) fn list_backups(
             path: directory.to_path_buf(),
             source,
         })?;
-    let mut backup_entries = Vec::new();
-    let mut total_bytes = 0_u64;
+    let mut listing = BackupListing {
+        directory: directory.display().to_string(),
+        backup_entries: Vec::new(),
+        backup_count: 0,
+        uncounted_backups: 0,
+        last_rehearsal: None,
+        total_bytes: 0,
+        newest_seconds_ago: None,
+        truncated: false,
+        note: String::new(),
+    };
     let mut unread = 0;
-    let mut newest_seconds_ago: Option<u64> = None;
     for directory_entry in directory_entries {
         let Ok(directory_entry) = directory_entry else {
             unread += 1;
@@ -210,109 +447,50 @@ pub(crate) fn list_backups(
         if name.starts_with('.') || name.ends_with(super::host::PARTIAL_SUFFIX) {
             continue;
         }
-        let Ok(metadata) = std::fs::symlink_metadata(directory_entry.path()) else {
+        let path = directory_entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             unread += 1;
             continue;
         };
         if metadata.file_type().is_symlink() {
             continue;
         }
-        let (kind, size) = if metadata.is_dir() {
-            (
-                "directory",
-                recursive_size(&directory_entry.path(), 0, &mut unread),
-            )
-        } else {
-            ("file", metadata.len())
-        };
-        total_bytes = total_bytes.saturating_add(size);
-        let is_backup = holds_a_backup(&directory_entry.path(), metadata.is_dir());
-        let contents = backup_contents::read(&directory_entry.path());
-        let modified_seconds_ago = age_seconds(metadata.modified().ok());
-        let is_wanted = wanted.is_none_or(|wanted| match &contents {
-            Some(contents) => contents.answers(&wanted.scope),
-            None if holds_a_cluster(&directory_entry.path()) => wanted.scope.may_be_of(
-                super::backup_place::identity_of_a_base_backup(&directory_entry.path()).as_deref(),
-            ),
-            None => wanted.takes_foreign_files && !name.starts_with(backup_contents::BACKUP_PREFIX),
-        });
-        if is_backup && is_wanted {
-            newest_seconds_ago = Some(
-                newest_seconds_ago
-                    .map_or(modified_seconds_ago, |age| age.min(modified_seconds_ago)),
+        let Found {
+            backup_entry,
+            is_wanted,
+        } = look_at(&path, name, &metadata, wanted, &mut unread);
+        listing.total_bytes = listing.total_bytes.saturating_add(backup_entry.size_bytes);
+        if backup_entry.is_backup {
+            listing.backup_count = listing.backup_count.saturating_add(1);
+            if super::backup_lifecycle::backup_epoch(&backup_entry.name).is_none() {
+                listing.uncounted_backups = listing.uncounted_backups.saturating_add(1);
+            }
+        }
+        if is_wanted {
+            let age = backup_entry.taken_seconds_ago;
+            listing.newest_seconds_ago = Some(
+                listing
+                    .newest_seconds_ago
+                    .map_or(age, |newest| newest.min(age)),
             );
         }
-        backup_entries.push(BackupEntry {
-            name,
-            kind: kind.to_owned(),
-            is_backup,
-            holds: contents.map(|contents| {
-                let is_of_another = wanted.is_some_and(|wanted| {
-                    !wanted
-                        .scope
-                        .may_be_of(contents.scope.system_identifier.as_deref())
-                });
-                let server = if is_of_another {
-                    ", another server"
-                } else {
-                    ""
-                };
-                format!("{}{server}", contents.shown())
-            }),
-            size_bytes: size,
-            modified_seconds_ago,
-        });
+        listing.last_rehearsal = listing
+            .last_rehearsal
+            .into_iter()
+            .chain(backup_entry.rehearsal.clone())
+            .min_by_key(|rehearsal| rehearsal.seconds_ago);
+        listing.backup_entries.push(backup_entry);
     }
-    backup_entries.sort_by(|left, right| {
-        left.modified_seconds_ago
-            .cmp(&right.modified_seconds_ago)
+    listing.backup_entries.sort_by(|left, right| {
+        left.taken_seconds_ago
+            .cmp(&right.taken_seconds_ago)
             .then_with(|| left.name.cmp(&right.name))
     });
-    let skipped = backup_entries.len().saturating_sub(cap);
-    backup_entries.truncate(cap);
-    let note = if newest_seconds_ago.is_none() {
-        if backup_entries.is_empty() {
-            "no backup file or directory is in output_dir".to_owned()
-        } else if let Some(wanted) = wanted
-            && backup_entries
-                .iter()
-                .any(|backup_entry| backup_entry.is_backup)
-        {
-            format!("no backup in output_dir holds {}", wanted.scope.shown())
-        } else {
-            "output_dir holds files, and none of them is a dump or a base backup".to_owned()
-        }
-    } else if let (Some(age), Some(limit)) = (
-        newest_seconds_ago,
-        wanted.map(|wanted| wanted.due_after_seconds),
-    ) && age > limit
-    {
-        "the newest backup is older than the stored backup policy allows".to_owned()
-    } else if skipped > 0 {
-        format!("{skipped} more item(s) are in output_dir and not shown")
-    } else {
-        String::new()
-    };
-    let note = if unread > 0 {
-        let missing = format!(
-            "{unread} item(s) could not be read, so they are missing in the list or in the sizes"
-        );
-        if note.is_empty() {
-            missing
-        } else {
-            format!("{note}; {missing}")
-        }
-    } else {
-        note
-    };
-    Ok(BackupListing {
-        directory: directory.display().to_string(),
-        backup_entries,
-        total_bytes,
-        newest_seconds_ago,
-        truncated: skipped > 0,
-        note,
-    })
+    let skipped = listing.backup_entries.len().saturating_sub(cap);
+    listing.backup_entries.truncate(cap);
+    listing.truncated = skipped > 0;
+    listing.note = note_of_the_list(&listing, skipped, unread, wanted);
+    Ok(listing)
 }
 
 fn toc_counts(text: &str) -> Vec<ObjectCount> {
@@ -351,7 +529,7 @@ fn is_physical_backup(path: &Path) -> bool {
     path.join("PG_VERSION").is_file() && path.join("base").is_dir()
 }
 
-fn directory_stats(path: &Path, depth: u32) -> std::io::Result<(u64, u64)> {
+pub(super) fn directory_stats(path: &Path, depth: u32) -> std::io::Result<(u64, u64)> {
     if depth > DIRECTORY_WALK_DEPTH {
         return Ok((0, 0));
     }
@@ -393,10 +571,12 @@ fn physical_backup(path: &Path) -> BackupCheck {
         object_counts: Vec::new(),
         file_count,
         size_bytes,
-        detail: if readable {
-            "a physical base backup; this check counts its files and does not replay it".to_owned()
-        } else {
+        detail: if !readable {
             "the base backup directory could not be read".to_owned()
+        } else if is_physical_backup(path) {
+            "a physical base backup; this check counts its files and does not replay it, and pg_recovery starts from it".to_owned()
+        } else {
+            "a physical base backup in the tar format; this check counts its files and does not unpack or replay it, and pg_recovery starts from it".to_owned()
         },
         stderr_tail: Vec::new(),
     }
@@ -431,18 +611,89 @@ pub fn backup_check(call: Call, args: CheckArgs) -> BoxFuture<'static, Outcome> 
                 source,
             })?;
         let payload = if metadata.is_dir() {
-            if is_physical_backup(&path) {
+            if holds_a_cluster(&path) {
                 physical_backup(&path)
             } else {
                 let (file_count, size_bytes) = directory_stats(&path, 0).unwrap_or((0, 0));
                 check_archive(&call, &path, size_bytes, file_count).await?
             }
         } else {
-            check_archive(&call, &path, metadata.len(), 1).await?
+            match check_without_a_program(&path, metadata.len()) {
+                Some(checked) => checked,
+                None => check_archive(&call, &path, metadata.len(), 1).await?,
+            }
         };
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?.into())
     })
+}
+
+fn check_without_a_program(path: &Path, size_bytes: u64) -> Option<BackupCheck> {
+    const CUT_OFF: &str = "has no end mark of the program that wrote it, so it was cut off or edited; take a new one before you rely on it";
+    let (kind, readable, detail) = match form_of_the_file(path)? {
+        FileForm::Archive => return None,
+        FileForm::PlainDump => {
+            let is_whole = has_end_mark(path, size_bytes, PLAIN_DUMP_END);
+            let detail = if is_whole {
+                "a plain SQL dump that was written to its end; it is no archive, so nothing is listed, and pg_restore with new_database brings it back".to_owned()
+            } else {
+                format!("this plain SQL dump {CUT_OFF}")
+            };
+            ("plain", is_whole, detail)
+        }
+        FileForm::ClusterDump => {
+            let is_whole = has_end_mark(path, size_bytes, CLUSTER_DUMP_END);
+            let detail = if is_whole {
+                "a dump of the roles and tablespaces, written to its end; it is SQL and no archive, so pg_restore cannot load it. A superuser of the new server loads it with `psql -f FILE`, where an error that a role already exists is normal".to_owned()
+            } else {
+                format!("this dump of the roles and tablespaces {CUT_OFF}")
+            };
+            ("roles", is_whole, detail)
+        }
+        FileForm::Packed(program) => (
+            "compressed",
+            false,
+            format!(
+                "the file is compressed with {program}, and nothing here says that it is damaged; unpack it on the machine of OwnPG with `{program} -dc FILE > NEW_FILE`, then check NEW_FILE"
+            ),
+        ),
+    };
+    Some(BackupCheck {
+        file: path.display().to_string(),
+        kind: kind.to_owned(),
+        readable,
+        timed_out: false,
+        object_count: 0,
+        object_counts: Vec::new(),
+        file_count: 1,
+        size_bytes,
+        detail,
+        stderr_tail: Vec::new(),
+    })
+}
+
+const DAMAGE_SIGNS: [&str; 11] = [
+    "does not appear to be a valid",
+    "did not find magic string",
+    "input file is too short",
+    "end of file",
+    "unrecognized file format",
+    "corrupt",
+    "could not uncompress",
+    "could not decompress",
+    "could not find header for file",
+    "unexpected data offset flag",
+    "invalid compression code",
+];
+
+fn reason_it_is_not_listed(stderr: &str) -> String {
+    if stderr.contains("unsupported version (") {
+        return "a newer pg_dump wrote this archive than the pg_restore that OwnPG found, and nothing says that the file is damaged. Install the client programs of the newer version and name their folder in `pg_bindir`; pg_doctor lists the programs with their versions".to_owned();
+    }
+    if DAMAGE_SIGNS.iter().any(|sign| stderr.contains(sign)) {
+        return "pg_restore says that this is no whole archive, so nothing can be restored from it; stderr_tail holds its message. Take a new backup".to_owned();
+    }
+    "pg_restore could not list this file, and its message in stderr_tail does not say that the file is damaged. Solve what the message names, then check again".to_owned()
 }
 
 async fn check_archive(
@@ -451,15 +702,25 @@ async fn check_archive(
     size_bytes: u64,
     file_count: u64,
 ) -> Result<BackupCheck> {
-    let captured = super::host::capture_program(
-        call,
-        "pg_restore",
-        &["--list".to_owned(), path.display().to_string()],
+    let program = super::host::program_in(call.settings(), None, "pg_restore")?;
+    let captured = super::host::capture_offline(
+        &program,
+        &[
+            "--list".to_owned(),
+            "--".to_owned(),
+            path.display().to_string(),
+        ],
+        None,
+        Some(&call.cancel),
         CHECK_TIMEOUT,
     )
     .await?;
     let is_readable = captured.exit_code == Some(0) && !captured.timed_out;
-    let object_counts = toc_counts(&captured.stdout);
+    let object_counts = if is_readable && captured.stdout.len() >= SHORT_LIST_BYTES {
+        toc_counts(&super::host::archive_listing(call, path).await?)
+    } else {
+        toc_counts(&captured.stdout)
+    };
     let object_count = object_counts.iter().fold(0_u64, |sum, counted_object| {
         sum.saturating_add(counted_object.object_count)
     });
@@ -469,8 +730,7 @@ async fn check_archive(
     } else if is_readable {
         format!("pg_restore read the archive and listed {object_count} object(s)")
     } else {
-        "pg_restore could not read this as an archive; a plain SQL dump comes back with pg_restore and new_database, and a truncated or corrupt archive must be replaced"
-            .to_owned()
+        reason_it_is_not_listed(&captured.stderr)
     };
     Ok(BackupCheck {
         file: path.display().to_string(),
@@ -513,6 +773,51 @@ pub fn routes() -> Result<Vec<Route>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_kind_of_backup_file_says_whether_it_is_whole_and_what_to_do_with_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let check = |bytes: &[u8]| {
+            let path = folder.path().join("file");
+            std::fs::write(&path, bytes).unwrap();
+            check_without_a_program(&path, u64::try_from(bytes.len()).unwrap())
+        };
+        for (start, form) in FILE_STARTS.iter().chain(&SQL_STARTS) {
+            let whole = |end: &[u8]| check(&[*start, b"SELECT 1;\n", end].concat());
+            let expected: Vec<(Option<BackupCheck>, bool, &str)> = match form {
+                FileForm::Archive => {
+                    assert!(whole(b"").is_none(), "pg_restore reads this one");
+                    continue;
+                }
+                FileForm::PlainDump => vec![
+                    (whole(PLAIN_DUMP_END), true, "pg_restore with new_database"),
+                    (whole(b""), false, "take a new one"),
+                ],
+                FileForm::ClusterDump => vec![
+                    (whole(CLUSTER_DUMP_END), true, "`psql -f FILE`"),
+                    (whole(b""), false, "take a new one"),
+                ],
+                FileForm::Packed(program) => {
+                    let unpacked = whole(b"").unwrap();
+                    assert!(unpacked.detail.contains(&format!("`{program} -dc FILE")));
+                    vec![(
+                        Some(unpacked),
+                        false,
+                        "nothing here says that it is damaged",
+                    )]
+                }
+            };
+            for (checked, is_readable, step) in expected {
+                let checked = checked.unwrap();
+                assert_eq!(checked.readable, is_readable, "{form:?}: {checked:?}");
+                assert!(checked.detail.contains(step), "{form:?}: {checked:?}");
+            }
+        }
+        assert!(
+            check(b"anything else").is_none(),
+            "pg_restore names the reason"
+        );
+    }
 
     fn wanted_after(due_after_seconds: u64) -> Wanted {
         Wanted {
@@ -589,6 +894,141 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_is_due_without_one_and_from_the_limit_on() {
+        for (newest, expected) in [
+            (None, true),
+            (Some(0), false),
+            (Some(3_599), false),
+            (Some(3_600), true),
+            (Some(90_000), true),
+        ] {
+            assert_eq!(is_due(newest, 3_600), expected, "{newest:?}");
+        }
+    }
+
+    #[test]
+    fn a_copied_backup_keeps_the_age_that_its_name_or_its_label_gives() {
+        let directory = tempfile::tempdir().unwrap();
+        let place = |name: &str| directory.path().join(name);
+        let own = "ownpg-backup-1700000000000000000.dump";
+        std::fs::write(place(own), b"PGDMP").unwrap();
+        std::fs::write(place("other.dump"), b"PGDMP").unwrap();
+        for (name, zone) in [
+            ("base_utc", "UTC"),
+            ("base_dhaka", "+06"),
+            ("base_cet", "CET"),
+        ] {
+            std::fs::create_dir_all(place(name).join("base")).unwrap();
+            std::fs::write(place(name).join("PG_VERSION"), b"18").unwrap();
+            std::fs::write(
+                place(name).join("backup_label"),
+                format!("CHECKPOINT LOCATION: 0/28\nSTART TIME: 2023-11-14 22:13:20 {zone}\n"),
+            )
+            .unwrap();
+        }
+        let listing = list_backups(directory.path(), LIST_CAP, None).unwrap();
+        let taken = |name: &str| {
+            listing
+                .backup_entries
+                .iter()
+                .find(|backup_entry| backup_entry.name == name)
+                .unwrap()
+                .taken_seconds_ago
+        };
+        assert!(taken("other.dump") < 60);
+        for (name, at) in [
+            (own, 1_700_000_000),
+            ("base_utc", 1_700_000_000),
+            ("base_dhaka", 1_700_000_000 - 6 * 3_600),
+            ("base_cet", 1_700_000_000),
+        ] {
+            let since = crate::tools::run_once::unix_seconds() - at;
+            assert!(taken(name).abs_diff(since) < 60, "{name}: {}", taken(name));
+        }
+        assert_eq!(listing.backup_entries[0].name, "other.dump");
+        assert_eq!((listing.backup_count, listing.uncounted_backups), (5, 4));
+    }
+
+    #[test]
+    fn a_file_without_an_archive_is_told_as_what_it_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let checked = |bytes: &[u8]| {
+            let path = directory.path().join("file");
+            std::fs::write(&path, bytes).unwrap();
+            check_without_a_program(&path, bytes.len() as u64)
+        };
+        assert_eq!(checked(b"PGDMP and more"), None);
+        assert_eq!(checked(b"anything else"), None);
+        let roles = checked(
+            b"--\n-- PostgreSQL database cluster dump\n--\n\nCREATE ROLE a;\n\n--\n-- PostgreSQL database cluster dump complete\n--\n\n",
+        )
+        .unwrap();
+        assert!(
+            roles.readable && roles.detail.contains("psql -f FILE"),
+            "{roles:?}"
+        );
+        assert!(!roles.detail.contains("new_database"), "{roles:?}");
+        let plain = checked(
+            b"--\n-- PostgreSQL database dump\n--\n\n--\n-- PostgreSQL database dump complete\n--\n\n",
+        )
+        .unwrap();
+        assert!(
+            plain.readable && plain.detail.contains("new_database"),
+            "{plain:?}"
+        );
+        let cut = checked(b"--\n-- PostgreSQL database dump\n--\n\nCREATE TABLE").unwrap();
+        assert!(!cut.readable && cut.detail.contains("cut off"), "{cut:?}");
+        for (bytes, program) in [
+            (&[0x1f, 0x8b, 8, 0][..], "gzip"),
+            (&[0x04, 0x22, 0x4d, 0x18][..], "lz4"),
+            (&[0x28, 0xb5, 0x2f, 0xfd][..], "zstd"),
+        ] {
+            let packed = checked(bytes).unwrap();
+            assert!(!packed.readable, "{packed:?}");
+            assert!(
+                packed.detail.contains(&format!("`{program} -dc")),
+                "{packed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_message_about_damage_calls_an_archive_damaged() {
+        let newer =
+            reason_it_is_not_listed("pg_restore: error: unsupported version (1.17) in file header");
+        assert!(
+            newer.contains("pg_bindir") && newer.contains("nothing says"),
+            "{newer}"
+        );
+        for damaged in [
+            "pg_restore: error: could not read from input file: end of file",
+            "pg_restore: error: input file does not appear to be a valid archive",
+        ] {
+            assert!(reason_it_is_not_listed(damaged).contains("Take a new backup"));
+        }
+        for other in [
+            "pg_restore: error: could not open input file \"a\": Permission denied",
+            "",
+        ] {
+            assert!(!reason_it_is_not_listed(other).contains("Take a new backup"));
+        }
+    }
+
+    #[test]
+    fn a_tar_base_backup_is_a_physical_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("base.tar.gz"), b"xyz").unwrap();
+        std::fs::write(directory.path().join("backup_manifest"), b"{}").unwrap();
+        assert!(holds_a_cluster(directory.path()));
+        let check = physical_backup(directory.path());
+        assert!(
+            check.readable && check.detail.contains("tar format"),
+            "{check:?}"
+        );
+        assert_eq!((check.file_count, check.size_bytes), (2, 5));
+    }
+
+    #[test]
     fn a_long_listing_still_finds_the_newest_backup() {
         let directory = tempfile::tempdir().unwrap();
         for index in 0..6 {
@@ -607,6 +1047,7 @@ mod tests {
         let listing = list_backups(directory.path(), 1, None).unwrap();
         assert_eq!(listing.backup_entries.len(), 1);
         assert_eq!(listing.backup_entries[0].name, "3.dump");
+        assert_eq!(listing.backup_count, 6);
         assert!(listing.newest_seconds_ago.unwrap() < 60);
         assert_eq!(listing.total_bytes, 30);
         assert!(listing.truncated);

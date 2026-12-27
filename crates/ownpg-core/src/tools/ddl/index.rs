@@ -291,9 +291,13 @@ pub fn index(call: Call, args: IndexArgs) -> BoxFuture<'static, Outcome> {
             (name, _) => Some(scoped_name(&call, "name", name)?),
         };
         let before = added_reports::index::index_before(&call, name.as_ref(), &args).await;
-        let known_indexes =
-            added_reports::index::invalid_indexes(&call, name.as_ref(), table.as_ref(), &args)
-                .await;
+        let known_indexes = added_reports::index::invalid_indexes_before(
+            &call,
+            name.as_ref(),
+            table.as_ref(),
+            &args,
+        )
+        .await;
         let classification = verify(&sql, kinds)?;
         let outcome = execute_within(
             &call,

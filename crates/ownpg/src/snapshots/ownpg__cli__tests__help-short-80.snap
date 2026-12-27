@@ -163,6 +163,7 @@ Options:
       --bind <ADDR>                Server address (default: 127.0.0.1:8765)
       --live                       Only check that the process answers
       --timeout-seconds <SECONDS>  Give up after this long, 1 to 60 (default: 5)
+      --format <FORMAT>            text or json (default: text)
 
 Global options:
   -v, --verbose...           More log detail; repeat for trace
@@ -458,6 +459,9 @@ Examples:
 Arguments:
   <FILE>  Audit log to check
 
+Options:
+      --format <FORMAT>  text or json (default: text)
+
 Global options:
   -v, --verbose...           More log detail; repeat for trace
   -q, --quiet                Log errors only
@@ -481,10 +485,10 @@ Examples:
   ownpg audit export --file audit.jsonl --out december.jsonl
 
 Options:
-      --file <FILE>   Audit log to read
+      --file <FILE>   Audit log to read, or - for stdin
       --since <TIME>  Keep records from this time on
       --until <TIME>  Keep records up to this time
-      --out <FILE>    Write the records here instead of stdout
+      --out <FILE>    Write the records here instead of stdout, which is also -
 
 Global options:
   -v, --verbose...           More log detail; repeat for trace
@@ -563,8 +567,9 @@ Examples:
   ownpg skill install --to claude --dry-run
 
 Options:
-      --to <TARGET>  claude, agents, commandcode, auto, or a folder
-      --dry-run      Say what would change and write nothing
+      --to <TARGET>      claude, agents, commandcode, auto, or a folder
+      --dry-run          Say what would change and write nothing
+      --format <FORMAT>  text or json (default: text)
 
 Global options:
   -v, --verbose...           More log detail; repeat for trace

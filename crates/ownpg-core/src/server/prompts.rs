@@ -1,18 +1,22 @@
 use rmcp::model::{
-    ArgumentInfo, CacheScope, CompleteRequestParams, CompleteResult, CompletionInfo, ErrorData,
-    GetPromptRequestParams, GetPromptResult, ListPromptsResult, Prompt, PromptArgument,
+    ArgumentInfo, CacheScope, CompleteRequestParams, CompleteResult, CompletionInfo, ErrorCode,
+    ErrorData, GetPromptRequestParams, GetPromptResult, ListPromptsResult, Prompt, PromptArgument,
     PromptMessage, Reference, Role,
 };
 
 use super::resources::TABLE_TEMPLATE;
 use super::{LIST_TTL_MS, Server, jobs};
 use crate::error::Error;
+use crate::identity::Principal;
+use crate::tool_specs::{self, Obstacle, Standing};
 use crate::tools::Context;
 
 pub const DIAGNOSE_SLOW_QUERY: &str = "diagnose_slow_query";
 pub const REVIEW_INDEXES: &str = "review_indexes";
 pub const PLAN_COLUMN_CHANGE: &str = "plan_column_change";
 pub const COMPLETION_CAP: usize = 100;
+pub const PROMPT_NOT_LOADED: &str = "prompt.not_loaded";
+pub const PROMPT_NOT_FOUND: &str = "prompt.not_found";
 
 const TABLES_SQL: &str = "SELECT c.relname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND left(c.relname, length($2)) = $2 \
@@ -91,16 +95,20 @@ pub fn completed_with(request: &CompleteRequestParams) -> Option<&'static str> {
 }
 
 #[must_use]
-pub fn list_prompts(may_call: impl Fn(&str) -> bool) -> ListPromptsResult {
-    let allowed = prompts()
+pub fn ready_prompts(may_call: impl Fn(&str) -> bool) -> Vec<Prompt> {
+    prompts()
         .into_iter()
         .filter(|prompt| {
             required_tools(&prompt.name)
                 .iter()
                 .all(|tool| may_call(tool))
         })
-        .collect();
-    ListPromptsResult::with_all_items(allowed)
+        .collect()
+}
+
+#[must_use]
+pub fn list_prompts(may_call: impl Fn(&str) -> bool) -> ListPromptsResult {
+    ListPromptsResult::with_all_items(ready_prompts(may_call))
         .with_ttl_ms(LIST_TTL_MS)
         .with_cache_scope(CacheScope::Private)
 }
@@ -138,38 +146,105 @@ fn when_loaded(loaded_names: &[&str], name: &str, line: &str) -> String {
 }
 
 impl Server {
-    fn plans(&self) -> Plans<'_> {
-        Plans::new(
-            &self.context,
-            self.routes.iter().map(|route| route.spec.name).collect(),
-        )
+    pub(crate) fn plans_for<'a>(&'a self, principal: &'a Principal) -> Plans<'a> {
+        Plans::new(&self.context, &principal.name, principal.scopes.as_deref())
     }
 
     pub fn prompt_result(
         &self,
         request: &GetPromptRequestParams,
+        principal: &Principal,
     ) -> Result<GetPromptResult, ErrorData> {
-        self.plans().result(request)
+        self.plans_for(principal).result(request)
     }
+}
 
-    #[must_use]
-    pub fn prompt_with_blanks(&self, name: &str) -> Option<String> {
-        self.plans().with_blanks(name)
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Plan {
+    Ready(String),
+    Blocked(Obstacle),
+    Unknown,
 }
 
 pub(crate) struct Plans<'a> {
     context: &'a Context,
-    loaded: Vec<&'static str>,
+    caller: &'a str,
+    scopes: Option<&'a [String]>,
+    usable: Vec<&'static str>,
 }
 
+fn blocked_plan(name: &str, obstacles: &[Obstacle]) -> Option<Obstacle> {
+    let first = obstacles.first()?;
+    let reasons: Vec<&str> = obstacles
+        .iter()
+        .map(|obstacle| obstacle.reason.as_str())
+        .collect();
+    let mut remedies: Vec<&str> = obstacles
+        .iter()
+        .map(|obstacle| obstacle.remedy.as_str())
+        .collect();
+    remedies.dedup();
+    Some(Obstacle {
+        standing: first.standing,
+        code: if matches!(first.standing, Standing::NotLoaded(_)) {
+            PROMPT_NOT_LOADED
+        } else {
+            first.code
+        },
+        reason: format!(
+            "the plan `{name}` exists, and it cannot be followed here: {}",
+            reasons.join("; ")
+        ),
+        remedy: remedies.join(" "),
+    })
+}
+
+pub(crate) fn unknown_plan(name: &str, ready_names: &[String]) -> Obstacle {
+    let shown = crate::shape::cut_graphemes(name, SHOWN_NAME_CHARS);
+    Obstacle {
+        standing: Standing::Open,
+        code: PROMPT_NOT_FOUND,
+        reason: format!("prompt not found: no plan is named `{shown}`"),
+        remedy: if ready_names.is_empty() {
+            "This caller has the tools of no plan; the tool list names what it can use.".to_owned()
+        } else {
+            format!("The plans for this caller are {}.", ready_names.join(", "))
+        },
+    }
+}
+
+const SHOWN_NAME_CHARS: usize = 64;
+
 impl<'a> Plans<'a> {
-    pub(crate) fn new(context: &'a Context, loaded: Vec<&'static str>) -> Self {
-        Self { context, loaded }
+    pub(crate) fn new(context: &'a Context, caller: &'a str, scopes: Option<&'a [String]>) -> Self {
+        let usable = tool_specs::TOOLS
+            .iter()
+            .filter(|spec| context.standing(spec, caller, scopes) == Standing::Open)
+            .map(|spec| spec.name)
+            .collect();
+        Self {
+            context,
+            caller,
+            scopes,
+            usable,
+        }
     }
 
-    pub(crate) fn names() -> Vec<String> {
-        prompts().into_iter().map(|prompt| prompt.name).collect()
+    pub(crate) fn ready(&self) -> Vec<Prompt> {
+        ready_prompts(|tool| self.usable.contains(&tool))
+    }
+
+    pub(crate) fn ready_names(&self) -> Vec<String> {
+        self.ready().into_iter().map(|prompt| prompt.name).collect()
+    }
+
+    pub(crate) fn obstacle(&self, name: &str) -> Option<Obstacle> {
+        let obstacles: Vec<Obstacle> = required_tools(name)
+            .iter()
+            .filter_map(|tool| tool_specs::spec(tool))
+            .filter_map(|spec| self.context.obstacle(spec, self.caller, self.scopes))
+            .collect();
+        blocked_plan(name, &obstacles)
     }
 
     pub(crate) fn result(
@@ -179,7 +254,7 @@ impl<'a> Plans<'a> {
         let settings = self.context.settings();
         let schema = settings.schema.value.clone();
         let database = settings.database.value.clone();
-        let loaded = &self.loaded;
+        let loaded = &self.usable;
         let (description, text) = match request.name.as_str() {
             DIAGNOSE_SLOW_QUERY => {
                 let sql = required(request, "sql")?;
@@ -246,14 +321,16 @@ impl<'a> Plans<'a> {
         )
     }
 
-    pub(crate) fn with_blanks(&self, name: &str) -> Option<String> {
-        let prompt = prompts().into_iter().find(|prompt| prompt.name == name)?;
-        if !required_tools(name)
-            .iter()
-            .all(|tool| self.loaded.contains(tool))
-        {
-            return None;
+    pub(crate) fn with_blanks(&self, name: &str) -> Plan {
+        if let Some(obstacle) = self.obstacle(name) {
+            return Plan::Blocked(obstacle);
         }
+        self.filled_with_blanks(name)
+            .map_or(Plan::Unknown, Plan::Ready)
+    }
+
+    fn filled_with_blanks(&self, name: &str) -> Option<String> {
+        let prompt = prompts().into_iter().find(|prompt| prompt.name == name)?;
         let blanks: rmcp::model::JsonObject = prompt
             .arguments
             .iter()
@@ -284,9 +361,9 @@ impl<'a> Plans<'a> {
             .into_iter()
             .find(|prompt| prompt.name == name)
         else {
-            return Err(ErrorData::invalid_params(
-                format!("prompt not found: {name}"),
-                None,
+            return Err(super::obstacle_data(
+                unknown_plan(name, &self.ready_names()),
+                ErrorCode::INVALID_PARAMS,
             ));
         };
         for wanted in prompt.arguments.iter().flatten() {
@@ -305,7 +382,7 @@ impl<'a> Plans<'a> {
             ),
         };
         let given = |argument_name: &str| argument(request, argument_name);
-        let loaded = &self.loaded;
+        let loaded = &self.usable;
         let steps = jobs::steps(name, &job_context, given).unwrap_or_default();
         let text = jobs::text(&jobs::goal(name, &job_context, given), &steps, |tool| {
             loaded.contains(&tool)
@@ -318,7 +395,15 @@ impl Server {
     pub async fn completion(
         &self,
         request: &CompleteRequestParams,
+        principal: &Principal,
     ) -> Result<CompleteResult, ErrorData> {
+        let tool = completed_with(request).unwrap_or(super::resources::LISTING_TOOL);
+        self.completed(request)
+            .await
+            .map_err(|error| self.protocol_error(&error, tool, principal))
+    }
+
+    async fn completed(&self, request: &CompleteRequestParams) -> Result<CompleteResult, Error> {
         let settings = self.context.settings();
         let schema = settings.schema.value.clone();
         let database = settings.database.value.clone();
@@ -358,18 +443,15 @@ impl Server {
         Ok(CompleteResult::new(capped(completions)))
     }
 
-    async fn complete_tables(&self, schema: &str, prefix: &str) -> Result<Vec<String>, ErrorData> {
+    async fn complete_tables(&self, schema: &str, prefix: &str) -> Result<Vec<String>, Error> {
         let limit = i64::try_from(COMPLETION_CAP + 1).unwrap_or(i64::MAX);
         let rows = self
             .context
             .engine
             .catalog_rows(TABLES_SQL, &[&schema, &prefix, &limit])
-            .await
-            .map_err(completion_error)?;
+            .await?;
         rows.iter()
-            .map(|row| {
-                crate::tools::catalog::read_column::<String>(row, 0).map_err(completion_error)
-            })
+            .map(|row| crate::tools::catalog::read_column::<String>(row, 0))
             .collect()
     }
 
@@ -378,18 +460,15 @@ impl Server {
         schema: &str,
         table: &str,
         prefix: &str,
-    ) -> Result<Vec<String>, ErrorData> {
+    ) -> Result<Vec<String>, Error> {
         let limit = i64::try_from(COMPLETION_CAP + 1).unwrap_or(i64::MAX);
         let rows = self
             .context
             .engine
             .catalog_rows(COLUMNS_SQL, &[&schema, &table, &prefix, &limit])
-            .await
-            .map_err(completion_error)?;
+            .await?;
         rows.iter()
-            .map(|row| {
-                crate::tools::catalog::read_column::<String>(row, 0).map_err(completion_error)
-            })
+            .map(|row| crate::tools::catalog::read_column::<String>(row, 0))
             .collect()
     }
 }
@@ -415,10 +494,6 @@ fn capped(mut completions: Vec<String>) -> CompletionInfo {
     completion_info.total = total_count;
     completion_info.has_more = Some(has_more);
     completion_info
-}
-
-fn completion_error(error: Error) -> ErrorData {
-    ErrorData::internal_error(error.to_string(), None)
 }
 
 #[cfg(test)]
@@ -488,6 +563,31 @@ mod tests {
         assert_eq!(names(&["pg_describe"]), [REVIEW_INDEXES]);
         assert_eq!(names(&["pg_run_query"]), Vec::<String>::new());
         assert_eq!(names(&["pg_describe", "pg_doctor", "pg_explain"]).len(), 3);
+    }
+
+    #[test]
+    fn a_plan_whose_tools_are_missing_is_blocked_with_each_cause_and_never_unknown() {
+        use crate::config::Mode;
+        use crate::tool_specs::{Absence, PG_RECOVERY, PG_RESTORE};
+        let restore = PG_RESTORE
+            .obstacle(Standing::NotLoaded(Absence::Mode), Mode::ReadOnly)
+            .unwrap();
+        let recovery = PG_RECOVERY
+            .obstacle(Standing::NoScope("ownpg:host"), Mode::ReadOnly)
+            .unwrap();
+        let blocked = blocked_plan("restore_after_loss", &[restore, recovery.clone()]).unwrap();
+        assert_eq!(blocked.code, PROMPT_NOT_LOADED);
+        for part in [
+            "`restore_after_loss` exists",
+            "`pg_restore`",
+            "`ownpg:host`",
+        ] {
+            assert!(blocked.reason.contains(part), "{blocked:?}");
+        }
+        assert!(blocked.remedy.contains("OWNPG_MODE"), "{blocked:?}");
+        let blocked = blocked_plan("restore_after_loss", &[recovery]).unwrap();
+        assert_eq!(blocked.code, "scope.insufficient");
+        assert_eq!(blocked_plan("restore_after_loss", &[]), None);
     }
 
     #[test]

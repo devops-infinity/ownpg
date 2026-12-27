@@ -5,8 +5,16 @@ OwnPG resolves each setting from the first source that names it:
 1. A command-line flag.
 2. An `OWNPG_*` environment variable.
 3. The profile file named by `--profile` or `OWNPG_PROFILE`.
-4. The libpq environment variables and files: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGAPPNAME`, `PGSERVICE`, `PGSERVICEFILE`, `PGPASSFILE`.
+4. The libpq environment variables and files: `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGAPPNAME`, `PGOPTIONS`, `PGCONNECT_TIMEOUT`, `PGSERVICE`, `PGSERVICEFILE`, `PGSYSCONFDIR`, `PGPASSFILE`, and for TLS `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGSSLNEGOTIATION`, and `PGCHANNELBINDING`. One that asks for a guarantee that OwnPG cannot give, such as `PGREQUIREAUTH`, stops the start.
 5. A built-in default.
+
+The host and its address belong together: a `hostaddr` or `PGHOSTADDR` counts only when it comes from a source at least as high as the one that names the host, and OwnPG warns when it leaves one out.
+
+`ownpg config path` prints the folders of this machine. Without `XDG_` variables they are:
+
+- Linux: the profile file in `~/.config/ownpg`, the data in `~/.local/share/ownpg`, and the logs in `~/.local/state/ownpg/logs`.
+- macOS: the same folders for the profile file and the data, and the logs in `~/Library/Logs/ownpg`.
+- Windows: `config` and `data` in `%APPDATA%\devops\ownpg`.
 
 `ownpg config show` prints every resolved value with the layer it came from, and a secret shows as `set`, never as its value. `ownpg man` lists every setting, its flag, and its environment variable.
 
@@ -17,9 +25,9 @@ OwnPG resolves each setting from the first source that names it:
 Two switches belong to the operator. A caller cannot change either.
 
 - `allow_masking_changes` (or `OWNPG_ALLOW_MASKING_CHANGES`) is on by default, so a caller with the write scope can replace the column masking rules with `pg_masking_rules_set`. Set it to off to lock the rules: a caller can then only read them, and you edit `masking.json` yourself.
-- `require_migration_approval` (or `OWNPG_REQUIRE_MIGRATION_APPROVAL`) is off by default. Set it to on to make `pg_migration_apply` refuse a file that comes without an approved `approval_id`.
+- `require_migration_approval` (or `OWNPG_REQUIRE_MIGRATION_APPROVAL`) is off by default. Set it to on to make `pg_migration_apply` and `pg_migration_undo` refuse a file that comes without an approved `approval_id`.
 
-A profile covers the mode, the database, the schema, the connection string, TLS, timeouts, row and byte caps, the strict-role check, the extra tool groups, the audit log, and SSH. `ownpg man` lists every key.
+A profile covers the mode, the database, the schema, the connection string, TLS, timeouts, row and byte caps, the strict-role check, the extra tool groups, the audit log, and SSH. `ownpg man` lists every key with its meaning, type, default, flag, and variable. A relative path in a profile counts from the folder of the profile file.
 
 ### Upkeep of the settings files
 
@@ -38,7 +46,7 @@ A misspelled `OWNPG_` variable does nothing. OwnPG names it, with the nearest ri
 ## Secrets
 
 - A password comes from `OWNPG_PASSWORD`, a whole connection string in `OWNPG_DSN`, a profile stored in the OS keychain, or the libpq sources. Never pass a password as a flag.
-- `ownpg config set-password <name>` reads a password without echo and stores it in the platform keychain. `ownpg config unset-password <name>` removes it. The SSH key passphrase has the matching `set-ssh-passphrase` and `unset-ssh-passphrase` commands.
+- `ownpg config set-password <name>` reads a password without echo and stores it in the platform keychain. `ownpg config unset-password <name>` removes it. Both commands change only their own lines in the profile file. When the keychain cannot be reached, `unset-password` still clears the setting and says so, and the other password sources count. The SSH key passphrase has the matching `set-ssh-passphrase` and `unset-ssh-passphrase` commands.
 - A keychain entry belongs to the profile file and to the user, host, and port it was saved for. `keychain_scope = "target"` shares one entry across profile files that point at the same server.
 - A bearer token file should be readable by its owner only (`chmod 600`). The server serves with another mode and warns in the log.
 
@@ -50,6 +58,7 @@ A misspelled `OWNPG_` variable does nothing. OwnPG names it, with the nearest ri
 - A call with `database` opens connections to that database of the same server on demand, with the same role. At most eight databases stay open beside the served one, and one without work is closed after two minutes. A password file is read again for the line of that database.
 - `--host`, `--port`, and `--user` set the server and the role. A whole libpq connection string in `OWNPG_DSN` fills in what no flag, `OWNPG_*` variable, or profile key sets, and wins over the libpq variables and files.
 - `--sslmode` takes the libpq meaning of each value and defaults to `prefer`. `--sslrootcert` takes a file or `system` for the platform trust store. A connection to a loopback address or a Unix socket logs no TLS warning; a remote host with an unverified or unencrypted connection logs one.
+- With `prefer` and `allow`, a remote server that offers no TLS never gets the password in clear text: the connection fails and the message says what to change. `require` and stricter never connect without TLS. `disable` sends what the server asks for, so use it only on a network you trust.
 - `--ssh [USER@]HOST[:PORT]` reaches PostgreSQL through a bastion, with the built-in client or the system `ssh` command. The built-in client signs in with Ed25519 and ECDSA keys and with RSA keys of 2048 to 4096 bits, also in the older PEM form of a cloud provider, with or without a passphrase. An RSA key of another size goes through the system `ssh` command on its own, on macOS and Linux; the error names that program when it is missing. A host on a local address (as defined under [HTTP settings](#http-settings)) has its key recorded in the known hosts file on first use; `--ssh-trust-new-host` does the same for a public host. A key that differs from the recorded one is always refused.
 - `--strict-role` refuses to start as a superuser, an `rds_superuser` member, or a role with `BYPASSRLS`. It is on by default with `--http`.
 
@@ -69,10 +78,10 @@ Each limit is an environment variable in seconds or a count.
 
 - `--http` turns on the listener. `--bind` sets the address and defaults to `127.0.0.1:8765`. `--auth` is `none`, `bearer`, or `oauth`.
 - `OWNPG_PUBLIC_URL`, `OWNPG_ALLOWED_HOSTS`, `OWNPG_ALLOWED_ORIGINS`, and `OWNPG_TRUSTED_PROXIES` control the public address and the requests that are admitted.
-- With no list set, `/v1` and `/metrics` accept any `Host` and `Origin`. `/mcp` accepts the bind address, the public URL, and every local address or name, so a client on the same network needs no list. Local means loopback, a private or link-local address, `100.64.0.0/10`, a name without a dot, and a name under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, or `.localdomain`. A public host name needs `OWNPG_PUBLIC_URL` or a list.
+- With no list set, `/v1` and `/metrics` accept any `Host` and `Origin` when a token is required; with `--auth none` they accept only what `/mcp` accepts. `/mcp` accepts the bind address, the public URL, and every local address or name, so a client on the same network needs no list. Local means loopback, a private or link-local address, `100.64.0.0/10`, a name without a dot, and a name under `.localhost`, `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.corp`, or `.localdomain`. A public host name needs `OWNPG_PUBLIC_URL` or a list.
 - A list you set replaces these defaults on every route.
 - `OWNPG_BODY_CAP_BYTES` (1 MiB), `OWNPG_MAX_CONNECTIONS`, `OWNPG_POOL_SIZE` (4), and `OWNPG_SHUTDOWN_SECONDS` (10).
-- `OWNPG_OLDER_CLIENT_SESSIONS=true` keeps an `Mcp-Session-Id` session for clients on protocol revisions before 2026-07-28.
+- `OWNPG_OLDER_CLIENT_SESSIONS=true` keeps an `Mcp-Session-Id` session for clients on protocol revisions before 2026-07-28. A session ends after 5 minutes without a request.
 - `OWNPG_BEARER_TOKENS_FILE` or `OWNPG_BEARER_TOKENS` holds one token per line: the token, the grant, and an optional name. The grant is `read-only`, `write-only`, `read-write`, or a comma list of `ownpg:read`, `ownpg:write`, `ownpg:ddl`, `ownpg:roles`, `ownpg:maintenance`, and `ownpg:host`.
 - `OWNPG_OAUTH_ISSUER`, `OWNPG_OAUTH_JWKS_URL`, and `OWNPG_OAUTH_AUDIENCE` configure OAuth. Both URLs use HTTPS, and plain HTTP works when they are on a local address.
 
@@ -88,7 +97,7 @@ A file named `callers.json` in the data directory limits what a named caller may
 }
 ```
 
-The caller name is the bearer token name. `tools` restricts the tool list the caller sees and every call it makes; `callsPerMinute` and `callsPerDay` bound its calls. A call past the limit, or to a tool the rule does not allow, is refused with `policy.refused` and, over REST, a 403 problem body.
+The caller name is the bearer token name. `tools` restricts the tool list the caller sees and every call it makes; `callsPerMinute` and `callsPerDay` bound its calls. A call past the limit, or to a tool the rule does not allow, is refused: a call past the limit with `policy.budget_spent` and 429, a tool the rule does not allow with `policy.refused` and 403.
 
 The rule also holds for the MCP resources and prompts, because they give out the same data. The schema resource and the resource list need `pg_list_objects`, and a table resource needs `pg_describe`. The prompts need the tools they work with: `diagnose_slow_query` needs `pg_explain` and `pg_describe`, `review_indexes` needs `pg_describe`, and `plan_column_change` needs `pg_describe` and `pg_doctor`. `start_project_database` and `retire_database` need `pg_database`, `change_schema_safely` needs `pg_migration_create` and `pg_migration_apply`, `restore_after_loss` needs `pg_backup_list`, `pg_recovery`, and `pg_restore`, `tune_slow_database` needs `pg_triage` and `pg_explain`, and `move_to_new_version` needs `pg_upgrade`. The guide of a tool, `ownpg://tools/{name}`, needs that tool. A caller sees only what its rule allows, and each request counts against the same budget as a tool call. The agent skill stays readable for every caller.
 
@@ -102,7 +111,7 @@ An edit counts at the next call, without a restart. A file that cannot be read, 
 
 ## Text output
 
-- `--color` takes `auto`, `always`, or `never`, and also rules the help and the usage errors. With `auto`, a `NO_COLOR` that is not empty turns color off, then a `CLICOLOR_FORCE` that is neither empty nor `0` turns it on, then a terminal gets color unless `TERM` is `dumb`.
+- `--color` takes `auto`, `always`, or `never`, and also rules the help and the usage errors. With `auto`, a `NO_COLOR` that is not empty turns color off, then a `CLICOLOR_FORCE` that is neither empty nor `0` turns it on, then `CLICOLOR=0` turns it off, then a terminal gets color unless `TERM` is `dumb` or, outside Windows, not set.
 - Text wraps to the terminal. `COLUMNS` gives the width only on a terminal that reports no size. Without a terminal nothing is wrapped, and only `--color always` or `CLICOLOR_FORCE` colors the text.
 - JSON, the completion script, the manual page, the bill of materials, the agent skill, the starter profile, exported audit records, and `--version` never carry color.
 - A path or a command is never broken over two lines. An error goes to stderr as `error:`, then `cause:`, `tried:`, `fix:`, and `code:`, and a part with nothing to say is left out.
@@ -123,8 +132,9 @@ An edit counts at the next call, without a restart. A file that cannot be read, 
 
 ## Automation files
 
-- `run-once/` keeps the `run_once_key` values of 24 hours, one file per server and database, so a key counts after a restart and for a second server on the same data directory. A line holds the caller, the tool, the key, a keyed fingerprint of the arguments, the state, and the time, never an argument or an answer. A damaged file is moved aside, and its good lines stay.
-- `notices/` keeps for 7 days the problems of OwnPG itself, one file per server and database, and `start.json` for a start whose settings could not be read. "Failures and interruptions" in [operations.md](operations.md#failures-and-interruptions) says what counts.
+- `run-once/` keeps the `run_once_key` values of 24 hours, one file per server and database, so a key counts after a restart and for a second server on the same data directory. A line holds the caller, the tool, the key, a keyed fingerprint of the arguments, the state, the time, and the run of the server, never an argument or an answer. A damaged file is moved aside, and its good lines stay.
+- `moved-databases.json` notes each database whose copy `pg_upgrade` with `transfer` finished, so a copy that was cut off is never taken for a finished one.
+- `notices/` keeps the problems of OwnPG itself, one file per server and database, a solved one for 7 days and an open one until it is solved, and `start.json` for a start whose settings could not be read. "Failures and interruptions" in [operations.md](operations.md#failures-and-interruptions) says what counts.
 - `backup-policy.json` holds `schedule_hours`, `keep`, and `format`; `pg_backup_policy_set` writes it and `pg_backup_status` reads it. OwnPG takes no backup by itself, and it speaks about a missing or old backup only when this file exists.
 - `output/HOST_PORT_IDENTIFIER/DATABASE/` holds the dumps and backups of one database, with owner-only access. The identifier is the `system_identifier` that PostgreSQL gave the server, so two servers that are reached through the same address have two folders. A server that does not tell it to the role gets `output/HOST_PORT/DATABASE/`, and the kept count deletes nothing there. Files of an earlier version move into the new folder by themselves. `--output-dir` (or `OWNPG_OUTPUT_DIR`) names one folder for all of them instead.
 - `alerts.json` holds `{"rules":[{"name":"...","metric":"replication_lag_bytes","above":1048576.0,"severity":"warning"}]}`. The metrics are `replication_lag_bytes`, `active_connections`, `idle_in_transaction`, and `longest_transaction_seconds`.

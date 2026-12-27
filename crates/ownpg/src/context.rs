@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use etcetera::{AppStrategy, AppStrategyArgs, choose_app_strategy};
 use ownpg_core::config::{
-    AppPaths, Environment, FlagLayer, Mode, SshTransport, SslMode, parse_tool_groups,
+    AppPaths, Environment, FlagLayer, Mode, SshTransport, SslMode, no_input_from_env,
+    parse_tool_groups,
 };
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::{Error, Result};
@@ -18,6 +21,28 @@ pub(crate) const KEYCHAIN_SERVICE: &str = "ownpg";
 pub(crate) struct ProcessContext {
     pub env: Environment,
     pub paths: AppPaths,
+}
+
+fn own_folders() -> Result<impl AppStrategy> {
+    choose_app_strategy(AppStrategyArgs {
+        top_level_domain: "bd".to_owned(),
+        author: "devops".to_owned(),
+        app_name: "ownpg".to_owned(),
+    })
+    .map_err(|error| Error::ConfigInvalid {
+        setting: "home directory".to_owned(),
+        value: String::new(),
+        detail: error.to_string(),
+    })
+}
+
+pub(crate) fn command_for(config_file: &Path, words: &str) -> String {
+    match own_folders() {
+        Ok(folders) => AppPaths::from_base(folders.config_dir(), folders.data_dir())
+            .with_config_file(config_file.to_path_buf())
+            .command(words),
+        Err(_) => format!("ownpg {words}"),
+    }
 }
 
 pub(crate) fn detect(global: &GlobalArgs) -> Result<ProcessContext> {
@@ -44,16 +69,7 @@ pub(crate) fn detect(global: &GlobalArgs) -> Result<ProcessContext> {
         .filter(|user| !user.trim().is_empty());
     let env =
         Environment::new(vars, home.clone(), os_user).with_unreadable_variables(unreadable_names);
-    let strategy = choose_app_strategy(AppStrategyArgs {
-        top_level_domain: "bd".to_owned(),
-        author: "devops".to_owned(),
-        app_name: "ownpg".to_owned(),
-    })
-    .map_err(|error| Error::ConfigInvalid {
-        setting: "home directory".to_owned(),
-        value: String::new(),
-        detail: error.to_string(),
-    })?;
+    let strategy = own_folders()?;
     let log_directory = if cfg!(target_os = "macos") {
         home.as_ref()
             .map(|home| home.join("Library").join("Logs").join("ownpg"))
@@ -64,30 +80,101 @@ pub(crate) fn detect(global: &GlobalArgs) -> Result<ProcessContext> {
     if let Some(log_directory) = log_directory {
         paths = paths.with_log_dir(log_directory);
     }
-    if let Some(config) = &global.config {
-        paths = paths.with_config_file(config.clone());
+    let config_file = global
+        .config
+        .clone()
+        .or_else(|| env.var("OWNPG_CONFIG").map(PathBuf::from));
+    if let Some(config_file) = config_file {
+        paths = paths.with_config_file(config_file);
     }
     Ok(ProcessContext { env, paths })
 }
 
-pub(crate) fn keychain_entry(account: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|error| Error::ConfigInvalid {
-        setting: "keychain".to_owned(),
-        value: account.to_owned(),
-        detail: error.to_string(),
+const KEYCHAIN_LIMIT: Duration = Duration::from_secs(30);
+const KEYCHAIN_LIMIT_WITHOUT_A_PERSON: Duration = Duration::from_secs(5);
+
+pub(crate) fn keychain_limit(global: &GlobalArgs, process: &ProcessContext) -> Duration {
+    let has_no_person =
+        global.no_input || matches!(no_input_from_env(&process.env), Ok(Some(true)));
+    if has_no_person {
+        KEYCHAIN_LIMIT_WITHOUT_A_PERSON
+    } else {
+        KEYCHAIN_LIMIT
+    }
+}
+
+fn within<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> std::result::Result<T, String> + Send + 'static,
+) -> std::result::Result<T, String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("keychain".to_owned())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .map_err(|error| error.to_string())?;
+    receiver.recv_timeout(limit).unwrap_or_else(|_| {
+        Err(format!(
+            "it gave no answer within {} seconds; it may wait to be unlocked on the screen of this machine",
+            limit.as_secs()
+        ))
     })
 }
 
-pub(crate) fn keychain_lookup(account: &str) -> Result<Option<String>> {
-    match keychain_entry(account)?.get_password() {
-        Ok(secret) => Ok(Some(secret)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(Error::ConfigInvalid {
-            setting: "keychain".to_owned(),
-            value: account.to_owned(),
-            detail: error.to_string(),
-        }),
+fn open_the_keychain() -> keyring_core::Result<()> {
+    #[cfg(target_os = "macos")]
+    let store = apple_native_keyring_store::keychain::Store::new()?;
+    #[cfg(windows)]
+    let store = windows_native_keyring_store::Store::new()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let store = zbus_secret_service_keyring_store::Store::new()?;
+    keyring_core::set_default_store(store);
+    Ok(())
+}
+
+fn keychain_entry(account: &str) -> keyring_core::Result<keyring_core::Entry> {
+    if keyring_core::get_default_store().is_none() {
+        open_the_keychain()?;
     }
+    keyring_core::Entry::new(KEYCHAIN_SERVICE, account)
+}
+
+fn ask_the_keychain<T: Send + 'static>(
+    account: &str,
+    limit: Duration,
+    ask: impl FnOnce(&keyring_core::Entry) -> keyring_core::Result<T> + Send + 'static,
+) -> Result<Option<T>> {
+    let name = account.to_owned();
+    within(limit, move || {
+        match keychain_entry(&name).and_then(|entry| ask(&entry)) {
+            Ok(answer) => Ok(Some(answer)),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    })
+    .map_err(|detail| Error::ConfigInvalid {
+        setting: "keychain".to_owned(),
+        value: account.to_owned(),
+        detail,
+    })
+}
+
+pub(crate) fn keychain_lookup_within(account: &str, limit: Duration) -> Result<Option<String>> {
+    ask_the_keychain(account, limit, keyring_core::Entry::get_password)
+}
+
+pub(crate) fn keychain_store(account: &str, secret: &str, limit: Duration) -> Result<()> {
+    let secret = ownpg_core::config::Secret::new(secret.to_owned());
+    ask_the_keychain(account, limit, move |entry| {
+        entry.set_password(secret.expose())
+    })
+    .map(|_| ())
+}
+
+pub(crate) fn keychain_forget(account: &str, limit: Duration) -> Result<bool> {
+    ask_the_keychain(account, limit, keyring_core::Entry::delete_credential)
+        .map(|removed| removed.is_some())
 }
 
 pub(crate) fn ssh_hints(env: &Environment) -> Hints {
@@ -169,6 +256,53 @@ pub(crate) const fn sslmode_of(mode: SslModeOption) -> SslMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keychain_that_never_answers_ends_at_the_limit_and_says_so() {
+        let (_kept_open, never) = mpsc::channel::<()>();
+        let silent = within(Duration::from_millis(20), move || {
+            let _ = never.recv();
+            Ok(())
+        });
+        assert!(silent.unwrap_err().contains("unlocked"));
+        assert_eq!(within(KEYCHAIN_LIMIT, || Ok(7)), Ok(7));
+        let failed: std::result::Result<(), String> =
+            within(KEYCHAIN_LIMIT, || Err("no store".to_owned()));
+        assert_eq!(failed, Err("no store".to_owned()));
+    }
+
+    #[test]
+    fn the_keychain_gets_less_time_when_nobody_can_answer_it() {
+        let paths = AppPaths::from_base("/c".into(), "/d".into());
+        let process = |env: Environment| ProcessContext {
+            env,
+            paths: paths.clone(),
+        };
+        let flagged = GlobalArgs {
+            no_input: true,
+            ..GlobalArgs::default()
+        };
+        let plain = process(Environment::default());
+        let ci = process(Environment::default().with_var("CI", "true"));
+        assert_eq!(
+            keychain_limit(&GlobalArgs::default(), &plain),
+            KEYCHAIN_LIMIT
+        );
+        for (global, process) in [(&flagged, &plain), (&GlobalArgs::default(), &ci)] {
+            assert_eq!(
+                keychain_limit(global, process),
+                KEYCHAIN_LIMIT_WITHOUT_A_PERSON
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_for_another_profile_file_repeats_the_file() {
+        assert!(
+            command_for(Path::new("/srv/p.toml"), "config init")
+                .ends_with("ownpg config init --config /srv/p.toml")
+        );
+    }
 
     #[test]
     fn the_no_input_flag_and_the_ssh_transport_flags_are_passed_through() {

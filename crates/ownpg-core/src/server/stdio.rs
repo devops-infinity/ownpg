@@ -1,5 +1,7 @@
 use std::io::IsTerminal;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rmcp::ServiceExt;
@@ -20,41 +22,93 @@ pub enum StopReason {
     Interrupt,
 }
 
-async fn shutdown_signal() -> StopReason {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = match signal(SignalKind::terminate()) {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::warn!(%error, "SIGTERM cannot be observed");
-                let () = std::future::pending().await;
-                unreachable!()
+#[cfg(any(target_os = "linux", test))]
+fn mask_ignores_a_hangup(process_status: &str) -> bool {
+    process_status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & 1 == 1)
+}
+
+#[cfg(target_os = "linux")]
+fn does_this_process_ignore_a_hangup() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .is_ok_and(|process_status| mask_ignores_a_hangup(&process_status))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn does_this_process_ignore_a_hangup() -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("/bin/sh")
+        .args(["-c", "kill -HUP $$; exit 0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+fn was_started_to_outlive_its_terminal() -> bool {
+    static IS_IGNORED: OnceLock<bool> = OnceLock::new();
+    *IS_IGNORED.get_or_init(does_this_process_ignore_a_hangup)
+}
+
+#[cfg(unix)]
+async fn heard(kind: tokio::signal::unix::SignalKind, name: &'static str) {
+    match tokio::signal::unix::signal(kind) {
+        Ok(mut signals) => {
+            if signals.recv().await.is_some() {
+                return;
             }
-        };
-        let mut interrupt = match signal(SignalKind::interrupt()) {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::warn!(%error, "SIGINT cannot be observed");
-                let () = std::future::pending().await;
-                unreachable!()
-            }
-        };
-        tokio::select! {
-            _ = terminate.recv() => StopReason::Terminate,
-            _ = interrupt.recv() => StopReason::Interrupt,
         }
+        Err(error) => tracing::warn!(%error, "{name} cannot be observed"),
     }
-    #[cfg(not(unix))]
-    {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => StopReason::Interrupt,
-            Err(error) => {
-                tracing::warn!(%error, "Ctrl-C cannot be observed");
-                let () = std::future::pending().await;
-                unreachable!()
-            }
+    std::future::pending::<()>().await;
+}
+
+#[cfg(unix)]
+pub async fn shutdown_signal() -> StopReason {
+    use tokio::signal::unix::SignalKind;
+    let hangup = async {
+        if was_started_to_outlive_its_terminal() {
+            std::future::pending::<()>().await;
         }
+        heard(SignalKind::hangup(), "SIGHUP").await;
+    };
+    tokio::select! {
+        biased;
+        () = hangup => StopReason::Terminate,
+        () = heard(SignalKind::terminate(), "SIGTERM") => StopReason::Terminate,
+        () = heard(SignalKind::interrupt(), "SIGINT") => StopReason::Interrupt,
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn shutdown_signal() -> StopReason {
+    macro_rules! heard {
+        ($event:ident) => {
+            async {
+                match tokio::signal::windows::$event() {
+                    Ok(mut events) => {
+                        if events.recv().await.is_some() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "{} cannot be observed", stringify!($event));
+                    }
+                }
+                std::future::pending::<()>().await;
+            }
+        };
+    }
+    tokio::select! {
+        () = heard!(ctrl_c) => StopReason::Interrupt,
+        () = heard!(ctrl_break) => StopReason::Terminate,
+        () = heard!(ctrl_close) => StopReason::Terminate,
+        () = heard!(ctrl_shutdown) => StopReason::Terminate,
     }
 }
 
@@ -69,6 +123,7 @@ where
         result = Arc::clone(&front).serve_with_ct((stdin, stdout), cancel.clone()) => result,
         reason = &mut signal => {
             cancel.cancel();
+            front.note_a_stop_signal();
             tear_down(front.shutdown(), LAST_TEARDOWN, shutdown_signal()).await;
             return Ok(exit_for(reason));
         }
@@ -76,7 +131,9 @@ where
         Ok(running) => running,
         Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => {
             tracing::info!("stdin closed before the first request");
-            tear_down(front.shutdown(), LAST_TEARDOWN, signal).await;
+            if !tear_down(front.shutdown(), LAST_TEARDOWN, signal).await {
+                front.note_a_stop_signal();
+            }
             return Ok(ExitClass::Success);
         }
         Err(error) => {
@@ -163,6 +220,16 @@ pub fn terminal_notice() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hangup_that_was_ignored_at_the_start_is_read_from_the_mask() {
+        let status =
+            |mask: &str| format!("Name:\townpg\nSigBlk:\t0000000000000001\nSigIgn:\t{mask}\n");
+        assert!(mask_ignores_a_hangup(&status("0000000000001001")));
+        assert!(!mask_ignores_a_hangup(&status("0000000000001000")));
+        assert!(!mask_ignores_a_hangup(&status("not a mask")));
+        assert!(!mask_ignores_a_hangup(""));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_signal_ends_the_last_teardown_at_once() {

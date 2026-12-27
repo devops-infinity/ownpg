@@ -148,4 +148,27 @@ mod tests {
         assert!(!news(&notices).await[0].is_open);
         watcher.abort();
     }
+
+    #[tokio::test]
+    async fn over_http_the_operator_restarts_the_server_and_no_reconnect_is_offered() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ownpg");
+        install(&path, "5.0.0 (commit a, built b)");
+        let program = ProgramFile::at(path.clone(), "5.0.0 (commit a, built b)");
+        let notices = Arc::new(NoticeBoard::in_memory());
+        notices.serve_over_http();
+        let watcher = tokio::spawn(look_again_after(
+            Duration::from_millis(20),
+            program,
+            Arc::downgrade(&notices),
+        ));
+        install(&path, "6.0.0 (commit c, built d)");
+        let told = news(&notices).await;
+        assert!(
+            told[0].remedy.contains("restarts `ownpg serve --http`"),
+            "{told:?}"
+        );
+        assert!(!told[0].remedy.contains("/mcp"), "{told:?}");
+        watcher.abort();
+    }
 }

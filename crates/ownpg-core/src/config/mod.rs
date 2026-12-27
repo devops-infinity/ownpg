@@ -1,12 +1,14 @@
 pub mod describe;
 pub mod environment;
 pub mod http;
+pub mod key_table;
 pub mod keychain;
 pub mod libpq;
 pub mod presets;
 pub mod profile;
 pub mod programs;
 mod resolve;
+pub mod rule_files;
 pub mod upkeep;
 pub mod variables;
 
@@ -111,6 +113,24 @@ pub enum SslMode {
 }
 
 impl SslMode {
+    pub const ALL: [Self; 6] = [
+        Self::Disable,
+        Self::Allow,
+        Self::Prefer,
+        Self::Require,
+        Self::VerifyCa,
+        Self::VerifyFull,
+    ];
+
+    #[must_use]
+    pub const fn at_least_require(self) -> Self {
+        match self {
+            Self::Disable | Self::Allow | Self::Prefer | Self::Require => Self::Require,
+            Self::VerifyCa => Self::VerifyCa,
+            Self::VerifyFull => Self::VerifyFull,
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -458,6 +478,22 @@ impl Origin {
     }
 }
 
+impl Origin {
+    pub(crate) const fn is_at_least(self, other: Self) -> bool {
+        self.rank() >= other.rank()
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Flag => 4,
+            Self::Environment => 3,
+            Self::Profile => 2,
+            Self::Libpq => 1,
+            Self::Preset => 0,
+        }
+    }
+}
+
 impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
@@ -508,6 +544,35 @@ impl PartialEq for Secret {
 }
 
 impl Eq for Secret {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordSource {
+    OwnVariable,
+    ProfileText,
+    NamedVariable,
+    Keychain,
+    ConnectionString,
+    ServiceFile,
+    LibpqVariable,
+    PasswordFile(PathBuf),
+}
+
+impl fmt::Display for PasswordSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OwnVariable => f.write_str("the variable OWNPG_PASSWORD"),
+            Self::ProfileText => f.write_str("the `password` key of the profile"),
+            Self::NamedVariable => {
+                f.write_str("the variable that `password_env` of the profile names")
+            }
+            Self::Keychain => f.write_str("the keychain"),
+            Self::ConnectionString => f.write_str("the connection string (OWNPG_DSN or `dsn`)"),
+            Self::ServiceFile => f.write_str("the service file"),
+            Self::LibpqVariable => f.write_str("the variable PGPASSWORD"),
+            Self::PasswordFile(path) => write!(f, "the password file {}", path.display()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionSettings {
@@ -598,10 +663,36 @@ pub struct AppPaths {
     pub config_file: PathBuf,
 }
 
+const PROFILES_FILE: &str = "profiles.toml";
+
+#[must_use]
+pub fn shell_word(text: &str) -> String {
+    let is_plain = |character: char| {
+        character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '_' | '-' | ':' | '@')
+    };
+    if !text.is_empty() && text.chars().all(is_plain) {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
 impl AppPaths {
     #[must_use]
+    pub fn command(&self, words: &str) -> String {
+        if self.config_file == self.config_dir.join(PROFILES_FILE) {
+            format!("ownpg {words}")
+        } else {
+            format!(
+                "ownpg {words} --config {}",
+                shell_word(&self.config_file.display().to_string())
+            )
+        }
+    }
+
+    #[must_use]
     pub fn from_base(config_dir: PathBuf, data_dir: PathBuf) -> Self {
-        let config_file = config_dir.join("profiles.toml");
+        let config_file = config_dir.join(PROFILES_FILE);
         let log_dir = data_dir.join("logs");
         Self {
             config_dir,
@@ -631,6 +722,7 @@ pub struct Settings {
     pub database: Resolved<String>,
     pub schema: Resolved<String>,
     pub connection: ConnectionSettings,
+    pub password_source: Option<PasswordSource>,
     pub limits: LimitSettings,
     pub strict_role: Resolved<bool>,
     pub tools: Resolved<Vec<ToolGroup>>,
@@ -860,7 +952,20 @@ mod tests {
     fn the_config_file_sits_in_the_config_dir_unless_overridden() {
         let paths = AppPaths::from_base("/c".into(), "/d".into());
         assert_eq!(paths.config_file, PathBuf::from("/c/profiles.toml"));
-        let moved = paths.with_config_file("/elsewhere/p.toml".into());
-        assert_eq!(moved.config_file, PathBuf::from("/elsewhere/p.toml"));
+        assert_eq!(paths.command("doctor"), "ownpg doctor");
+        let moved = paths.with_config_file("/elsewhere/my p.toml".into());
+        assert_eq!(moved.config_file, PathBuf::from("/elsewhere/my p.toml"));
+        assert_eq!(
+            moved.command("doctor -p local"),
+            "ownpg doctor -p local --config '/elsewhere/my p.toml'"
+        );
+    }
+
+    #[test]
+    fn a_shell_word_is_quoted_only_when_it_has_to_be() {
+        assert_eq!(shell_word("/home/sam/a-b.toml"), "/home/sam/a-b.toml");
+        assert_eq!(shell_word("/home/sam o'neil/a"), r"'/home/sam o'\''neil/a'");
+        assert_eq!(shell_word("$(id)"), "'$(id)'");
+        assert_eq!(shell_word(""), "''");
     }
 }

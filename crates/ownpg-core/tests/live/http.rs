@@ -14,19 +14,19 @@ use ownpg_core::server::{Server, http};
 use ring::signature::KeyPair;
 use serde_json::{Value, json};
 
-const PROTOCOL: &str = "2026-07-28";
-const TOKEN_READ: &str = "reader-token-0123456789abcdef";
+pub(crate) const PROTOCOL: &str = "2026-07-28";
+pub(crate) const TOKEN_READ: &str = "reader-token-0123456789abcdef";
 const TOKEN_WRITE: &str = "writer-token-0123456789abcdef";
-const TOKEN_WRITE_ONLY: &str = "write-only-token-0123456789abcdef";
+pub(crate) const TOKEN_WRITE_ONLY: &str = "write-only-token-0123456789abcdef";
 
-struct HttpRig {
-    base_url: String,
-    client: reqwest::Client,
+pub(crate) struct HttpRig {
+    pub(crate) base_url: String,
+    pub(crate) client: reqwest::Client,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<ownpg_core::Result<ownpg_core::ExitClass>>,
 }
 
-async fn remote(
+pub(crate) async fn remote(
     scratch: &support::Scratch,
     auth: Option<AuthMode>,
     extra: &[(&str, &str)],
@@ -34,7 +34,7 @@ async fn remote(
     remote_with(scratch, auth, extra, vec![ToolGroup::Write]).await
 }
 
-async fn remote_with(
+pub(crate) async fn remote_with(
     scratch: &support::Scratch,
     auth: Option<AuthMode>,
     extra: &[(&str, &str)],
@@ -109,7 +109,7 @@ async fn remote_with(
 }
 
 impl HttpRig {
-    fn call_body(&self, tool: &str, arguments: Value) -> Value {
+    pub(crate) fn call_body(&self, tool: &str, arguments: Value) -> Value {
         json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -125,7 +125,7 @@ impl HttpRig {
         })
     }
 
-    fn post(&self, body: &Value) -> reqwest::RequestBuilder {
+    pub(crate) fn post(&self, body: &Value) -> reqwest::RequestBuilder {
         let method = body["method"].as_str().unwrap_or("tools/list").to_owned();
         self.client
             .post(format!("{}/mcp", self.base_url))
@@ -154,7 +154,7 @@ impl HttpRig {
         (status, body_json, headers)
     }
 
-    async fn finish(mut self) {
+    pub(crate) async fn finish(mut self) {
         let _ = self.stop.take().unwrap().send(());
         self.task
             .await
@@ -419,7 +419,9 @@ async fn rest_routes_publish_the_registry_and_answer_with_problem_bodies() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(open.status(), 200, "{header} {path}");
+            assert_eq!(open.status(), 403, "{header} {path}");
+            let refused: Value = open.json().await.unwrap();
+            assert_eq!(refused["code"], "source.refused", "{refused}");
         }
     }
 
@@ -1545,8 +1547,12 @@ async fn oauth_tokens_are_checked_against_the_issuer_keys() {
         "k2",
         json!({"iss": "https://issuer.test", "aud": audience, "sub": "alice", "exp": now() + 600, "scope": "ownpg:read"}),
     );
-    let (status, body, _) = remote.call_tool("pg_health", Some(&unknown_key)).await;
-    assert_eq!(status, 401, "{body}");
+    let (status, body, headers) = remote.call_tool("pg_health", Some(&unknown_key)).await;
+    assert_eq!(
+        status, 503,
+        "a key id that nobody looked up since the last fetch can be a new key: {body}"
+    );
+    assert!(headers.contains_key("retry-after"), "{headers:?}");
 
     let other_key = ring::signature::Ed25519KeyPair::from_pkcs8(
         ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())

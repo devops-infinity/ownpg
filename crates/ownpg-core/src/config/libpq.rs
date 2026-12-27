@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::environment::Environment;
-use super::profile::{handle_permissions, open_file, read_capped, read_capped_handle};
+use super::profile::{handle_permissions, is_absent, open_file, read_capped, read_capped_handle};
 use super::{ChannelBinding, Secret, SslMode, SslNegotiation};
 use crate::error::{Error, Result};
 
@@ -489,7 +489,7 @@ pub fn service_file_paths(env: &Environment) -> Vec<PathBuf> {
 
 pub fn service_section(env: &Environment, name: &str) -> Result<Option<LibpqLayer>> {
     for path in service_file_paths(env) {
-        if !path.exists() {
+        if is_absent(&path)? {
             continue;
         }
         let text = read_capped(&path)?;
@@ -498,6 +498,44 @@ pub fn service_section(env: &Environment, name: &str) -> Result<Option<LibpqLaye
         }
     }
     Ok(None)
+}
+
+pub(super) fn unknown_service(env: &Environment, name: &str) -> Error {
+    let places: Vec<String> = service_file_paths(env)
+        .into_iter()
+        .map(|path| {
+            let found = match read_capped(&path) {
+                Ok(text) => {
+                    let sections: Vec<&str> = text
+                        .lines()
+                        .filter_map(|line| section_name(line.trim()))
+                        .collect();
+                    if sections.is_empty() {
+                        "no section".to_owned()
+                    } else {
+                        format!("sections: {}", sections.join(", "))
+                    }
+                }
+                Err(_) => "not there".to_owned(),
+            };
+            format!("{} ({found})", path.display())
+        })
+        .collect();
+    Error::ConfigInvalid {
+        setting: "service".to_owned(),
+        value: name.to_owned(),
+        detail: if places.is_empty() {
+            "no service file is known, because neither HOME nor PGSERVICEFILE is set".to_owned()
+        } else {
+            format!("no section has this name; looked in {}", places.join(", "))
+        },
+    }
+}
+
+fn section_name(line: &str) -> Option<&str> {
+    line.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map(str::trim)
 }
 
 fn section_of(text: &str, wanted: &str) -> Option<BTreeMap<String, String>> {
@@ -509,14 +547,11 @@ fn section_of(text: &str, wanted: &str) -> Option<BTreeMap<String, String>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(name) = line
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
+        if let Some(name) = section_name(line) {
             if is_inside {
                 break;
             }
-            is_inside = name.trim() == wanted;
+            is_inside = name == wanted;
             is_found |= is_inside;
             continue;
         }
@@ -555,7 +590,7 @@ pub fn password_from_file(
     database: &str,
     user: &str,
 ) -> Result<PasswordFileOutcome> {
-    if !path.exists() {
+    if is_absent(path)? {
         return Ok(PasswordFileOutcome::Missing);
     }
     let file = open_file(path)?;

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,22 +18,26 @@ use super::host::{
     private_file, program_in, refuse_beyond_the_limit, short_socket_folder, tail_error,
     upgrade_arguments,
 };
-use super::listing::{ListOrChange, Listing, field, read_objects, text_list};
+use super::leftover_files::{
+    UPGRADE_ERRORS, UPGRADE_OUTPUT, UPGRADE_PREFIX, UPGRADE_SOCKETS, note_the_socket_folder,
+};
+use super::listing::{ListOrChange, Listing, field, is_on, read_objects, text_list};
 use super::new_database::call_in_database;
 use super::point_in_time::{
-    checked_data_directory, free_port, has_running_server, setting_name, shell_quoted, shell_word,
+    ServerFile, checked_data_directory, free_port, has_running_server, server_file, setting_name,
+    shell_quoted, shell_word,
 };
 use super::write::DryRun;
 use super::{AuditFacts, Call, Outcome, Reply, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::classify::Classification;
 use crate::config::{Settings, SslMode};
-use crate::error::{Error, Result};
+use crate::error::{Error, PROGRAM_TIMED_OUT, Result};
 use crate::render::{quote_identifier, quote_literal, validate_identifier};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const DESCRIPTION: &str = "Move the whole server to a new major version. plan looks at the server and gives two worked ways, step by step, with the typed call or the command of each step and the checks before: pg_upgrade (fast, both servers stopped) and dump and restore into the new server (the old one keeps running and stays untouched). prepare makes the new, empty data folder with initdb, in the encoding, locale, and checksum state of the old one. run runs pg_upgrade once both servers are stopped; a cancel counts only until pg_upgrade starts, because a half-moved folder is worse than a late answer. transfer copies the roles and every database into the new server that you started, and compares both sides; it gives the stored password only to a server that proves who it is, by SCRAM or a verified certificate. verify checks the server you are connected to: extensions, statistics, indexes, and collations. It never starts or stops a server; the plan names those steps with their commands. link and swap give up the old folder, so run asks for confirm there.";
+const DESCRIPTION: &str = "Move the whole server to a new major version. plan looks at the server and gives two worked ways, step by step, with the typed call or the command of each step and the checks before: pg_upgrade (fast, both servers stopped) and dump and restore into the new server (the old one keeps running and stays untouched). prepare makes the new, empty data folder with initdb, in the encoding, locale, and checksum state of the old one. run runs pg_upgrade once both servers are stopped; a cancel counts only until pg_upgrade starts, because a half-moved folder is worse than a late answer. transfer copies the roles and every database that is open and no template into the new server that you started, compares both sides, and names what it left out; it gives the stored password only to a server that proves who it is, by SCRAM or a verified certificate. verify checks the server you are connected to: its version against expected_version, extensions, statistics, indexes, and collations. It never starts or stops a server; the plan names those steps with their commands. link and swap give up the old folder, so run asks for confirm there.";
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 const COUNTED_ROWS_CAP: f64 = 5_000_000.0;
@@ -106,9 +111,14 @@ pub struct UpgradeArgs {
     pub new_port: String,
     #[serde(default)]
     #[schemars(
-        description = "The first superuser of the cluster for prepare and run, or the login on the new server for transfer; empty finds it."
+        description = "prepare and run: the first superuser of the old cluster; empty lets prepare find it, and run takes the role that OwnPG signs in as. transfer: the login on the new server."
     )]
     pub user: String,
+    #[serde(default)]
+    #[schemars(
+        description = "verify: the major version that the server has to be, such as 19; empty compares nothing."
+    )]
+    pub expected_version: String,
     #[serde(default)]
     #[schemars(
         description = "run: how the data files reach the new folder; copy and clone keep the old one usable."
@@ -206,7 +216,78 @@ struct OldServer {
     bindir: String,
     install_user: String,
     databases: Vec<String>,
+    left_out: Vec<LeftOut>,
     row: JsonObject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeftOut {
+    name: String,
+    is_template: bool,
+    is_closed: bool,
+    is_invalid: bool,
+}
+
+impl LeftOut {
+    fn from_row(row: &JsonObject) -> Self {
+        Self {
+            name: field(row, "name").to_owned(),
+            is_template: is_on(row, "is_template"),
+            is_closed: is_on(row, "is_closed"),
+            is_invalid: is_on(row, "is_invalid"),
+        }
+    }
+
+    const fn mark(&self) -> &'static str {
+        if self.is_invalid {
+            "the rest of a drop that was cut off"
+        } else if self.is_closed {
+            "it takes no connections"
+        } else {
+            "it is a template"
+        }
+    }
+
+    fn advice(&self) -> String {
+        let name = &self.name;
+        if self.is_invalid {
+            format!(
+                "`{name}` is the rest of a drop that was cut off, and nothing can connect to it: neither way takes it, so drop it first"
+            )
+        } else if self.is_closed {
+            format!(
+                "`{name}` takes no connections: pg_upgrade refuses to run while it is there, and transfer leaves it out, so open it, or drop it when nobody needs it"
+            )
+        } else {
+            format!(
+                "`{name}` is marked as a template: pg_upgrade takes it along, and transfer leaves it out, so take the mark off before a transfer and set it again on the new server"
+            )
+        }
+    }
+
+    fn remedy_arguments(&self) -> Value {
+        if self.is_invalid {
+            return json!({"operation": "drop", "name": self.name});
+        }
+        let mut arguments = json!({"operation": "alter", "name": self.name});
+        if let Some(fields) = arguments.as_object_mut() {
+            if self.is_closed {
+                fields.insert("allow_connections".to_owned(), json!("on"));
+            }
+            if self.is_template {
+                fields.insert("is_template".to_owned(), json!("off"));
+            }
+        }
+        arguments
+    }
+}
+
+fn shown_left_out(left_out: &[LeftOut]) -> String {
+    left_out
+        .iter()
+        .map(|database| format!("`{}` ({})", database.name, database.mark()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl OldServer {
@@ -229,7 +310,9 @@ const SERVER_SQL: &str = "SELECT pg_catalog.current_setting('server_version') AS
      (SELECT count(*) FROM pg_catalog.pg_stat_replication) AS readers, \
      (SELECT coalesce(sum(CASE WHEN pg_catalog.has_database_privilege(d.oid, 'CONNECT') THEN pg_catalog.pg_database_size(d.oid) END), 0)::bigint FROM pg_catalog.pg_database d) AS bytes, \
      (SELECT count(*) FROM pg_catalog.pg_tablespace t WHERE t.spcname NOT LIKE 'pg\\_%') AS tablespaces, \
-     (SELECT coalesce(pg_catalog.jsonb_agg(d.datname::text ORDER BY d.datname), '[]') FROM pg_catalog.pg_database d WHERE d.datallowconn AND NOT d.datistemplate) AS databases, \
+     (SELECT coalesce(pg_catalog.jsonb_agg(d.datname::text ORDER BY d.datname), '[]') FROM pg_catalog.pg_database d WHERE d.datallowconn AND NOT d.datistemplate AND d.datconnlimit <> -2) AS databases, \
+     (SELECT coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object('name', d.datname::text, 'is_template', d.datistemplate, 'is_closed', NOT d.datallowconn, 'is_invalid', d.datconnlimit = -2) ORDER BY d.datname), '[]') \
+      FROM pg_catalog.pg_database d WHERE d.datname NOT IN ('template0', 'template1') AND (d.datistemplate OR NOT d.datallowconn OR d.datconnlimit = -2)) AS left_out, \
      (SELECT coalesce(pg_catalog.jsonb_agg(b.name ORDER BY b.name), '[]') FROM ( \
        SELECT 'the encoding MULE_INTERNAL of the database ' || pg_catalog.quote_ident(d.datname) AS name FROM pg_catalog.pg_database d WHERE pg_catalog.pg_encoding_to_char(d.encoding) = 'MULE_INTERNAL' \
        UNION ALL SELECT 'the line break in the name of the database ' || pg_catalog.quote_literal(d.datname) FROM pg_catalog.pg_database d WHERE d.datname ~ E'[\\r\\n]' \
@@ -261,8 +344,21 @@ async fn old_server(call: &Call, args: &UpgradeArgs) -> Result<OldServer> {
         bindir,
         install_user: field(&row, "install_user").to_owned(),
         databases: text_list(&row, "databases"),
+        left_out: nested_rows(&row, "left_out")
+            .iter()
+            .map(LeftOut::from_row)
+            .collect(),
         row,
     })
+}
+
+fn nested_rows(row: &JsonObject, name: &str) -> Vec<JsonObject> {
+    as_rows(
+        row.get(name)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    )
 }
 
 async fn version_in(call: &Call, bindir: Option<&Path>, program: &str) -> Result<(PathBuf, i32)> {
@@ -334,7 +430,7 @@ async fn checks_before(
     call: &Call,
     old_server: &OldServer,
     bindir: Option<&Path>,
-) -> (Vec<Value>, bool) {
+) -> (Vec<Value>, Option<i32>) {
     let mut checks = Vec::new();
     let new = version_in(call, bindir, "pg_upgrade").await;
     let has_programs = matches!(&new, Ok((_, major)) if *major > old_server.major);
@@ -517,7 +613,39 @@ async fn checks_before(
             None,
         ));
     }
-    (checks, has_programs)
+    checks.extend(old_server.left_out.iter().map(|database| {
+        checked(
+            "database that a transfer leaves out",
+            false,
+            database.advice(),
+            next_call(
+                call,
+                tool_specs::PG_DATABASE.name,
+                database.remedy_arguments(),
+                "lets the move take this database, or removes what cannot move",
+            ),
+        )
+    }));
+    let connected_user = call.engine().details().user;
+    checks.extend(check_of_the_superuser(
+        &old_server.install_user,
+        &connected_user,
+    ));
+    let new_major = new.ok().map(|(_, major)| major).filter(|_| has_programs);
+    (checks, new_major)
+}
+
+fn check_of_the_superuser(install_user: &str, connected_user: &str) -> Option<Value> {
+    (!install_user.is_empty() && install_user != connected_user).then(|| {
+        checked(
+            "who pg_upgrade signs in as",
+            false,
+            format!(
+                "pg_upgrade works only as `{install_user}`, the first superuser of the cluster, and OwnPG signs in as `{connected_user}`: the calls below name `{install_user}`, and pg_hba.conf of both folders has to let that role in over the local socket without a password"
+            ),
+            None,
+        )
+    })
 }
 
 fn tool_step(what: &str, call: Option<TypedCall>, otherwise: &str) -> Value {
@@ -538,6 +666,7 @@ struct UpgradePaths {
     new_datadir: String,
     port: String,
     method: TransferMethod,
+    user: String,
 }
 
 impl UpgradePaths {
@@ -562,17 +691,32 @@ impl UpgradePaths {
     }
 }
 
+fn with_operation(mut arguments: Value, operation: &str) -> Value {
+    if let Some(fields) = arguments.as_object_mut() {
+        fields.insert("operation".to_owned(), json!(operation));
+    }
+    arguments
+}
+
+fn verify_arguments(new_major: Option<i32>) -> Value {
+    let mut arguments = json!({"operation": "verify"});
+    if let (Some(fields), Some(major)) = (arguments.as_object_mut(), new_major) {
+        fields.insert("expected_version".to_owned(), json!(major.to_string()));
+    }
+    arguments
+}
+
 fn worked_ways(
     call: &Call,
     paths: &UpgradePaths,
     is_own_folder: bool,
-    has_programs: bool,
+    new_major: Option<i32>,
 ) -> Vec<Value> {
     let upgrade = |arguments: Value, reason: &str| {
         next_call(call, tool_specs::PG_UPGRADE.name, arguments, reason)
     };
     let mut first_steps = Vec::new();
-    if !has_programs {
+    if new_major.is_none() {
         first_steps.push(user_step(
             "install the new version beside the old one, with the package manager that installed the old one",
             "",
@@ -594,11 +738,13 @@ fn worked_ways(
     );
     let folders = json!({
         "old_bindir": paths.old_bindir, "new_bindir": paths.new_bindir,
-        "old_datadir": paths.old_datadir, "new_datadir": paths.new_datadir, "method": paths.method
+        "old_datadir": paths.old_datadir, "new_datadir": paths.new_datadir, "method": paths.method,
+        "user": paths.user
     });
     let command_line = format!(
-        "{} -b {} -B {} -d {} -D {}{}",
+        "{} -U {} -b {} -B {} -d {} -D {}{}",
         paths.program("pg_upgrade"),
+        shell_quoted(&paths.user),
         shell_quoted(&paths.old_bindir),
         shell_quoted(&paths.new_bindir),
         shell_quoted(&paths.old_datadir),
@@ -609,20 +755,21 @@ fn worked_ways(
             .map(|flag_name| format!(" {flag_name}"))
             .unwrap_or_default()
     );
-    let mut run = folders.clone();
-    if let Some(fields) = run.as_object_mut() {
-        fields.insert("operation".to_owned(), json!("run"));
-    }
+    let run = with_operation(folders.clone(), "run");
     let verify = || {
         tool_step(
             "check the new server",
             upgrade(
-                json!({"operation": "verify"}),
-                "extensions, statistics, indexes, and collations of the new server",
+                verify_arguments(new_major),
+                "the version, extensions, statistics, indexes, and collations of the new server",
             ),
             "ownpg serve on the new server, then pg_upgrade verify",
         )
     };
+    let connect = user_step(
+        "connect OwnPG to the new server",
+        "when the new server has another port, set it with --port, OWNPG_PORT, or `port` in the profile; then reconnect the MCP server, or restart `ownpg serve --http`",
+    );
     let settings = user_step(
         "carry your own settings over to the new data folder",
         &format!(
@@ -668,6 +815,7 @@ fn worked_ways(
             "start the new server on the port of the old one, or its service",
             &paths.start_new(""),
         ),
+        connect.clone(),
         verify(),
         delete_old_server(
             "delete_old_cluster.sh in the folder that the run step names, or remove the package of the old version"
@@ -704,6 +852,7 @@ fn worked_ways(
             "stop the old server, then give the new one its port, or point the applications at the new port",
             &paths.stop_old(),
         ),
+        connect,
         verify(),
         delete_old_server(format!("delete {} by hand", shell_quoted(&paths.old_datadir))),
     ]);
@@ -809,10 +958,10 @@ fn listed(
 async fn plan(call: &Call, args: &UpgradeArgs) -> Outcome {
     let source_server = old_server(call, args).await?;
     let bindir = args.bindir()?;
-    let (mut checks, has_programs) = checks_before(call, &source_server, bindir.as_deref()).await;
+    let (mut checks, new_major) = checks_before(call, &source_server, bindir.as_deref()).await;
     let found_bindir = match &bindir {
         Some(folder) => folder.display().to_string(),
-        None if has_programs => program_in(call.settings(), None, "pg_upgrade")
+        None if new_major.is_some() => program_in(call.settings(), None, "pg_upgrade")
             .ok()
             .and_then(|path| path.parent().map(|folder| folder.display().to_string()))
             .unwrap_or_default(),
@@ -825,10 +974,15 @@ async fn plan(call: &Call, args: &UpgradeArgs) -> Outcome {
         new_datadir: or_placeholder(&args.new_datadir, PLACEHOLDER_DATADIR).to_owned(),
         port: free_port(&args.new_port)?.to_string(),
         method: args.method,
+        user: or_placeholder(
+            &args.user,
+            or_placeholder(&source_server.install_user, "postgres"),
+        )
+        .to_owned(),
     };
     let is_own_folder =
         !source_server.datadir.is_empty() && is_own_folder(call, Path::new(&source_server.datadir));
-    let ways = worked_ways(call, &paths, is_own_folder, has_programs);
+    let ways = worked_ways(call, &paths, is_own_folder, new_major);
     let mut notes = vec![format!(
         "the server runs PostgreSQL {} with {} database(s) and {} MB",
         source_server.version,
@@ -1162,7 +1316,7 @@ async fn prepare(call: &Call, args: &UpgradeArgs) -> Outcome {
                         "old_bindir": or_placeholder(&source_server.bindir, PLACEHOLDER_OLD_BINDIR),
                         "new_bindir": new_bindir,
                         "old_datadir": or_placeholder(&source_server.datadir, PLACEHOLDER_OLD_DATADIR),
-                        "new_datadir": data_folder.display().to_string(), "new_port": free_port("")?.to_string(), "method": args.method
+                        "new_datadir": data_folder.display().to_string(), "new_port": free_port("")?.to_string(), "method": args.method, "user": user
                     }),
                     "check the way with pg_upgrade",
                 ),
@@ -1182,17 +1336,31 @@ async fn prepare(call: &Call, args: &UpgradeArgs) -> Outcome {
 
 fn stopped_folder(argument: &str, folder: &str, bindir: &str) -> Result<PathBuf> {
     let path = absolute_directory(argument, folder)?;
-    if has_running_server(&path) {
-        return Err(invalid(
-            argument,
-            format!(
-                "a server runs in {}, and pg_upgrade needs both stopped; stop its service, or run: {}",
-                path.display(),
-                stop_command(bindir, &path)
-            ),
-        ));
-    }
-    Ok(path)
+    let detail = match server_file(&path) {
+        ServerFile::None => return Ok(path),
+        ServerFile::Running => format!(
+            "a server runs in {}, and pg_upgrade needs both stopped; stop its service, or run: {}",
+            path.display(),
+            stop_command(bindir, &path)
+        ),
+        ServerFile::LeftBehind => format!(
+            "the server in {} did not stop cleanly, because its postmaster.pid is still there and no such process runs; pg_upgrade needs a clean stop, so start this server once, which repairs it, and stop it: {} and then {}",
+            path.display(),
+            start_command(bindir, &path),
+            stop_command(bindir, &path)
+        ),
+    };
+    Err(invalid(argument, detail))
+}
+
+fn start_command(bindir: &str, folder: &Path) -> String {
+    let folder = folder.display().to_string();
+    format!(
+        "{} -D {} -l {} -w start",
+        shell_word(&format!("{bindir}/pg_ctl")),
+        shell_word(&folder),
+        shell_word(&format!("{folder}/server.log"))
+    )
 }
 
 fn stop_command(bindir: &str, folder: &Path) -> String {
@@ -1203,7 +1371,9 @@ fn stop_command(bindir: &str, folder: &Path) -> String {
     )
 }
 
-fn servers_still_running(paths: [(&Path, &str); 2]) -> Option<String> {
+pub(super) fn servers_still_running<'a>(
+    paths: impl IntoIterator<Item = (&'a Path, &'a str)>,
+) -> Option<String> {
     let running_servers: Vec<String> = paths
         .into_iter()
         .filter(|(folder, _)| has_running_server(folder))
@@ -1262,6 +1432,129 @@ fn upgrade_undo(method: TransferMethod, old_folder: &str) -> Undo {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlFile {
+    Present,
+    Renamed,
+    Missing,
+}
+
+impl ControlFile {
+    fn of(folder: &Path) -> Self {
+        let place = folder.join("global");
+        if place.join("pg_control").is_file() {
+            Self::Present
+        } else if place.join("pg_control.old").is_file() {
+            Self::Renamed
+        } else {
+            Self::Missing
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewFolder {
+    Unused,
+    Used,
+    Gone,
+}
+
+impl NewFolder {
+    fn after(folder: &Path, output: &str) -> Self {
+        if !folder.join("PG_VERSION").is_file() {
+            Self::Gone
+        } else if output.contains("Performing Upgrade") {
+            Self::Used
+        } else {
+            Self::Unused
+        }
+    }
+}
+
+fn steps_after_a_failed_run(
+    method: TransferMethod,
+    control: ControlFile,
+    new: NewFolder,
+    old_bindir: &str,
+    folders: (&Path, &Path),
+) -> Vec<String> {
+    let (old_folder, new_folder) = folders;
+    let control_path = format!("{}/global/pg_control", old_folder.display());
+    let rename = format!(
+        "`mv {} {}`",
+        shell_word(&format!("{control_path}.old")),
+        shell_word(&control_path)
+    );
+    let mut steps = vec![match (control, method) {
+        (ControlFile::Present, _) => {
+            "the old server is whole, because pg_upgrade had not begun with its files".to_owned()
+        }
+        (ControlFile::Renamed, TransferMethod::Link) => format!(
+            "the old server is whole, because the new one never started; pg_upgrade only took its name off the control file, so put it back with {rename}"
+        ),
+        (ControlFile::Renamed, TransferMethod::Swap) => {
+            "do not start the old server as it is, because swap had begun to move its files out; bring its folder back from a backup first".to_owned()
+        }
+        (
+            ControlFile::Renamed,
+            TransferMethod::Copy | TransferMethod::Clone | TransferMethod::CopyFileRange,
+        ) => format!(
+            "global/pg_control of the old server has the ending .old from an earlier run with link or swap; put it back with {rename} only when that run was one with link and its new server never started, else bring the folder back from a backup"
+        ),
+        (ControlFile::Missing, _) => {
+            "the old folder has no global/pg_control, so it is not whole; bring it back from a backup".to_owned()
+        }
+    }];
+    if new == NewFolder::Unused {
+        steps.push(
+            "the new folder is still empty and can be used again: remove the reason of the failure, then send the same run again while both servers are stopped".to_owned(),
+        );
+        return steps;
+    }
+    if new == NewFolder::Used {
+        steps.push(format!(
+            "delete the new folder {}, because pg_upgrade needs an empty one",
+            new_folder.display()
+        ));
+    }
+    steps.push(format!(
+        "start the old server, which prepare reads: {}",
+        start_command(old_bindir, old_folder)
+    ));
+    steps.push(format!(
+        "send prepare for {}, remove the reason of the failure, stop the old server with {}, and send the same run again",
+        new_folder.display(),
+        stop_command(old_bindir, old_folder)
+    ));
+    steps
+}
+
+fn numbered_steps(steps: &[String]) -> String {
+    let listed: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(position, step)| format!("{}. {step}.", position.saturating_add(1)))
+        .collect();
+    format!("The way back and on: {}", listed.join(" "))
+}
+
+fn status_of_a_failed_run(captured: &Captured, lines: &[String], logs: &Path) -> String {
+    let code = match captured.exit_code {
+        Some(code) => format!("code {code}"),
+        None if captured.timed_out => {
+            format!("no code: {PROGRAM_TIMED_OUT}, in the middle of its work")
+        }
+        None => "a signal".to_owned(),
+    };
+    let start = lines.len().saturating_sub(6);
+    let last_lines: Vec<&str> = lines.iter().skip(start).map(String::as_str).collect();
+    format!(
+        "{code}; {}; the logs are in {}",
+        last_lines.join(" / "),
+        logs.display()
+    )
+}
+
 async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
     let bindir = args.bindir()?;
     let (program, new_major) = version_in(call, bindir.as_deref(), "pg_upgrade").await?;
@@ -1309,6 +1602,7 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
             new_datadir: new_folder.display().to_string(),
             old_port: String::new(),
             new_port: String::new(),
+            user: user.clone(),
             method: args.method,
             jobs: args.jobs.clone(),
             timeout_seconds: args.timeout_seconds,
@@ -1328,7 +1622,7 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
         Err(reply) => return Ok(reply),
     };
     let work = output_dir(call).await?.join(format!(
-        "upgrade-to-{new_major}-{}",
+        "{UPGRADE_PREFIX}{new_major}-{}",
         time::OffsetDateTime::now_utc().unix_timestamp()
     ));
     crate::config::profile::create_private_directory(&work).map_err(|source| {
@@ -1342,6 +1636,12 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
     } else {
         Some(short_socket_folder()?)
     };
+    if let Some(folder) = &sockets {
+        note_the_socket_folder(&work, folder.path()).map_err(|source| Error::ConfigUnwritable {
+            path: work.clone(),
+            source,
+        })?;
+    }
     arguments.extend(
         sockets
             .iter()
@@ -1350,54 +1650,71 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
     if call.cancel.is_cancelled() {
         return Err(Error::CallCancelled.into());
     }
-    let captured = capture_with_login(call, &program, &arguments, &work, args.timeout()).await?;
-    drop(sockets);
-    let lines = super::tail_lines(&captured.stdout, 40);
+    let captured =
+        capture_with_login(call, &program, &arguments, &work, sockets, args.timeout()).await?;
+    let output = if captured.stdout.trim().is_empty() {
+        &captured.stderr
+    } else {
+        &captured.stdout
+    };
+    let lines = super::tail_lines(output, 40);
     if captured.exit_code != Some(0) {
-        let logs = new_folder.join("pg_upgrade_output.d");
-        let status = format!(
-            "code {}; {}; the logs are in {}; when no file was moved yet, the old server starts again as before",
-            captured
-                .exit_code
-                .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-            lines
-                .iter()
-                .rev()
-                .take(6)
-                .rev()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" / "),
-            if logs.is_dir() {
-                logs.display()
-            } else {
-                work.display()
-            }
-        );
-        let status = if captured.timed_out {
-            format!(
-                "stopped after its limit of {} seconds, in the middle of its work; {status}",
-                args.timeout().as_secs()
-            )
-        } else {
-            status
-        };
-        let failure = ToolFailure::from(Error::SubprocessFailed {
+        let logs = Some(new_folder.join("pg_upgrade_output.d"))
+            .filter(|logs| logs.is_dir())
+            .unwrap_or(work);
+        let new_state = NewFolder::after(&new_folder, &captured.stdout);
+        let mut failure = ToolFailure::from(Error::SubprocessFailed {
             program: "pg_upgrade".to_owned(),
-            status,
+            status: status_of_a_failed_run(&captured, &lines, &logs),
         })
         .with_facts(facts);
-        return Err(
-            match servers_still_running([(&old_folder, &old_bindir), (&new_folder, &new_bindir)]) {
-                Some(note) => failure.with_note(note),
-                None => failure,
-            },
+        if let Some(note) = servers_still_running([
+            (old_folder.as_path(), old_bindir.as_str()),
+            (new_folder.as_path(), new_bindir.as_str()),
+        ]) {
+            failure = failure.with_note(note);
+        }
+        let steps = steps_after_a_failed_run(
+            args.method,
+            ControlFile::of(&old_folder),
+            new_state,
+            &old_bindir,
+            (&old_folder, &new_folder),
         );
+        let again = json!({
+            "new_bindir": new_bindir, "new_datadir": new_folder.display().to_string(), "user": user,
+            "old_bindir": old_bindir, "old_datadir": old_folder.display().to_string(), "method": args.method
+        });
+        let (operation, reason) = if new_state == NewFolder::Unused {
+            (
+                "run",
+                "the same run again, once the reason of the failure is gone",
+            )
+        } else {
+            (
+                "prepare",
+                "makes the new folder again, once the old one is deleted and the old server runs",
+            )
+        };
+        let next = next_call(
+            call,
+            tool_specs::PG_UPGRADE.name,
+            with_operation(again, operation),
+            reason,
+        )
+        .and_then(|typed| serde_json::to_value(typed).ok());
+        return Err(failure
+            .with_note(numbered_steps(&steps))
+            .with_next_calls(next.into_iter().collect()));
     }
     let mut scripts: Vec<String> = std::fs::read_dir(&work)
         .into_iter()
         .flatten()
         .filter_map(std::result::Result::ok)
+        .filter(|directory_entry| {
+            let name = directory_entry.file_name();
+            name != UPGRADE_OUTPUT && name != UPGRADE_ERRORS && name != UPGRADE_SOCKETS
+        })
         .map(|directory_entry| directory_entry.path().display().to_string())
         .collect();
     scripts.sort();
@@ -1420,8 +1737,8 @@ async fn run(call: &Call, args: &UpgradeArgs) -> Outcome {
             next: vec![next_call(
                 call,
                 tool_specs::PG_UPGRADE.name,
-                json!({"operation": "verify"}),
-                "check the new server once you started it",
+                verify_arguments(Some(new_major)),
+                "check the new server once you started it and connected OwnPG to it",
             )],
             notes: [
                 "nothing was started: carry over your settings (details.settings_of_the_old_server names them), pg_hba.conf, and pg_ident.conf, because the new folder lets in only what prepare wrote; then start the new server with details.commands.start, or its service".to_owned(),
@@ -1496,15 +1813,41 @@ fn psql_arguments(database: &str, what: &str, should_stop_at_error: bool) -> Vec
 
 const IDENTITY_SQL: &str = "SELECT pg_catalog.pg_postmaster_start_time()::text || ' ' || pg_catalog.current_setting('port')";
 
+const HELD_IN_THE_TABLES: [(&str, &str); 3] = [
+    (
+        "index(es)",
+        "pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid AND i.indisvalid AND i.indisready AND c.relkind IN ('r', 'm')",
+    ),
+    (
+        "constraint(s)",
+        "pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid AND k.conparentid = 0 AND k.contype IN ('c', 'f', 'p', 'u', 'x')",
+    ),
+    (
+        "trigger(s)",
+        "pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid AND NOT t.tgisinternal AND NOT c.relispartition",
+    ),
+];
+
 fn count_sql(has_rows: bool) -> String {
+    let own = format!(
+        "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' AND c.relname <> {} AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')",
+        quote_literal(APPROVALS_TABLE)
+    );
+    let held_in_the_tables: String = HELD_IN_THE_TABLES
+        .iter()
+        .map(|(name, source)| {
+            format!(
+                " || ', ' || (SELECT count(*) FROM {source} JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE {own})::text || ' {name}'"
+            )
+        })
+        .collect();
     let rows = if has_rows {
         "(pg_catalog.regexp_match(pg_catalog.query_to_xml(pg_catalog.format('SELECT count(*) AS c FROM ONLY %I.%I', n.nspname, c.relname), false, true, '')::text, '<c>([0-9]+)</c>'))[1]::bigint"
     } else {
         "0::bigint"
     };
     format!(
-        "SELECT count(*)::text || ' table(s)' || CASE WHEN {has_rows} THEN ' and ' || coalesce(sum(held.rows), 0)::text || ' row(s)' ELSE '' END FROM (SELECT {rows} AS rows FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' AND c.relname <> {} AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')) held",
-        quote_literal(APPROVALS_TABLE)
+        "SELECT count(*)::text || ' table(s)' || CASE WHEN {has_rows} THEN ' and ' || coalesce(sum(held.rows), 0)::text || ' row(s)' ELSE ', whose rows were not counted' END{held_in_the_tables} FROM (SELECT {rows} AS rows FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND {own}) held"
     )
 }
 
@@ -1682,19 +2025,159 @@ async fn compare_row_counts(new: &NewServer<'_>, database: &str) -> Result<Value
         .await?
         .and_then(|text| text.parse::<f64>().ok())
         .unwrap_or_default();
-    let sql = count_sql(estimate <= COUNTED_ROWS_CAP);
+    let are_rows_counted = estimate <= COUNTED_ROWS_CAP;
+    let sql = count_sql(are_rows_counted);
     let old_counts = change::fetch_text(&source_call, &sql, "")
         .await?
         .unwrap_or_default();
     let new_counts = new.sql(database, &sql).await?;
     Ok(json!({
         "database": database, "old_counts": old_counts, "new_counts": new_counts,
-        "is_same": old_counts == new_counts
+        "is_same": old_counts == new_counts, "are_rows_counted": are_rows_counted
     }))
+}
+
+const FINISHED_MOVES_FILE: &str = "moved-databases.json";
+const KEPT_MOVES: usize = 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FinishedMove {
+    server: String,
+    oid: String,
+    database: String,
+}
+
+fn finished_moves(data_dir: &Path) -> Vec<FinishedMove> {
+    let path = data_dir.join(FINISHED_MOVES_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, path = %path.display(), "the list of the moved databases could not be read");
+            }
+            return Vec::new();
+        }
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        tracing::warn!(%error, path = %path.display(), "the list of the moved databases is damaged, so no database counts as moved");
+        Vec::new()
+    })
+}
+
+fn note_finished_move(data_dir: &Path, finished: FinishedMove) -> Result<()> {
+    crate::config::profile::create_private_directory(data_dir).map_err(|source| {
+        Error::ConfigUnwritable {
+            path: data_dir.to_path_buf(),
+            source,
+        }
+    })?;
+    let mut moves = finished_moves(data_dir);
+    if moves.contains(&finished) {
+        return Ok(());
+    }
+    let beyond = moves.len().saturating_add(1).saturating_sub(KEPT_MOVES);
+    moves.drain(..beyond);
+    moves.push(finished);
+    super::write_private_json(
+        &data_dir.join(FINISHED_MOVES_FILE),
+        &moves,
+        "list of the moved databases",
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct DatabasesThere {
+    server: String,
+    oids: BTreeMap<String, String>,
+}
+
+impl DatabasesThere {
+    async fn read(new: &NewServer<'_>) -> Result<Self> {
+        let text = new.sql("postgres", DATABASES_THERE_SQL).await?;
+        serde_json::from_str(&text).map_err(|error| Error::ProtocolFailed {
+            detail: format!("the databases of the new server could not be read: {error}"),
+        })
+    }
+
+    fn finished_move(&self, database: &str) -> Option<FinishedMove> {
+        Some(FinishedMove {
+            server: self.server.clone(),
+            oid: self.oids.get(database)?.clone(),
+            database: database.to_owned(),
+        })
+    }
+}
+
+const DATABASES_THERE_SQL: &str = "SELECT pg_catalog.jsonb_build_object('server', (SELECT s.system_identifier::text FROM pg_catalog.pg_control_system() s), \
+     'oids', (SELECT pg_catalog.jsonb_object_agg(d.datname::text, d.oid::text) FROM pg_catalog.pg_database d))::text";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    ToMove,
+    Moved,
+    Unfinished,
+    Changed,
+}
+
+const fn standing(
+    is_there: bool,
+    is_one_transaction: bool,
+    is_noted_as_finished: bool,
+    is_same: bool,
+) -> Standing {
+    if !is_there {
+        Standing::ToMove
+    } else if !is_noted_as_finished && !is_one_transaction {
+        Standing::Unfinished
+    } else if is_same {
+        Standing::Moved
+    } else {
+        Standing::Changed
+    }
+}
+
+fn refused_copies(unfinished: &[String], changed: &[String], port: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    if !unfinished.is_empty() {
+        parts.push(format!(
+            "the new server has {} already, and OwnPG has no note that the copy was finished, as after a transfer that was cut off, so rows, indexes, or constraints can be missing",
+            unfinished.join(", ")
+        ));
+    }
+    if !changed.is_empty() {
+        parts.push(format!(
+            "the new server has {} already, and it does not hold the same as here",
+            changed.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut named = unfinished.iter().chain(changed);
+    let has_postgres = named.any(|name| name == "postgres");
+    if unfinished
+        .iter()
+        .chain(changed)
+        .any(|name| name != "postgres")
+    {
+        parts.push(format!(
+            "drop it there, with `dropdb` or DROP DATABASE on port {port}"
+        ));
+    }
+    if has_postgres {
+        parts.push(format!(
+            "the database postgres stays, so drop only what lies in it on port {port}"
+        ));
+    }
+    parts.push(
+        "then send the same call again, or name the other databases in `databases`".to_owned(),
+    );
+    Some(parts.join("; "))
 }
 
 struct UnmovedDatabase {
     error: Error,
+    is_over: bool,
     left: String,
 }
 
@@ -1702,9 +2185,34 @@ impl From<Error> for UnmovedDatabase {
     fn from(error: Error) -> Self {
         Self {
             error,
+            is_over: false,
             left: "nothing of it was left on the new server".to_owned(),
         }
     }
+}
+
+impl UnmovedDatabase {
+    fn status(&self, database: &str, over_already: &[&str]) -> String {
+        let over_already = if over_already.is_empty() {
+            "no other database is over yet".to_owned()
+        } else {
+            format!("over already: {}", over_already.join(", "))
+        };
+        let start = if self.is_over {
+            format!("the database `{database}` came over whole, and a step after it failed")
+        } else {
+            format!("the database `{database}` did not come over")
+        };
+        format!(
+            "{start}: {}; {over_already}; {}, and the old server is unchanged, so fix the reason and send the same call again; what is over already is left alone",
+            self.error, self.left
+        )
+    }
+}
+
+async fn finish_the_copy(new: &NewServer<'_>, database: &str) -> Result<Value> {
+    new.sql(database, "ANALYZE").await?;
+    compare_row_counts(new, database).await
 }
 
 async fn move_database(
@@ -1712,7 +2220,8 @@ async fn move_database(
     database: &str,
     folder: &Path,
     jobs: i64,
-) -> std::result::Result<Value, UnmovedDatabase> {
+) -> std::result::Result<(Value, Option<String>), UnmovedDatabase> {
+    const MADE_BY_ANOTHER: &str = "a database of that name was made there in the meantime, not by this call, and it was left alone";
     let dump_folder = folder.join("database");
     let is_maintenance = database == "postgres";
     new.succeeds(
@@ -1721,13 +2230,18 @@ async fn move_database(
         false,
     )
     .await?;
-    let restored = new
-        .succeeds(
+    let is_there = !is_maintenance && DatabasesThere::read(new).await?.oids.contains_key(database);
+    let restored = if is_there {
+        Err(invalid("databases", MADE_BY_ANOTHER))
+    } else {
+        new.succeeds(
             "pg_restore",
             &restore_arguments(is_maintenance, &dump_folder, jobs),
             true,
         )
-        .await;
+        .await
+        .map(drop)
+    };
     let shown_folder = dump_folder.display().to_string();
     let removed = super::off_the_runtime(move || std::fs::remove_dir_all(&dump_folder)).await?;
     if let Err(error) = removed {
@@ -1741,94 +2255,135 @@ async fn move_database(
         if is_maintenance {
             return Err(error.into());
         }
-        let sql = format!("DROP DATABASE IF EXISTS {}", quote_identifier(database));
+        if is_there || was_made_by_another(&error, database) {
+            return Err(UnmovedDatabase {
+                error,
+                is_over: false,
+                left: MADE_BY_ANOTHER.to_owned(),
+            });
+        }
+        let sql = format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            quote_identifier(database)
+        );
         let dropped = crate::engine::outside_the_call(new.sql("postgres", &sql)).await;
         return Err(match dropped {
             Ok(_) => error.into(),
             Err(drop_error) => UnmovedDatabase {
                 error,
+                is_over: false,
                 left: format!(
                     "a half filled database `{database}` is still on the new server, because it could not be dropped ({drop_error}), so drop it there first"
                 ),
             },
         });
     }
-    new.sql(database, "ANALYZE").await?;
-    Ok(compare_row_counts(new, database).await?)
+    let noted = match DatabasesThere::read(new).await {
+        Ok(there) => there.finished_move(database).map_or(Ok(()), |finished| {
+            note_finished_move(&new.call.settings().paths.data_dir, finished)
+        }),
+        Err(error) => Err(error),
+    };
+    let note = noted.err().map(|error| {
+        format!(
+            "`{database}` came over whole, and OwnPG could not note that ({error}), so the same call asks to drop it on the new server first"
+        )
+    });
+    match finish_the_copy(new, database).await {
+        Ok(counts) => Ok((counts, note)),
+        Err(error) => Err(UnmovedDatabase {
+            error,
+            is_over: true,
+            left: note.unwrap_or_else(|| "its copy on the new server stays".to_owned()),
+        }),
+    }
+}
+
+fn was_made_by_another(error: &Error, database: &str) -> bool {
+    error
+        .to_string()
+        .contains(&format!("database \"{database}\" already exists"))
+}
+
+struct TransferPlan {
+    to_move: Vec<String>,
+    already_moved: Vec<Value>,
+    left_out: Vec<LeftOut>,
+}
+
+fn wanted_databases(source_server: &OldServer, given: &[String]) -> Result<Vec<String>> {
+    if given.is_empty() {
+        return Ok(source_server.databases.clone());
+    }
+    let mut wanted: Vec<String> = Vec::new();
+    for name in given {
+        if let Some(left_out) = source_server
+            .left_out
+            .iter()
+            .find(|left_out| left_out.name == *name)
+        {
+            return Err(invalid("databases", left_out.advice()));
+        }
+        if !source_server.databases.contains(name) {
+            return Err(invalid(
+                "databases",
+                format!(
+                    "there is no database `{name}`; the server has {}",
+                    source_server.databases.join(", ")
+                ),
+            ));
+        }
+        if !wanted.contains(name) {
+            wanted.push(name.clone());
+        }
+    }
+    Ok(wanted)
 }
 
 async fn databases_to_move(
     call: &Call,
     args: &UpgradeArgs,
     new: &NewServer<'_>,
-) -> Result<(Vec<String>, Vec<Value>)> {
+) -> Result<TransferPlan> {
     let source_server = old_server(call, args).await?;
-    let wanted = if args.databases.is_empty() {
-        source_server.databases.clone()
-    } else {
-        if let Some(unknown) = args
-            .databases
-            .iter()
-            .find(|name| !source_server.databases.contains(name))
-        {
-            return Err(invalid(
-                "databases",
-                format!(
-                    "there is no database `{unknown}`; the server has {}",
-                    source_server.databases.join(", ")
-                ),
-            ));
-        }
-        args.databases.clone()
+    let there = DatabasesThere::read(new).await?;
+    let moves = finished_moves(&call.settings().paths.data_dir);
+    let mut plan = TransferPlan {
+        to_move: Vec::new(),
+        already_moved: Vec::new(),
+        left_out: Vec::new(),
     };
-    let new_databases: Vec<String> = serde_json::from_str(
-        &new.sql(
-            "postgres",
-            "SELECT coalesce(pg_catalog.jsonb_agg(d.datname::text), '[]')::text FROM pg_catalog.pg_database d WHERE d.datname <> 'postgres'",
-        )
-        .await?,
-    )
-    .unwrap_or_default();
-    let mut started_databases: Vec<String> = Vec::new();
-    for name in &wanted {
-        let is_filled = if name == "postgres" {
+    let (mut unfinished, mut changed) = (Vec::new(), Vec::new());
+    for name in wanted_databases(&source_server, &args.databases)? {
+        let is_maintenance = name == "postgres";
+        let is_there = if is_maintenance {
             new.sql("postgres", HOLDS_SOMETHING_SQL).await? == "true"
         } else {
-            new_databases.contains(name)
+            there.oids.contains_key(&name)
         };
-        if is_filled {
-            started_databases.push(name.clone());
-        }
-    }
-    let mut already_moved = Vec::new();
-    let mut different_databases = Vec::new();
-    for name in started_databases {
-        let counts = compare_row_counts(new, &name).await?;
-        if counts.get("is_same") == Some(&Value::Bool(true)) {
-            already_moved.push(counts);
+        let is_noted = there
+            .finished_move(&name)
+            .is_some_and(|finished| moves.contains(&finished));
+        let counts = if is_there && (is_maintenance || is_noted) {
+            compare_row_counts(new, &name).await?
         } else {
-            different_databases.push(name);
+            Value::Null
+        };
+        let is_same = counts.get("is_same") == Some(&Value::Bool(true));
+        match standing(is_there, is_maintenance, is_noted, is_same) {
+            Standing::ToMove => plan.to_move.push(name),
+            Standing::Moved => plan.already_moved.push(counts),
+            Standing::Unfinished => unfinished.push(name),
+            Standing::Changed => changed.push(name),
         }
     }
-    if !different_databases.is_empty() {
-        return Err(invalid(
-            "databases",
-            format!(
-                "the new server has {} already, and it does not hold the same as here, as after a transfer that was cut off; drop it there, with `dropdb` or DROP DATABASE on port {}, and send the same call again, or name the other databases",
-                different_databases.join(", "),
-                new.port()
-            ),
-        ));
+    if let Some(detail) = refused_copies(&unfinished, &changed, new.port()) {
+        return Err(invalid("databases", detail));
     }
-    let left = wanted
-        .into_iter()
-        .filter(|name| {
-            !already_moved
-                .iter()
-                .any(|row| row.get("database").and_then(Value::as_str) == Some(name.as_str()))
-        })
-        .collect();
-    Ok((left, already_moved))
+    if args.databases.is_empty() {
+        plan.left_out = source_server.left_out;
+    }
+    Ok(plan)
 }
 
 const HOLDS_SOMETHING_SQL: &str = "SELECT (EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')) \
@@ -1882,6 +2437,41 @@ fn sign_in_failure(error: Error, args: &UpgradeArgs, client_major: i32) -> Error
     }
 }
 
+fn check_of_the_transfer(moved_databases: &[Value], left_out: &[LeftOut]) -> Check {
+    let named = |field_name: &str| -> Vec<&str> {
+        moved_databases
+            .iter()
+            .filter(|row| row[field_name] != true)
+            .filter_map(|row| row["database"].as_str())
+            .collect()
+    };
+    let (different_databases, uncounted_databases) = (named("is_same"), named("are_rows_counted"));
+    let mut parts = vec![if different_databases.is_empty() {
+        format!(
+            "{} database(s) hold the same on both servers, by the number of their tables, rows, indexes, constraints, and triggers",
+            moved_databases.len()
+        )
+    } else {
+        format!("the counts differ in {}", different_databases.join(", "))
+    }];
+    if !uncounted_databases.is_empty() {
+        parts.push(format!(
+            "the rows of {} were not counted, because there are millions of them",
+            uncounted_databases.join(", ")
+        ));
+    }
+    if !left_out.is_empty() {
+        parts.push(format!(
+            "not copied, and lost with the old server: {}",
+            shown_left_out(left_out)
+        ));
+    }
+    Check {
+        has_passed: different_databases.is_empty() && left_out.is_empty(),
+        detail: parts.join("; "),
+    }
+}
+
 async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
     refuse_beyond_the_limit(call.settings())?;
     let bindir = args.bindir()?;
@@ -1930,7 +2520,11 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
         )
         .into());
     }
-    let (databases, already_moved) = databases_to_move(call, args, &new).await?;
+    let TransferPlan {
+        to_move: databases,
+        already_moved,
+        left_out,
+    } = databases_to_move(call, args, &new).await?;
     let shown = Path::new("PRIVATE_TEMPORARY_FOLDER");
     let mut commands = vec![
         "pg_dumpall --globals-only (old server)".to_owned(),
@@ -1946,6 +2540,9 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
             restore_arguments(database == "postgres", shown, jobs).join(" ")
         ));
         commands.push(format!("ANALYZE in {database} (new server)"));
+    }
+    if !left_out.is_empty() {
+        commands.push(format!("not copied: {}", shown_left_out(&left_out)));
     }
     let facts = match gate(call, args, &commands.join("\n"), None).await? {
         Ok(facts) => facts,
@@ -1980,22 +2577,18 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
     let mut moved_databases: Vec<Value> = already_moved;
     for database in &databases {
         match move_database(&new, database, folder.path(), jobs).await {
-            Ok(counts) => moved_databases.push(counts),
-            Err(UnmovedDatabase { error, left }) => {
+            Ok((counts, note)) => {
+                moved_databases.push(counts);
+                notes.extend(note);
+            }
+            Err(unmoved) => {
                 let names: Vec<&str> = moved_databases
                     .iter()
                     .filter_map(|row| row["database"].as_str())
                     .collect();
                 let failure = failed(Error::SubprocessFailed {
                     program: "transfer".to_owned(),
-                    status: format!(
-                        "the database `{database}` did not come over: {error}; {}; {left}, and the old server is unchanged, so fix the reason and send the same call again; what is over already is left alone",
-                        if names.is_empty() {
-                            "no database is over yet".to_owned()
-                        } else {
-                            format!("over already: {}", names.join(", "))
-                        }
-                    ),
+                    status: unmoved.status(database, &names),
                 });
                 return Err(failure);
             }
@@ -2005,22 +2598,8 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
         "the table {APPROVALS_TABLE} was left out, because only pg_approval writes approvals"
     ));
     notes.push("rows that changed on the old server during the copy are not on the new one; compare again before you switch when applications kept writing".to_owned());
-    let different_databases: Vec<&str> = moved_databases
-        .iter()
-        .filter(|row| row["is_same"] != true)
-        .filter_map(|row| row["database"].as_str())
-        .collect();
-    let check = Check {
-        has_passed: different_databases.is_empty(),
-        detail: if different_databases.is_empty() {
-            format!(
-                "{} database(s) hold the same on both servers",
-                moved_databases.len()
-            )
-        } else {
-            format!("the counts differ in {}", different_databases.join(", "))
-        },
-    };
+    notes.extend(left_out.iter().map(LeftOut::advice));
+    let check = check_of_the_transfer(&moved_databases, &left_out);
     finished_reply(
         FinishedOperation {
             operation: args.operation,
@@ -2036,7 +2615,7 @@ async fn transfer(call: &Call, args: &UpgradeArgs) -> Outcome {
             next: vec![next_call(
                 call,
                 tool_specs::PG_UPGRADE.name,
-                json!({"operation": "verify"}),
+                verify_arguments(Some(new_major)),
                 "check the new server once OwnPG is connected to it",
             )],
             notes,
@@ -2051,7 +2630,7 @@ const CHECKS_AFTER_SQL: &str = "SELECT (SELECT coalesce(pg_catalog.jsonb_agg(pg_
      (SELECT coalesce(pg_catalog.jsonb_agg(DISTINCT s.schemaname::text), '[]') FROM pg_catalog.pg_stat_user_tables s JOIN pg_catalog.pg_class c ON c.oid = s.relid \
       WHERE s.last_analyze IS NULL AND s.last_autoanalyze IS NULL AND c.reltuples <> 0) AS without_statistics, \
      (SELECT coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object('schema', n.nspname, 'name', c.relname)), '[]') FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT i.indisvalid AND c.relkind = 'i') AS invalid_indexes, \
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT i.indisvalid AND c.relkind = 'i' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p WHERE p.index_relid = i.indexrelid)) AS invalid_indexes, \
      (SELECT coalesce(pg_catalog.jsonb_agg(s.subname::text ORDER BY s.subname), '[]') FROM pg_catalog.pg_subscription s \
       JOIN pg_catalog.pg_database d ON d.oid = s.subdbid WHERE d.datname = pg_catalog.current_database() AND NOT s.subenabled) AS disabled_subscriptions, \
      (SELECT count(*) FROM pg_catalog.pg_collation c WHERE c.collversion <> pg_catalog.pg_collation_actual_version(c.oid)) AS changed_collations, \
@@ -2086,14 +2665,7 @@ async fn checks_after(call: &Call, database: &str) -> Result<Vec<Value>> {
         .next()
         .unwrap_or_default();
     let mut checks = Vec::new();
-    let nested = |name: &str| -> Vec<JsonObject> {
-        as_rows(
-            row.get(name)
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        )
-    };
+    let nested = |name: &str| nested_rows(&row, name);
     for extension in nested("extensions") {
         checks.push(checked(
             "extension version",
@@ -2202,14 +2774,48 @@ async fn checks_after(call: &Call, database: &str) -> Result<Vec<Value>> {
     Ok(checks)
 }
 
+fn version_check(major: i32, version: &str, expected_major: Option<i64>) -> Value {
+    let (has_passed, detail) = match expected_major {
+        Some(expected) if expected != i64::from(major) => (
+            false,
+            format!(
+                "you are connected to PostgreSQL {version}, and {expected} was expected, so this is not the new server: keep the old data folder, connect OwnPG to the new server by its host and port, and send this call again"
+            ),
+        ),
+        Some(_) => (
+            true,
+            format!("you are connected to PostgreSQL {version}, as expected"),
+        ),
+        None => (
+            true,
+            format!(
+                "you are connected to PostgreSQL {version}; nothing says that this is the new server, so send `expected_version` to have it compared"
+            ),
+        ),
+    };
+    checked("version", has_passed, detail, None)
+}
+
 async fn verify(call: &Call, args: &UpgradeArgs) -> Outcome {
+    let expected_major = parse_integer("expected_version", &args.expected_version)?;
     let server = old_server(call, args).await?;
-    let mut checks = vec![checked(
-        "version",
-        true,
-        format!("you are connected to PostgreSQL {}", server.version),
-        None,
-    )];
+    let version = version_check(server.major, &server.version, expected_major);
+    let is_the_new_server = version.get("has_passed") == Some(&serde_json::Value::Bool(true));
+    let mut checks = vec![version];
+    if !is_the_new_server {
+        let text = checks_text(&checks);
+        let notes =
+            vec!["the other checks did not run, because this is not the new server".to_owned()];
+        return listed("checks after the upgrade", "verify", checks, notes, text);
+    }
+    checks.extend(server.left_out.iter().map(|database| {
+        checked(
+            "database that was not looked at",
+            true,
+            format!("`{}`: {}", database.name, database.mark()),
+            None,
+        )
+    }));
     for database in &server.databases {
         match checks_after(call, database).await {
             Ok(found) => checks.extend(found),
@@ -2393,6 +2999,297 @@ mod tests {
         assert!(error.contains("-w stop"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_crashed_is_started_once_before_the_upgrade() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let pid = ended.id();
+        ended.wait().unwrap();
+        std::fs::write(folder.path().join("postmaster.pid"), format!("{pid}\n")).unwrap();
+        let place = folder.path().display().to_string();
+        let error = stopped_folder("old_datadir", &place, "/opt/16/bin")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not stop cleanly"), "{error}");
+        assert!(
+            error.contains("-w start") && error.contains("-w stop"),
+            "{error}"
+        );
+        assert_eq!(
+            servers_still_running([(folder.path(), "/opt/16/bin")]),
+            None
+        );
+    }
+
+    #[test]
+    fn every_failed_run_has_a_way_back_that_is_safe() {
+        let (old, new) = (Path::new("/data/16"), Path::new("/data/19"));
+        for method in [
+            TransferMethod::Copy,
+            TransferMethod::Link,
+            TransferMethod::Clone,
+            TransferMethod::CopyFileRange,
+            TransferMethod::Swap,
+        ] {
+            for control in [
+                ControlFile::Present,
+                ControlFile::Renamed,
+                ControlFile::Missing,
+            ] {
+                for state in [NewFolder::Unused, NewFolder::Used, NewFolder::Gone] {
+                    let steps =
+                        steps_after_a_failed_run(method, control, state, "/opt/16/bin", (old, new));
+                    let told = numbered_steps(&steps);
+                    let place = format!("{method:?} {control:?} {state:?}: {told}");
+                    assert!(steps.len() >= 2, "{place}");
+                    assert!(told.contains("run again"), "{place}");
+                    assert_eq!(
+                        told.contains("mv /data/16/global/pg_control.old"),
+                        control == ControlFile::Renamed && method != TransferMethod::Swap,
+                        "{place}"
+                    );
+                    let is_lost = control == ControlFile::Missing
+                        || (control == ControlFile::Renamed && method == TransferMethod::Swap);
+                    assert_eq!(told.contains("the old server is whole"), {
+                        control == ControlFile::Present
+                            || (control == ControlFile::Renamed && method == TransferMethod::Link)
+                    });
+                    assert!(!is_lost || told.contains("from a backup"), "{place}");
+                    assert_eq!(
+                        told.contains("delete the new folder /data/19"),
+                        state == NewFolder::Used,
+                        "{place}"
+                    );
+                    assert_eq!(
+                        told.contains("send prepare"),
+                        state != NewFolder::Unused,
+                        "{place}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_state_of_both_folders_is_read_from_the_disk() {
+        let folder = tempfile::tempdir().unwrap();
+        let global = folder.path().join("global");
+        std::fs::create_dir(&global).unwrap();
+        assert_eq!(ControlFile::of(folder.path()), ControlFile::Missing);
+        std::fs::write(global.join("pg_control.old"), "x").unwrap();
+        assert_eq!(ControlFile::of(folder.path()), ControlFile::Renamed);
+        std::fs::write(global.join("pg_control"), "x").unwrap();
+        assert_eq!(ControlFile::of(folder.path()), ControlFile::Present);
+        let checks = "Performing Consistency Checks\n";
+        assert_eq!(NewFolder::after(folder.path(), checks), NewFolder::Gone);
+        std::fs::write(folder.path().join("PG_VERSION"), "19").unwrap();
+        assert_eq!(NewFolder::after(folder.path(), checks), NewFolder::Unused);
+        let begun = format!("{checks}\nPerforming Upgrade\n");
+        assert_eq!(NewFolder::after(folder.path(), &begun), NewFolder::Used);
+    }
+
+    #[test]
+    fn a_run_at_its_time_limit_is_told_as_one() {
+        let captured = Captured {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+        };
+        let lines: Vec<String> = (0..9).map(|number| format!("line {number}")).collect();
+        let status = status_of_a_failed_run(&captured, &lines, Path::new("/w"));
+        assert!(status.contains(PROGRAM_TIMED_OUT), "{status}");
+        assert!(
+            status.contains("line 3 / ") && !status.contains("line 2"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn only_a_finished_copy_counts_as_moved() {
+        for is_there in [true, false] {
+            for is_one_transaction in [true, false] {
+                for is_noted in [true, false] {
+                    for is_same in [true, false] {
+                        let found = standing(is_there, is_one_transaction, is_noted, is_same);
+                        let is_finished = is_noted || is_one_transaction;
+                        let expected = match (is_there, is_finished, is_same) {
+                            (false, ..) => Standing::ToMove,
+                            (true, false, _) => Standing::Unfinished,
+                            (true, true, true) => Standing::Moved,
+                            (true, true, false) => Standing::Changed,
+                        };
+                        assert_eq!(
+                            found, expected,
+                            "{is_there} {is_one_transaction} {is_noted} {is_same}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_finished_copy_is_known_by_its_server_and_the_number_of_its_database() {
+        let folder = tempfile::tempdir().unwrap();
+        let there = |server: &str, oid: &str| DatabasesThere {
+            server: server.to_owned(),
+            oids: BTreeMap::from([("app".to_owned(), oid.to_owned())]),
+        };
+        let first = there("71", "16400").finished_move("app").unwrap();
+        assert_eq!(there("71", "16400").finished_move("shop"), None);
+        assert!(finished_moves(folder.path()).is_empty());
+        note_finished_move(folder.path(), first.clone()).unwrap();
+        note_finished_move(folder.path(), first.clone()).unwrap();
+        assert_eq!(finished_moves(folder.path()), std::slice::from_ref(&first));
+        for other in [there("71", "16999"), there("72", "16400")] {
+            let other = other.finished_move("app").unwrap();
+            assert!(!finished_moves(folder.path()).contains(&other), "{other:?}");
+        }
+        let mut full = vec![first.clone()];
+        full.extend((1..KEPT_MOVES).map(|number| {
+            there("71", &number.to_string())
+                .finished_move("app")
+                .unwrap()
+        }));
+        let path = folder.path().join(FINISHED_MOVES_FILE);
+        std::fs::write(&path, serde_json::to_vec(&full).unwrap()).unwrap();
+        note_finished_move(
+            folder.path(),
+            there("72", "1").finished_move("app").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(finished_moves(folder.path()).len(), KEPT_MOVES);
+        assert!(!finished_moves(folder.path()).contains(&first));
+        std::fs::write(&path, "{").unwrap();
+        assert!(finished_moves(folder.path()).is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_trusted_is_dropped_before_the_next_try() {
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert_eq!(refused_copies(&[], &[], "5433"), None);
+        let cut_off = refused_copies(&names(&["app"]), &[], "5433").unwrap();
+        for part in ["cut off", "`dropdb`", "port 5433", "same call again"] {
+            assert!(cut_off.contains(part), "{part}: {cut_off}");
+        }
+        let kept = refused_copies(&[], &names(&["postgres"]), "5433").unwrap();
+        assert!(
+            kept.contains("postgres stays") && !kept.contains("dropdb"),
+            "{kept}"
+        );
+        let another = Error::SubprocessFailed {
+            program: "pg_restore".to_owned(),
+            status: "code 1: ERROR:  database \"app\" already exists".to_owned(),
+        };
+        assert!(was_made_by_another(&another, "app"));
+        assert!(!was_made_by_another(&another, "shop"));
+        let after_the_copy = UnmovedDatabase {
+            error: another,
+            is_over: true,
+            left: "its copy on the new server stays".to_owned(),
+        }
+        .status("app", &["shop"]);
+        assert!(after_the_copy.contains("came over whole"));
+        assert!(after_the_copy.contains("over already: shop"));
+        assert!(!after_the_copy.contains("nothing of it"));
+    }
+
+    #[test]
+    fn a_database_that_does_not_move_is_named_with_its_call() {
+        let marked = |is_template, is_closed, is_invalid| LeftOut {
+            name: "crm".to_owned(),
+            is_template,
+            is_closed,
+            is_invalid,
+        };
+        for (database, part, arguments) in [
+            (
+                marked(true, false, false),
+                "template",
+                json!({"operation": "alter", "name": "crm", "is_template": "off"}),
+            ),
+            (
+                marked(false, true, false),
+                "no connections",
+                json!({"operation": "alter", "name": "crm", "allow_connections": "on"}),
+            ),
+            (
+                marked(true, true, false),
+                "no connections",
+                json!({"operation": "alter", "name": "crm", "allow_connections": "on", "is_template": "off"}),
+            ),
+            (
+                marked(false, false, true),
+                "cut off",
+                json!({"operation": "drop", "name": "crm"}),
+            ),
+        ] {
+            assert!(database.advice().contains(part), "{}", database.advice());
+            assert_eq!(database.remedy_arguments(), arguments);
+            let moved = json!({"database": "app", "is_same": true, "are_rows_counted": true});
+            let check = check_of_the_transfer(&[moved], &[database]);
+            assert!(!check.has_passed && check.detail.contains("`crm`"));
+        }
+        let uncounted = json!({"database": "app", "is_same": true, "are_rows_counted": false});
+        let check = check_of_the_transfer(&[uncounted], &[]);
+        assert!(check.has_passed && check.detail.contains("rows of app were not counted"));
+    }
+
+    #[test]
+    fn each_database_is_wanted_once_and_a_left_out_one_is_refused_with_its_reason() {
+        let server = OldServer {
+            databases: vec!["app".to_owned(), "shop".to_owned()],
+            left_out: vec![LeftOut {
+                name: "crm".to_owned(),
+                is_template: true,
+                is_closed: false,
+                is_invalid: false,
+            }],
+            ..OldServer::default()
+        };
+        let wanted = |given: &[&str]| {
+            let given: Vec<String> = given.iter().map(|name| (*name).to_owned()).collect();
+            wanted_databases(&server, &given).map_err(|error| error.to_string())
+        };
+        assert_eq!(wanted(&[]).unwrap(), ["app", "shop"]);
+        assert_eq!(wanted(&["app", "app"]).unwrap(), ["app"]);
+        assert!(wanted(&["crm"]).unwrap_err().contains("template"));
+        assert!(wanted(&["none"]).unwrap_err().contains("app, shop"));
+    }
+
+    #[test]
+    fn the_check_after_the_move_fails_on_the_old_server() {
+        let on_the_old = version_check(18, "18.1", Some(19));
+        assert_eq!(on_the_old["has_passed"], false);
+        assert!(
+            on_the_old["detail"]
+                .as_str()
+                .unwrap()
+                .contains("keep the old")
+        );
+        assert_eq!(version_check(19, "19.0", Some(19))["has_passed"], true);
+        let unasked = version_check(19, "19.0", None);
+        assert!(
+            unasked["detail"]
+                .as_str()
+                .unwrap()
+                .contains("expected_version")
+        );
+        assert_eq!(
+            verify_arguments(Some(19)),
+            json!({"operation": "verify", "expected_version": "19"})
+        );
+        assert_eq!(verify_arguments(None), json!({"operation": "verify"}));
+        assert_eq!(check_of_the_superuser("boss", "boss"), None);
+        assert_eq!(check_of_the_superuser("", "ann"), None);
+        let other = check_of_the_superuser("boss", "ann").unwrap();
+        assert!(other["detail"].as_str().unwrap().contains("only as `boss`"));
+    }
+
     #[test]
     fn an_upgrade_that_was_stopped_names_the_server_it_left_running() {
         let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -2521,6 +3418,7 @@ mod tests {
             CHECKS_AFTER_SQL,
             ESTIMATE_SQL,
             IDENTITY_SQL,
+            DATABASES_THERE_SQL,
         ] {
             crate::classify::classify(sql).unwrap();
         }

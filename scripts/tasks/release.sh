@@ -121,6 +121,8 @@ require_rehearsed_files() {
 		say WARNING "the rehearsal built no files for: ${absent[*]}"
 		[[ "${OWNPG_ALLOW_PARTIAL:-0}" == "1" ]] ||
 			die "install the missing cross toolchains and rehearse again, or set OWNPG_ALLOW_PARTIAL=1 to publish this partial set on purpose"
+		[[ "${OWNPG_SKIP_TAP:-0}" == "1" && "${OWNPG_SKIP_NPM:-0}" == "1" ]] ||
+			die "the Homebrew formula and the npm package name every target, so they fail for users of the absent ones; set OWNPG_SKIP_TAP=1 and OWNPG_SKIP_NPM=1, and send both after release-platforms.yml has filled the release"
 	fi
 	say SUCCESS "$DISTRIBUTION_DIR holds $VERSION for $((${#targets[@]} - ${#absent[@]})) of ${#targets[@]} targets"
 }
@@ -265,9 +267,15 @@ publish_container_image() {
 		--build-arg OWNPG_VERSION="$VERSION" \
 		--build-arg OWNPG_BUILD_COMMIT="$(git rev-parse HEAD)" \
 		--build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-		-t "$image:$VERSION" -t "$image:latest" --push . >"$log" 2>&1; then
+		-t "$image:$VERSION" --push . >"$log" 2>&1; then
 		report_failed_log "$log"
 		die "the container image push failed for $image:$VERSION; run docker login ghcr.io and retry, or set OWNPG_SKIP_CONTAINER=1"
+	fi
+	[[ "$(docker run --rm --pull always --platform linux/amd64 "$image:$VERSION" version --format json 2>>"$log" | jq -r '.version' 2>/dev/null || true)" == "$VERSION" ]] ||
+		die "the image $image:$VERSION does not start with this version, so latest still names the earlier image; look at the image before you go on"
+	if ! docker buildx imagetools create -t "$image:latest" "$image:$VERSION" >>"$log" 2>&1; then
+		report_failed_log "$log"
+		die "$image:$VERSION is public, and latest could not be moved to it; run: docker buildx imagetools create -t $image:latest $image:$VERSION"
 	fi
 	say SUCCESS "container image published to $image:$VERSION and $image:latest"
 }

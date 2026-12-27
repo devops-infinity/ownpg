@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
@@ -7,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::added_reports;
+use super::added_reports::index::IndexPlace;
 use super::catalog;
 use super::change::{self, AddedReport, WithChange};
 use super::confirm::{Verdict, ask};
@@ -23,13 +25,13 @@ use crate::render::{
 use crate::shape::{ResultSet, UNTRUSTED_NOTICE};
 use crate::tool_specs;
 
-const VACUUM_DESCRIPTION: &str = "Run VACUUM on tables of the schema of the call (every table when none is named), with full, freeze, analyze, disable_page_skipping, skip_locked, index_cleanup, truncate, parallel workers, and a buffer usage limit, or run CHECKPOINT with operation checkpoint. operation repack (PostgreSQL 19 and later) rewrites one table without its dead space, in the order of index when one is named; concurrently keeps it readable and writable until a short swap at the end, and needs a primary key or an index as its replica identity. VACUUM runs outside any transaction under its own statement timeout and reports progress when the client sent a progress token. full rewrites the table under an exclusive lock, so nobody reads or writes it until the end.";
+const VACUUM_DESCRIPTION: &str = "Run VACUUM on tables of the schema of the call (every table when none is named), with full, freeze, analyze, disable_page_skipping, skip_locked, index_cleanup, truncate, parallel workers, and a buffer usage limit, or run CHECKPOINT with operation checkpoint. operation repack (PostgreSQL 19 and later) rewrites one table without its dead space, in the order of index when one is named; concurrently keeps it readable and writable until a short swap at the end, and needs a primary key or an index as its replica identity. VACUUM runs outside any transaction under its own statement timeout and reports progress when the client sent a progress token. The answer names each table that skip_locked left out. full rewrites the table under an exclusive lock, so nobody reads or writes it until the end.";
 
-const ANALYZE_DESCRIPTION: &str = "Run ANALYZE on tables of the schema of the call (every table when none is named), optionally on named columns of one table, with skip_locked and its own statement timeout.";
+const ANALYZE_DESCRIPTION: &str = "Run ANALYZE on tables of the schema of the call (every table when none is named), optionally on named columns of one table, with skip_locked and its own statement timeout. The answer names each table that skip_locked left out.";
 
-const REINDEX_DESCRIPTION: &str = "Rebuild one index, every index of a table, or every index in the schema of the call with REINDEX, concurrently when asked (which runs outside any transaction), under its own statement timeout.";
+const REINDEX_DESCRIPTION: &str = "Rebuild one index, every index of a table, or every index in the schema of the call with REINDEX, concurrently when asked (which runs outside any transaction), under its own statement timeout. When a concurrent run stops, the answer names each unfinished copy it left, with the call that drops it.";
 
-const REFRESH_DESCRIPTION: &str = "Refresh a materialized view in the schema of the call, concurrently when a unique index allows it, with or without data, under its own statement timeout.";
+const REFRESH_DESCRIPTION: &str = "Refresh a materialized view in the schema of the call, concurrently when a unique index allows it, under its own statement timeout. with_data: false empties it, and every query on it fails until the next refresh.";
 
 const VACUUM_NEEDS_DESCRIPTION: &str = "Report which tables in the schema of the call need a vacuum or an analyze, using the autovacuum threshold formula (threshold + scale factor times live rows) with per-table reloptions applied, alongside dead and live row counts and the last vacuum and analyze times. On PostgreSQL 19 and later, autovacuum_score is the rank autovacuum gives the table: the highest is next. Sorted by dead rows, largest first, then name.";
 
@@ -207,28 +209,208 @@ async fn skipped_tables(
     .into())
 }
 
-async fn add_tables_report(
-    call: &Call,
-    outcome: Outcome,
-    tool: &str,
-    verb: &str,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableMark {
+    mark: Option<String>,
+    is_named: bool,
+}
+
+type WorkMarks = BTreeMap<String, TableMark>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LockedTable {
+    name: String,
+    is_named: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkMark {
+    VacuumCount,
+    AnalyzeCount,
+    File,
+}
+
+impl WorkMark {
+    const fn of_a_vacuum(is_full: bool) -> Self {
+        if is_full {
+            Self::File
+        } else {
+            Self::VacuumCount
+        }
+    }
+
+    const fn sql(self) -> &'static str {
+        match self {
+            Self::VacuumCount => {
+                "CASE WHEN pg_catalog.current_setting('track_counts')::boolean THEN pg_catalog.pg_stat_get_vacuum_count(c.oid) END"
+            }
+            Self::AnalyzeCount => {
+                "CASE WHEN pg_catalog.current_setting('track_counts')::boolean THEN pg_catalog.pg_stat_get_analyze_count(c.oid) END"
+            }
+            Self::File => "c.relfilenode",
+        }
+    }
+}
+
+fn work_marks_sql(tables: &[QualifiedName], mark: WorkMark) -> String {
+    let pairs: Vec<String> = tables
+        .iter()
+        .map(|table| {
+            format!(
+                "({}, {})",
+                quote_literal(&table.schema),
+                quote_literal(&table.name)
+            )
+        })
+        .collect();
+    format!(
+        "WITH named AS (SELECT g.oid, g.relkind FROM pg_catalog.pg_class g JOIN pg_catalog.pg_namespace m ON m.oid = g.relnamespace \
+             WHERE (m.nspname::text, g.relname::text) IN ({})), \
+         parts AS (SELECT named.oid FROM named UNION SELECT t.relid::oid FROM named CROSS JOIN LATERAL pg_catalog.pg_partition_tree(named.oid::pg_catalog.regclass) t WHERE named.relkind = 'p') \
+         SELECT pg_catalog.format('%I.%I', n.nspname, c.relname)::text, ({})::text, EXISTS (SELECT 1 FROM named WHERE named.oid = c.oid) FROM parts JOIN pg_catalog.pg_class c ON c.oid = parts.oid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'm') ORDER BY 1",
+        pairs.join(", "),
+        mark.sql()
+    )
+}
+
+async fn work_marks(call: &Call, sql: &str) -> Result<WorkMarks> {
+    call.engine()
+        .catalog_rows(sql, &[])
+        .await?
+        .iter()
+        .map(|row| {
+            let table_mark = TableMark {
+                mark: catalog::read_column(row, 1)?,
+                is_named: catalog::read_column(row, 2)?,
+            };
+            Ok((catalog::read_column(row, 0)?, table_mark))
+        })
+        .collect()
+}
+
+fn untouched(before: &WorkMarks, after: &WorkMarks) -> Vec<LockedTable> {
+    before
+        .iter()
+        .filter(|(name, table_mark)| after.get(*name) == Some(*table_mark))
+        .map(|(name, table_mark)| LockedTable {
+            name: name.clone(),
+            is_named: table_mark.is_named,
+        })
+        .collect()
+}
+
+struct LockWatch {
+    sql: String,
+    before: WorkMarks,
+}
+
+impl LockWatch {
+    async fn start(
+        call: &Call,
+        tables: &[QualifiedName],
+        mark: WorkMark,
+        is_wanted: bool,
+    ) -> Result<Option<Self>> {
+        if !is_wanted {
+            return Ok(None);
+        }
+        let sql = work_marks_sql(tables, mark);
+        let before = work_marks(call, &sql).await?;
+        Ok(Some(Self { sql, before }))
+    }
+
+    async fn locked(&self, call: &Call) -> Option<Vec<LockedTable>> {
+        if self.before.values().any(|table| table.mark.is_none()) {
+            return None;
+        }
+        let tries = if call.engine().features().major() < 15 {
+            MARK_TRIES
+        } else {
+            1
+        };
+        let mut locked = Vec::new();
+        for attempt in 0..tries {
+            if attempt > 0 {
+                tokio::time::sleep(MARK_WAIT).await;
+            }
+            locked = untouched(&self.before, &work_marks(call, &self.sql).await.ok()?);
+            if locked.is_empty() {
+                break;
+            }
+        }
+        Some(locked)
+    }
+}
+
+const MARK_TRIES: u32 = 10;
+const MARK_WAIT: Duration = Duration::from_millis(200);
+
+fn call_for_the_locked(call: &Call, tool: &str, locked: &[String]) -> Option<change::TypedCall> {
+    let mut arguments = call.arguments.clone();
+    arguments.remove(super::run_once::ARGUMENT);
+    arguments.insert("tables".to_owned(), serde_json::json!(locked));
+    change::next_call(
+        call,
+        tool,
+        serde_json::Value::Object(arguments),
+        "does the same for the tables that were locked",
+    )
+}
+
+struct TableWork<'a> {
+    tool: &'static str,
+    verb: &'static str,
     table_count: usize,
-    skipped_names: &[String],
-) -> Outcome {
+    without_a_right: &'a [String],
+    lock_watch: Option<LockWatch>,
+}
+
+async fn add_tables_report(call: &Call, outcome: Outcome, work: TableWork<'_>) -> Outcome {
     if !change::is_done(&outcome) {
         return outcome;
     }
-    let what = format!(
-        "{verb} {} table(s)",
-        table_count.saturating_sub(skipped_names.len())
-    );
-    let mut added_report = added_reports::rows::upkeep(call, tool, what);
-    if !skipped_names.is_empty() {
+    let locked = match &work.lock_watch {
+        Some(watch) => watch.locked(call).await.map(|locked| {
+            locked
+                .into_iter()
+                .filter(|table| !work.without_a_right.contains(&table.name))
+                .collect::<Vec<_>>()
+        }),
+        None => Some(Vec::new()),
+    };
+    let locked_count = locked
+        .iter()
+        .flatten()
+        .filter(|table| table.is_named)
+        .count();
+    let done_count = work
+        .table_count
+        .saturating_sub(work.without_a_right.len())
+        .saturating_sub(locked_count);
+    let what = format!("{} {done_count} table(s)", work.verb);
+    let mut added_report = added_reports::rows::upkeep(call, work.tool, what);
+    if !work.without_a_right.is_empty() {
         added_report = added_report.note(format!(
             "PostgreSQL skipped {}, because this role neither owns them nor may maintain them",
-            skipped_names.join(", ")
+            work.without_a_right.join(", ")
         ));
     }
+    added_report = match locked {
+        None => added_report.note(
+            "`skip_locked` leaves out each table that another session has locked, and `track_counts` is off, so OwnPG cannot tell which ones were left out",
+        ),
+        Some(locked) if locked.is_empty() => added_report,
+        Some(locked) => {
+            let names: Vec<String> = locked.into_iter().map(|table| table.name).collect();
+            added_report
+                .note(format!(
+                    "PostgreSQL skipped {}, because another session held a lock there; pg_locks shows who",
+                    names.join(", ")
+                ))
+                .next(call_for_the_locked(call, work.tool, &names))
+        }
+    };
     change::add_report(call, outcome, "", added_report).await
 }
 
@@ -481,6 +663,9 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
         } else {
             format!("VACUUM ({}) {}", options.join(", "), names.join(", "))
         };
+        let mark = WorkMark::of_a_vacuum(args.full);
+        let is_watched = args.skip_locked && !args.dry_run;
+        let lock_watch = LockWatch::start(&call, &tables, mark, is_watched).await?;
         let outcome = run_maintenance(
             &call,
             Job {
@@ -496,15 +681,14 @@ pub fn vacuum(call: Call, args: VacuumArgs) -> BoxFuture<'static, Outcome> {
             },
         )
         .await;
-        add_tables_report(
-            &call,
-            outcome,
-            "pg_vacuum",
-            "vacuumed",
-            tables.len(),
-            &skipped,
-        )
-        .await
+        let work = TableWork {
+            tool: "pg_vacuum",
+            verb: "vacuumed",
+            table_count: tables.len(),
+            without_a_right: &skipped,
+            lock_watch,
+        };
+        add_tables_report(&call, outcome, work).await
     })
 }
 
@@ -561,6 +745,9 @@ pub fn analyze(call: Call, args: AnalyzeArgs) -> BoxFuture<'static, Outcome> {
             ""
         };
         let sql = format!("ANALYZE{options} {}", names.join(", "));
+        let is_watched = args.skip_locked && !args.dry_run;
+        let lock_watch =
+            LockWatch::start(&call, &tables, WorkMark::AnalyzeCount, is_watched).await?;
         let outcome = run_maintenance(
             &call,
             Job {
@@ -572,15 +759,14 @@ pub fn analyze(call: Call, args: AnalyzeArgs) -> BoxFuture<'static, Outcome> {
             },
         )
         .await;
-        add_tables_report(
-            &call,
-            outcome,
-            "pg_analyze",
-            "collected the planner statistics of",
-            tables.len(),
-            &skipped,
-        )
-        .await
+        let work = TableWork {
+            tool: "pg_analyze",
+            verb: "collected the planner statistics of",
+            table_count: tables.len(),
+            without_a_right: &skipped,
+            lock_watch,
+        };
+        add_tables_report(&call, outcome, work).await
     })
 }
 
@@ -617,19 +803,28 @@ pub fn reindex(call: Call, args: ReindexArgs) -> BoxFuture<'static, Outcome> {
         } else {
             ""
         };
-        let sql = match args.target {
-            ReindexScope::Index => format!(
-                "REINDEX INDEX{concurrently} {}",
-                scoped_name(&call, "name", &args.name)?.sql()
+        let schema = call.settings().schema.value.clone();
+        let name = match args.target {
+            ReindexScope::Schema => None,
+            _ => Some(scoped_name(&call, "name", &args.name)?),
+        };
+        let (word, target, place) = match (args.target, &name) {
+            (ReindexScope::Index, Some(index)) => {
+                ("INDEX", index.sql(), IndexPlace::BesideIndex(index))
+            }
+            (_, Some(table)) => ("TABLE", table.sql(), IndexPlace::Table(table)),
+            (_, None) => (
+                "SCHEMA",
+                quote_identifier(&schema),
+                IndexPlace::Schema(&schema),
             ),
-            ReindexScope::Table => format!(
-                "REINDEX TABLE{concurrently} {}",
-                scoped_name(&call, "name", &args.name)?.sql()
-            ),
-            ReindexScope::Schema => format!(
-                "REINDEX SCHEMA{concurrently} {}",
-                quote_identifier(&call.settings().schema.value)
-            ),
+        };
+        let sql = format!("REINDEX {word}{concurrently} {target}");
+        let can_leave_a_copy = args.concurrently && !args.dry_run;
+        let known_indexes = if can_leave_a_copy {
+            added_reports::index::invalid_indexes(&call, place).await
+        } else {
+            Vec::new()
         };
         let outcome = run_maintenance(
             &call,
@@ -642,6 +837,17 @@ pub fn reindex(call: Call, args: ReindexArgs) -> BoxFuture<'static, Outcome> {
             },
         )
         .await;
+        if can_leave_a_copy && let Err(failure) = outcome {
+            let index = name.as_ref().filter(|_| args.target == ReindexScope::Index);
+            return Err(added_reports::index::with_left_indexes(
+                &call,
+                failure,
+                place,
+                index,
+                &known_indexes,
+            )
+            .await);
+        }
         add_upkeep_report(
             &call,
             outcome,
@@ -700,13 +906,24 @@ pub fn refresh(call: Call, args: RefreshArgs) -> BoxFuture<'static, Outcome> {
             },
         )
         .await;
-        add_upkeep_report(
-            &call,
-            outcome,
-            "pg_refresh",
-            format!("filled `{}` with the rows of now", view.name),
-        )
-        .await
+        if args.with_data || !change::is_done(&outcome) {
+            let what = format!("filled `{}` with the rows of now", view.name);
+            return add_upkeep_report(&call, outcome, "pg_refresh", what).await;
+        }
+        let what = format!("emptied `{}`, because `with_data` was false", view.name);
+        let fill_call = added_reports::index::fill_call(&call, &view, "");
+        let mut emptied = added_reports::rows::upkeep(&call, "pg_refresh", what)
+            .note(format!(
+                "`{}` {}",
+                view.name,
+                added_reports::index::NOT_FILLED
+            ))
+            .next(fill_call.clone());
+        emptied.undo = change::undo_with(
+            fill_call,
+            "fill it again; it gets the rows its query gives now, not the old ones",
+        );
+        change::add_report(&call, outcome, "", emptied).await
     })
 }
 
@@ -1052,4 +1269,65 @@ pub fn routes() -> Result<Vec<Route>> {
             backend,
         )?,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_whose_mark_did_not_move_was_left_out() {
+        let marks = |pairs: &[(&str, &str, bool)]| -> WorkMarks {
+            pairs
+                .iter()
+                .map(|(name, mark, is_named)| {
+                    let table_mark = TableMark {
+                        mark: Some((*mark).to_owned()),
+                        is_named: *is_named,
+                    };
+                    ((*name).to_owned(), table_mark)
+                })
+                .collect()
+        };
+        let before = marks(&[
+            ("app.a", "1", true),
+            ("app.b", "4", true),
+            ("app.p_1", "0", false),
+            ("app.gone", "0", true),
+        ]);
+        let after = marks(&[
+            ("app.a", "2", true),
+            ("app.b", "4", true),
+            ("app.p_1", "0", false),
+        ]);
+        let locked = |name: &str, is_named: bool| LockedTable {
+            name: name.to_owned(),
+            is_named,
+        };
+        assert_eq!(
+            untouched(&before, &after),
+            [locked("app.b", true), locked("app.p_1", false)]
+        );
+    }
+
+    #[test]
+    fn the_marks_are_read_with_one_read_only_statement() {
+        let table = QualifiedName {
+            schema: "app".to_owned(),
+            name: "it's".to_owned(),
+        };
+        for mark in [
+            WorkMark::of_a_vacuum(false),
+            WorkMark::of_a_vacuum(true),
+            WorkMark::AnalyzeCount,
+        ] {
+            let sql = work_marks_sql(std::slice::from_ref(&table), mark);
+            let classification = verify(&sql, &["SelectStmt"]).unwrap();
+            assert_eq!(
+                classification.class,
+                crate::classify::StatementClass::Read,
+                "{mark:?}"
+            );
+        }
+    }
 }

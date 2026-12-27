@@ -112,6 +112,53 @@ workspace_version() {
 	' "$1"
 }
 
+declared_rust_version() {
+	awk '
+		/^\[/ { section = $0 }
+		section == "[workspace.package]" && /^rust-version[[:space:]]*=/ {
+			if (match($0, /"[^"]*"/)) {
+				print substr($0, RSTART + 1, RLENGTH - 2)
+				exit
+			}
+		}
+	' "$1"
+}
+
+installed_toolchain() {
+	rustup toolchain list 2>/dev/null | awk -v wanted="$1" '$1 == wanted || index($1, wanted "-") == 1 || index($1, wanted ".") == 1 { print $1; exit }'
+}
+
+advisory_ignores() {
+	awk '/^ignore = \[$/ { inside = 1; next } inside && /^\]/ { exit } inside' deny.toml |
+		sed -nE 's/^[^"]*id = "(RUSTSEC-[0-9]+-[0-9]+)".*/--ignore\n\1/p'
+}
+
+target_installed() {
+	local installed
+	installed="$(rustup target list --installed 2>/dev/null)" || return 1
+	grep -qxF -- "$1" <<<"$installed"
+}
+
+project_files() {
+	git ls-files -z --cached --others --exclude-standard -- "$@"
+}
+
+orphaned_snapshots() {
+	local file name stem
+	while IFS= read -r -d '' file; do
+		name="$(basename -- "$file" .snap)"
+		name="${name##*__}"
+		stem="$name"
+		while ! git grep --untracked -qF -e "\"$name\"" -e "\"$stem-{" -- '*.rs'; do
+			[[ "$stem" == *-* ]] || {
+				printf '%s\n' "$file"
+				break
+			}
+			stem="${stem%-*}"
+		done
+	done < <(project_files '*.snap')
+}
+
 test_summary_lines() {
 	grep -E '^[[:space:]]*Summary \[|^test result: ok\.' -- "$1" || true
 }

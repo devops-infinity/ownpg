@@ -4,17 +4,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path as AxumPath, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use rmcp::model::{JsonObject, Tool};
+use rmcp::model::{JsonObject, Prompt, Tool};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::Gatekeeper;
 use crate::config::MCP_PATH;
-use crate::error::ErrorId;
+use crate::error::{Error, ErrorId};
 use crate::identity::Principal;
+use crate::server::prompts::{Plan, unknown_plan};
 use crate::server::{Answer, RoundTrip};
+use crate::tool_specs::{Obstacle, Standing};
 use crate::tools::{Route, ToolFailure};
 
 pub const REST_PREFIX: &str = "/v1";
@@ -44,12 +46,7 @@ pub async fn list_tools(
         .server
         .routes()
         .iter()
-        .filter(|route| {
-            principal.allows(route.spec.scope)
-                && gatekeeper
-                    .server
-                    .policy_permits(&principal.name, route.spec.name)
-        })
+        .filter(|route| gatekeeper.server.may_call(&principal, route.spec.name))
         .filter_map(|route| tool_entry(route, &route.brief))
         .collect();
     Json(json!({ "tool_count": tools.len(), "tools": tools }))
@@ -61,20 +58,10 @@ pub async fn get_tool(
     AxumPath(name): AxumPath<String>,
 ) -> Response {
     let Some(route) = gatekeeper.server.route(&name) else {
-        return problem(
-            StatusCode::NOT_FOUND,
-            "tool.not_found",
-            format!("no tool is named {name}"),
-            format!("GET {TOOLS_PATH} lists every tool this server answers"),
-        );
+        return blocked(gatekeeper.server.why_absent(&name));
     };
-    if !principal.allows(route.spec.scope) {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "scope.insufficient",
-            format!("this caller's token does not grant {}", route.spec.scope),
-            "Ask the operator for the grant; do not retry the same request".to_owned(),
-        );
+    if let Some(obstacle) = gatekeeper.server.obstacle_for(&principal, route.spec) {
+        return blocked(obstacle);
     }
     match tool_entry(route, &route.tool) {
         Some(entry) => Json(entry).into_response(),
@@ -94,20 +81,15 @@ pub async fn call_tool(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let Some(route) = gatekeeper.server.route(&name) else {
-        return problem(
-            StatusCode::NOT_FOUND,
-            "tool.not_found",
-            format!("no tool is named {name}"),
-            format!("GET {TOOLS_PATH} lists every tool this server answers"),
-        );
+        return blocked(gatekeeper.server.why_absent(&name));
     };
-    if !principal.allows(route.spec.scope) {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "scope.insufficient",
-            format!("this caller's token does not grant {}", route.spec.scope),
-            "Ask the operator for the grant; do not retry the same request".to_owned(),
-        );
+    if let Some(scope) = route.spec.needed_scope()
+        && !principal.allows(scope)
+    {
+        let error = Error::ScopeInsufficient {
+            scope: scope.to_owned(),
+        };
+        return failure_problem(error.into());
     }
     let arguments: JsonObject = match body {
         Ok(Json(Value::Object(map))) => map,
@@ -150,13 +132,16 @@ pub async fn call_tool(
                 .to_owned(),
         ),
         Some(Answer::Failed(failure)) => failure_problem(failure),
-        None => problem(
-            StatusCode::NOT_FOUND,
-            "tool.not_found",
-            format!("no tool is named {name}"),
-            format!("GET {TOOLS_PATH} lists every tool this server answers"),
-        ),
+        None => blocked(gatekeeper.server.why_absent(&name)),
     }
+}
+
+fn blocked(obstacle: Obstacle) -> Response {
+    let status = match obstacle.standing {
+        Standing::DeniedByPolicy | Standing::NoScope(_) => StatusCode::FORBIDDEN,
+        Standing::Open | Standing::NotLoaded(_) => StatusCode::NOT_FOUND,
+    };
+    problem(status, obstacle.code, obstacle.reason, obstacle.remedy)
 }
 
 pub async fn capabilities(State(gatekeeper): State<Arc<Gatekeeper>>) -> Json<Value> {
@@ -189,27 +174,13 @@ pub async fn prompt(
     Extension(principal): Extension<Principal>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let server = &gatekeeper.server;
-    let may_read = principal.allows(crate::tool_specs::SCOPE_READ)
-        && crate::server::prompts::required_tools(&name)
-            .iter()
-            .all(|tool| server.policy_permits(&principal.name, tool));
-    if !may_read {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "scope.insufficient",
-            format!("this caller may not use every tool that the prompt {name} needs"),
-            "Ask the operator for the grant; do not retry the same request".to_owned(),
-        );
-    }
-    match server.prompt_with_blanks(&name) {
-        Some(text) => ([(header::CONTENT_TYPE, MARKDOWN_CONTENT_TYPE)], text).into_response(),
-        None => problem(
-            StatusCode::NOT_FOUND,
-            "prompt.not_found",
-            format!("no prompt is named {name}"),
-            format!("GET {SKILL_PATH} names the prompts of this server"),
-        ),
+    let plans = gatekeeper.server.plans_for(&principal);
+    match plans.with_blanks(&name) {
+        Plan::Ready(text) => {
+            ([(header::CONTENT_TYPE, MARKDOWN_CONTENT_TYPE)], text).into_response()
+        }
+        Plan::Blocked(obstacle) => blocked(obstacle),
+        Plan::Unknown => blocked(unknown_plan(&name, &plans.ready_names())),
     }
 }
 
@@ -302,19 +273,23 @@ pub async fn openapi(
     State(gatekeeper): State<Arc<Gatekeeper>>,
     Extension(principal): Extension<Principal>,
 ) -> Json<Value> {
-    let callable = gatekeeper.server.routes().iter().filter(|route| {
-        principal.allows(route.spec.scope)
-            && gatekeeper
-                .server
-                .policy_permits(&principal.name, route.spec.name)
-    });
+    let server = &gatekeeper.server;
+    let callable = server
+        .routes()
+        .iter()
+        .filter(|route| server.may_call(&principal, route.spec.name));
     Json(document(
         callable,
+        &server.plans_for(&principal).ready(),
         gatekeeper.authenticator.requires_token(),
     ))
 }
 
-fn document<'a>(routes: impl Iterator<Item = &'a Route>, requires_token: bool) -> Value {
+fn document<'a>(
+    routes: impl Iterator<Item = &'a Route>,
+    plans: &[Prompt],
+    requires_token: bool,
+) -> Value {
     let object_schema = || json!({ "type": "object" });
     let mut schemas = Map::new();
     let mut paths = Map::new();
@@ -346,7 +321,7 @@ fn document<'a>(routes: impl Iterator<Item = &'a Route>, requires_token: bool) -
         "The agent skill",
         json!({ "description": "Markdown guidance", "content": { MARKDOWN_CONTENT_TYPE: { "schema": { "type": "string" } } } }),
     );
-    for prompt in crate::server::prompts::prompts() {
+    for prompt in plans {
         get(
             &PROMPT_PATH.replace("{name}", &prompt.name),
             &format!("read_{}", prompt.name),
@@ -480,7 +455,7 @@ fn tool_schema() -> Value {
             "outputSchema": { "type": "object" },
             "annotations": { "type": "object" },
             "group": { "type": ["string", "null"] },
-            "scope": { "type": "string" },
+            "scope": { "type": ["string", "null"] },
             "isReadOnly": { "type": "boolean" },
             "isDestructive": { "type": "boolean" },
             "modes": { "type": "array", "items": { "type": "string" } },
@@ -490,22 +465,24 @@ fn tool_schema() -> Value {
 }
 
 pub(super) fn rejected(status: StatusCode, rejection: &super::auth::Rejection) -> Response {
-    let (code, remedy) = match (rejection.scope.is_some(), rejection.error, status) {
-        (true, ..) => (
-            "scope.insufficient",
-            "Ask the operator for the grant; do not retry the same request",
-        ),
-        (_, _, StatusCode::SERVICE_UNAVAILABLE) => (
+    if let Some(scope) = &rejection.scope {
+        let error = Error::ScopeInsufficient {
+            scope: scope.clone(),
+        };
+        return failure_problem(error.into());
+    }
+    let (code, remedy) = match (rejection.error, status) {
+        (_, StatusCode::SERVICE_UNAVAILABLE) => (
             "token.unchecked",
             "Wait the seconds that Retry-After names, then send the same request again",
         ),
-        (_, None, _) => (
+        (None, _) => (
             "token.missing",
             "Send the token in the Authorization header, as `Bearer TOKEN`",
         ),
         _ => (
             "token.invalid",
-            "Send a token this server knows, or get a new one when it has expired",
+            "Do what `detail` names, then send the request again with a token that this server accepts",
         ),
     };
     problem(
@@ -556,7 +533,7 @@ fn tool_entry(route: &Route, tool: &Tool) -> Option<Value> {
             .group
             .map_or(Value::Null, |group| json!(group.as_str())),
     );
-    tool_object.insert("scope".to_owned(), json!(route.spec.scope));
+    tool_object.insert("scope".to_owned(), json!(route.spec.needed_scope()));
     tool_object.insert("isReadOnly".to_owned(), json!(route.spec.is_read_only));
     tool_object.insert("isDestructive".to_owned(), json!(route.spec.is_destructive));
     tool_object.insert(
@@ -603,25 +580,37 @@ fn failure_problem(failure: ToolFailure) -> Response {
         body.insert("nextCalls".to_owned(), json!(failure.next_calls()));
     }
     crate::tools::add_remarks_to_fields(&mut body, failure.remarks());
-    (
+    let mut answer = (
         status,
         [(header::CONTENT_TYPE, PROBLEM_CONTENT_TYPE)],
         Json(Value::Object(body)),
     )
-        .into_response()
+        .into_response();
+    if let Error::BudgetSpent { wait_seconds, .. } | Error::RunOnceFull { wait_seconds, .. } =
+        failure.error()
+    {
+        answer
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(*wait_seconds));
+    }
+    answer
 }
 
-pub fn source_refused(reason: &str) -> Response {
-    let (header, setting) = if reason == "origin_not_allowed" {
-        ("Origin", "OWNPG_ALLOWED_ORIGINS")
+pub(super) fn refused_header(reason: &str) -> String {
+    let header = if reason == super::allowlist::ORIGIN_REFUSED {
+        "Origin"
     } else {
-        ("Host", "OWNPG_ALLOWED_HOSTS")
+        "Host"
     };
+    format!("the {header} header of this request is not one this server accepts")
+}
+
+pub(super) fn source_refused(reason: &str, way_in: String) -> Response {
     problem(
         StatusCode::FORBIDDEN,
         "source.refused",
-        format!("the {header} header of this request is not one this server accepts"),
-        format!("Call the server by an accepted name, or ask the operator to add it to {setting}"),
+        refused_header(reason),
+        way_in,
     )
 }
 
@@ -654,7 +643,10 @@ fn status_for(id: ErrorId) -> StatusCode {
         | ErrorId::ScopeInsufficient
         | ErrorId::RoleRefused
         | ErrorId::PrivilegeMissing
-        | ErrorId::PolicyRefused => StatusCode::FORBIDDEN,
+        | ErrorId::PolicyRefused
+        | ErrorId::ApprovalRequired
+        | ErrorId::ConfirmationDeclined => StatusCode::FORBIDDEN,
+        ErrorId::BudgetSpent => StatusCode::TOO_MANY_REQUESTS,
         ErrorId::ConfirmationRequired | ErrorId::HandleState | ErrorId::ObjectBusy => {
             StatusCode::CONFLICT
         }
@@ -694,7 +686,7 @@ mod tests {
     #[test]
     fn every_reference_of_the_document_points_at_something_in_it() {
         let routes = crate::tools::all_routes().unwrap();
-        let document = document(routes.iter(), true);
+        let document = document(routes.iter(), &crate::server::prompts::prompts(), true);
         let mut targets = Vec::new();
         references(&document, &mut targets);
         assert!(targets.len() > routes.len(), "{}", targets.len());
@@ -710,6 +702,48 @@ mod tests {
     }
 
     #[test]
+    fn the_document_offers_only_the_plans_that_are_ready() {
+        let routes = crate::tools::all_routes().unwrap();
+        let ready = crate::server::prompts::ready_prompts(|tool| tool == "pg_describe");
+        let document = document(routes.iter(), &ready, false);
+        let paths = document["paths"].as_object().unwrap();
+        assert!(paths.contains_key("/v1/prompts/review_indexes"));
+        assert!(!paths.contains_key("/v1/prompts/restore_after_loss"));
+    }
+
+    async fn body_of(answer: Response) -> Value {
+        use http_body_util::BodyExt as _;
+        let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_spent_budget_is_a_429_with_the_seconds_to_wait() {
+        let spent = Error::BudgetSpent {
+            reason: "ana has used its 60 calls for this minute".to_owned(),
+            wait_seconds: 42,
+        };
+        let answer = failure_problem(spent.into());
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[header::RETRY_AFTER], "42");
+        let body = body_of(answer).await;
+        assert_eq!(body["code"], "policy.budget_spent");
+        assert!(body["remedy"].as_str().unwrap().contains("42 seconds"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_scope_names_the_operator_and_never_an_identity_provider() {
+        let refused = super::super::auth::Rejection::insufficient("ownpg:write");
+        let answer = rejected(StatusCode::FORBIDDEN, &refused);
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        let body = body_of(answer).await;
+        assert_eq!(body["code"], "scope.insufficient");
+        let remedy = body["remedy"].as_str().unwrap();
+        assert!(remedy.contains("operator"), "{remedy}");
+        assert!(!remedy.contains("identity provider"), "{remedy}");
+    }
+
+    #[test]
     fn the_document_names_every_status_an_error_can_have() {
         for id in [
             ErrorId::ArgumentInvalid,
@@ -720,6 +754,7 @@ mod tests {
             ErrorId::ConnectFailed,
             ErrorId::PoolExhausted,
             ErrorId::ProtocolFailed,
+            ErrorId::BudgetSpent,
         ] {
             let status = status_for(id).as_u16();
             assert!(TOOL_CALL.contains(&status), "{} {status}", id.as_str());

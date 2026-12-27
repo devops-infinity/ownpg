@@ -1,15 +1,21 @@
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ownpg_core::config::describe::{SettingLine, describe};
 use ownpg_core::config::keychain::{password_account_for, ssh_secret_account_for};
-use ownpg_core::config::profile::{ProfileFile, create_private, lock_profiles, write_private};
-use ownpg_core::config::{FlagLayer, Origin, Secret, Settings, Sources, resolve};
+use ownpg_core::config::profile::{
+    PROFILE_TEMPLATE, ProfileText, StoredSecret, copies_with_a_password, is_absent, lock_profiles,
+    write_starter,
+};
+use ownpg_core::config::{
+    FlagLayer, Origin, Secret, Settings, Sources, no_input_from_env, resolve,
+};
 use ownpg_core::{Error, ExitClass, Result};
 
 use crate::cli::{ConfigCommand, ConnectionArgs, GlobalArgs, OutputFormatOption, SecretArgs};
-use crate::context::{self, ProcessContext, keychain_entry};
-use crate::output::{FORMAT_VERSION, page, show, show_json, show_raw, tell};
+use crate::context::{self, KEYCHAIN_SERVICE, ProcessContext};
+use crate::output::{FORMAT_VERSION, page, show, show_json, show_raw, tell, waiting_for};
 use crate::ui::{Page, Row};
 
 const GENERAL: &str = "General";
@@ -45,110 +51,30 @@ pub(crate) fn run(
             show_settings(global, connection, output.format, process)
         }
         ConfigCommand::Path { output } => show_paths(output.format, process),
-        ConfigCommand::Init { force, dry_run } => init(process, *force, *dry_run),
-        ConfigCommand::SetPassword(args) if args.dry_run => preview(process, args, &STORE_PASSWORD),
-        ConfigCommand::SetPassword(args) => {
-            set_password(global, process, &args.profile)?;
-            report_secret(global, process, args, &STORE_PASSWORD)
-        }
-        ConfigCommand::UnsetPassword(args) if args.dry_run => {
-            preview(process, args, &REMOVE_PASSWORD)
-        }
-        ConfigCommand::UnsetPassword(args) => {
-            unset_password(process, &args.profile)?;
-            report_secret(global, process, args, &REMOVE_PASSWORD)
-        }
-        ConfigCommand::SetSshPassphrase(args) if args.dry_run => {
-            preview(process, args, &STORE_PASSPHRASE)
-        }
+        ConfigCommand::Init { force, dry_run } => init(global, process, *force, *dry_run),
+        ConfigCommand::SetPassword(args) => store(global, process, args, StoredSecret::Password),
+        ConfigCommand::UnsetPassword(args) => remove(global, process, args, StoredSecret::Password),
         ConfigCommand::SetSshPassphrase(args) => {
-            set_ssh_passphrase(global, process, &args.profile)?;
-            report_secret(global, process, args, &STORE_PASSPHRASE)
-        }
-        ConfigCommand::UnsetSshPassphrase(args) if args.dry_run => {
-            preview(process, args, &REMOVE_PASSPHRASE)
+            store(global, process, args, StoredSecret::SshPassphrase)
         }
         ConfigCommand::UnsetSshPassphrase(args) => {
-            unset_ssh_passphrase(process, &args.profile)?;
-            report_secret(global, process, args, &REMOVE_PASSPHRASE)
+            remove(global, process, args, StoredSecret::SshPassphrase)
         }
     }
 }
 
-struct SecretChange {
-    done: &'static str,
-    planned: &'static str,
-    secret: &'static str,
-    place: &'static str,
-    setting: &'static str,
-}
-
-const STORE_PASSWORD: SecretChange = SecretChange {
-    done: "Stored",
-    planned: "Would store",
-    secret: "password",
-    place: "in the keychain",
-    setting: "password_keychain = true",
-};
-const REMOVE_PASSWORD: SecretChange = SecretChange {
-    done: "Removed",
-    planned: "Would remove",
-    secret: "password",
-    place: "from the keychain",
-    setting: "password_keychain, cleared",
-};
-const STORE_PASSPHRASE: SecretChange = SecretChange {
-    done: "Stored",
-    planned: "Would store",
-    secret: "SSH key passphrase",
-    place: "in the keychain",
-    setting: "ssh.passphrase_keychain = true",
-};
-const REMOVE_PASSPHRASE: SecretChange = SecretChange {
-    done: "Removed",
-    planned: "Would remove",
-    secret: "SSH key passphrase",
-    place: "from the keychain",
-    setting: "ssh.passphrase_keychain, cleared",
-};
-
-impl SecretChange {
-    fn describe(&self, page: &mut Page, verb: &str, process: &ProcessContext, args: &SecretArgs) {
-        page.change(
-            &format!(
-                "{verb} the {} of profile `{}` {}.",
-                self.secret, args.profile, self.place
-            ),
-            vec![
-                Row::path("File", &process.paths.config_file),
-                Row::exact("Setting", self.setting),
-            ],
-        );
+const fn name_of(secret: StoredSecret) -> &'static str {
+    match secret {
+        StoredSecret::Password => "password",
+        StoredSecret::SshPassphrase => "SSH key passphrase",
     }
 }
 
-fn preview(
-    process: &ProcessContext,
-    args: &SecretArgs,
-    change: &SecretChange,
-) -> Result<ExitClass> {
-    load_profiles(process, &args.profile)?;
-    let mut page = page();
-    change.describe(&mut page, change.planned, process, args);
-    show(page)?;
-    Ok(ExitClass::Success)
-}
-
-fn report_secret(
-    global: &GlobalArgs,
-    process: &ProcessContext,
-    args: &SecretArgs,
-    change: &SecretChange,
-) -> Result<ExitClass> {
-    if !global.quiet {
-        tell(|page| change.describe(page, change.done, process, args));
-    }
-    Ok(ExitClass::Success)
+fn details(process: &ProcessContext, setting: &str) -> Vec<Row> {
+    vec![
+        Row::path("File", &process.paths.config_file),
+        Row::exact("Setting", setting),
+    ]
 }
 
 fn show_settings(
@@ -158,7 +84,8 @@ fn show_settings(
     process: &ProcessContext,
 ) -> Result<ExitClass> {
     let flag_layer = context::flag_layer(connection, global, None)?;
-    let lookup = context::keychain_lookup;
+    let limit = context::keychain_limit(global, process);
+    let lookup = |account: &str| context::keychain_lookup_within(account, limit);
     let (settings, warnings) = resolve(
         flag_layer,
         Sources {
@@ -263,37 +190,36 @@ fn show_paths(format: OutputFormatOption, process: &ProcessContext) -> Result<Ex
     Ok(ExitClass::Success)
 }
 
-fn init(process: &ProcessContext, force: bool, dry_run: bool) -> Result<ExitClass> {
+fn init(
+    global: &GlobalArgs,
+    process: &ProcessContext,
+    force: bool,
+    dry_run: bool,
+) -> Result<ExitClass> {
     let path = &process.paths.config_file;
-    let text = ownpg_core::config::profile::PROFILE_TEMPLATE;
     if dry_run {
-        show_raw(text.as_bytes())?;
+        show_raw(PROFILE_TEMPLATE.as_bytes())?;
+        if !global.quiet {
+            let words = planned_starter(is_absent(path)?, force);
+            tell(|page| page.change(words, vec![Row::path("File", path)]));
+        }
         return Ok(ExitClass::Success);
     }
     let _lock = lock_profiles(path)?;
-    let mut saved = None;
-    if force {
-        if let Ok(previous) = std::fs::read(path) {
-            let mut backup = path.as_os_str().to_owned();
-            backup.push(".bak");
-            let backup = PathBuf::from(backup);
-            write_private(&backup, &previous)?;
-            saved = Some(backup);
-        }
-        write_private(path, text.as_bytes())?;
-    } else {
-        create_private(path, text.as_bytes())?;
-    }
+    let starter = write_starter(path, force)?;
     let mut page = page();
     let mut details = vec![Row::path("File", path)];
-    if let Some(backup) = &saved {
+    if let Some(backup) = &starter.backup {
         details.push(Row::path("Backup", backup));
     }
-    details.push(Row::new(
+    details.push(Row::exact(
         "Next",
-        "edit the file, then run ownpg doctor -p local.",
+        &format!(
+            "edit the file, then run {}",
+            process.paths.command("doctor -p local")
+        ),
     ));
-    let words = if saved.is_some() {
+    let words = if starter.has_replaced {
         "Replaced the profile file with the starter one."
     } else {
         "Wrote the starter profile file."
@@ -303,30 +229,43 @@ fn init(process: &ProcessContext, force: bool, dry_run: bool) -> Result<ExitClas
     Ok(ExitClass::Success)
 }
 
-fn load_profiles(process: &ProcessContext, profile: &str) -> Result<ProfileFile> {
+const fn planned_starter(is_absent: bool, force: bool) -> &'static str {
+    match (is_absent, force) {
+        (true, _) => "Would write this starter profile file.",
+        (false, true) => {
+            "Would replace the profile file that is there, and keep the old one beside it with the date in its name."
+        }
+        (false, false) => {
+            "A profile file is there already, so nothing would be written. --force replaces it and keeps the old one beside it."
+        }
+    }
+}
+
+fn load_profiles(process: &ProcessContext, profile: &str) -> Result<ProfileText> {
     let path = &process.paths.config_file;
-    let file = ProfileFile::load(path)?.ok_or_else(|| Error::ProfileUnknown {
+    let profiles = ProfileText::load(path)?.ok_or_else(|| Error::ProfileUnknown {
         name: profile.to_owned(),
         path: path.clone(),
         known_names: Vec::new(),
     })?;
-    file.profile(profile, path)?;
-    Ok(file)
+    profiles.file().profile(profile, path)?;
+    Ok(profiles)
 }
 
-fn read_secret(global: &GlobalArgs, process: &ProcessContext) -> Result<Secret> {
-    let no_input =
-        global.no_input || ownpg_core::config::no_input_from_env(&process.env)?.unwrap_or(false);
-    let stdin = std::io::stdin();
-    if stdin.is_terminal() {
+fn read_secret(
+    no_input: bool,
+    is_terminal: bool,
+    prompt: impl FnOnce() -> std::io::Result<String>,
+    mut input: impl Read,
+) -> Result<Secret> {
+    if is_terminal {
         if no_input {
             return Err(Error::ArgumentInvalid {
                 argument: "--no-input".to_owned(),
-                detail: "a password prompt is needed; pipe the password on stdin instead"
-                    .to_owned(),
+                detail: "a prompt is needed; pipe the secret on stdin instead".to_owned(),
             });
         }
-        return rpassword::prompt_password("Password (not echoed): ")
+        return prompt()
             .map(Secret::new)
             .map_err(|source| Error::InputUnreadable {
                 stream: "the terminal".to_owned(),
@@ -334,8 +273,7 @@ fn read_secret(global: &GlobalArgs, process: &ProcessContext) -> Result<Secret> 
             });
     }
     let mut text = String::new();
-    stdin
-        .lock()
+    input
         .read_to_string(&mut text)
         .map_err(|source| Error::InputUnreadable {
             stream: "stdin".to_owned(),
@@ -344,6 +282,17 @@ fn read_secret(global: &GlobalArgs, process: &ProcessContext) -> Result<Secret> 
     let trimmed_length = text.trim_end_matches(['\r', '\n']).len();
     text.truncate(trimmed_length);
     Ok(Secret::new(text))
+}
+
+fn is_without_input(
+    global: &GlobalArgs,
+    process: &ProcessContext,
+    in_profile: Option<bool>,
+) -> Result<bool> {
+    Ok(global.no_input
+        || no_input_from_env(&process.env)?
+            .or(in_profile)
+            .unwrap_or(false))
 }
 
 fn resolved_profile(process: &ProcessContext, profile: &str) -> Result<Settings> {
@@ -361,7 +310,7 @@ fn resolved_profile(process: &ProcessContext, profile: &str) -> Result<Settings>
     )?;
     for warning in warnings
         .iter()
-        .filter(|warning| warning.code != "keychain_entry_missing")
+        .filter(|warning| !ABOUT_PASSWORDS.contains(&warning.code))
     {
         tracing::warn!(code = warning.code, "{}", warning.message);
     }
@@ -369,163 +318,308 @@ fn resolved_profile(process: &ProcessContext, profile: &str) -> Result<Settings>
 }
 
 const ACCOUNT_PROBE_DATABASE: &str = "postgres";
+const ABOUT_PASSWORDS: [&str; 3] = [
+    "password_env_unset",
+    "password_file_ignored",
+    "profile_password_plaintext",
+];
 
-fn set_password(global: &GlobalArgs, process: &ProcessContext, profile: &str) -> Result<()> {
-    let _lock = lock_profiles(&process.paths.config_file)?;
-    let mut file = load_profiles(process, profile)?;
-    let password = read_secret(global, process)?;
-    if password.expose().is_empty() {
-        return Err(Error::ArgumentInvalid {
-            argument: "password".to_owned(),
-            detail: "an empty password was given".to_owned(),
-        });
-    }
-    let account = password_account_for(&resolved_profile(process, profile)?);
-    if let Some(profile_entry) = file.profiles.get_mut(profile) {
-        profile_entry.password = None;
-        profile_entry.password_keychain = Some(true);
-    }
-    store_then_save(
-        process,
-        &file,
-        &account,
-        "password_keychain",
-        password.expose(),
-    )?;
-    tracing::debug!(profile, %account, "password stored in the platform keychain");
-    Ok(())
-}
-
-fn store_then_save(
-    process: &ProcessContext,
-    file: &ProfileFile,
-    account: &str,
-    setting: &str,
-    secret: &str,
-) -> Result<()> {
-    let previous = context::keychain_lookup(account)?;
-    store_secret(account, setting, secret)?;
-    if let Err(error) = file.save(&process.paths.config_file) {
-        let restored = match &previous {
-            Some(old) => store_secret(account, setting, old),
-            None => forget_secret(account, setting),
-        };
-        if let Err(restore_error) = restored {
-            return Err(Error::ConfigInvalid {
-                setting: setting.to_owned(),
-                value: account.to_owned(),
-                detail: format!(
-                    "the profile file could not be saved ({error}), and the keychain entry could not be put back ({restore_error}); run the command again"
-                ),
-            });
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn store_secret(account: &str, setting: &str, secret: &str) -> Result<()> {
-    keychain_entry(account)?
-        .set_password(secret)
-        .map_err(|error| Error::ConfigInvalid {
-            setting: setting.to_owned(),
-            value: account.to_owned(),
-            detail: error.to_string(),
-        })
-}
-
-fn forget_secret(account: &str, setting: &str) -> Result<()> {
-    match keychain_entry(account)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(Error::ConfigInvalid {
-            setting: setting.to_owned(),
-            value: account.to_owned(),
-            detail: error.to_string(),
-        }),
-    }
-}
-
-fn ssh_account(process: &ProcessContext, profile: &str) -> Result<String> {
-    ssh_secret_account_for(&resolved_profile(process, profile)?).ok_or_else(|| {
-        Error::ArgumentInvalid {
-            argument: "profile".to_owned(),
-            detail: format!("profile `{profile}` has no SSH route"),
-        }
-    })
-}
-
-fn set_ssh_passphrase(global: &GlobalArgs, process: &ProcessContext, profile: &str) -> Result<()> {
-    let _lock = lock_profiles(&process.paths.config_file)?;
-    let mut file = load_profiles(process, profile)?;
-    if file
-        .profiles
-        .get(profile)
-        .is_none_or(|profile_entry| profile_entry.ssh.is_none())
-    {
+fn account_of(process: &ProcessContext, profile: &str, secret: StoredSecret) -> Result<String> {
+    let profiles = load_profiles(process, profile)?;
+    let entry = profiles
+        .file()
+        .profile(profile, &process.paths.config_file)?;
+    if secret == StoredSecret::SshPassphrase && entry.ssh.is_none() {
         return Err(Error::ArgumentInvalid {
             argument: "profile".to_owned(),
             detail: format!("profile `{profile}` has no [profiles.{profile}.ssh] section"),
         });
     }
-    let passphrase = read_secret(global, process)?;
-    if passphrase.expose().is_empty() {
+    let settings = resolved_profile(process, profile)?;
+    match secret {
+        StoredSecret::Password => Ok(password_account_for(&settings)),
+        StoredSecret::SshPassphrase => {
+            ssh_secret_account_for(&settings).ok_or_else(|| Error::ArgumentInvalid {
+                argument: "profile".to_owned(),
+                detail: format!("profile `{profile}` has no SSH route"),
+            })
+        }
+    }
+}
+
+fn store(
+    global: &GlobalArgs,
+    process: &ProcessContext,
+    args: &SecretArgs,
+    secret: StoredSecret,
+) -> Result<ExitClass> {
+    let profile = args.profile.as_str();
+    let name = name_of(secret);
+    let account = account_of(process, profile, secret)?;
+    let setting = format!("{} = true", secret.setting());
+    if args.dry_run {
+        let mut page = page();
+        page.change(
+            &format!("Would store the {name} of profile `{profile}` in the keychain."),
+            details(process, &setting),
+        );
+        show(page)?;
+        return Ok(ExitClass::Success);
+    }
+    let limit = context::keychain_limit(global, process);
+    look_at_the_keychain(global, &account, limit)?;
+    let in_profile = load_profiles(process, profile)?
+        .file()
+        .profile(profile, &process.paths.config_file)?
+        .no_input;
+    let stdin = std::io::stdin();
+    let given = read_secret(
+        is_without_input(global, process, in_profile)?,
+        stdin.is_terminal(),
+        || rpassword::prompt_password("Password (not echoed): "),
+        stdin.lock(),
+    )?;
+    if given.expose().is_empty() {
         return Err(Error::ArgumentInvalid {
-            argument: "passphrase".to_owned(),
-            detail: "an empty passphrase was given".to_owned(),
+            argument: name.to_owned(),
+            detail: format!("an empty {name} was given"),
         });
     }
-    let account = ssh_account(process, profile)?;
-    if let Some(ssh) = file
-        .profiles
-        .get_mut(profile)
-        .and_then(|profile_entry| profile_entry.ssh.as_mut())
-    {
-        ssh.passphrase_keychain = Some(true);
+    let _lock = lock_profiles(&process.paths.config_file)?;
+    let profiles = load_profiles(process, profile)?;
+    let account = account_of(process, profile, secret)?;
+    let changed = profiles.with_secret(profile, secret, true)?;
+    let previous = context::keychain_lookup_within(&account, limit)?;
+    context::keychain_store(&account, given.expose(), limit)?;
+    if let Err(error) = profiles.save(&changed) {
+        put_back(&account, previous.as_deref(), secret, limit, &error)?;
+        return Err(error);
     }
-    store_then_save(
-        process,
-        &file,
-        &account,
-        "passphrase_keychain",
-        passphrase.expose(),
-    )?;
-    tracing::debug!(profile, %account, "ssh passphrase stored in the platform keychain");
-    Ok(())
+    tracing::debug!(profile, %account, "{name} stored in the platform keychain");
+    if !global.quiet {
+        tell(|page| {
+            page.change(
+                &format!("Stored the {name} of profile `{profile}` in the keychain."),
+                details(process, &setting),
+            );
+        });
+    }
+    if secret == StoredSecret::Password {
+        name_the_copies(&copies_with_a_password(&process.paths.config_file));
+    }
+    Ok(ExitClass::Success)
 }
 
-fn unset_ssh_passphrase(process: &ProcessContext, profile: &str) -> Result<()> {
-    let _lock = lock_profiles(&process.paths.config_file)?;
-    let mut file = load_profiles(process, profile)?;
-    let account = ssh_account(process, profile)?;
-    forget_secret(&account, "passphrase_keychain")?;
-    if let Some(ssh) = file
-        .profiles
-        .get_mut(profile)
-        .and_then(|profile_entry| profile_entry.ssh.as_mut())
-    {
-        ssh.passphrase_keychain = None;
-    }
-    file.save(&process.paths.config_file)?;
-    tracing::debug!(profile, %account, "ssh passphrase removed from the platform keychain");
-    Ok(())
+fn look_at_the_keychain(global: &GlobalArgs, account: &str, limit: Duration) -> Result<()> {
+    let _waiting = waiting_for(
+        global,
+        format!(
+            "Waiting for the keychain, which may ask you to unlock it, for up to {} seconds.",
+            limit.as_secs()
+        ),
+    );
+    context::keychain_lookup_within(account, limit).map(|_| ())
 }
 
-fn unset_password(process: &ProcessContext, profile: &str) -> Result<()> {
-    let _lock = lock_profiles(&process.paths.config_file)?;
-    let mut file = load_profiles(process, profile)?;
-    let account = password_account_for(&resolved_profile(process, profile)?);
-    forget_secret(&account, "password_keychain")?;
-    if let Some(profile_entry) = file.profiles.get_mut(profile) {
-        profile_entry.password_keychain = None;
+fn put_back(
+    account: &str,
+    previous: Option<&str>,
+    secret: StoredSecret,
+    limit: Duration,
+    failure: &Error,
+) -> Result<()> {
+    let restored = match previous {
+        Some(old) => context::keychain_store(account, old, limit),
+        None => context::keychain_forget(account, limit).map(|_| ()),
+    };
+    restored.map_err(|error| Error::ConfigInvalid {
+        setting: secret.setting().to_owned(),
+        value: account.to_owned(),
+        detail: format!(
+            "the profile file could not be saved ({failure}), and the keychain entry could not be put back ({error}); run the command again"
+        ),
+    })
+}
+
+fn name_the_copies(copies: &[PathBuf]) {
+    if copies.is_empty() {
+        return;
     }
-    file.save(&process.paths.config_file)?;
-    tracing::debug!(profile, %account, "password removed from the platform keychain");
-    Ok(())
+    tell(|page| {
+        page.sentence(
+            "These older copies of the profile file still hold a password in plain text. Delete each one that you no longer need:",
+        );
+        for copy in copies {
+            page.command(2, &copy.display().to_string());
+        }
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Removal {
+    Removed,
+    NoEntry,
+    Unseen(String),
+}
+
+fn remove(
+    global: &GlobalArgs,
+    process: &ProcessContext,
+    args: &SecretArgs,
+    secret: StoredSecret,
+) -> Result<ExitClass> {
+    let profile = args.profile.as_str();
+    let name = name_of(secret);
+    let account = account_of(process, profile, secret)?;
+    let setting = format!("{}, cleared", secret.setting());
+    if args.dry_run {
+        let mut page = page();
+        page.change(
+            &format!("Would remove the {name} of profile `{profile}` from the keychain."),
+            details(process, &setting),
+        );
+        show(page)?;
+        return Ok(ExitClass::Success);
+    }
+    {
+        let _lock = lock_profiles(&process.paths.config_file)?;
+        let profiles = load_profiles(process, profile)?;
+        profiles.save(&profiles.with_secret(profile, secret, false)?)?;
+    }
+    let limit = context::keychain_limit(global, process);
+    let removal = match look_at_the_keychain(global, &account, limit)
+        .and_then(|()| context::keychain_forget(&account, limit))
+    {
+        Ok(true) => Removal::Removed,
+        Ok(false) => Removal::NoEntry,
+        Err(Error::ConfigInvalid { detail, .. }) => Removal::Unseen(detail),
+        Err(error) => Removal::Unseen(error.to_string()),
+    };
+    tracing::debug!(profile, %account, ?removal, "{name} taken out of the profile");
+    if !global.quiet || removal != Removal::Removed {
+        let mut rows = details(process, &setting);
+        if removal != Removal::Removed {
+            rows.push(Row::new(
+                "Note",
+                &format!(
+                    "an entry for an earlier target can still be there; search the keychain for the service `{KEYCHAIN_SERVICE}`"
+                ),
+            ));
+        }
+        tell(|page| page.change(&removal_words(&removal, profile, name, &account), rows));
+    }
+    Ok(ExitClass::Success)
+}
+
+fn removal_words(removal: &Removal, profile: &str, name: &str, account: &str) -> String {
+    match removal {
+        Removal::Removed => {
+            format!("Removed the {name} of profile `{profile}` from the keychain.")
+        }
+        Removal::NoEntry => {
+            let target = account
+                .split_once(" #")
+                .map_or(account, |(target, _)| target)
+                .trim_start_matches("pg:")
+                .trim_start_matches("ssh:");
+            format!(
+                "Profile `{profile}` takes no {name} from the keychain now. The keychain held no entry for its target {target}."
+            )
+        }
+        Removal::Unseen(reason) => format!(
+            "Profile `{profile}` takes no {name} from the keychain now. The keychain could not be looked at, so its entry can still be there: {reason}"
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn process_with(text: &str, folder: &Path) -> ProcessContext {
+        let paths =
+            ownpg_core::config::AppPaths::from_base(folder.join("config"), folder.join("data"));
+        ownpg_core::config::profile::write_private(&paths.config_file, text.as_bytes()).unwrap();
+        ProcessContext {
+            env: ownpg_core::Environment::default(),
+            paths,
+        }
+    }
+
+    #[test]
+    fn a_prompt_appears_only_for_a_person_and_a_pipe_is_read_without_one() {
+        let unasked = || -> std::io::Result<String> { panic!("nobody is asked") };
+        let piped = read_secret(true, false, unasked, &b"from a pipe\r\n"[..]).unwrap();
+        assert_eq!(piped.expose(), "from a pipe");
+        let typed = read_secret(false, true, || Ok("typed".to_owned()), std::io::empty()).unwrap();
+        assert_eq!(typed.expose(), "typed");
+        let refused = read_secret(true, true, unasked, std::io::empty()).unwrap_err();
+        assert_eq!(refused.exit_class(), ExitClass::Usage);
+        assert!(refused.to_string().contains("stdin"), "{refused}");
+        let ended = read_secret(
+            false,
+            true,
+            || Err(std::io::ErrorKind::Interrupted.into()),
+            std::io::empty(),
+        );
+        assert_eq!(ended.unwrap_err().id().as_str(), "input.unreadable");
+    }
+
+    #[test]
+    fn the_flag_then_the_environment_then_the_profile_switch_the_prompt_off() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut process = process_with("[profiles.a]\n", folder.path());
+        let flagged = GlobalArgs {
+            no_input: true,
+            ..GlobalArgs::default()
+        };
+        let plain = GlobalArgs::default();
+        assert!(is_without_input(&flagged, &process, Some(false)).unwrap());
+        assert!(is_without_input(&plain, &process, Some(true)).unwrap());
+        assert!(!is_without_input(&plain, &process, None).unwrap());
+        process.env = process.env.with_var("OWNPG_NO_INPUT", "false");
+        assert!(!is_without_input(&plain, &process, Some(true)).unwrap());
+    }
+
+    #[test]
+    fn a_dry_run_refuses_what_the_command_itself_refuses() {
+        let folder = tempfile::tempdir().unwrap();
+        let process = process_with("[profiles.plain]\ndatabase = \"app\"\n", folder.path());
+        for change in [store, remove] {
+            let run = |profile: &str, secret| {
+                let args = SecretArgs {
+                    profile: profile.to_owned(),
+                    dry_run: true,
+                };
+                change(&GlobalArgs::default(), &process, &args, secret)
+            };
+            let error = run("plain", StoredSecret::SshPassphrase).unwrap_err();
+            assert_eq!(error.id().as_str(), "argument.invalid");
+            let error = run("nope", StoredSecret::Password).unwrap_err();
+            assert_eq!(error.id().as_str(), "profile.unknown");
+        }
+    }
+
+    #[test]
+    fn a_removal_says_removed_only_when_an_entry_was_there() {
+        let words = |removal: Removal| {
+            removal_words(&removal, "prod", "password", "pg:app@db2:5432 #0123abcd")
+        };
+        assert!(words(Removal::Removed).starts_with("Removed the password"));
+        let absent = words(Removal::NoEntry);
+        assert!(!absent.contains("Removed"), "{absent}");
+        assert!(absent.ends_with("target app@db2:5432."), "{absent}");
+        let unseen = words(Removal::Unseen("no secret service".to_owned()));
+        assert!(unseen.contains("no secret service"), "{unseen}");
+        assert!(!unseen.contains("Removed"), "{unseen}");
+    }
+
+    #[test]
+    fn a_dry_run_of_the_starter_says_what_a_file_that_exists_would_see() {
+        assert!(planned_starter(true, false).starts_with("Would write"));
+        assert!(planned_starter(false, true).contains("keep the old one"));
+        assert!(planned_starter(false, false).contains("--force"));
+    }
 
     fn line(name: &str, text: &str, origin: &str) -> SettingLine {
         SettingLine {

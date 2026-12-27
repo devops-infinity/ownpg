@@ -42,6 +42,6 @@ body:
     id: logs
     attributes:
       label: Logs or config
-      description: "Output of `ownpg doctor` with secrets masked, when relevant"
+      description: "Output of `ownpg version` and `ownpg doctor --format json`. Secrets are masked; replace host, role, database, and folder names that should not be public"
     validations:
       required: false

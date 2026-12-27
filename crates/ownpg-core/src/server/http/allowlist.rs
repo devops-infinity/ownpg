@@ -110,26 +110,56 @@ fn is_listed_origin(origin_header: &HeaderValue, origins: &[String]) -> bool {
         })
 }
 
+pub const ORIGIN_REFUSED: &str = "origin_not_allowed";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithoutAList {
+    Anyone,
+    LocalOnly,
+}
+
 #[must_use]
 pub fn refusal(
     uri: &Uri,
     headers: &HeaderMap,
     hosts: &Resolved<Vec<String>>,
     origins: &Resolved<Vec<String>>,
+    without_a_list: WithoutAList,
 ) -> Option<&'static str> {
-    if hosts.origin != Source::Preset {
+    let is_open = without_a_list == WithoutAList::Anyone;
+    let has_host_list = hosts.origin != Source::Preset;
+    if has_host_list || !is_open {
         let Some(sent) = sent_host(uri, headers).map(host_port) else {
             return Some("host_missing");
         };
-        if !is_listed_host(&sent, &hosts.value) {
+        let is_admitted =
+            is_listed_host(&sent, &hosts.value) || (!has_host_list && is_local_name(&sent.host));
+        if !is_admitted {
             return Some("host_not_allowed");
         }
     }
-    if origins.origin == Source::Preset {
+    let has_origin_list = origins.origin != Source::Preset;
+    if !has_origin_list && is_open {
         return None;
     }
     let origin_header = headers.get(header::ORIGIN)?;
-    (!is_listed_origin(origin_header, &origins.value)).then_some("origin_not_allowed")
+    let is_admitted = is_listed_origin(origin_header, &origins.value)
+        || (!has_origin_list && is_local_origin(origin_header));
+    (!is_admitted).then_some(ORIGIN_REFUSED)
+}
+
+#[must_use]
+pub fn way_in(reason: &str, has_host_list: bool, requires_token: bool) -> String {
+    if reason == ORIGIN_REFUSED {
+        return "Open the page from an address that this server accepts, or ask the operator to add its origin to OWNPG_ALLOWED_ORIGINS.".to_owned();
+    }
+    match (has_host_list, requires_token) {
+        (true, true) => "Call the server by a name in OWNPG_ALLOWED_HOSTS, or ask the operator to add this one there.",
+        (true, false) => "Call the server by a name in OWNPG_ALLOWED_HOSTS. A name outside this machine also needs a start with `--auth bearer` or `--auth oauth`.",
+        (false, true) => "Call the server by a local address, or ask the operator to set OWNPG_PUBLIC_URL to the address that clients use, or to add the name to OWNPG_ALLOWED_HOSTS.",
+        (false, false) => "Call the server by localhost or by a name of the local network. To serve it under a public name, the operator starts it with `--auth bearer` or `--auth oauth` and sets OWNPG_PUBLIC_URL.",
+    }
+    .to_owned()
 }
 
 pub fn admit_local(
@@ -189,17 +219,60 @@ mod tests {
             &headers(host, origin),
             &hosts(Source::Environment),
             &origins(Source::Environment),
+            WithoutAList::Anyone,
         )
     }
 
     #[test]
-    fn rest_accepts_any_host_and_origin_until_the_operator_sets_a_list() {
+    fn without_a_list_and_without_a_token_only_local_names_and_pages_come_in() {
+        let sent = |host: Option<&str>, origin: Option<&str>| {
+            refusal(
+                &Uri::from_static("/v1/tools/pg_run_write"),
+                &headers(host, origin),
+                &hosts(Source::Preset),
+                &origins(Source::Preset),
+                WithoutAList::LocalOnly,
+            )
+        };
+        for host in LOCAL {
+            let page = format!("http://{host}:3000");
+            assert_eq!(sent(Some(host), Some(&page)), None, "{host}");
+        }
+        assert_eq!(sent(Some("db.example.com:8443"), None), None, "listed");
+        assert_eq!(sent(None, None), Some("host_missing"));
+        for host in ["evil.example", "evil.example:8765", "8.8.8.8"] {
+            assert_eq!(sent(Some(host), None), Some("host_not_allowed"), "{host}");
+        }
+        for origin in ["https://evil.example", "null", "not an origin"] {
+            let refused = sent(Some("127.0.0.1:8765"), Some(origin));
+            assert_eq!(refused, Some(ORIGIN_REFUSED), "{origin}");
+        }
+    }
+
+    #[test]
+    fn every_refused_source_is_told_a_way_that_its_server_accepts() {
+        for has_host_list in [true, false] {
+            for requires_token in [true, false] {
+                let host = way_in("host_not_allowed", has_host_list, requires_token);
+                let names_the_list = host.contains("OWNPG_ALLOWED_HOSTS");
+                assert_eq!(names_the_list, has_host_list || requires_token, "{host}");
+                assert_eq!(host.contains("--auth"), !requires_token, "{host}");
+                assert_eq!(host.contains("OWNPG_PUBLIC_URL"), !has_host_list, "{host}");
+                let origin = way_in(ORIGIN_REFUSED, has_host_list, requires_token);
+                assert!(origin.contains("OWNPG_ALLOWED_ORIGINS"), "{origin}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_a_token_rest_accepts_any_host_and_origin_until_the_operator_sets_a_list() {
         let open = |host: Option<&str>, origin: Option<&str>| {
             refusal(
                 &Uri::from_static("/metrics"),
                 &headers(host, origin),
                 &hosts(Source::Preset),
                 &origins(Source::Preset),
+                WithoutAList::Anyone,
             )
         };
         assert_eq!(open(Some("metrics.example.com"), None), None);
@@ -213,6 +286,7 @@ mod tests {
             &headers(Some("localhost"), Some("https://app.example.org")),
             &hosts(Source::Profile),
             &origins(Source::Preset),
+            WithoutAList::Anyone,
         );
         assert_eq!(only_hosts, None);
     }

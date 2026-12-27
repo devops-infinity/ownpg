@@ -397,13 +397,7 @@ async fn destructive_statements_need_confirm_without_elicitation_and_are_prompte
     .await;
     let declined = declining.call("pg_delete", json!({"table": "items"})).await;
     assert_eq!(declined.is_error, Some(true), "{declined:?}");
-    assert!(
-        structured(&declined)["rule"]
-            .as_str()
-            .unwrap()
-            .contains("declined"),
-        "{declined:?}"
-    );
+    assert_eq!(structured(&declined)["code"], "confirmation.declined");
     declining.finish().await;
 
     let accepting = rig(
@@ -713,7 +707,12 @@ async fn masking_follows_the_value_through_returning_a_copy_and_a_write() {
     )
     .await;
     assert!(plain.get("notes").is_none(), "{plain}");
-    let cleared = rig.call("pg_masking_rules_set", rules(json!([]))).await;
+    let cleared = rig
+        .call(
+            "pg_masking_rules_set",
+            json!({"columns": [], "replaces": [{ "column": "name", "strategy": "last4" }], "confirm": true}),
+        )
+        .await;
     assert_ne!(cleared.is_error, Some(true), "{cleared:?}");
     rig.finish().await;
 }

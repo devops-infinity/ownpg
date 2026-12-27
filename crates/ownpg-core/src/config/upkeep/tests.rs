@@ -153,6 +153,57 @@ fn a_key_leaves_every_form_of_a_table() {
 }
 
 #[test]
+fn a_new_key_finds_its_place_in_every_form_of_a_table() {
+    let on = [("password_keychain", Some(true)), ("password", None)];
+    for (before, after) in [
+        (
+            "[profiles.a]\ndatabase = \"x\" # c\n\n[profiles.b]\nport = 1\n",
+            "[profiles.a]\ndatabase = \"x\" # c\npassword_keychain = true\n\n[profiles.b]\nport = 1\n",
+        ),
+        (
+            "[profiles.a]\npassword_keychain = false # c\npassword = \"p\"\n",
+            "[profiles.a]\npassword_keychain = true # c\n",
+        ),
+        (
+            "[profiles]\na = { database = \"x\", password = \"p,{\" }\n",
+            "[profiles]\na = { database = \"x\", password_keychain = true }\n",
+        ),
+        (
+            "[profiles]\na.database = \"x\"\nb.port = 1\n",
+            "[profiles]\na.database = \"x\"\na.password_keychain = true\nb.port = 1\n",
+        ),
+        (
+            "[profiles.a] # empty\r\n[profiles.b]\r\nport = 1\r\n",
+            "[profiles.a] # empty\r\npassword_keychain = true\r\n[profiles.b]\r\nport = 1\r\n",
+        ),
+        (
+            "[profiles.a.ssh]\nhost = \"b\"",
+            "[profiles.a.ssh]\nhost = \"b\"\n\n[profiles.a]\npassword_keychain = true\n",
+        ),
+    ] {
+        assert_eq!(
+            set_keys(before, &["profiles", "a"], &on).as_deref(),
+            Some(after),
+            "{before}"
+        );
+    }
+    let quoted = "[profiles.\"a.b\".ssh]\nhost = \"b\"\n";
+    assert_eq!(
+        set_keys(quoted, &["profiles", "a.b"], &on).as_deref(),
+        Some(
+            "[profiles.\"a.b\".ssh]\nhost = \"b\"\n\n[profiles.\"a.b\"]\npassword_keychain = true\n"
+        )
+    );
+    let off = [("password_keychain", None)];
+    let untouched = "[profiles.a]\nport = 1\n";
+    assert_eq!(
+        set_keys(untouched, &["profiles", "a"], &off).as_deref(),
+        Some(untouched)
+    );
+    assert_eq!(set_keys("[profiles.a", &["profiles", "a"], &on), None);
+}
+
+#[test]
 fn a_broken_a_newer_and_a_read_only_file_stay_as_they_are() {
     for text in [
         "[profiles.a\nx",

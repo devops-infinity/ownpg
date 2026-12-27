@@ -579,7 +579,7 @@ async fn handles_cursors_masking_audit_and_the_approvals_rule_hold_in_another_da
         assert_eq!(second["rows"][0][1], "***", "{second}");
         rig.done(
             "pg_masking_rules_set",
-            json!({"columns": [], "confirm": true}),
+            json!({"columns": [], "replaces": [{"column": "email", "strategy": "redact"}], "confirm": true}),
         )
         .await;
 

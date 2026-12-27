@@ -8,6 +8,8 @@
 .vscode/
 /mutants.out*
 /THIRD_PARTY_NOTICES
+/completions/
+/man/
 .env
 .env.*
 !.env.example

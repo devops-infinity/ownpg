@@ -7,14 +7,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::catalog;
-use super::{Call, Outcome, Route, ToolOutput, route};
+use super::{Call, Outcome, Remark, Route, ToolOutput, route};
+use crate::audit::Transport;
 use crate::error::{Error, Result};
 use crate::notices::{ALERT_RULES, NoticeBoard};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 use crate::watched_file::WatchedFile;
 
-const ALERTS_DESCRIPTION: &str = "Evaluate the alert rules stored in alerts.json in the data directory against live metrics from this database: replication_lag_bytes (the role-aware replay lag, the receive-to-replay gap on a standby and the largest sent-to-replayed gap across standbys on a primary), active_connections (client backends), idle_in_transaction (sessions holding a transaction open while idle), and longest_transaction_seconds. A rule fires when its metric is greater than its above value. The report carries every rule that fires with its value, and the count that stays clear. A missing rules file means zero rules.";
+const ALERTS_DESCRIPTION: &str = "Evaluate the alert rules stored in alerts.json in the data directory against live metrics from this database: replication_lag_bytes (the role-aware replay lag, the receive-to-replay gap on a standby and the largest sent-to-replayed gap across standbys on a primary), active_connections (client backends), idle_in_transaction (sessions holding a transaction open while idle), and longest_transaction_seconds. A rule fires when its metric is greater than its above value. The report carries every rule that fires with its value, and the count that stays clear. Without pg_read_all_stats PostgreSQL shows the role its own sessions only: a rule that this could hide is listed in unmeasured_rules, never counted as clear. Without a rules file there are zero rules, and notes says so; a file that disappears later leaves the last rules in force and is told as a problem.";
 
 const RULES_FILE: &str = "alerts.json";
 
@@ -28,16 +29,20 @@ const METRICS_SQL: &str = "SELECT \
      (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE state = 'idle in transaction')::float8, \
      COALESCE((SELECT max(EXTRACT(EPOCH FROM pg_catalog.now() - xact_start)) \
                FROM pg_catalog.pg_stat_activity \
-               WHERE backend_type = 'client backend' AND xact_start IS NOT NULL), 0)::float8";
+               WHERE backend_type = 'client backend' AND xact_start IS NOT NULL), 0)::float8, \
+     (NOT pg_catalog.pg_is_in_recovery() AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_replication))";
+
+const REPLICATION_LAG: &str = "replication_lag_bytes";
 
 const METRIC_NAMES: [&str; 4] = [
-    "replication_lag_bytes",
+    REPLICATION_LAG,
     "active_connections",
     "idle_in_transaction",
     "longest_transaction_seconds",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AlertRule {
     pub name: String,
     pub metric: String,
@@ -46,8 +51,8 @@ pub struct AlertRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AlertRulesFile {
-    #[serde(default)]
     pub rules: Vec<AlertRule>,
 }
 
@@ -66,21 +71,19 @@ pub struct AlertReport {
     pub firing_rules: Vec<AlertRow>,
     pub clear: u64,
     pub unknown_rules: Vec<String>,
+    pub unmeasured_rules: Vec<String>,
     pub metrics: BTreeMap<String, f64>,
 }
 
 impl AlertReport {
-    fn render(&self, note: &str) -> String {
+    fn render(&self) -> String {
         let mut text = format!(
-            "{UNTRUSTED_NOTICE}\n{} rule(s): {} firing, {} clear\n",
+            "{UNTRUSTED_NOTICE}\n{} rule(s): {} firing, {} clear, {} not measured\n",
             self.rule_count,
             self.firing_rules.len(),
-            self.clear
+            self.clear,
+            self.unmeasured_rules.len()
         );
-        if !note.is_empty() {
-            text.push_str(note);
-            text.push('\n');
-        }
         for row in &self.firing_rules {
             text.push_str(&format!(
                 "FIRING {}  {} = {} (above {}, severity {})\n",
@@ -89,6 +92,9 @@ impl AlertReport {
         }
         for line in &self.unknown_rules {
             text.push_str(&format!("UNKNOWN {line}\n"));
+        }
+        for line in &self.unmeasured_rules {
+            text.push_str(&format!("NOT MEASURED {line}\n"));
         }
         for (metric, metric_value) in &self.metrics {
             text.push_str(&format!("metric {metric} = {metric_value}\n"));
@@ -100,7 +106,40 @@ impl AlertReport {
 #[derive(Debug, Clone, Default)]
 pub struct StoredRules {
     rules: Vec<AlertRule>,
-    note: String,
+    state: RulesState,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum RulesState {
+    #[default]
+    Absent,
+    Read,
+    Unusable(String),
+}
+
+impl StoredRules {
+    fn note(&self, place: &str) -> Option<String> {
+        match &self.state {
+            RulesState::Absent => Some(format!(
+                "no alert rules are stored, so nothing can fire; the operator writes them into {place}"
+            )),
+            RulesState::Read if self.rules.is_empty() => {
+                Some(format!("{place} holds no rule, so nothing can fire"))
+            }
+            RulesState::Read => None,
+            RulesState::Unusable(reason) => Some(format!(
+                "no alert rule counts, because {place} cannot be used ({reason}), so nothing can fire until the operator corrects it"
+            )),
+        }
+    }
+}
+
+fn reason_without_the_path(error: &Error) -> String {
+    match error {
+        Error::ConfigInvalid { detail, .. } => detail.clone(),
+        Error::ConfigUnreadable { source, .. } => source.to_string(),
+        other => other.id().to_string(),
+    }
 }
 
 pub(crate) fn watch_rules(
@@ -113,20 +152,14 @@ pub(crate) fn watch_rules(
         "the alert rules",
         notices,
         |path| {
-            Ok(Some(match read_rules(path)? {
-                Some(rules) => StoredRules {
-                    rules,
-                    note: String::new(),
-                },
-                None => StoredRules {
-                    rules: Vec::new(),
-                    note: format!("no alert rules at {}", path.display()),
-                },
+            Ok(read_rules(path)?.map(|rules| StoredRules {
+                rules,
+                state: RulesState::Read,
             }))
         },
         Some(|error| StoredRules {
             rules: Vec::new(),
-            note: format!("no alert rule counts: {error}"),
+            state: RulesState::Unusable(reason_without_the_path(error)),
         }),
     )
 }
@@ -151,61 +184,103 @@ fn read_rules(path: &Path) -> Result<Option<Vec<AlertRule>>> {
     Ok(Some(file.rules))
 }
 
-async fn metrics(call: &Call) -> Result<BTreeMap<String, f64>> {
-    let rows = call.engine().catalog_rows(METRICS_SQL, &[]).await?;
-    let Some(row) = rows.first() else {
-        return Ok(BTreeMap::new());
-    };
-    let mut metric_values = BTreeMap::new();
-    for (index, name) in METRIC_NAMES.iter().enumerate() {
-        metric_values.insert((*name).to_owned(), catalog::read_column::<f64>(row, index)?);
-    }
-    Ok(metric_values)
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Measured {
+    metrics: BTreeMap<String, f64>,
+    hidden: Vec<&'static str>,
 }
 
-fn evaluate(
-    rules: &[AlertRule],
-    metrics: &BTreeMap<String, f64>,
-) -> (Vec<AlertRow>, u64, Vec<String>) {
-    let mut firing_rules = Vec::new();
-    let mut unknown_rules = Vec::new();
+fn hidden_metrics(has_standbys: bool) -> Vec<&'static str> {
+    METRIC_NAMES
+        .into_iter()
+        .filter(|name| *name != REPLICATION_LAG || has_standbys)
+        .collect()
+}
+
+async fn measure(call: &Call, sees_all: bool) -> Result<Measured> {
+    let rows = call.engine().catalog_rows(METRICS_SQL, &[]).await?;
+    let Some(row) = rows.first() else {
+        return Ok(Measured::default());
+    };
+    let mut metrics = BTreeMap::new();
+    for (index, name) in METRIC_NAMES.iter().enumerate() {
+        metrics.insert((*name).to_owned(), catalog::read_column::<f64>(row, index)?);
+    }
+    let has_standbys = catalog::read_column::<bool>(row, METRIC_NAMES.len())?;
+    Ok(Measured {
+        metrics,
+        hidden: if sees_all {
+            Vec::new()
+        } else {
+            hidden_metrics(has_standbys)
+        },
+    })
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Evaluated {
+    firing_rules: Vec<AlertRow>,
+    clear: u64,
+    unknown_rules: Vec<String>,
+    unmeasured_rules: Vec<String>,
+}
+
+fn evaluate(rules: &[AlertRule], measured: &Measured) -> Evaluated {
+    let mut evaluated = Evaluated::default();
     for rule in rules {
-        let Some(metric_value) = metrics.get(&rule.metric) else {
-            unknown_rules.push(format!("{} uses unknown metric {}", rule.name, rule.metric));
+        let Some(metric_value) = measured.metrics.get(&rule.metric) else {
+            evaluated
+                .unknown_rules
+                .push(format!("{} uses unknown metric {}", rule.name, rule.metric));
             continue;
         };
         if *metric_value > rule.above {
-            firing_rules.push(AlertRow {
+            evaluated.firing_rules.push(AlertRow {
                 name: rule.name.clone(),
                 metric: rule.metric.clone(),
                 metric_value: *metric_value,
                 above: rule.above,
                 severity: rule.severity.clone(),
             });
+        } else if measured.hidden.contains(&rule.metric.as_str()) {
+            evaluated.unmeasured_rules.push(format!(
+                "{} uses {}, which this role cannot see for other sessions",
+                rule.name, rule.metric
+            ));
+        } else {
+            evaluated.clear = evaluated.clear.saturating_add(1);
         }
     }
-    let clear = rules
-        .len()
-        .saturating_sub(firing_rules.len())
-        .saturating_sub(unknown_rules.len()) as u64;
-    (firing_rules, clear, unknown_rules)
+    evaluated
 }
 
 pub fn alerts(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let stored = call.context.alert_rules.current();
-        let StoredRules { rules, note } = stored.as_ref();
-        let metrics = metrics(&call).await?;
-        let (firing_rules, clear, unknown_rules) = evaluate(rules, &metrics);
+        let hidden = super::monitoring::hidden_statistics(call.engine()).await?;
+        let measured = measure(&call, hidden.is_none()).await?;
+        let evaluated = evaluate(&stored.rules, &measured);
+        let mut metrics = measured.metrics;
+        metrics.retain(|name, _| !measured.hidden.contains(&name.as_str()));
         let payload = AlertReport {
-            rule_count: rules.len() as u64,
-            firing_rules,
-            clear,
-            unknown_rules,
+            rule_count: stored.rules.len() as u64,
+            firing_rules: evaluated.firing_rules,
+            clear: evaluated.clear,
+            unknown_rules: evaluated.unknown_rules,
+            unmeasured_rules: evaluated.unmeasured_rules,
             metrics,
         };
-        let text = payload.render(note);
-        Ok(ToolOutput::structured(&payload, text)?.into())
+        let place = if call.context.transport == Transport::Http {
+            format!("{RULES_FILE} in the data directory")
+        } else {
+            let data_dir = &call.settings().paths.data_dir;
+            data_dir.join(RULES_FILE).display().to_string()
+        };
+        let text = payload.render();
+        let mut output = ToolOutput::structured(&payload, text)?;
+        let notes = stored.note(&place).into_iter().chain(hidden);
+        output.remarks.extend(notes.map(Remark::new));
+        Ok(output.into())
     })
 }
 
@@ -231,6 +306,88 @@ mod tests {
         }
     }
 
+    fn measured(metrics: BTreeMap<String, f64>) -> Measured {
+        Measured {
+            metrics,
+            hidden: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_metric_that_is_hidden_from_the_role_is_never_clear() {
+        let rules = vec![
+            rule("connections", "active_connections", 80.0),
+            rule("idle", "idle_in_transaction", 0.0),
+            rule("lag", REPLICATION_LAG, 1_024.0),
+        ];
+        let metrics: BTreeMap<String, f64> = [
+            ("active_connections", 1.0),
+            ("idle_in_transaction", 1.0),
+            (REPLICATION_LAG, 0.0),
+        ]
+        .into_iter()
+        .map(|(name, amount)| (name.to_owned(), amount))
+        .collect();
+        for (has_standbys, unmeasured, clear) in [(true, 2, 0), (false, 1, 1)] {
+            let evaluated = evaluate(
+                &rules,
+                &Measured {
+                    metrics: metrics.clone(),
+                    hidden: hidden_metrics(has_standbys),
+                },
+            );
+            assert_eq!(evaluated.firing_rules[0].name, "idle", "what is seen fires");
+            assert_eq!(evaluated.unmeasured_rules.len(), unmeasured);
+            assert_eq!(evaluated.clear, clear);
+        }
+    }
+
+    #[test]
+    fn rules_that_disappear_stay_in_force_and_are_told_as_a_problem() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(RULES_FILE);
+        let notices = Arc::new(NoticeBoard::in_memory());
+        let watched = watch_rules(directory.path(), Arc::clone(&notices)).unwrap();
+        let note = watched.current().note(RULES_FILE).unwrap();
+        assert!(note.contains("no alert rules are stored"), "{note}");
+        std::fs::write(
+            &path,
+            r#"{"rules":[{"name":"lag","metric":"replication_lag_bytes","above":1.0,"severity":"warning"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(watched.current().rules.len(), 1);
+        assert_eq!(watched.current().note(RULES_FILE), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(watched.current().rules.len(), 1, "the last rules count");
+        assert!(notices.is_failing(&ALERT_RULES));
+    }
+
+    #[test]
+    fn a_misspelled_key_makes_the_rules_file_damaged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(RULES_FILE);
+        for text in [
+            r#"{"rule":[]}"#,
+            "{}",
+            r#"{"rules":[{"name":"a","metric":"active_connections","above":1.0,"below":0.5,"severity":"warning"}]}"#,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(read_rules(&path).is_err(), "{text}");
+        }
+        let notices = Arc::new(NoticeBoard::in_memory());
+        let watched = watch_rules(directory.path(), Arc::clone(&notices)).unwrap();
+        let note = watched.current().note(RULES_FILE).unwrap();
+        assert!(note.contains("below"), "{note}");
+        assert!(
+            !note.contains(&directory.path().display().to_string()),
+            "{note}"
+        );
+        assert!(notices.is_failing(&ALERT_RULES));
+        std::fs::write(&path, r#"{"rules":[]}"#).unwrap();
+        let note = watched.current().note(RULES_FILE).unwrap();
+        assert!(note.contains("holds no rule"), "{note}");
+    }
+
     #[test]
     fn the_evaluator_fires_only_rules_whose_metric_exceeds_its_threshold() {
         let rules = vec![
@@ -244,7 +401,12 @@ mod tests {
         metrics.insert("active_connections".to_owned(), 42.0);
         metrics.insert("idle_in_transaction".to_owned(), 0.0);
         metrics.insert("longest_transaction_seconds".to_owned(), 5.0);
-        let (firing_rules, clear, unknown_rules) = evaluate(&rules, &metrics);
+        let Evaluated {
+            firing_rules,
+            clear,
+            unknown_rules,
+            ..
+        } = evaluate(&rules, &measured(metrics));
         assert_eq!(firing_rules.len(), 1);
         assert_eq!(firing_rules[0].name, "lag");
         assert_eq!(firing_rules[0].metric_value, 2_097_152.0);
@@ -258,7 +420,12 @@ mod tests {
         let rules = vec![rule("idle", "idle_in_transaction", 0.0)];
         let mut metrics = BTreeMap::new();
         metrics.insert("idle_in_transaction".to_owned(), 0.0);
-        let (firing_rules, clear, unknown_rules) = evaluate(&rules, &metrics);
+        let Evaluated {
+            firing_rules,
+            clear,
+            unknown_rules,
+            ..
+        } = evaluate(&rules, &measured(metrics));
         assert!(firing_rules.is_empty());
         assert_eq!(clear, 1);
         assert!(unknown_rules.is_empty());

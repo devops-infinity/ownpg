@@ -179,12 +179,18 @@ async fn a_table_of_an_earlier_release_has_the_new_form_after_the_start() {
         assert!(approvals.contains(&name.to_owned()), "{approvals:?}");
     }
     assert_eq!(columns("foreign_tool.ownpg_migrations").await, ["name"]);
-    let lines: Vec<Value> = [&first, &second]
-        .iter()
-        .flat_map(|rig| rig.audit_lines())
-        .filter(|line| line["operation"] == "convert_saved_tables")
-        .collect();
-    assert!(!lines.is_empty());
+    let is_recorded = || {
+        [&first, &second]
+            .iter()
+            .flat_map(|rig| rig.audit_lines())
+            .any(|line| line["operation"] == "convert_saved_tables")
+    };
+    let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+        while !is_recorded() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert!(recorded.await.is_ok(), "the conversion is in no audit log");
     first.finish().await;
     second.finish().await;
 }

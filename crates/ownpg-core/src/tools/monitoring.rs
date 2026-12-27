@@ -3,13 +3,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::read::facts_for;
-use super::{Call, Outcome, Reply, Route, ToolFailure, ToolOutput, held_locks, route};
+use super::{Call, Outcome, Remark, Reply, Route, ToolFailure, ToolOutput, held_locks, route};
+use crate::engine::Engine;
 use crate::error::{Error, Result};
-use crate::render::{quote_literal, verify};
+use crate::render::{quote_identifier, quote_literal, verify};
 use crate::shape::ResultSet;
 use crate::tool_specs;
 
-const ACTIVITY_DESCRIPTION: &str = "List the client backends of every database from pg_stat_activity: pid, role, database, application, client address, state, wait event, how long the transaction and the current statement have run, and the statement text. Idle sessions are left out unless include_idle is true; min_duration_seconds keeps only statements running at least that long. Sorted by transaction start, oldest first, then pid.";
+const ACTIVITY_DESCRIPTION: &str = "List the client backends of every database from pg_stat_activity: pid, role, database, application, client address, state, wait event, how long the transaction and the current statement have run, and the statement text. A role without pg_read_all_stats sees its own sessions only, and notes says so. Idle sessions are left out unless include_idle is true; min_duration_seconds keeps only statements running at least that long. Sorted by transaction start, oldest first, then pid.";
 
 const LOCKS_DESCRIPTION: &str = "List lock waits and the blocking chain behind them: for every backend waiting on a lock, the pids blocking it (pg_blocking_pids), the lock type, the relation, the mode, how long it has waited, and the statements on both sides. Sorted by wait duration, longest first, then pid. notes names the advisory locks this caller itself holds beyond a call, with the statement that releases each one.";
 
@@ -17,13 +18,67 @@ const REPLICATION_DESCRIPTION: &str = "Report replication: whether this server i
 
 const WAL_DESCRIPTION: &str = "Report WAL and checkpoint activity: the current WAL position, wal records, full page images, and bytes from pg_stat_wal, checkpoint counts and timing from pg_stat_checkpointer (PostgreSQL 17 and later) or pg_stat_bgwriter, and I/O totals from pg_stat_io (PostgreSQL 16 and later). One row per source, sorted by source.";
 
-const INDEXES_HEALTH_DESCRIPTION: &str = "Find indexes in the schema of the call that need attention: invalid ones left by a failed concurrent build, duplicates that cover the same columns as another index on the same table, and unused ones with zero scans since the statistics reset that are neither unique nor a primary key. Each row names the problem, the table, the index, and its size. Sorted by problem, then size largest first, then index name.";
+const INDEXES_HEALTH_DESCRIPTION: &str = "Find indexes in the schema of the call that need attention: invalid ones left by a failed concurrent build, without those that a session builds now, duplicates that cover the same columns as another index on the same table, and unused ones with zero scans since the statistics reset that are neither unique nor a primary key. Each row names the problem, the table, the index, its size, and what to do. Sorted by problem, then size largest first, then index name.";
 
 const BLOAT_DESCRIPTION: &str = "Estimate table and B-tree index bloat in the schema of the call from pg_class and pg_stats without scanning the data. is_na marks rows the estimator cannot judge (no statistics or unsupported types). Name exact_table to scan one table and its B-tree indexes with pgstattuple for exact numbers; that needs the extension installed and fails with extension.missing otherwise. Sorted by wasted bytes, largest first, then name.";
 
 const SETTINGS_DESCRIPTION: &str = "List server settings from pg_settings with value, unit, source, and whether a restart is pending, sorted by name. Without pattern it lists the settings that differ from their default, with that default. pattern filters names with LIKE and adds the description, and `%` lists every setting; changed_only then keeps those that differ from their default.";
 
 const TOP_QUERIES_DESCRIPTION: &str = "List the statements with the highest cost from pg_stat_statements: calls, total and mean execution time, rows, shared block hits and reads, and the normalized statement. order_by picks the ranking column. The extension must be installed in this database; the tool says so when it is absent. Sorted by the chosen column, largest first, then queryid.";
+
+const READS_ALL_STATISTICS_SQL: &str =
+    "SELECT pg_catalog.pg_has_role('pg_read_all_stats', 'USAGE')";
+
+pub(crate) async fn hidden_statistics(engine: &Engine) -> Result<Option<String>> {
+    let rows = engine.catalog_rows(READS_ALL_STATISTICS_SQL, &[]).await?;
+    let reads_all = match rows.first() {
+        Some(row) => super::catalog::read_column::<bool>(row, 0)?,
+        None => false,
+    };
+    Ok((!reads_all).then(|| note_of_hidden_statistics(&engine.details().role)))
+}
+
+pub(crate) fn note_of_hidden_statistics(role: &str) -> String {
+    format!(
+        "PostgreSQL shows the role `{role}` the statistics of its own sessions only; an administrator changes that with `GRANT pg_read_all_stats TO {}`",
+        quote_identifier(role)
+    )
+}
+
+pub(crate) async fn with_statistics_note(
+    call: &Call,
+    outcome: Outcome,
+    hides_something: impl Fn(&serde_json::Value) -> bool,
+) -> Outcome {
+    let Ok(Reply::Output(mut output)) = outcome else {
+        return outcome;
+    };
+    if hides_something(&output.structured) {
+        match hidden_statistics(call.engine()).await {
+            Ok(note) => output.remarks.extend(note.map(Remark::new)),
+            Err(error) => {
+                tracing::debug!(%error, "whether the role may read all statistics is not known");
+            }
+        }
+    }
+    Ok(output.into())
+}
+
+fn has_rows(answer: &serde_json::Value) -> bool {
+    answer
+        .get("row_count")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|count| count > 0)
+}
+
+pub(crate) fn names_a_standby(answer: &serde_json::Value) -> bool {
+    answer
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|row| row.get(0).and_then(serde_json::Value::as_str) == Some("standby"))
+}
 
 pub(crate) async fn run_catalog(call: &Call, operation: &str, sql: &str, row_cap: u32) -> Outcome {
     let classification = verify(sql, &["SelectStmt"])?;
@@ -112,7 +167,8 @@ fn redacted_query_sql(column: &str, cap: usize) -> String {
 pub fn activity(call: Call, args: ActivityArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let sql = activity_sql(&args);
-        run_catalog(&call, "activity", &sql, args.row_cap).await
+        let outcome = run_catalog(&call, "activity", &sql, args.row_cap).await;
+        with_statistics_note(&call, outcome, |_| true).await
     })
 }
 
@@ -146,7 +202,7 @@ fn locks_sql() -> String {
 pub fn locks(call: Call, args: LocksArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let outcome = run_catalog(&call, "locks", &locks_sql(), args.row_cap).await;
-        match outcome {
+        match with_statistics_note(&call, outcome, has_rows).await {
             Ok(Reply::Output(mut output)) => {
                 output.remarks.extend(held_locks::remarks_for(&call));
                 Ok(output.into())
@@ -226,7 +282,8 @@ fn replication_sql(features: crate::engine::Features, scoped: &str) -> String {
 pub fn replication(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let sql = replication_sql(call.engine().features(), &call.settings().schema.value);
-        run_catalog(&call, "replication", &sql, 1_000).await
+        let outcome = run_catalog(&call, "replication", &sql, 1_000).await;
+        with_statistics_note(&call, outcome, names_a_standby).await
     })
 }
 
@@ -275,6 +332,40 @@ pub fn wal(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outco
     })
 }
 
+fn is_built_now_sql(index: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p \
+             WHERE p.index_relid = {index}.indexrelid AND p.pid <> pg_catalog.pg_backend_pid()) \
+          OR (NOT pg_catalog.pg_has_role('pg_read_all_stats', 'USAGE') AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
+             WHERE l.locktype = 'relation' AND l.granted AND l.pid <> pg_catalog.pg_backend_pid() \
+               AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()) \
+               AND l.relation = {index}.indrelid AND l.mode IN ('ShareUpdateExclusiveLock', 'ShareLock'))))"
+    )
+}
+
+const LEFT_BY_A_REINDEX: &str = "'_cc(new|old)[0-9]*$'";
+
+pub(crate) fn invalid_indexes_sql(schema: &str) -> String {
+    format!(
+        "SELECT c.relname::text AS table_name, i.relname::text AS index_name, \
+             pg_catalog.pg_relation_size(i.oid)::int8 AS size_bytes, i.relname ~ {LEFT_BY_A_REINDEX} AS is_leftover, \
+             CASE WHEN i.relname ~ {LEFT_BY_A_REINDEX} THEN 'a concurrent reindex left this copy behind; drop it with pg_index drop, because a rebuild makes one more copy' \
+                  WHEN i.relkind = 'I' THEN 'an index of a partition is missing; attach one of each partition with ALTER INDEX ATTACH PARTITION' \
+                  ELSE 'rebuild it with pg_index reindex, or drop it and create it again' END AS advice \
+             FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid JOIN pg_catalog.pg_class c ON c.oid = x.indrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND NOT x.indisvalid AND NOT {}",
+        quote_literal(schema),
+        is_built_now_sql("x")
+    )
+}
+
+pub(crate) fn invalid_index_count_sql(schema: &str) -> String {
+    format!(
+        "SELECT count(*)::int8, count(*) FILTER (WHERE is_leftover)::int8 FROM ({}) AS invalid",
+        invalid_indexes_sql(schema)
+    )
+}
+
 pub(crate) fn indexes_health_sql(schema: &str, features: crate::engine::Features) -> String {
     let scoped = quote_literal(schema);
     let same_nulls = if features.supports_nulls_not_distinct() {
@@ -284,10 +375,7 @@ pub(crate) fn indexes_health_sql(schema: &str, features: crate::engine::Features
     };
     format!(
         "SELECT * FROM ( \
-             SELECT 'invalid' AS problem, c.relname::text AS table_name, i.relname::text AS index_name, \
-             pg_catalog.pg_relation_size(i.oid)::int8 AS size_bytes, 'rebuild it with pg_index reindex, or drop it and create it again' AS advice \
-             FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid JOIN pg_catalog.pg_class c ON c.oid = x.indrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {scoped} AND NOT x.indisvalid \
+             SELECT 'invalid' AS problem, invalid.table_name, invalid.index_name, invalid.size_bytes, invalid.advice FROM ({}) AS invalid \
              UNION ALL \
              SELECT 'duplicate', c.relname::text, i.relname::text, pg_catalog.pg_relation_size(i.oid)::int8, \
              'same columns as ' || string_agg(o.relname::text, ', ') \
@@ -310,7 +398,8 @@ pub(crate) fn indexes_health_sql(schema: &str, features: crate::engine::Features
              FROM pg_catalog.pg_stat_user_indexes s JOIN pg_catalog.pg_index x ON x.indexrelid = s.indexrelid \
              JOIN pg_catalog.pg_class i ON i.oid = s.indexrelid JOIN pg_catalog.pg_class c ON c.oid = s.relid \
              WHERE s.schemaname = {scoped} AND s.idx_scan = 0 AND NOT x.indisunique AND NOT x.indisprimary AND x.indisvalid \
-             ) AS findings ORDER BY problem, size_bytes DESC, index_name"
+             ) AS findings ORDER BY problem, size_bytes DESC, index_name",
+        invalid_indexes_sql(schema)
     )
 }
 
@@ -609,9 +698,10 @@ pub fn top_queries(call: Call, args: TopQueriesArgs) -> BoxFuture<'static, Outco
             .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
         let facts = facts.with_result(&outcome);
         let text = outcome.render_text();
-        Ok(ToolOutput::structured(&outcome, text)?
+        let answer = Ok(ToolOutput::structured(&outcome, text)?
             .with_facts(facts)
-            .into())
+            .into());
+        with_statistics_note(&call, answer, has_rows).await
     })
 }
 
@@ -710,11 +800,44 @@ mod tests {
             top_queries_sql("public", TopQueriesOrder::MeanTime),
             indexes_health_sql("app", crate::engine::Features::from_version(140_000)),
             indexes_health_sql("app", crate::engine::Features::from_version(180_000)),
+            invalid_indexes_sql("it's"),
+            invalid_index_count_sql("app"),
+            READS_ALL_STATISTICS_SQL.to_owned(),
             bloat_sql("app"),
         ] {
             let parsed = verify(&statement, &["SelectStmt"]).unwrap();
             assert!(parsed.refusals.is_empty(), "{statement}");
         }
+    }
+
+    #[test]
+    fn an_index_that_is_built_now_is_no_leftover_and_a_leftover_is_dropped() {
+        let sql = indexes_health_sql("app", crate::engine::Features::from_version(180_000));
+        for sign in [
+            "pg_stat_progress_create_index",
+            "pg_catalog.pg_locks",
+            "'_cc(new|old)[0-9]*$'",
+            "drop it with pg_index drop",
+        ] {
+            assert!(sql.contains(sign), "{sign}");
+        }
+    }
+
+    #[test]
+    fn hidden_statistics_are_named_with_the_grant_that_shows_them() {
+        let note = note_of_hidden_statistics("app reader");
+        assert!(
+            note.contains("`GRANT pg_read_all_stats TO \"app reader\"`"),
+            "{note}"
+        );
+        let standby =
+            serde_json::json!({"rows": [["server", "in_recovery"], ["standby", "10.0.0.2"]]});
+        assert!(names_a_standby(&standby));
+        assert!(!names_a_standby(
+            &serde_json::json!({"rows": [["server", "x"]]})
+        ));
+        assert!(has_rows(&serde_json::json!({"row_count": 1})));
+        assert!(!has_rows(&serde_json::json!({"row_count": 0})));
     }
 
     #[test]

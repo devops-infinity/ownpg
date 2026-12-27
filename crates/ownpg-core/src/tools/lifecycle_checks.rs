@@ -1,9 +1,127 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
+use super::backup_lifecycle::BackupPolicy;
 use super::change::{TypedCall, next_call};
 use super::triage::{Check, CheckStatus, column_i64, run_rows};
 use super::{Call, catalog};
+use crate::notices::NoticeCall;
 use crate::tool_specs;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OfferedCall<'a> {
+    PlanUpgrade,
+    StartMigration,
+    SetParameter {
+        parameter: &'a str,
+        setting: &'a str,
+    },
+    ReadSettings {
+        pattern: &'a str,
+    },
+    UpdateExtension {
+        name: &'a str,
+    },
+    StoreAnyPolicy,
+    StorePolicy(&'a BackupPolicy),
+    TakeBackup,
+    CheckBackup {
+        file: &'a str,
+    },
+    RehearseBackup {
+        file: &'a str,
+        timeout_seconds: Option<u64>,
+    },
+    RestoreIntoNew {
+        file: &'a str,
+    },
+    DropDatabase {
+        name: &'a str,
+    },
+    ReadSlot {
+        name: &'a str,
+    },
+    ReadSubscription {
+        name: &'a str,
+    },
+    AnalyzeTable {
+        table: &'a str,
+    },
+}
+
+impl OfferedCall<'_> {
+    pub(super) fn tool_and_arguments(&self) -> (&'static str, Value) {
+        match self {
+            Self::PlanUpgrade => (tool_specs::PG_UPGRADE.name, json!({"operation": "plan"})),
+            Self::StartMigration => (
+                tool_specs::PG_MIGRATION_CREATE.name,
+                json!({"directory": "/absolute/path/to/migrations", "name": "WHAT_IT_CHANGES", "with_undo": true}),
+            ),
+            Self::SetParameter { parameter, setting } => (
+                tool_specs::PG_CONFIGURE.name,
+                json!({"operation": "set", "parameter": parameter, "parameter_value": setting, "dry_run": true}),
+            ),
+            Self::ReadSettings { pattern } => {
+                (tool_specs::PG_SETTINGS.name, json!({"pattern": pattern}))
+            }
+            Self::UpdateExtension { name } => (
+                tool_specs::PG_EXTENSION.name,
+                json!({"operation": "update", "name": name}),
+            ),
+            Self::StoreAnyPolicy => (
+                tool_specs::PG_BACKUP_POLICY_SET.name,
+                json!({"schedule_hours": 24, "keep": 7, "format": "custom"}),
+            ),
+            Self::StorePolicy(policy) => (
+                tool_specs::PG_BACKUP_POLICY_SET.name,
+                json!({
+                    "schedule_hours": policy.schedule_hours, "keep": policy.keep,
+                    "format": policy.format, "schema": policy.schema.as_deref().unwrap_or_default()
+                }),
+            ),
+            Self::TakeBackup => (tool_specs::PG_BACKUP_RUN.name, json!({})),
+            Self::CheckBackup { file } => (tool_specs::PG_BACKUP_CHECK.name, json!({"file": file})),
+            Self::RehearseBackup {
+                file,
+                timeout_seconds,
+            } => (
+                tool_specs::PG_RESTORE_REHEARSAL.name,
+                match timeout_seconds {
+                    Some(seconds) => json!({"file": file, "timeout_seconds": seconds}),
+                    None => json!({"file": file}),
+                },
+            ),
+            Self::RestoreIntoNew { file } => (
+                tool_specs::PG_RESTORE.name,
+                json!({"file": file, "new_database": "NEW_DATABASE"}),
+            ),
+            Self::DropDatabase { name } => (
+                tool_specs::PG_DATABASE.name,
+                json!({"operation": "drop", "name": name}),
+            ),
+            Self::ReadSlot { name } => (
+                tool_specs::PG_REPLICATION_SLOT.name,
+                json!({"operation": "list", "name": name}),
+            ),
+            Self::ReadSubscription { name } => (
+                tool_specs::PG_SUBSCRIPTION.name,
+                json!({"operation": "list", "name": name}),
+            ),
+            Self::AnalyzeTable { table } => {
+                (tool_specs::PG_ANALYZE.name, json!({"tables": [table]}))
+            }
+        }
+    }
+
+    pub(super) fn offered(&self, call: &Call, reason: &str) -> Option<TypedCall> {
+        let (tool, arguments) = self.tool_and_arguments();
+        next_call(call, tool, arguments, reason)
+    }
+
+    pub(super) fn notice(&self, reason: &str) -> NoticeCall {
+        let (tool, arguments) = self.tool_and_arguments();
+        NoticeCall::new(tool, &arguments, reason)
+    }
+}
 
 const HISTORY_TABLES: [&str; 20] = [
     "ownpg_migrations",
@@ -104,12 +222,7 @@ pub(super) fn version_support(call: &Call) -> Check {
     let today = time::OffsetDateTime::now_utc().date().to_string();
     let (status, detail) = support_status(major, &today);
     let next = (status == CheckStatus::Warn).then(|| {
-        next_call(
-            call,
-            tool_specs::PG_UPGRADE.name,
-            json!({"operation": "plan"}),
-            "see the way to a newer major version, step by step",
-        )
+        OfferedCall::PlanUpgrade.offered(call, "see the way to a newer major version, step by step")
     });
     check(
         "version_support",
@@ -144,12 +257,7 @@ pub(super) async fn migration_history(call: &Call, schema: &str) -> Result<Check
         ),
     };
     let next = (status == CheckStatus::Warn).then(|| {
-        next_call(
-            call,
-            tool_specs::PG_MIGRATION_CREATE.name,
-            json!({"directory": "/absolute/path/to/migrations", "name": "WHAT_IT_CHANGES", "with_undo": true}),
-            "write the next change as a migration file",
-        )
+        OfferedCall::StartMigration.offered(call, "write the next change as a migration file")
     });
     Ok(check(
         "migration_history",
@@ -254,20 +362,22 @@ pub(super) async fn settings_fit(call: &Call) -> Result<Check, String> {
         column_i64(row, 5)?,
         local_memory_bytes(call),
     );
-    let next = misfits_found.first().and_then(|first| match &first.setting {
-        Some(setting) => next_call(
-            call,
-            tool_specs::PG_CONFIGURE.name,
-            json!({"operation": "set", "parameter": first.parameter, "value": setting, "dry_run": true}),
-            "see the change first; the answer to the real one says whether a restart is needed",
-        ),
-        None => next_call(
-            call,
-            tool_specs::PG_SETTINGS.name,
-            json!({"pattern": first.parameter}),
-            "read the setting, then set it with pg_configure",
-        ),
-    });
+    let next = misfits_found
+        .first()
+        .and_then(|first| match &first.setting {
+            Some(setting) => OfferedCall::SetParameter {
+                parameter: first.parameter,
+                setting,
+            }
+            .offered(
+                call,
+                "see the change first; the answer to the real one says whether a restart is needed",
+            ),
+            None => OfferedCall::ReadSettings {
+                pattern: first.parameter,
+            }
+            .offered(call, "read the setting, then set it with pg_configure"),
+        });
     Ok(check(
         "settings_fit",
         if misfits_found.is_empty() {
@@ -299,10 +409,8 @@ pub(super) async fn extension_versions(call: &Call) -> Result<Check, String> {
         outdated.push((read(0)?, read(1)?, read(2)?));
     }
     let next = outdated.first().and_then(|(name, _, _)| {
-        next_call(
+        OfferedCall::UpdateExtension { name }.offered(
             call,
-            tool_specs::PG_EXTENSION.name,
-            json!({"operation": "update", "name": name}),
             "bring the extension to the version that is installed on the host",
         )
     });
@@ -329,47 +437,82 @@ pub(super) async fn extension_versions(call: &Call) -> Result<Check, String> {
     ))
 }
 
-pub(super) async fn backup_age(call: &Call) -> Option<Check> {
+pub(super) async fn wal_archive(call: &Call) -> Result<Check, String> {
+    let archive = super::backup_lifecycle::archive_state(call)
+        .await
+        .map_err(|error| format!("the check could not run: {error}"))?;
+    let failure = archive.failure_note();
+    let detail = match (&failure, archive.is_on) {
+        (Some(failure), _) => failure.clone(),
+        (None, true) => {
+            "no copy of a WAL file into the archive failed since the last one that worked"
+                .to_owned()
+        }
+        (None, false) => "this server keeps no WAL archive".to_owned(),
+    };
+    let next = failure.is_some().then(|| {
+        OfferedCall::ReadSettings {
+            pattern: "archive%",
+        }
+        .offered(
+            call,
+            "shows the command that copies the WAL files; pg_configure corrects it",
+        )
+    });
+    Ok(check(
+        "wal_archive",
+        if failure.is_some() {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        format!("{} failure(s)", archive.failed_count),
+        detail,
+        next.flatten(),
+    ))
+}
+
+pub(super) async fn backup_age(call: &Call) -> Result<Check, String> {
+    let shown = |error: &crate::error::Error| format!("{error}. {}", error.remedy());
     let policy = match super::backup_lifecycle::read_policy(
         &call.settings().paths.data_dir,
         &call.context.notices,
     ) {
-        Ok(policy) => policy?,
+        Ok(Some(policy)) => policy,
+        Ok(None) => return Err("no backup policy is stored any more".to_owned()),
         Err(error) => {
-            return Some(check(
+            return Ok(check(
                 "backup_age",
                 CheckStatus::Warn,
                 "unknown".to_owned(),
                 format!(
-                    "a backup policy is stored and cannot be read, so nothing reminds of a backup: {error}"
+                    "a backup policy is stored and cannot be read, so nothing reminds of a backup: {}",
+                    shown(&error)
                 ),
-                next_call(
-                    call,
-                    tool_specs::PG_BACKUP_POLICY_SET.name,
-                    json!({"schedule_hours": 24, "keep": 7, "format": "custom"}),
-                    "writes the policy anew; put your own numbers in",
-                ),
+                OfferedCall::StoreAnyPolicy
+                    .offered(call, "writes the policy anew; put your own numbers in"),
             ));
         }
     };
-    let directory = super::host::output_dir(call).await.ok()?;
+    let directory = super::host::output_dir(call)
+        .await
+        .map_err(|error| shown(&error))?;
     let wanted = policy.wanted(call.settings(), call.engine().known_identity());
     let listing = super::off_the_runtime(move || {
         super::backup::list_backups(&directory, super::LIST_CAP, Some(&wanted))
     })
     .await
-    .ok()?
-    .ok()?;
+    .and_then(std::convert::identity)
+    .map_err(|error| shown(&error))?;
     let hours = |seconds: u64| seconds.div_euclid(3_600);
     let limit = policy.due_after_seconds();
-    let (is_due, measured, detail) = match listing.newest_seconds_ago {
+    let is_due = super::backup::is_due(listing.newest_seconds_ago, limit);
+    let (measured, mut detail) = match listing.newest_seconds_ago {
         None => (
-            true,
             "none".to_owned(),
             "the stored backup policy wants a backup, and there is none".to_owned(),
         ),
         Some(age) => (
-            age >= limit,
             format!("{}h", hours(age)),
             format!(
                 "the newest backup is {} hour(s) old, and the stored policy allows {}",
@@ -378,15 +521,14 @@ pub(super) async fn backup_age(call: &Call) -> Option<Check> {
             ),
         ),
     };
-    let next = is_due.then(|| {
-        next_call(
-            call,
-            tool_specs::PG_BACKUP_RUN.name,
-            json!({}),
-            "takes the backup that the policy asks for",
-        )
+    let stops = super::backup_lifecycle::what_stops_a_backup(call).await;
+    if is_due && let Some(stops) = &stops {
+        detail = format!("{detail}; {stops}");
+    }
+    let next = (is_due && stops.is_none()).then(|| {
+        OfferedCall::TakeBackup.offered(call, "takes the backup that the policy asks for")
     });
-    Some(check(
+    Ok(check(
         "backup_age",
         if is_due {
             CheckStatus::Warn
@@ -400,8 +542,109 @@ pub(super) async fn backup_age(call: &Call) -> Option<Check> {
 }
 
 #[cfg(test)]
+pub(super) fn assert_accepted(tool: &str, arguments: &Value) {
+    use super::{
+        configure, database, ddl, health, host, maintenance, migrations, monitoring, objects, read,
+        replication_slot, subscription, triage, upgrade,
+    };
+
+    fn read_as<T: serde::de::DeserializeOwned>(arguments: &Value) -> serde_json::Result<()> {
+        serde_json::from_value::<T>(arguments.clone()).map(|_| ())
+    }
+
+    let accepted = match tool {
+        "pg_upgrade" => read_as::<upgrade::UpgradeArgs>(arguments),
+        "pg_migration_create" => read_as::<migrations::CreateArgs>(arguments),
+        "pg_configure" => read_as::<configure::ConfigureArgs>(arguments),
+        "pg_settings" => read_as::<monitoring::SettingsArgs>(arguments),
+        "pg_extension" => read_as::<ddl::types::ExtensionArgs>(arguments),
+        "pg_backup_policy_set" => read_as::<super::backup_lifecycle::PolicySetArgs>(arguments),
+        "pg_backup_run" => read_as::<super::backup_lifecycle::RunArgs>(arguments),
+        "pg_backup_check" => read_as::<super::backup::CheckArgs>(arguments),
+        "pg_restore_rehearsal" => read_as::<super::backup_lifecycle::RehearsalArgs>(arguments),
+        "pg_restore" => read_as::<host::RestoreArgs>(arguments),
+        "pg_database" => read_as::<database::DatabaseArgs>(arguments),
+        "pg_replication_slot" => read_as::<replication_slot::SlotArgs>(arguments),
+        "pg_subscription" => read_as::<subscription::SubscriptionArgs>(arguments),
+        "pg_analyze" => read_as::<maintenance::AnalyzeArgs>(arguments),
+        "pg_locks" => read_as::<monitoring::LocksArgs>(arguments),
+        "pg_activity" => read_as::<monitoring::ActivityArgs>(arguments),
+        "pg_top_queries" => read_as::<monitoring::TopQueriesArgs>(arguments),
+        "pg_run_query" => read_as::<read::RunQueryArgs>(arguments),
+        "pg_describe" => read_as::<objects::DescribeArgs>(arguments),
+        "pg_triage" => read_as::<triage::TriageArgs>(arguments),
+        "pg_vacuum_needs" | "pg_indexes_health" | "pg_replication" | "pg_health" => {
+            read_as::<health::NoArgs>(arguments)
+        }
+        other => panic!("name the argument type of {other} here"),
+    };
+    if let Err(error) = accepted {
+        panic!("{tool} refuses {arguments}: {error}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn after(
+        offered: &OfferedCall<'_>,
+        policy: &'static BackupPolicy,
+    ) -> Option<OfferedCall<'static>> {
+        Some(match offered {
+            OfferedCall::PlanUpgrade => OfferedCall::StartMigration,
+            OfferedCall::StartMigration => OfferedCall::SetParameter {
+                parameter: "fsync",
+                setting: "on",
+            },
+            OfferedCall::SetParameter { .. } => OfferedCall::ReadSettings {
+                pattern: "archive%",
+            },
+            OfferedCall::ReadSettings { .. } => OfferedCall::UpdateExtension { name: "citext" },
+            OfferedCall::UpdateExtension { .. } => OfferedCall::StoreAnyPolicy,
+            OfferedCall::StoreAnyPolicy => OfferedCall::StorePolicy(policy),
+            OfferedCall::StorePolicy(_) => OfferedCall::TakeBackup,
+            OfferedCall::TakeBackup => OfferedCall::CheckBackup { file: "a.dump" },
+            OfferedCall::CheckBackup { .. } => OfferedCall::RehearseBackup {
+                file: "a.dump",
+                timeout_seconds: None,
+            },
+            OfferedCall::RehearseBackup {
+                timeout_seconds: None,
+                ..
+            } => OfferedCall::RehearseBackup {
+                file: "a.dump",
+                timeout_seconds: Some(14_400),
+            },
+            OfferedCall::RehearseBackup { .. } => OfferedCall::RestoreIntoNew { file: "a.sql" },
+            OfferedCall::RestoreIntoNew { .. } => OfferedCall::DropDatabase { name: "copy" },
+            OfferedCall::DropDatabase { .. } => OfferedCall::ReadSlot { name: "slot" },
+            OfferedCall::ReadSlot { .. } => OfferedCall::ReadSubscription { name: "sub" },
+            OfferedCall::ReadSubscription { .. } => OfferedCall::AnalyzeTable { table: "orders" },
+            OfferedCall::AnalyzeTable { .. } => return None,
+        })
+    }
+
+    #[test]
+    fn every_offered_call_is_one_that_its_tool_accepts() {
+        static POLICY: std::sync::OnceLock<BackupPolicy> = std::sync::OnceLock::new();
+        let policy = POLICY.get_or_init(|| BackupPolicy {
+            schedule_hours: 24,
+            keep: 2,
+            format: "custom".to_owned(),
+            schema: Some("app".to_owned()),
+        });
+        let mut offered = Some(OfferedCall::PlanUpgrade);
+        let mut count = 0;
+        while let Some(current) = offered {
+            let (tool, arguments) = current.tool_and_arguments();
+            assert_accepted(tool, &arguments);
+            assert!(crate::tool_specs::spec(tool).is_some(), "{tool}");
+            count += 1;
+            offered = after(&current, policy);
+        }
+        assert_eq!(count, 16);
+    }
 
     #[test]
     fn a_version_is_supported_until_its_last_day() {

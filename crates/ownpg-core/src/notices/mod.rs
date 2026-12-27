@@ -60,7 +60,9 @@ pub struct NoticeBoard {
     programs: Mutex<HashMap<u64, StartedProgram>>,
     saved_at_seconds: AtomicU64,
     has_unsaved_counts: AtomicBool,
+    has_unsaved_news: AtomicBool,
     hears_the_process: AtomicBool,
+    is_over_http: AtomicBool,
     changes: broadcast::Sender<Change>,
     _live_file: Option<File>,
 }
@@ -75,7 +77,9 @@ impl NoticeBoard {
             programs: Mutex::default(),
             saved_at_seconds: AtomicU64::new(0),
             has_unsaved_counts: AtomicBool::new(false),
+            has_unsaved_news: AtomicBool::new(false),
             hears_the_process: AtomicBool::new(false),
+            is_over_http: AtomicBool::new(false),
             changes: broadcast::channel(CHANGES_CAP).0,
             _live_file: live_file,
         }
@@ -113,6 +117,20 @@ impl NoticeBoard {
         self.store
             .as_ref()
             .is_some_and(|store| store.path == Store::of(settings).path)
+    }
+
+    pub fn serve_over_http(&self) {
+        self.is_over_http.store(true, Ordering::Relaxed);
+    }
+
+    fn in_its_transport(&self, mut report: Report) -> Report {
+        if self.is_over_http.load(Ordering::Relaxed)
+            && report.remedy == report.kind.remedy
+            && let Some(remedy) = report.kind.remedy_over_http
+        {
+            remedy.clone_into(&mut report.remedy);
+        }
+        report
     }
 
     #[must_use]
@@ -155,14 +173,11 @@ impl NoticeBoard {
         for mut record in stored {
             let is_own = record.run.as_deref() == Some(self.run.as_str());
             if let Some(known) = held.iter_mut().find(|known| known.is_same_event(&record)) {
-                if known.state == record.state {
-                    for name in record.told {
-                        if !known.told.contains(&name) {
-                            known.told.push(name);
-                        }
-                    }
-                } else if !is_own && record.is_later_than(known) {
-                    *known = record;
+                if self.is_adopted_by_another(store, known, &record) {
+                    known.leave_to_the_other_run();
+                    held.push(record);
+                } else {
+                    known.follow_the_stored(record, &self.run);
                 }
                 continue;
             }
@@ -203,64 +218,142 @@ impl NoticeBoard {
                 self.announce(record);
             }
         }
+        self.fold_the_twins(held, now);
+    }
+
+    fn is_adopted_by_another(&self, store: &Store, known: &Record, stored: &Record) -> bool {
+        known.state == NoticeState::Failing
+            && known.run.as_deref() == Some(self.run.as_str())
+            && stored
+                .run
+                .as_deref()
+                .is_some_and(|run| run != self.run && store.is_alive(run))
+    }
+
+    fn fold_the_twins(&self, held: &mut [Record], now: u64) {
+        let may_be_folded = |record: &Record| {
+            record.state == NoticeState::Failing
+                && record.run.as_deref().is_none_or(|run| run == self.run)
+        };
+        let mut topics: Vec<String> = held
+            .iter()
+            .filter(|record| may_be_folded(record))
+            .map(|record| record.topic.clone())
+            .collect();
+        topics.sort_unstable();
+        topics.dedup();
+        for topic in topics {
+            let is_twin = |record: &Record| record.topic == topic && may_be_folded(record);
+            let Some(kept) = held
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| is_twin(record))
+                .max_by_key(|(_, record)| (record.run.is_some(), record.changed_at_seconds))
+                .map(|(index, _)| index)
+            else {
+                continue;
+            };
+            let mut missing = Missing::default();
+            for (index, record) in held.iter_mut().enumerate() {
+                if index != kept && is_twin(record) {
+                    missing.add(record.fold(now));
+                }
+            }
+            if let Some(record) = held.get_mut(kept) {
+                record.missing.add(missing);
+                record.uncounted.add(missing);
+            }
+        }
     }
 
     fn forget_the_old(held: &mut Vec<Record>, now: u64) {
         for record in held.iter_mut() {
-            if record.state == NoticeState::Happened
-                && record.solved_at_seconds.is_some_and(|at| at <= now)
-            {
-                let message = record.message.clone();
-                record.end(&message, now);
-                record.audience = Some(Vec::new());
-            }
+            record.run_out(now);
         }
         held.retain(|record| {
-            record.run.is_some() || now.saturating_sub(record.changed_at_seconds) < KEEP_SECONDS
+            record.run.is_some()
+                || record.waits_for_its_end()
+                || now.saturating_sub(record.changed_at_seconds) < KEEP_SECONDS
         });
         if held.len() > MAX_RECORDS {
-            held.sort_by_key(|record| (record.run.is_some(), record.changed_at_seconds));
+            held.sort_by_key(|record| {
+                (
+                    record.run.is_some() || record.is_open(),
+                    record.changed_at_seconds,
+                )
+            });
             held.drain(..held.len().saturating_sub(MAX_RECORDS));
         }
     }
 
     fn save(&self, held: &mut Vec<Record>) {
+        self.save_with(held, |_| ());
+    }
+
+    fn save_with<T>(
+        &self,
+        held: &mut Vec<Record>,
+        change: impl FnOnce(&mut Vec<Record>) -> T,
+    ) -> Option<T> {
         let now = unix_seconds();
         self.saved_at_seconds.store(now, Ordering::Relaxed);
         self.has_unsaved_counts.store(false, Ordering::Relaxed);
+        self.has_unsaved_news.store(false, Ordering::Relaxed);
         let Some(store) = &self.store else {
+            let changed = change(held);
             Self::forget_the_old(held, now);
-            return;
+            return Some(changed);
         };
         let read = store
             .lock()
             .and_then(|lock| store.read().map(|stored| (lock, stored)));
-        let trouble = match read {
+        let (changed, trouble) = match read {
             Ok((_lock, Stored::Newer)) => {
+                let changed = change(held);
                 Self::forget_the_old(held, now);
-                Some("a newer version of OwnPG wrote the file, so it is left alone".to_owned())
+                let trouble = "a newer version of OwnPG wrote the file, so it is left alone";
+                (changed, Some(trouble.to_owned()))
             }
             Ok((_lock, stored)) => {
                 match stored {
                     Stored::Records(records) => self.merge(store, held, records, now),
                     Stored::Damaged | Stored::Newer => self.set_aside(store, held, now),
                 }
+                let changed = change(held);
                 Self::forget_the_old(held, now);
-                store
-                    .write(held.clone())
-                    .err()
-                    .map(|error| cause_of(&error))
+                let written = store.write(held.clone());
+                (changed, written.err().map(|error| cause_of(&error)))
             }
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                 Self::forget_the_old(held, now);
-                return;
+                self.has_unsaved_news.store(true, Ordering::Relaxed);
+                return None;
             }
             Err(error) => {
+                let changed = change(held);
                 Self::forget_the_old(held, now);
-                Some(cause_of(&error))
+                (changed, Some(cause_of(&error)))
             }
         };
         self.follow_the_store(held, trouble.as_deref());
+        Some(changed)
+    }
+
+    #[must_use]
+    pub fn has_unsaved_news(&self) -> bool {
+        self.has_unsaved_news.load(Ordering::Relaxed)
+    }
+
+    pub fn save_again(&self) {
+        self.save(&mut self.held());
+    }
+
+    #[must_use]
+    pub fn forget_what_nobody_serves(&self) -> Vec<String> {
+        self.store
+            .as_ref()
+            .map(|store| store.forget_what_nobody_serves(unix_seconds(), KEEP_SECONDS))
+            .unwrap_or_default()
     }
 
     fn set_aside(&self, store: &Store, held: &mut Vec<Record>, now: u64) {
@@ -336,13 +429,22 @@ impl NoticeBoard {
     }
 
     pub fn failing(&self, report: Report) {
+        let report = self.in_its_transport(report);
         let now = unix_seconds();
         let mut held = self.held();
         if let Some(index) = self.position(&held, &report.topic)
             && let Some(known) = held.get_mut(index)
         {
-            let is_known = known.repeat(report, now) && known.run.is_some();
-            known.run = Some(self.run.clone());
+            let is_news = report.is_news;
+            let is_same = known.repeat(report, now);
+            let is_open_again = known.state != NoticeState::Failing;
+            let is_known = is_same && known.run.is_some() && !is_open_again;
+            known.state = NoticeState::Failing;
+            known.adopt(&self.run);
+            if is_open_again || (is_news && !is_same) {
+                known.tell_again(now);
+                self.announce(known);
+            }
             let saved_at = self.saved_at_seconds.load(Ordering::Relaxed);
             if is_known && now.saturating_sub(saved_at) < COUNT_SAVED_EVERY_SECONDS {
                 self.has_unsaved_counts.store(true, Ordering::Relaxed);
@@ -369,25 +471,37 @@ impl NoticeBoard {
     }
 
     #[must_use]
-    pub fn missing_of_an_earlier_run(&self, kind: &'static ProblemKind) -> Missing {
+    pub fn take_missing_of_dead_runs(&self, kind: &'static ProblemKind) -> Missing {
         let mut held = self.held();
-        let Some(index) = self.position(&held, kind.code) else {
-            return Missing::default();
-        };
-        let missing = held
-            .get_mut(index)
-            .map(|known| {
-                known.run = Some(self.run.clone());
-                known.missing
-            })
-            .unwrap_or_default();
-        self.save(&mut held);
-        missing
+        self.save_with(&mut held, |held| {
+            let index = self.position(held, kind.code)?;
+            let known = held.get_mut(index)?;
+            known.adopt(&self.run);
+            Some(std::mem::take(&mut known.uncounted))
+        })
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn missing_so_far(&self, kind: &'static ProblemKind) -> Missing {
+        let held = self.held();
+        self.position(&held, kind.code)
+            .and_then(|index| held.get(index))
+            .map(|known| known.missing)
+            .unwrap_or_default()
     }
 
     #[must_use]
     pub fn is_failing(&self, kind: &'static ProblemKind) -> bool {
         self.position(&self.held(), kind.code).is_some()
+    }
+
+    #[must_use]
+    pub fn is_open_in_any_run(&self, kind: &'static ProblemKind) -> bool {
+        self.held()
+            .iter()
+            .any(|record| record.code == kind.code && record.is_open() && !self.is_foreign(record))
     }
 
     pub fn recovered(&self, kind: &'static ProblemKind, message: &str) {
@@ -407,12 +521,18 @@ impl NoticeBoard {
     }
 
     pub fn happened(&self, report: Report) {
+        let report = self.in_its_transport(report);
         let now = unix_seconds();
         let mut held = self.held();
         if let Some(index) = self.position(&held, &report.topic)
             && let Some(known) = held.get_mut(index)
         {
-            known.repeat(report, now);
+            let is_news_each_time = !report.kind.is_news_only_when_it_changed();
+            let is_same = known.repeat(report, now);
+            if is_news_each_time || !is_same || known.is_over {
+                known.tell_again(now);
+                self.announce(known);
+            }
         } else {
             let record = Record::new(report, NoticeState::Happened, now);
             self.announce(&record);
@@ -635,7 +755,7 @@ impl NoticeBoard {
 
 fn shown_problems<'a>(records: impl Iterator<Item = &'a Record>) -> Vec<Problem> {
     let mut problems: Vec<Problem> = records
-        .filter(|record| record.state != NoticeState::Running)
+        .filter(|record| record.state != NoticeState::Running && !record.is_folded)
         .map(Record::problem)
         .collect();
     problems.sort_by(|left, right| {
@@ -667,7 +787,7 @@ fn cause_of(error: &std::io::Error) -> String {
 
 impl Drop for NoticeBoard {
     fn drop(&mut self) {
-        if self.has_unsaved_counts.load(Ordering::Relaxed) {
+        if self.has_unsaved_counts.load(Ordering::Relaxed) || self.has_unsaved_news() {
             self.save(&mut self.held());
         }
         if let Some(store) = &self.store {
@@ -731,7 +851,7 @@ fn stored_records(store: &Store) -> Vec<Record> {
             .entry(run.to_owned())
             .or_insert_with(|| store.is_alive(run))
     };
-    records
+    let mut records: Vec<Record> = records
         .into_iter()
         .filter_map(|mut record| {
             if record.run.as_deref().is_some_and(&mut is_dead) {
@@ -742,11 +862,14 @@ fn stored_records(store: &Store) -> Vec<Record> {
                     record.cut_off(PROCESS_ENDED, now);
                 }
                 record.close_after_its_process();
+                record.run = None;
             }
             record.follow_its_program(now);
             Some(record)
         })
-        .collect()
+        .collect();
+    NoticeBoard::forget_the_old(&mut records, now);
+    records
 }
 
 #[derive(Debug)]
@@ -798,6 +921,7 @@ impl Drop for RunningWork {
 
 #[cfg(test)]
 mod tests {
+    use super::kinds::Lifetime;
     use super::*;
     use crate::config::{AppPaths, Environment, FlagLayer, Sources, resolve};
 
@@ -943,10 +1067,10 @@ mod tests {
         assert_eq!(told[0].code, "work.interrupted");
         assert!(told[0].message.contains(PROCESS_ENDED), "{told:?}");
         assert_eq!(told[0].next_call.as_ref().unwrap().tool, "pg_dump");
-        let missing = second.missing_of_an_earlier_run(&AUDIT_LOG);
+        let missing = second.take_missing_of_dead_runs(&AUDIT_LOG);
         assert_eq!((missing.lines, missing.changes), (2, 1));
         second.recovered(&AUDIT_LOG, "the audit log is written again");
-        assert!(second.missing_of_an_earlier_run(&AUDIT_LOG).is_nothing());
+        assert!(second.take_missing_of_dead_runs(&AUDIT_LOG).is_nothing());
         assert_eq!(
             messages(&second.take_news_for("ana", &[])),
             ["the audit log is written again"]
@@ -1073,6 +1197,216 @@ mod tests {
         assert_eq!(told[0].version, crate::VERSION);
         recovered_outside(&TRACE_EXPORT, "traces again");
         assert!(board.has_news_for("ana"));
+    }
+
+    #[test]
+    fn each_new_event_is_news_also_for_a_caller_who_heard_of_the_first_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = settings(folder.path());
+        let first = NoticeBoard::open(&settings);
+        let beside = NoticeBoard::open(&settings);
+        for kind in [&AUDIT_FILE_GONE, &SHUTDOWN, &INTERNAL] {
+            for count in 1..=3 {
+                first.happened(kind.report("it happened"));
+                let told = first.take_news_for("ana", &[]);
+                assert_eq!(told.len(), 1, "{}: {told:?}", kind.code);
+                assert_eq!(told[0].count, count);
+                assert!(!first.has_news_for("ana"));
+                beside.refresh();
+                assert!(!beside.has_news_for("ana"), "{}: told once", kind.code);
+                assert_eq!(beside.take_news_for("ben", &[]).len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lasting_state_is_news_only_when_it_changed_or_came_back() {
+        let board = NoticeBoard::in_memory();
+        let warn = |cause: &str| board.happened(LOGIN_WARNING.report("a warning").because(cause));
+        warn("the password ends in 6 days");
+        assert_eq!(board.take_news_for("ana", &[]).len(), 1);
+        warn("the password ends in 6 days");
+        assert!(!board.has_news_for("ana"));
+        warn("the password ends in 5 days");
+        assert_eq!(board.take_news_for("ana", &[]).len(), 1);
+        let later = unix_seconds() + 25 * 3_600;
+        NoticeBoard::forget_the_old(&mut board.held(), later);
+        assert!(!board.has_news_for("ben"), "it is over");
+        warn("the password ends in 5 days");
+        assert_eq!(board.take_news_for("ana", &[]).len(), 1, "it is back");
+    }
+
+    #[test]
+    fn a_record_that_met_a_busy_file_is_written_at_the_next_try() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = settings(folder.path());
+        let board = Arc::new(NoticeBoard::open(&settings));
+        let held_file = Store::of(&settings).lock().unwrap();
+        std::mem::forget(board.started("ana", "pg_dump (file a)", None));
+        assert!(board.has_unsaved_news());
+        drop(held_file);
+        assert!(stored(&settings).running_calls.is_empty());
+        board.save_again();
+        assert!(!board.has_unsaved_news());
+        assert_eq!(stored(&settings).running_calls.len(), 1);
+    }
+
+    #[test]
+    fn a_remedy_names_the_step_that_works_over_the_transport_of_the_server() {
+        let over_stdio = NoticeBoard::in_memory();
+        let over_http = NoticeBoard::in_memory();
+        over_http.serve_over_http();
+        for kind in KINDS {
+            over_stdio.failing(kind.report("x"));
+            over_http.failing(kind.report("x"));
+            let remedy = |board: &NoticeBoard| board.problems_for("ana").remove(0).remedy;
+            assert_eq!(remedy(&over_stdio), kind.remedy, "{}", kind.code);
+            let expected = kind.remedy_over_http.unwrap_or(kind.remedy);
+            assert_eq!(remedy(&over_http), expected, "{}", kind.code);
+            let names_only_a_reconnect =
+                expected.contains("reconnect") && !expected.contains("ownpg serve --http");
+            assert!(!names_only_a_reconnect, "{}: {expected}", kind.code);
+            over_stdio.held().clear();
+            over_http.held().clear();
+        }
+        over_http.failing(SETTINGS.report("x").with_remedy("a remedy of its own"));
+        assert_eq!(
+            over_http.problems_for("ana")[0].remedy,
+            "a remedy of its own"
+        );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Raised {
+        Fails,
+        Happens,
+        Runs,
+    }
+
+    fn raised(kind: &'static ProblemKind) -> Raised {
+        let events = [
+            &AUDIT_FILE_GONE,
+            &BACKUP_POLICY,
+            &INTERNAL,
+            &LOGIN_WARNING,
+            &PROBLEM_FILE_DAMAGED,
+            &RUN_ONCE_DAMAGED,
+            &SETTINGS_UPDATED,
+            &SHUTDOWN,
+        ];
+        if [&WORK, &LOCK_LOST].contains(&kind) {
+            Raised::Runs
+        } else if events.contains(&kind) {
+            Raised::Happens
+        } else {
+            Raised::Fails
+        }
+    }
+
+    fn after_a_kill(settings: &Settings, kind: &'static ProblemKind) -> NoticeBoard {
+        let first = Arc::new(NoticeBoard::open(settings));
+        match raised(kind) {
+            Raised::Fails => first.failing(kind.report("it fails")),
+            Raised::Happens => first.happened(kind.report("it happened")),
+            Raised::Runs => std::mem::forget(first.note_running(kind, None, "ana", "it", None)),
+        }
+        assert_eq!(first.is_failing(kind), raised(kind) != Raised::Runs);
+        let _ = first.take_news_for("ana", &[]);
+        kill(&first);
+        NoticeBoard::open(settings)
+    }
+
+    fn kinds_of_the_server() -> impl Iterator<Item = &'static ProblemKind> {
+        KINDS.into_iter().filter(|kind| *kind != &PROBLEM_FILE)
+    }
+
+    fn lasts_until_solved(kind: &'static ProblemKind) -> bool {
+        raised(kind) == Raised::Fails && kind.lifetime == Lifetime::UntilSolved && kind != &START
+    }
+
+    #[test]
+    fn a_killed_process_leaves_each_problem_in_a_state_that_is_true_without_it() {
+        for kind in kinds_of_the_server() {
+            let folder = tempfile::tempdir().unwrap();
+            let board = after_a_kill(&settings(folder.path()), kind);
+            let left: Vec<(bool, ProblemLevel)> = board
+                .problems_for("ana")
+                .iter()
+                .map(|problem| (problem.is_open, problem.level))
+                .collect();
+            let stays_open = lasts_until_solved(kind)
+                || (raised(kind) == Raised::Happens && kind.level.is_told_in_every_session());
+            if kind.lifetime == Lifetime::WithItsProcess {
+                assert!(left.is_empty(), "{}: {left:?}", kind.code);
+            } else {
+                assert_eq!(left, [(stays_open, kind.level)], "{}", kind.code);
+            }
+        }
+    }
+
+    #[test]
+    fn a_problem_that_lasts_is_looked_at_again_by_a_later_start_or_call() {
+        let looked_at_again = [
+            &ACCESS_SETTINGS,
+            &ALERT_RULES,
+            &AUDIT_LOG,
+            &AUDIT_UPKEEP,
+            &BACKUP,
+            &BACKUP_EMPTY,
+            &BACKUP_FOLDER,
+            &CALLER_POLICY,
+            &CALLER_POLICY_NAMES,
+            &DATABASE,
+            &FILE_SWEEP,
+            &MASKING_RULES,
+            &SESSION_SWEEP,
+            &SETTINGS,
+            &SKILL_INSTALL,
+        ];
+        for kind in kinds_of_the_server().filter(|kind| lasts_until_solved(kind)) {
+            assert!(
+                looked_at_again.contains(&kind),
+                "{} stays open for ever when its part is switched off; give it the lifetime of its process, or let each start look at it",
+                kind.code
+            );
+            let folder = tempfile::tempdir().unwrap();
+            let board = after_a_kill(&settings(folder.path()), kind);
+            board.recovered(kind, "it works again");
+            assert!(board.opening_problems("ana").is_empty(), "{}", kind.code);
+            let told = board.take_news_for("ana", &[]);
+            assert_eq!(told[0].level, ProblemLevel::Recovered, "{}", kind.code);
+        }
+    }
+
+    #[test]
+    fn age_ends_no_open_problem_and_turns_no_loss_into_a_recovery() {
+        const HOUR: u64 = 3_600;
+        for kind in kinds_of_the_server().filter(|kind| kind.lifetime != Lifetime::WithItsProcess) {
+            let folder = tempfile::tempdir().unwrap();
+            let board = after_a_kill(&settings(folder.path()), kind);
+            let mut records = board.held().clone();
+            NoticeBoard::forget_the_old(&mut records, unix_seconds() + 25 * HOUR);
+            assert_eq!(records.len(), 1, "{}", kind.code);
+            assert_eq!(records[0].level, kind.level, "{}", kind.code);
+            assert_ne!(records[0].state, NoticeState::Recovered, "{}", kind.code);
+            if kind.lifetime == Lifetime::Hours(24) {
+                assert!(!records[0].is_open(), "{} is over", kind.code);
+                assert!(!records[0].is_untold_to("ben"), "{} is over", kind.code);
+            }
+            NoticeBoard::forget_the_old(&mut records, unix_seconds() + 8 * 24 * HOUR);
+            let is_waiting = lasts_until_solved(kind) || kind == &BACKUP_POLICY;
+            assert_eq!(records.len(), usize::from(is_waiting), "{}", kind.code);
+            assert!(records.iter().all(Record::is_open), "{}", kind.code);
+        }
+    }
+
+    #[test]
+    fn an_open_problem_of_a_code_that_no_version_reports_any_more_goes_by_age() {
+        let mut record = Record::new(BACKUP.report("x"), NoticeState::Failing, 1);
+        record.code = "gone.kind".to_owned();
+        let mut records = vec![record];
+        NoticeBoard::forget_the_old(&mut records, unix_seconds());
+        assert!(records.is_empty());
     }
 
     #[test]

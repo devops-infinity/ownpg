@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Map, Value};
 
-use self::journal::{Journal, Stage};
+use self::journal::{Journal, Owner, Stage};
 use crate::error::{Error, Result};
 use crate::notices::NoticeBoard;
 
@@ -19,10 +19,12 @@ const TARGET_CHARS: usize = 16;
 pub enum Claim {
     Fresh,
     Running,
+    RunningElsewhere,
     Replay(Value),
     AnsweredBefore { started_at_seconds: u64 },
     Reused,
     OutcomeUnknown { started_at_seconds: u64 },
+    StoppedPartway { started_at_seconds: u64 },
     Full { wait_seconds: u64 },
 }
 
@@ -31,6 +33,7 @@ enum State {
     Running,
     Answered(Value),
     OutcomeUnknown,
+    StoppedPartway,
 }
 
 type Slot = (String, String, String);
@@ -119,6 +122,9 @@ impl RunOnce {
                 State::OutcomeUnknown => Claim::OutcomeUnknown {
                     started_at_seconds: claim.started_at_seconds,
                 },
+                State::StoppedPartway => Claim::StoppedPartway {
+                    started_at_seconds: claim.started_at_seconds,
+                },
             };
         }
         if claims.len() >= MAX_ENTRIES {
@@ -135,15 +141,17 @@ impl RunOnce {
             .journal
             .as_ref()
             .and_then(|journal| journal.claim(slot, canonical, now));
-        if let Some((line, is_same)) = journaled {
-            return match line.state {
-                _ if !is_same => Claim::Reused,
-                Stage::Answered => Claim::AnsweredBefore {
-                    started_at_seconds: line.recorded_at_seconds,
-                },
-                _ => Claim::OutcomeUnknown {
-                    started_at_seconds: line.recorded_at_seconds,
-                },
+        if let Some(known) = journaled {
+            let started_at_seconds = known.line.recorded_at_seconds;
+            return match (known.line.state, known.owner) {
+                _ if !known.is_same => Claim::Reused,
+                (Stage::Answered, _) => Claim::AnsweredBefore { started_at_seconds },
+                (Stage::Stopped, _) => Claim::StoppedPartway { started_at_seconds },
+                (Stage::Running, Owner::ThisServer) => Claim::Running,
+                (Stage::Running, Owner::AnotherServer) => Claim::RunningElsewhere,
+                (Stage::Running, Owner::Gone) | (Stage::Unknown | Stage::Released, _) => {
+                    Claim::OutcomeUnknown { started_at_seconds }
+                }
             };
         }
         claims.insert(
@@ -197,7 +205,8 @@ impl RunOnce {
         };
         if is_read_only {
             return Err(unusable(
-                "only a tool that changes the database takes this key".to_owned(),
+                "only a tool that changes something takes this key, and this one only reads; leave `run_once_key` out and send the call again"
+                    .to_owned(),
             ));
         }
         validate_key(key).map_err(unusable)?;
@@ -215,6 +224,10 @@ impl RunOnce {
             Claim::Running => Err(unusable(
                 "a call with this key is still running; wait for it to finish".to_owned(),
             )),
+            Claim::RunningElsewhere => Err(unusable(
+                "the first call with this key is still running in another OwnPG server, so nothing ran now and its rows may not be there yet; wait for it to finish, then send the same call with the same key"
+                    .to_owned(),
+            )),
             Claim::Reused => Err(unusable(
                 "this key was already used with different arguments".to_owned(),
             )),
@@ -226,6 +239,9 @@ impl RunOnce {
                     "the first call with this run_once_key, started at {}",
                     shown_time(started_at_seconds)
                 ),
+            }),
+            Claim::StoppedPartway { started_at_seconds } => Err(Error::RunOnceStopped {
+                started_at: shown_time(started_at_seconds),
             }),
             Claim::Full { wait_seconds } => Err(Error::RunOnceFull {
                 capacity: MAX_ENTRIES,
@@ -262,6 +278,12 @@ impl ClaimedKey {
         self.is_settled = true;
         self.store.claims().remove(&self.slot);
         self.store.journal_stage(&self, Stage::Released);
+    }
+
+    pub fn stop_partway(mut self) {
+        self.is_settled = true;
+        self.store.set_state(&self.slot, State::StoppedPartway);
+        self.store.journal_stage(&self, Stage::Stopped);
     }
 }
 
@@ -426,10 +448,82 @@ mod tests {
     fn a_call_cut_off_by_a_restart_is_never_run_again_by_itself() {
         let folder = tempfile::tempdir().unwrap();
         let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target", quiet()));
-        std::mem::forget(hold(&server(), NOW));
+        let first = server();
+        std::mem::forget(hold(&first, NOW));
+        let waiting = refusal(&server(), &args(KEY), NOW + 1);
+        assert_eq!(waiting.id().as_str(), "argument.invalid");
+        assert!(
+            waiting.to_string().contains("still running in another"),
+            "{waiting}"
+        );
+        first.journal.as_ref().unwrap().lose_its_process();
         let shown_answers = refusal(&server(), &args(KEY), NOW + 1);
         assert_eq!(shown_answers.id().as_str(), "commit.outcome_unknown");
         assert!(shown_answers.remedy().contains("Read the affected rows"));
+    }
+
+    #[test]
+    fn a_second_server_waits_for_the_first_and_hears_of_its_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target", quiet()));
+        let first = server();
+        let second = server();
+        let running = hold(&first, NOW);
+        let here = refusal(&first, &args(KEY), NOW).to_string();
+        assert!(!here.contains("another OwnPG server"), "{here}");
+        let there = refusal(&second, &args(KEY), NOW).to_string();
+        assert!(there.contains("another OwnPG server"), "{there}");
+        running.answer(json!({}));
+        let done = refusal(&second, &args(KEY), NOW);
+        assert_eq!(done.id().as_str(), "run_once.answered");
+    }
+
+    #[test]
+    fn a_call_that_failed_after_a_part_of_its_work_says_so_and_holds_its_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = || Arc::new(RunOnce::with_journal_in(folder.path(), "target", quiet()));
+        let first = server();
+        hold(&first, NOW).stop_partway();
+        for store in [&first, &server()] {
+            let refused = refusal(store, &args(KEY), NOW + 1);
+            assert_eq!(refused.id().as_str(), "commit.outcome_unknown");
+            assert!(
+                refused.to_string().contains("a part of its work"),
+                "{refused}"
+            );
+            assert!(
+                refused.remedy().contains("new `run_once_key`"),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lost_signing_key_says_that_no_earlier_key_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let notices = quiet();
+        let server = || {
+            Arc::new(RunOnce::with_journal_in(
+                folder.path(),
+                "target",
+                Arc::clone(&notices),
+            ))
+        };
+        hold(&server(), NOW).answer(json!({}));
+        std::fs::remove_file(folder.path().join("run-once/target.key")).unwrap();
+        hold(&server(), NOW + 1).release();
+        let told = format!("{:?}", notices.problems_for("caller"));
+        assert!(told.contains("no key from before counts"), "{told}");
+        assert!(!told.contains("still counts"), "{told}");
+    }
+
+    #[test]
+    fn a_tool_that_only_reads_asks_to_leave_the_key_out() {
+        let store = Arc::new(RunOnce::default());
+        let refused = store
+            .claim("caller", "pg_run_query", true, &args(KEY), NOW)
+            .unwrap_err();
+        assert!(refused.to_string().contains("leave `run_once_key` out"));
     }
 
     #[test]

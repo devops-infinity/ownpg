@@ -7,6 +7,7 @@ const EVERYONE_WRITE_BIT: u32 = 0o002;
 #[cfg(unix)]
 const GROUP_WRITE_BIT: u32 = 0o020;
 
+#[cfg(any(unix, test))]
 fn fields(line: &str) -> Option<(&str, u32, &str)> {
     let mut parts = line.split(':');
     let name = parts.next()?;
@@ -14,6 +15,7 @@ fn fields(line: &str) -> Option<(&str, u32, &str)> {
     Some((name, id, parts.next().unwrap_or_default()))
 }
 
+#[cfg(any(unix, test))]
 fn is_own_group(owner: u32, group: u32, users: &str, groups: &str) -> bool {
     let mut owner_name = None;
     let mut is_primary = owner == group;

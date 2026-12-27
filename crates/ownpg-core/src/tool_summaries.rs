@@ -130,7 +130,7 @@ pub fn summary(tool: &str) -> &'static str {
         }
         "pg_topology" => "Report primary, standbys, slots, and whether a failover target exists.",
         "pg_migration_status" => {
-            "Compare a folder of migration files with the applied history: applied, pending, changed, or missing."
+            "Compare a folder of migration files with the applied history: applied, pending, unfinished, changed, or missing."
         }
         "pg_backup_policy_set" => {
             "Store how often a backup is due, how many to keep, and the format. Only with a policy do other tools speak about a backup that is due."

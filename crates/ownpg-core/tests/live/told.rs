@@ -644,12 +644,9 @@ async fn a_masking_rule_masks_however_its_column_is_written() {
                 json!({"columns": rules, "dry_run": true}),
             )
             .await;
-        let set = rig
-            .changed(
-                "pg_masking_rules_set",
-                json!({"columns": rules, "confirm": true}),
-            )
-            .await;
+        let offered = tried["nextCalls"][0]["arguments"].clone();
+        assert_eq!(offered["columns"], rules, "{tried}");
+        let set = rig.changed("pg_masking_rules_set", offered).await;
         let read = rig.done("pg_masking_rules", json!({})).await;
         for answer in [&tried, &set, &read] {
             let notes = text(&answer["notes"]);

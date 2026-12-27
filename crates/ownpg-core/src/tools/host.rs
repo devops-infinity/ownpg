@@ -17,19 +17,23 @@ use super::change::{self, AddedReport, WithChange, next_call};
 use super::confirm::Verdict;
 use super::ddl::{Toggle, parse_integer, scoped_name};
 use super::leftover_files;
+use super::new_database::{self, LikeAnother};
+use super::point_in_time::{has_running_server, shell_word};
+use super::upgrade::servers_still_running;
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::classify::{Classification, StatementClass};
+use crate::config::profile::PLATFORM_TRUST_STORE;
 use crate::config::programs::find_program;
-use crate::config::{Mode, Settings};
+use crate::config::{ConnectionSettings, Mode, Settings};
 use crate::connect::{Endpoint, Via};
-use crate::error::{Error, Result};
+use crate::error::{Error, PROGRAM_TIMED_OUT, Result};
 use crate::hash::sha256_hex;
 use crate::notices::{NotedProgram, NoticeBoard};
 use crate::render::{append_indented_lines, quote_identifier, quote_literal};
 use crate::secrets::quoted_connection_value;
 use crate::shape::UNTRUSTED_NOTICE;
-use crate::tied_programs::{self, StartedProgram};
+use crate::tied_programs::{self, Reach, StartedProgram};
 use crate::tool_specs;
 
 pub const PROGRAMS: [&str; 5] = [
@@ -71,17 +75,18 @@ const FORWARDED_ENVIRONMENT: &[&str] = &[
     "PGTZ",
     "PGDATESTYLE",
     "PGGEQO",
-    "PGSYSCONFDIR",
-    "PGLOCALEDIR",
     "PGSSLNEGOTIATION",
     "PGSSLSNI",
     "PGSSLCERTMODE",
-    "PGSSLCRL",
-    "PGSSLCRLDIR",
     "PGGSSENCMODE",
     "PGREQUIREPEER",
     "PGTARGETSESSIONATTRS",
 ];
+const FORWARDED_PLACES: &[&str] = &["PGSSLCRL", "PGSSLCRLDIR", "PGSYSCONFDIR", "PGLOCALEDIR"];
+
+fn whole_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
 
 fn base_command(program: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
@@ -91,13 +96,23 @@ fn base_command(program: &Path) -> tokio::process::Command {
             command.env(key, variable_value);
         }
     }
+    for key in FORWARDED_PLACES {
+        if let Some(place) = std::env::var_os(key).filter(|place| !place.is_empty()) {
+            command.env(key, whole_path(Path::new(&place)));
+        }
+    }
+    if let Some(folder) = program.parent().filter(|folder| folder.is_absolute()) {
+        command.current_dir(folder);
+    }
     command.stdin(Stdio::null());
     command.kill_on_drop(true);
     command
 }
 
 const CAPTURE_BYTE_CAP: usize = 4 * 1024 * 1024;
-const LISTING_TIMEOUT: Duration = Duration::from_secs(120);
+const LISTING_BYTE_CAP: usize = 256 * 1024 * 1024;
+const LISTING_TIMEOUT: Duration = Duration::from_secs(900);
+const VERSION_LIMIT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Captured {
     pub exit_code: Option<i32>,
@@ -120,6 +135,23 @@ pub(crate) async fn capture_program(
     capture_on_other_server(call, &path, arguments, &[], None, timeout).await
 }
 
+async fn capture_list(call: &Call, path: &Path, arguments: &[String]) -> Result<Captured> {
+    let watch = Watch {
+        cancel: Some(&call.cancel),
+        notices: Some(&call.context.notices),
+        byte_cap: LISTING_BYTE_CAP,
+    };
+    capture(
+        base_command(path),
+        path,
+        arguments,
+        None,
+        watch,
+        LISTING_TIMEOUT,
+    )
+    .await
+}
+
 pub(crate) async fn capture_on_other_server(
     call: &Call,
     path: &Path,
@@ -128,7 +160,7 @@ pub(crate) async fn capture_on_other_server(
     folder: Option<&Path>,
     timeout: Duration,
 ) -> Result<Captured> {
-    let environment = connection_env(call, SignIn::At(changed_variables)).await?;
+    let environment = environment_of(call, path, SignIn::At(changed_variables)).await?;
     let mut command = base_command(path);
     for (key, variable_value) in &environment.vars {
         command.env(key, variable_value);
@@ -136,15 +168,71 @@ pub(crate) async fn capture_on_other_server(
     for (key, variable_value) in changed_variables {
         command.env(key, variable_value);
     }
-    capture(
-        command,
-        path,
-        arguments,
-        folder,
-        Watch::of(call, true),
-        timeout,
-    )
-    .await
+    capture(command, path, arguments, folder, Watch::of(call), timeout).await
+}
+
+struct KeptForTheProgram {
+    login: Option<ConnectionEnv>,
+    socket_folder: Option<tempfile::TempDir>,
+    noted: Option<NotedProgram>,
+    is_running: bool,
+}
+
+impl Drop for KeptForTheProgram {
+    fn drop(&mut self) {
+        if !self.is_running {
+            return;
+        }
+        if let Some(passfile) = self.login.take().and_then(|login| login.passfile) {
+            passfile.stay();
+        }
+        if let Some(folder) = self.socket_folder.take() {
+            let place = folder.keep();
+            tracing::debug!(folder = %place.display(), "the socket folder stays for the program that goes on");
+        }
+        if let Some(noted) = self.noted.take() {
+            std::mem::forget(noted);
+        }
+    }
+}
+
+fn end_of_the_file(path: &Path) -> String {
+    use std::io::{Read as _, Seek as _};
+    let mut kept = Vec::new();
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        let length = file.metadata()?.len();
+        file.seek(std::io::SeekFrom::Start(
+            length.saturating_sub(CAPTURE_BYTE_CAP as u64),
+        ))?;
+        file.read_to_end(&mut kept)
+    });
+    if let Err(error) = read {
+        tracing::warn!(%error, path = %path.display(), "the output of a program could not be read");
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+fn detached_command(
+    path: &Path,
+    arguments: &[String],
+    folder: &Path,
+) -> std::io::Result<tokio::process::Command> {
+    let output = std::fs::File::create(folder.join(leftover_files::UPGRADE_OUTPUT))?;
+    let errors = std::fs::File::create(folder.join(leftover_files::UPGRADE_ERRORS))?;
+    if cfg!(unix)
+        && let Err(error) = output.try_lock()
+    {
+        tracing::debug!(%error, "the output of the program is not marked as in use");
+    }
+    let mut command = base_command(path);
+    command.args(arguments);
+    command.current_dir(folder);
+    command.stdout(Stdio::from(output));
+    command.stderr(Stdio::from(errors));
+    command.kill_on_drop(false);
+    #[cfg(unix)]
+    command.process_group(0);
+    Ok(command)
 }
 
 pub(crate) async fn capture_with_login(
@@ -152,24 +240,55 @@ pub(crate) async fn capture_with_login(
     path: &Path,
     arguments: &[String],
     folder: &Path,
+    socket_folder: Option<tempfile::TempDir>,
     timeout: Duration,
 ) -> Result<Captured> {
-    let login = connection_env(call, SignIn::Anywhere).await.ok();
-    let mut command = base_command(path);
+    let program = program_name(path);
+    let failed = |error: std::io::Error| Error::SubprocessFailed {
+        program: program_name(path),
+        status: error.to_string(),
+    };
+    let mut command =
+        detached_command(path, arguments, folder).map_err(|source| Error::ConfigUnwritable {
+            path: folder.to_path_buf(),
+            source,
+        })?;
+    let login = connection_env(call, SignIn::AnywhereFrom(folder))
+        .await
+        .ok();
     for (key, variable_value) in login.iter().flat_map(|login| &login.vars) {
         if key == "PGPASSFILE" && !variable_value.is_empty() {
             command.env(key, variable_value);
         }
     }
-    capture(
-        command,
-        path,
-        arguments,
-        Some(folder),
-        Watch::of(call, false),
-        timeout,
-    )
-    .await
+    let mut kept = KeptForTheProgram {
+        login,
+        socket_folder,
+        noted: None,
+        is_running: false,
+    };
+    let mut child = tied_programs::start(&program, command)
+        .await
+        .map_err(failed)?;
+    kept.is_running = true;
+    kept.noted = noted_program(&call.context.notices, &program, &child);
+    let ended = tokio::time::timeout(timeout, child.wait()).await;
+    if ended.is_err() {
+        tied_programs::stop(&mut child, Reach::ItsGroup).await;
+    }
+    kept.is_running = false;
+    drop(kept);
+    let timed_out = ended.is_err();
+    let exit_code = match ended {
+        Ok(status) => status.map_err(failed)?.code(),
+        Err(_) => None,
+    };
+    Ok(Captured {
+        exit_code,
+        stdout: end_of_the_file(&folder.join(leftover_files::UPGRADE_OUTPUT)),
+        stderr: end_of_the_file(&folder.join(leftover_files::UPGRADE_ERRORS)),
+        timed_out,
+    })
 }
 
 pub(crate) async fn capture_offline(
@@ -182,6 +301,7 @@ pub(crate) async fn capture_offline(
     let watch = Watch {
         cancel,
         notices: None,
+        byte_cap: CAPTURE_BYTE_CAP,
     };
     capture(base_command(path), path, arguments, folder, watch, timeout).await
 }
@@ -197,15 +317,22 @@ async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
 struct Watch<'a> {
     cancel: Option<&'a CancellationToken>,
     notices: Option<&'a Arc<NoticeBoard>>,
+    byte_cap: usize,
 }
 
 impl<'a> Watch<'a> {
-    fn of(call: &'a Call, can_be_cancelled: bool) -> Self {
+    fn of(call: &'a Call) -> Self {
         Self {
-            cancel: can_be_cancelled.then_some(&call.cancel),
+            cancel: Some(&call.cancel),
             notices: Some(&call.context.notices),
+            byte_cap: CAPTURE_BYTE_CAP,
         }
     }
+}
+
+fn program_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
 
 fn noted_program(
@@ -225,9 +352,7 @@ async fn capture(
     watch: Watch<'_>,
     timeout: Duration,
 ) -> Result<Captured> {
-    let program = path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let program = program_name(path);
     command.args(arguments);
     if let Some(folder) = folder {
         command.current_dir(folder);
@@ -250,13 +375,13 @@ async fn capture(
         let (stdout, stderr) = tokio::join!(
             async {
                 match stdout_pipe {
-                    Some(pipe) => read_capped(pipe).await,
+                    Some(pipe) => read_capped(pipe, watch.byte_cap).await,
                     None => Ok(Vec::new()),
                 }
             },
             async {
                 match stderr_pipe {
-                    Some(pipe) => read_capped(pipe).await,
+                    Some(pipe) => read_capped(pipe, watch.byte_cap).await,
                     None => Ok(Vec::new()),
                 }
             },
@@ -272,11 +397,11 @@ async fn capture(
         }
     };
     let Some(ended) = ended else {
-        let _ = child.kill().await;
+        tied_programs::stop(&mut child, Reach::Program).await;
         return Err(Error::CallCancelled);
     };
     if ended.is_err() {
-        let _ = child.kill().await;
+        tied_programs::stop(&mut child, Reach::Program).await;
     }
     match ended {
         Ok(Ok((status, stdout, stderr))) => Ok(Captured {
@@ -298,7 +423,7 @@ async fn capture(
     }
 }
 
-async fn read_capped<R>(mut reader: R) -> std::io::Result<Vec<u8>>
+async fn read_capped<R>(mut reader: R, byte_cap: usize) -> std::io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -310,7 +435,7 @@ where
         if read == 0 {
             break;
         }
-        let room = CAPTURE_BYTE_CAP.saturating_sub(kept.len());
+        let room = byte_cap.saturating_sub(kept.len());
         if let Some(part) = chunk.get(..read.min(room)) {
             kept.extend_from_slice(part);
         }
@@ -365,8 +490,9 @@ pub async fn program_report(settings: &Settings, server_major: i32) -> Vec<HostP
 }
 
 struct ConnectionEnv {
+    needs_a_refusal: bool,
     vars: Vec<(String, String)>,
-    _passfile: Option<PrivateFile>,
+    passfile: Option<PrivateFile>,
 }
 
 fn pgpass_escape(text: &str) -> String {
@@ -376,7 +502,24 @@ fn pgpass_escape(text: &str) -> String {
 #[derive(Clone, Copy)]
 enum SignIn<'a> {
     At(&'a [(&'a str, String)]),
-    Anywhere,
+    AnywhereFrom(&'a Path),
+}
+
+impl SignIn<'_> {
+    fn is_on_another_host(self) -> bool {
+        matches!(self, Self::At(changed) if changed.iter().any(|(name, _)| *name == "PGHOST"))
+    }
+
+    fn is_at_the_connected_server(self) -> bool {
+        matches!(self, Self::At(changed) if !changed.iter().any(|(name, _)| ["PGHOST", "PGPORT"].contains(name)))
+    }
+}
+
+fn host_address(connection: &ConnectionSettings, sign_in: SignIn<'_>) -> Option<String> {
+    let is_beside_a_name = connection.host.is_some() && !sign_in.is_on_another_host();
+    let address = connection.hostaddr.as_ref().filter(|_| is_beside_a_name)?;
+    let address: std::net::IpAddr = address.value.parse().ok()?;
+    Some(address.to_string())
 }
 
 pub(super) fn connect_to(database: &str) -> String {
@@ -414,13 +557,15 @@ fn sign_in_addresses(vars: &[(String, String)], sign_in: SignIn<'_>) -> Vec<(Str
     vec![(host, port)]
 }
 
+const NO_CLEAR_TEXT_PASSWORD: &str = "!password";
+
 async fn connection_env(call: &Call, sign_in: SignIn<'_>) -> Result<ConnectionEnv> {
     let settings = call.settings();
     let details = call.engine().details();
     let endpoint = match (details.via, details.endpoint) {
         (Via::Ssh, _) | (_, None) => {
             return Err(Error::ConfigInvalid {
-                setting: "ssh".to_owned(),
+                setting: "ssh tunnel".to_owned(),
                 value: details.target,
                 detail: "host programs cannot use the in-process SSH tunnel; connect directly, or run the program on the far host".to_owned(),
             });
@@ -428,6 +573,10 @@ async fn connection_env(call: &Call, sign_in: SignIn<'_>) -> Result<ConnectionEn
         (_, Some(endpoint)) => endpoint,
     };
     let connection = &settings.connection;
+    let is_connected_server = sign_in.is_at_the_connected_server();
+    let is_in_the_open = is_connected_server
+        && !details.is_tls_used
+        && crate::connect::refuses_clear_text(connection, &endpoint);
     let mut vars = Vec::new();
     match endpoint {
         Endpoint::Socket { directory, port } => {
@@ -437,10 +586,25 @@ async fn connection_env(call: &Call, sign_in: SignIn<'_>) -> Result<ConnectionEn
         Endpoint::Tcp { host, port } => {
             vars.push(("PGHOST".to_owned(), host));
             vars.push(("PGPORT".to_owned(), port.to_string()));
+            vars.extend(
+                host_address(connection, sign_in).map(|address| ("PGHOSTADDR".to_owned(), address)),
+            );
+            let sslmode = connection.sslmode.value;
+            let sslmode_of_the_program = if is_connected_server && details.is_tls_used {
+                sslmode.at_least_require()
+            } else {
+                sslmode
+            };
             vars.push((
                 "PGSSLMODE".to_owned(),
-                connection.sslmode.value.as_str().to_owned(),
+                sslmode_of_the_program.as_str().to_owned(),
             ));
+            if is_in_the_open {
+                vars.push((
+                    "PGREQUIREAUTH".to_owned(),
+                    NO_CLEAR_TEXT_PASSWORD.to_owned(),
+                ));
+            }
             vars.push((
                 "PGCHANNELBINDING".to_owned(),
                 connection.channel_binding.value.as_str().to_owned(),
@@ -457,7 +621,12 @@ async fn connection_env(call: &Call, sign_in: SignIn<'_>) -> Result<ConnectionEn
                 ("PGSSLKEY", &connection.sslkey),
             ] {
                 if let Some(path) = path {
-                    vars.push((key.to_owned(), path.value.display().to_string()));
+                    let place = if path.value == Path::new(PLATFORM_TRUST_STORE) {
+                        path.value.clone()
+                    } else {
+                        whole_path(&path.value)
+                    };
+                    vars.push((key.to_owned(), place.display().to_string()));
                 }
             }
         }
@@ -489,8 +658,12 @@ async fn connection_env(call: &Call, sign_in: SignIn<'_>) -> Result<ConnectionEn
             },
         )?;
         leftover_files::sweep_secrets(&settings.paths.data_dir);
+        let folder = match sign_in {
+            SignIn::At(_) => settings.paths.data_dir.as_path(),
+            SignIn::AnywhereFrom(folder) => folder,
+        };
         let file = private_file_in(
-            &settings.paths.data_dir,
+            folder,
             leftover_files::PASSWORD_PREFIX,
             &password_lines(
                 &sign_in_addresses(&vars, sign_in),
@@ -503,10 +676,39 @@ async fn connection_env(call: &Call, sign_in: SignIn<'_>) -> Result<ConnectionEn
     } else {
         vars.push(("PGPASSFILE".to_owned(), String::new()));
     }
+    let needs_a_refusal = is_in_the_open && passfile.is_some();
     Ok(ConnectionEnv {
         vars,
-        _passfile: passfile,
+        passfile,
+        needs_a_refusal,
     })
+}
+
+const FIRST_MAJOR_WITH_REQUIRE_AUTH: i32 = 16;
+
+fn sends_what_is_asked(needs_a_refusal: bool, client_major: Option<i32>) -> bool {
+    needs_a_refusal && client_major.is_none_or(|major| major < FIRST_MAJOR_WITH_REQUIRE_AUTH)
+}
+
+async fn environment_of(call: &Call, path: &Path, sign_in: SignIn<'_>) -> Result<ConnectionEnv> {
+    let environment = connection_env(call, sign_in).await?;
+    if !environment.needs_a_refusal {
+        return Ok(environment);
+    }
+    let version = ["--version".to_owned()];
+    let printed = capture_offline(path, &version, None, None, VERSION_LIMIT).await?;
+    let client_major = super::upgrade::major_of(&printed.stdout);
+    if sends_what_is_asked(environment.needs_a_refusal, client_major) {
+        return Err(Error::ConfigInvalid {
+            setting: "sslmode".to_owned(),
+            value: call.settings().connection.sslmode.value.to_string(),
+            detail: format!(
+                "the server offers no TLS, and {} is older than PostgreSQL 16, so it would send the password in clear text when the server asks for that; nothing ran. Turn TLS on at the server and set sslmode=require or verify-full, or name the programs of 16 or newer in `pg_bindir`",
+                program_name(path)
+            ),
+        });
+    }
+    Ok(environment)
 }
 
 fn restrict_mode(path: &Path, mode: u32) -> Result<()> {
@@ -527,7 +729,14 @@ fn restrict_mode(path: &Path, mode: u32) -> Result<()> {
 
 pub(crate) async fn output_dir(call: &Call) -> Result<PathBuf> {
     let identity = call.engine().server_identity().await;
-    output_dir_of(call.settings(), identity.as_deref())
+    output_dir_for(Arc::clone(call.settings()), identity).await
+}
+
+pub(crate) async fn output_dir_for(
+    settings: Arc<Settings>,
+    identity: Option<String>,
+) -> Result<PathBuf> {
+    super::off_the_runtime(move || output_dir_of(&settings, identity.as_deref())).await?
 }
 
 pub(crate) fn output_dir_of(settings: &Settings, identity: Option<&str>) -> Result<PathBuf> {
@@ -557,7 +766,8 @@ pub(crate) fn output_dir_of(settings: &Settings, identity: Option<&str>) -> Resu
             setting: "output_dir".to_owned(),
             value: path.display().to_string(),
             detail: format!(
-                "other users can write into the directory (mode {mode:o}); dumps go only into a directory that other users cannot change"
+                "other users can write into the directory (mode {mode:o}), and dumps go only into one that they cannot change; take that right away with `chmod go-w {}`, or choose another directory",
+                shell_word(&path.display().to_string())
             ),
         });
     }
@@ -805,6 +1015,16 @@ fn compress_spec(compression: &str) -> Result<Option<String>> {
     Ok(Some(spec.to_owned()))
 }
 
+fn refuse_a_packed_plain_dump(format: DumpFormat, compress: &str) -> Result<()> {
+    if format != DumpFormat::Plain || matches!(compress, "0" | "none") {
+        return Ok(());
+    }
+    Err(Error::ArgumentInvalid {
+        argument: "compress".to_owned(),
+        detail: "pg_restore cannot read a plain SQL dump that is compressed; use format custom, which is compressed by itself, or leave compress out".to_owned(),
+    })
+}
+
 fn plain_text(argument: &str, text: &str, max: usize) -> Result<Option<String>> {
     let text = text.trim();
     if text.is_empty() {
@@ -1047,14 +1267,41 @@ struct Supervised {
     has_lost_the_server: bool,
 }
 
-fn shown_line(raw_line: &[u8], is_withheld: bool) -> String {
-    if is_withheld {
-        "(withheld: masking rules are set, and a line of pg_restore can hold row values)".to_owned()
-    } else {
-        String::from_utf8_lossy(raw_line)
-            .trim_end_matches('\r')
-            .to_owned()
+const WITHHELD_LINE: &str = "(withheld: masking rules are set, and a line of pg_restore can hold row values; the operator reads it by running the command that `dry_run: true` shows)";
+
+fn known_cause(line: &str) -> Option<&'static str> {
+    let is_error = ["ERROR:", "FATAL:", "error:"]
+        .iter()
+        .any(|sign| line.contains(sign));
+    if !is_error {
+        return None;
     }
+    let is_missing = line.contains("does not exist");
+    Some(match line {
+        line if line.contains("server version: ") || line.contains("unsupported version (") => {
+            "incompatible server version: the program is older than the server or the file"
+        }
+        line if line.contains("No space left on device") => "No space left on device",
+        line if line.contains("permission denied") || line.contains("must be owner of") => {
+            "the role lacks a right on an object of the file"
+        }
+        line if line.contains("already exists") => "an object of the file already exists here",
+        line if is_missing && line.contains("role \"") => "a role \"...\" does not exist here",
+        line if is_missing && line.contains("schema \"") => "a schema \"...\" does not exist here",
+        _ if is_missing => "a name that the file uses does not exist here",
+        _ => return None,
+    })
+}
+
+fn shown_line(raw_line: &[u8], is_withheld: bool) -> String {
+    let line = String::from_utf8_lossy(raw_line);
+    if !is_withheld {
+        return line.trim_end_matches('\r').to_owned();
+    }
+    known_cause(&line).map_or_else(
+        || WITHHELD_LINE.to_owned(),
+        |cause| format!("ERROR: {cause} {WITHHELD_LINE}"),
+    )
 }
 
 async fn supervise_child(
@@ -1113,17 +1360,17 @@ async fn supervise_child(
                 });
             }
             () = call.cancel.cancelled() => {
-                let _ = child.kill().await;
+                tied_programs::stop(child, Reach::Program).await;
                 break Err(Error::SubprocessFailed {
                     program: program.to_owned(),
-                    status: "killed after the client cancelled the request".to_owned(),
+                    status: "a stop, because the client cancelled the request".to_owned(),
                 });
             }
             () = &mut deadline => {
-                let _ = child.kill().await;
+                tied_programs::stop(child, Reach::Program).await;
                 break Err(Error::SubprocessFailed {
                     program: program.to_owned(),
-                    status: format!("killed after {timeout_seconds} seconds"),
+                    status: format!("no code: {PROGRAM_TIMED_OUT}, {timeout_seconds} seconds"),
                 });
             }
         }
@@ -1174,7 +1421,7 @@ pub(crate) fn tail_error(program: &str, captured: &Captured) -> Error {
     let last = error_line(captured.stderr.lines());
     let status = match captured.exit_code {
         Some(code) => format!("code {code}"),
-        None if captured.timed_out => "a timeout, so it was stopped".to_owned(),
+        None if captured.timed_out => format!("no code: {PROGRAM_TIMED_OUT}"),
         None => "a signal".to_owned(),
     };
     Error::SubprocessFailed {
@@ -1293,7 +1540,7 @@ async fn run_program(call: &Call, job: Job) -> Outcome {
     facts.decision = Some(decision);
     let is_output_withheld =
         job.effect != DatabaseEffect::None && super::masking::may_hide_something(call);
-    let env = connection_env(call, SignIn::At(&[]))
+    let env = environment_of(call, &path, SignIn::At(&[]))
         .await
         .map_err(|error| ToolFailure::from(error).with_facts(facts.clone()))?;
     let command = configured_command(&path, &job, &env);
@@ -1504,6 +1751,8 @@ pub struct DumpArgs {
     pub dry_run: bool,
 }
 
+const CLUSTER_DUMP: &str = "dump of the roles and tablespaces";
+
 async fn file_report(call: &Call, outcome: &Outcome, what: &str, name: &str) -> AddedReport {
     let written = match outcome {
         Ok(super::Reply::Output(output)) => output
@@ -1530,6 +1779,8 @@ async fn file_report(call: &Call, outcome: &Outcome, what: &str, name: &str) -> 
             json!({"file": name, "new_database": "NEW_DATABASE", "dry_run": true}),
             "bring it back into a new database of its own",
         )
+    } else if what == CLUSTER_DUMP {
+        None
     } else {
         next_call(
             call,
@@ -1538,7 +1789,7 @@ async fn file_report(call: &Call, outcome: &Outcome, what: &str, name: &str) -> 
             "prove that the archive can be read",
         )
     };
-    AddedReport::new(
+    let added_report = AddedReport::new(
         format!("wrote a {what} to {}", path.display()),
         change::known_check(
             bytes > 0,
@@ -1549,7 +1800,19 @@ async fn file_report(call: &Call, outcome: &Outcome, what: &str, name: &str) -> 
             path.display()
         )),
     )
-    .next(next)
+    .next(next);
+    if what == CLUSTER_DUMP {
+        added_report.note(way_back_of_a_cluster_dump(&path))
+    } else {
+        added_report
+    }
+}
+
+fn way_back_of_a_cluster_dump(path: &Path) -> String {
+    format!(
+        "the file is SQL for a whole server and holds no database: a superuser loads it on the new server with `psql -f {} postgres`, where an error that a role already exists is normal; load it before the dumps of the databases, whose objects belong to these roles",
+        shell_word(&path.display().to_string())
+    )
 }
 
 const LISTED_SCHEMAS: usize = 10;
@@ -1694,6 +1957,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
             arguments.push("--no-privileges".to_owned());
         }
         if let Some(compress) = compress_spec(&args.compress)? {
+            refuse_a_packed_plain_dump(format, &compress)?;
             arguments.push(format!("--compress={compress}"));
         }
         if let Some(jobs) = parse_integer("jobs", &args.jobs)? {
@@ -1743,6 +2007,7 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         )
         .await;
         drop(in_use);
+        let mut unnoted = None;
         if outcome.is_ok() && !args.dry_run {
             let table_count = table_count_of(&call, &written, format == DumpFormat::Plain).await;
             scope.forget_a_server_that_changed(&call).await;
@@ -1758,6 +2023,10 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
             };
             if let Err(error) = backup_contents::write(&written, &contents) {
                 tracing::warn!(%error, "what a dump holds could not be noted");
+                unnoted = Some(format!(
+                    "the dump is written, and what it holds could not be noted beside it ({}: {error}), so the backup policy may not count it; free space in that folder or make it writable, then write the dump again under another name",
+                    directory.display()
+                ));
             }
         }
         let what = if format == DumpFormat::Plain {
@@ -1765,7 +2034,8 @@ pub fn dump(call: Call, args: DumpArgs) -> BoxFuture<'static, Outcome> {
         } else {
             "dump"
         };
-        let added_report = file_report(&call, &outcome, what, &name).await;
+        let mut added_report = file_report(&call, &outcome, what, &name).await;
+        added_report.notes.extend(unnoted);
         change::add_report(&call, outcome, "", added_report).await
     })
 }
@@ -1838,8 +2108,7 @@ pub fn dumpall_globals(call: Call, args: DumpallArgs) -> BoxFuture<'static, Outc
         )
         .await;
         drop(in_use);
-        let added_report =
-            file_report(&call, &outcome, "dump of the roles and tablespaces", &name).await;
+        let added_report = file_report(&call, &outcome, CLUSTER_DUMP, &name).await;
         change::add_report(&call, outcome, "", added_report).await
     })
 }
@@ -1926,31 +2195,102 @@ fn refuse_approvals_restore(tables: &[String], mode: Mode) -> Result<()> {
     })
 }
 
+fn listing_failure(captured: &Captured) -> Error {
+    let program = "pg_restore --list";
+    let status = if captured.timed_out {
+        format!(
+            "no code: reading what the archive holds took longer than {} seconds, so the disk of the backup is too slow",
+            LISTING_TIMEOUT.as_secs()
+        )
+    } else if captured.exit_code == Some(0) {
+        format!(
+            "code 0: the archive holds more objects than OwnPG reads, whose list is over {} MB; run pg_restore by hand for it",
+            LISTING_BYTE_CAP >> 20
+        )
+    } else {
+        match tail_error(program, captured) {
+            Error::SubprocessFailed { status, .. } => status,
+            other => other.to_string(),
+        }
+    };
+    Error::SubprocessFailed {
+        program: program.to_owned(),
+        status: format!("{status}; nothing was restored"),
+    }
+}
+
 pub(super) async fn archive_listing(call: &Call, archive: &Path) -> Result<String> {
+    if archive_kind(archive)? == ArchiveKind::Plain {
+        return Err(Error::ArgumentInvalid {
+            argument: "file".to_owned(),
+            detail: "this is a plain SQL dump, which holds no list of its contents; pg_restore with `new_database` proves it, because it restores the whole file into a database of its own".to_owned(),
+        });
+    }
+    let program =
+        find_program(call.settings(), "pg_restore").ok_or_else(|| Error::HostBinaryMissing {
+            name: "pg_restore".to_owned(),
+        })?;
     let arguments = [
         "--list".to_owned(),
         "--".to_owned(),
         archive.display().to_string(),
     ];
-    let captured = capture_program(call, "pg_restore", &arguments, LISTING_TIMEOUT).await?;
-    if captured.exit_code == Some(0) && captured.stdout.len() < CAPTURE_BYTE_CAP {
+    let captured = capture_list(call, &program, &arguments).await?;
+    if captured.exit_code == Some(0) && captured.stdout.len() < LISTING_BYTE_CAP {
         return Ok(captured.stdout);
     }
-    Err(Error::SubprocessFailed {
-        program: "pg_restore --list".to_owned(),
-        status: "no complete list of what the archive holds, so nothing was restored".to_owned(),
-    })
+    Err(listing_failure(&captured))
 }
 
 const ARCHIVE_PEEK: u64 = 4_096;
 const ARCHIVE_START: &[u8] = b"PGDMP";
 const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
+const CLUSTER_DUMP_HEADER: &[u8] = b"PostgreSQL database cluster dump";
+const PACKED_STARTS: [(&[u8], &str); 3] = [
+    (b"\x1f\x8b", "gunzip -c"),
+    (b"\x04\x22\x4d\x18", "lz4 -d -c"),
+    (b"\x28\xb5\x2f\xfd", "zstd -q -d -c"),
+];
 const COUNTED_TABLES_CAP: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
     Listed,
     Plain,
+}
+
+fn refuse_a_packed_file(path: &Path, first_bytes: &[u8]) -> Result<()> {
+    let Some((_, unpack)) = PACKED_STARTS
+        .iter()
+        .find(|(start, _)| first_bytes.starts_with(start))
+    else {
+        return Ok(());
+    };
+    let shown = |path: &Path| shell_word(&path.display().to_string());
+    Err(Error::ArgumentInvalid {
+        argument: "file".to_owned(),
+        detail: format!(
+            "the file is compressed as a whole, which pg_restore and psql do not read; unpack it first with `{unpack} {} > {}`, then name the new file",
+            shown(path),
+            shown(&path.with_extension("unpacked.sql"))
+        ),
+    })
+}
+
+fn refuse_a_cluster_dump(path: &Path, first_bytes: &[u8]) -> Result<()> {
+    let is_cluster_dump = first_bytes
+        .windows(CLUSTER_DUMP_HEADER.len())
+        .any(|part| part == CLUSTER_DUMP_HEADER);
+    if !is_cluster_dump {
+        return Ok(());
+    }
+    Err(Error::ArgumentInvalid {
+        argument: "file".to_owned(),
+        detail: format!(
+            "this is no dump of one database: {}",
+            way_back_of_a_cluster_dump(path)
+        ),
+    })
 }
 
 fn archive_kind(path: &Path) -> Result<ArchiveKind> {
@@ -1965,6 +2305,8 @@ fn archive_kind(path: &Path) -> Result<ArchiveKind> {
             path: path.to_path_buf(),
             source,
         })?;
+    refuse_a_packed_file(path, &first_bytes)?;
+    refuse_a_cluster_dump(path, &first_bytes)?;
     let is_archive = first_bytes.starts_with(ARCHIVE_START)
         || first_bytes.get(257..262) == Some(b"ustar")
         || first_bytes.starts_with(b"toc.dat");
@@ -2121,7 +2463,7 @@ fn approvals_left_out_note() -> String {
 }
 
 async fn drop_restored_approvals(call: &Call, name: &str) -> Result<bool> {
-    let target_call = super::new_database::call_in_database(call, name).await?;
+    let target_call = new_database::call_in_database(call, name).await?;
     let rows = target_call
         .engine()
         .catalog_rows(
@@ -2182,6 +2524,12 @@ impl PrivateFile {
     pub(crate) fn path(&self) -> &Path {
         self.file.path()
     }
+
+    fn stay(self) {
+        if let Err(error) = self.file.keep() {
+            tracing::warn!(%error, "the password file of a program that goes on was removed");
+        }
+    }
 }
 
 fn private_file_in(directory: &Path, prefix: &str, text: &str) -> Result<PrivateFile> {
@@ -2216,7 +2564,7 @@ async fn archive_path(call: &Call, args: &RestoreArgs) -> Result<(PathBuf, Optio
         crate::render::validate_identifier("from_database", from)?;
         call.settings().for_database(from)?
     };
-    let own = output_dir_of(&settings, identity.as_deref())?;
+    let own = output_dir_for(Arc::new(settings.clone()), identity).await?;
     let name = output_name("file", &args.file)?;
     let path = super::backup_place::find_input(&settings, &own, "file", &name)?;
     let note = super::backup_place::note_of_another_server(&settings, &own, &path);
@@ -2258,18 +2606,152 @@ async fn check_plain(
     super::off_the_runtime(move || check_plain_file(&path, approvals, mode)).await?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restored<'a> {
+    IntoNew,
+    WholeFile,
+    OneSchema(&'a str),
+}
+
+impl Restored<'_> {
+    fn sentence(self, database: &str) -> String {
+        match self {
+            Self::IntoNew => format!("restored the archive into the new database `{database}`"),
+            Self::WholeFile => format!("restored the file into the database `{database}`"),
+            Self::OneSchema(schema) => format!(
+                "restored the schema `{schema}` of the archive into the database `{database}`"
+            ),
+        }
+    }
+}
+
+fn schemas_left_in_the_archive(listing: &str, schema: &str) -> Vec<String> {
+    listed_tables(listing)
+        .into_iter()
+        .map(|(held, _)| held)
+        .filter(|held| held != schema)
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect()
+}
+
+fn holds_something_of(listing: &str, schema: &str) -> bool {
+    listed_tables(listing)
+        .iter()
+        .any(|(held, _)| held == schema)
+        || listing
+            .lines()
+            .filter(|line| !line.starts_with(';'))
+            .filter_map(|line| line.split_once(';'))
+            .any(|(_, entry)| {
+                entry
+                    .split_whitespace()
+                    .skip(2)
+                    .find(|word| !word.bytes().all(|byte| byte.is_ascii_uppercase()))
+                    == Some(schema)
+            })
+}
+
+fn shown_schemas(schemas: &[String]) -> String {
+    let listed: Vec<String> = schemas
+        .iter()
+        .take(LISTED_SCHEMAS)
+        .map(|schema| format!("`{schema}`"))
+        .collect();
+    match schemas.len().saturating_sub(LISTED_SCHEMAS) {
+        0 => listed.join(", "),
+        more => format!("{} and {more} more", listed.join(", ")),
+    }
+}
+
+fn way_to_the_other_schemas(is_limited: bool) -> &'static str {
+    if is_limited {
+        "the operator limited this server to that schema, so the others come back only through a server without that limit"
+    } else {
+        "send one call per schema with `schema`, which has to exist, or bring the whole archive into a database of its own with `new_database`"
+    }
+}
+
+fn whole_archive_call(call: &Call, args: &RestoreArgs, name: &str) -> Option<change::TypedCall> {
+    let mut arguments = json!({"file": args.file, "new_database": name});
+    if let Some(fields) = arguments.as_object_mut() {
+        if !args.from_database.trim().is_empty() {
+            fields.insert("from_database".to_owned(), json!(args.from_database));
+        }
+        let reach = call.settings().reach();
+        if reach.is_limit {
+            fields.insert("schemas".to_owned(), json!([reach.schema]));
+        }
+    }
+    next_call(
+        call,
+        tool_specs::PG_RESTORE.name,
+        arguments,
+        "makes the database and brings the archive back into it",
+    )
+}
+
+fn as_values(call: Option<change::TypedCall>) -> Vec<serde_json::Value> {
+    call.and_then(|typed| serde_json::to_value(typed).ok())
+        .into_iter()
+        .collect()
+}
+
+fn others_in_the_archive(
+    call: &Call,
+    args: &RestoreArgs,
+    listing: &str,
+) -> std::result::Result<Vec<String>, ToolFailure> {
+    let schema = &call.settings().schema.value;
+    let others = schemas_left_in_the_archive(listing, schema);
+    if others.is_empty() || holds_something_of(listing, schema) {
+        return Ok(others);
+    }
+    let is_limited = call.settings().reach().is_limit;
+    let whole = whole_archive_call(call, args, "NEW_DATABASE").filter(|_| !is_limited);
+    Err(ToolFailure::from(Error::ArgumentInvalid {
+        argument: "file".to_owned(),
+        detail: format!(
+            "the archive holds nothing of the schema `{schema}`, and this call restores only that one; its tables are in {}: {}",
+            shown_schemas(&others),
+            way_to_the_other_schemas(is_limited)
+        ),
+    })
+    .with_next_calls(as_values(whole)))
+}
+
+fn gone_database(call: &Call, args: &RestoreArgs) -> ToolFailure {
+    let database = call.settings().database.value.clone();
+    let whole = whole_archive_call(call, args, &database);
+    ToolFailure::from(Error::DatabaseNotCreated {
+        database: database.clone(),
+    })
+    .with_note(format!(
+        "To bring a backup back, make no empty database first: pg_restore with `new_database`: `{database}` makes it and restores the whole archive."
+    ))
+    .with_next_calls(as_values(whole))
+}
+
+async fn beside_a_gone_database(call: &Call) -> Call {
+    let mut other_call = call.clone();
+    if call.engine().is_absent() {
+        other_call.context.engine = call.context.databases.for_the_server().await;
+    }
+    other_call
+}
+
 async fn restore_report(
     call: &Call,
     name: &str,
     tables: &[(String, String)],
-    is_new: bool,
+    restored: Restored<'_>,
 ) -> AddedReport {
     let pairs: Vec<String> = tables
         .iter()
         .take(COUNTED_TABLES_CAP)
         .map(|(schema, table)| format!("({}, {})", quote_literal(schema), quote_literal(table)))
         .collect();
-    let check = match super::new_database::call_in_database(call, name).await {
+    let check = match new_database::call_in_database(call, name).await {
         Err(error) => {
             change::known_check(false, format!("the database could not be opened: {error}"))
         }
@@ -2308,7 +2790,7 @@ async fn restore_report(
             }
         }
     };
-    let undo = if is_new {
+    let undo = if restored == Restored::IntoNew {
         change::undo_with(
             next_call(
                 call,
@@ -2323,17 +2805,12 @@ async fn restore_report(
             "nothing brings back what the restore replaced; restored tables can be dropped with pg_table",
         )
     };
-    let changed = if is_new {
-        format!("restored the archive into the new database `{name}`")
-    } else {
-        format!("restored the archive into the database `{name}`")
-    };
     let first_schema = tables.first().map(|(schema, _)| schema.clone());
     let mut describe_fields = json!({"database": name});
     if let (Some(fields), Some(schema)) = (describe_fields.as_object_mut(), first_schema) {
         fields.insert("schema".to_owned(), json!(schema));
     }
-    let added_report = AddedReport::new(changed, check, undo).next(next_call(
+    let added_report = AddedReport::new(restored.sentence(name), check, undo).next(next_call(
         call,
         tool_specs::PG_LIST_OBJECTS.name,
         describe_fields,
@@ -2492,8 +2969,7 @@ async fn new_restore(
             "left out the publications, because they belong to the whole database".to_owned(),
         );
     }
-    let listing = if creates_public_schema(&listing)
-        && !super::new_database::may_drop_public(call).await?
+    let listing = if creates_public_schema(&listing) && !new_database::may_drop_public(call).await?
     {
         left_out.push(
             "left out the comment and the rights of the schema public, because before PostgreSQL 15 it belongs to the superuser in each new database".to_owned(),
@@ -2529,10 +3005,10 @@ async fn create_restore_target(
     schemas: &[String],
     restore_plan: &NewRestore,
 ) -> std::result::Result<(), ToolFailure> {
-    super::new_database::create(call, create_sql).await?;
+    new_database::create(call, create_sql).await?;
     if restore_plan.creates_public_schema
         && schemas.is_empty()
-        && let Err(error) = super::new_database::drop_public(call, name).await
+        && let Err(error) = new_database::drop_public(call, name).await
     {
         let mut failure = ToolFailure::from(error);
         if call.engine().features().major() < 15 {
@@ -2540,30 +3016,35 @@ async fn create_restore_target(
                 "Before PostgreSQL 15 the schema public of a new database belongs to the superuser. A dump in the custom format goes in without it, also with this role.",
             );
         }
-        return Err(super::new_database::drop_after_failure(call, name, failure).await);
+        return Err(new_database::drop_after_failure(call, name, failure).await);
     }
     let missing_schemas = restore_plan
         .missing_schemas
         .iter()
         .filter(|schema| !schemas.contains(schema));
     for schema in schemas.iter().chain(missing_schemas) {
-        let made = match super::new_database::call_in_database(call, name).await {
-            Ok(target_call) => {
-                super::new_database::create_missing_schema(&target_call, schema).await
-            }
+        let made = match new_database::call_in_database(call, name).await {
+            Ok(target_call) => new_database::create_missing_schema(&target_call, schema).await,
             Err(error) => Err(error.into()),
         };
         if let Err(failure) = made {
-            return Err(super::new_database::drop_after_failure(call, name, failure).await);
+            return Err(new_database::drop_after_failure(call, name, failure).await);
         }
     }
     call.context.databases.release(name).await;
     Ok(())
 }
 
+fn way_to_an_extension(name: &str, from: &str) -> String {
+    format!(
+        "make the database `{name}` with pg_database, add the extension with pg_extension and `database`: `{name}`, make each schema of the archive with pg_schema, and call pg_restore for each one with `database`: `{name}`, `from_database`: `{from}`, and `schema`, without new_database."
+    )
+}
+
 async fn restore_into_new(
     call: &Call,
     args: &RestoreArgs,
+    source: &str,
     path: PathBuf,
     place_note: Option<String>,
 ) -> Outcome {
@@ -2576,23 +3057,33 @@ async fn restore_into_new(
         }
         .into());
     }
-    if super::new_database::exists(call, name).await? {
+    let from = match args.from_database.trim() {
+        "" => source,
+        given => given,
+    };
+    if new_database::exists(call, name).await? {
         return Err(Error::ArgumentInvalid {
             argument: "new_database".to_owned(),
             detail: format!(
-                "the database `{name}` exists already; choose a new name, or restore into it with database: `{name}`"
+                "the database `{name}` exists already; choose a new name, or restore into it, one schema per call, with `database`: `{name}`, `from_database`: `{from}`, and `schema`"
             ),
         }
         .into());
     }
     let parts = parts_to_restore(call, args)?;
-    let source = call.settings().database.value.clone();
-    let create_sql = super::new_database::create_like_sql(call, &source, name).await?;
+    let LikeAnother {
+        sql: create_sql,
+        is_source_gone,
+    } = new_database::create_like_sql(call, source, name).await?;
     let restore_plan = new_restore(call, args, name, &path, &parts).await?;
     program_in(call.settings(), None, restore_plan.program)?;
-    let mut notes = vec![format!(
-        "the new database has the encoding and the locale of `{source}`"
-    )];
+    let mut notes = vec![if is_source_gone {
+        format!(
+            "the database `{source}` is gone, so the new database has the encoding and the locale of template0, the default of this server"
+        )
+    } else {
+        format!("the new database has the encoding and the locale of `{source}`")
+    }];
     notes.extend(place_note);
     notes.extend(restore_plan.left_out.iter().cloned());
     if !args.dry_run {
@@ -2627,33 +3118,32 @@ async fn restore_into_new(
             let has_dropped = match drop_restored_approvals(call, name).await {
                 Ok(has_dropped) => has_dropped,
                 Err(error) => {
-                    return Err(
-                        super::new_database::drop_after_failure(call, name, error.into()).await,
-                    );
+                    return Err(new_database::drop_after_failure(call, name, error.into()).await);
                 }
             };
-            let mut added_report = restore_report(call, name, &restore_plan.expected_tables, true)
-                .await
-                .ran(&create_sql);
+            let mut added_report =
+                restore_report(call, name, &restore_plan.expected_tables, Restored::IntoNew)
+                    .await
+                    .ran(&create_sql);
             if has_dropped {
                 added_report.notes.push(approvals_left_out_note());
             }
             change::add_report(call, Ok(done), "", added_report).await
         }
         Err(failure) => {
-            let is_lacking = restore_plan.may_lack_extensions
-                && failure.error().to_string().contains("does not exist");
-            let failure = super::new_database::drop_after_failure(call, name, failure).await;
-            Err(if is_lacking {
-                failure.with_note(LACKS_AN_EXTENSION)
-            } else {
-                failure
+            let note = new_database::missing_extension_note(
+                &failure.error().to_string(),
+                &way_to_an_extension(name, from),
+            )
+            .filter(|_| restore_plan.may_lack_extensions);
+            let failure = new_database::drop_after_failure(call, name, failure).await;
+            Err(match note {
+                Some(note) => failure.with_note(note),
+                None => failure,
             })
         }
     }
 }
-
-const LACKS_AN_EXTENSION: &str = "The archive holds no extension, as every dump of one schema or of single tables. When the missing name comes from one, make the database with pg_database, add the extension with pg_extension, and call pg_restore with `database` and without new_database.";
 
 pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
@@ -2687,7 +3177,12 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             !single_transaction && args.exit_on_error.as_bool().unwrap_or(true);
         let (existing, place_note) = archive_path(&call, &args).await?;
         if !args.new_database.trim().is_empty() {
-            return restore_into_new(&call, &args, existing, place_note).await;
+            let source = call.settings().database.value.clone();
+            let server_call = beside_a_gone_database(&call).await;
+            return restore_into_new(&server_call, &args, &source, existing, place_note).await;
+        }
+        if call.engine().is_absent() {
+            return Err(gone_database(&call, &args));
         }
         if !args.schemas.is_empty() {
             return Err(Error::ArgumentInvalid {
@@ -2725,7 +3220,7 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             if !change::is_done(&outcome) {
                 return outcome;
             }
-            let added_report = restore_report(&call, &database, &[], false).await;
+            let added_report = restore_report(&call, &database, &[], Restored::WholeFile).await;
             return change::add_report(&call, outcome, "", added_report).await;
         }
         let mut arguments = vec![
@@ -2753,8 +3248,17 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
         } else {
             String::new()
         };
+        let others = others_in_the_archive(&call, &args, &listing)?;
         let (listing, has_approvals) = listing_without_approvals(&listing);
         let mut notes: Vec<String> = place_note.into_iter().collect();
+        if !others.is_empty() {
+            notes.push(format!(
+                "only the schema `{}` of the archive comes back here; the archive also holds tables of {}: {}",
+                settings.schema.value,
+                shown_schemas(&others),
+                way_to_the_other_schemas(settings.reach().is_limit)
+            ));
+        }
         let mut list_file = None;
         if has_approvals {
             let file = private_file(&call, leftover_files::RESTORE_PREFIX, &listing)?;
@@ -2832,7 +3336,11 @@ pub fn restore(call: Call, args: RestoreArgs) -> BoxFuture<'static, Outcome> {
             return outcome;
         }
         let database = settings.database.value.clone();
-        let added_report = restore_report(&call, &database, &expected_tables, false).await;
+        let restored = Restored::OneSchema(&settings.schema.value);
+        let mut added_report = restore_report(&call, &database, &expected_tables, restored).await;
+        if !others.is_empty() && !settings.reach().is_limit {
+            added_report = added_report.next(whole_archive_call(&call, &args, "NEW_DATABASE"));
+        }
         change::add_report(&call, outcome, "", added_report).await
     })
 }
@@ -2901,10 +3409,25 @@ pub struct BasebackupArgs {
     pub dry_run: bool,
 }
 
+fn note_of_missing_wal(archive_mode: Option<&str>) -> Result<String> {
+    if archive_mode == Some("off") {
+        return Err(Error::ArgumentInvalid {
+            argument: "wal_method".to_owned(),
+            detail: "this server does not archive its WAL, so a backup without WAL could never start; use stream, or set archive_mode and archive_command first".to_owned(),
+        });
+    }
+    Ok("the backup holds no WAL, so it starts only together with the archived WAL files from its start to its end; keep them as long as the backup".to_owned())
+}
+
 pub fn basebackup(call: Call, args: BasebackupArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let mut notes = super::masking::file_notes(&call);
         notes.push(args.checkpoint.note().to_owned());
+        if args.wal_method == WalMethod::None {
+            let sql = "SELECT pg_catalog.current_setting('archive_mode')";
+            let archive_mode = change::fetch_text(&call, sql, "").await?;
+            notes.push(note_of_missing_wal(archive_mode.as_deref())?);
+        }
         let directory = output_dir(&call).await?;
         let name = output_name("directory", &args.directory)?;
         let mut arguments = vec![
@@ -3022,6 +3545,11 @@ pub struct UpgradeCheckArgs {
     #[schemars(description = "Port for the new cluster as text; empty keeps the default.")]
     pub new_port: String,
     #[serde(default)]
+    #[schemars(
+        description = "The first superuser of both clusters; empty takes the one of the connected server."
+    )]
+    pub user: String,
+    #[serde(default)]
     pub method: TransferMethod,
     #[serde(default)]
     #[schemars(description = "Parallel jobs as text; empty keeps one.")]
@@ -3087,7 +3615,7 @@ pub(super) fn upgrade_arguments(
 pub(super) fn short_socket_folder() -> Result<tempfile::TempDir> {
     let system_temp_folder = std::env::temp_dir();
     tempfile::Builder::new()
-        .prefix("ownpg-")
+        .prefix(leftover_files::SOCKET_PREFIX)
         .tempdir_in(&system_temp_folder)
         .map_err(|source| Error::ConfigUnwritable {
             path: system_temp_folder,
@@ -3095,10 +3623,43 @@ pub(super) fn short_socket_folder() -> Result<tempfile::TempDir> {
         })
 }
 
+async fn user_of_the_upgrade(call: &Call, given: &str) -> Result<String> {
+    let given = given.trim();
+    if !given.is_empty() {
+        crate::render::validate_identifier("user", given)?;
+        return Ok(given.to_owned());
+    }
+    let sql = "SELECT r.rolname::text FROM pg_catalog.pg_roles r WHERE r.oid = 10";
+    Ok(match change::fetch_text(call, sql, "").await {
+        Ok(Some(install_user)) => install_user,
+        Ok(None) => call.engine().details().user,
+        Err(error) => {
+            tracing::debug!(%error, "the first superuser could not be read");
+            call.engine().details().user
+        }
+    })
+}
+
 pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = output_dir(&call).await?;
-        let user = call.engine().details().user;
+        let user = user_of_the_upgrade(&call, &args.user).await?;
+        let new_bindir = program_in(
+            call.settings(),
+            Some(Path::new(args.new_bindir.trim())).filter(|folder| !folder.as_os_str().is_empty()),
+            "pg_upgrade",
+        )
+        .ok()
+        .and_then(|path| path.parent().map(|folder| folder.display().to_string()))
+        .unwrap_or_default();
+        let stopped_clusters: Vec<(PathBuf, &str)> = [
+            (args.old_datadir.trim(), args.old_bindir.trim()),
+            (args.new_datadir.trim(), new_bindir.as_str()),
+        ]
+        .into_iter()
+        .map(|(folder, bindir)| (PathBuf::from(folder), bindir))
+        .filter(|(folder, _)| !has_running_server(folder))
+        .collect();
         let bindir = Some(PathBuf::from(args.new_bindir.trim()))
             .filter(|folder| !folder.as_os_str().is_empty());
         let mut arguments = vec!["--check".to_owned()];
@@ -3135,7 +3696,18 @@ pub fn upgrade_check(call: Call, args: UpgradeCheckArgs) -> BoxFuture<'static, O
                 effect: DatabaseEffect::None,
             },
         )
-        .await;
+        .await
+        .map_err(|failure| {
+            let left_running = servers_still_running(
+                stopped_clusters
+                    .iter()
+                    .map(|(folder, bindir)| (folder.as_path(), *bindir)),
+            );
+            match left_running {
+                Some(note) => failure.with_note(note),
+                None => failure,
+            }
+        });
         drop(sockets);
         let added_report = AddedReport::new(
             "checked the two clusters; nothing was changed",
@@ -3312,13 +3884,10 @@ mod tests {
         ));
         let unknown = unknown_outcome(&Error::SubprocessFailed {
             program: "pg_restore".to_owned(),
-            status: "killed after 1 seconds".to_owned(),
+            status: PROGRAM_TIMED_OUT.to_owned(),
         });
         assert!(unknown.leaves_outcome_unknown());
-        assert!(
-            unknown.to_string().contains("killed after 1 seconds"),
-            "{unknown}"
-        );
+        assert!(unknown.to_string().contains(PROGRAM_TIMED_OUT), "{unknown}");
     }
 
     #[test]
@@ -3353,7 +3922,11 @@ mod tests {
             "/run/pg:5433:*:ann:p\\:w\nlocalhost:5433:*:ann:p\\:w\n"
         );
         assert_eq!(
-            password_lines(&sign_in_addresses(&vars, SignIn::Anywhere), "ann", "x"),
+            password_lines(
+                &sign_in_addresses(&vars, SignIn::AnywhereFrom(Path::new("/w"))),
+                "ann",
+                "x"
+            ),
             "*:*:*:ann:x\n"
         );
     }
@@ -3422,6 +3995,44 @@ mod tests {
         let line = "CONTEXT: COPY users, line 1: \"1 alice@example.com\"";
         assert!(!shown_line(line.as_bytes(), true).contains("alice"));
         assert_eq!(shown_line(line.as_bytes(), false), line);
+        for (raw, part, remedy) in [
+            (
+                "pg_restore: error: could not execute query: ERROR:  role \"alice\" does not exist",
+                "does not exist",
+                "pg_role",
+            ),
+            (
+                "pg_restore: error: could not execute query: ERROR:  schema \"alice\" does not exist",
+                "does not exist",
+                "pg_schema",
+            ),
+            (
+                "pg_restore: error: could not execute query: ERROR:  relation \"alice\" already exists",
+                "already exists",
+                "`new_database`",
+            ),
+            (
+                "pg_restore: error: unsupported version (1.16) in file header of alice",
+                "incompatible server version",
+                "pg_bindir",
+            ),
+            (
+                "pg_restore: error: could not write alice: No space left on device",
+                "No space left",
+                "Free space",
+            ),
+        ] {
+            let shown = shown_line(raw.as_bytes(), true);
+            assert!(!shown.contains("alice") && shown.contains(part), "{shown}");
+            let error = Error::SubprocessFailed {
+                program: "pg_restore".to_owned(),
+                status: format!("code 1: {shown}"),
+            };
+            assert!(error.remedy().contains(remedy), "{}", error.remedy());
+        }
+        let unknown = shown_line(b"ERROR:  duplicate key alice", true);
+        assert_eq!(unknown, WITHHELD_LINE);
+        assert!(unknown.contains("dry_run"));
         assert_eq!(shown_line(b"a \xff b\r", false), "a \u{fffd} b");
     }
 
@@ -3444,21 +4055,17 @@ mod tests {
         assert_eq!(pgpass_escape("a:b\\c"), "a\\:b\\\\c");
     }
 
-    #[test]
-    fn a_missing_program_is_reported_without_a_path() {
-        let directory = tempfile::tempdir().unwrap();
-        let env = crate::config::Environment::new(
-            std::collections::BTreeMap::from([("OWNPG_DATABASE".to_owned(), "app".to_owned())]),
-            Some(directory.path().to_path_buf()),
-            None,
-        );
-        let paths = crate::config::AppPaths::from_base(
-            directory.path().join("c"),
-            directory.path().join("d"),
-        );
-        let (settings, _) = crate::config::resolve(
+    fn settings_in(folder: &Path, variables: &[(&str, &str)]) -> Settings {
+        let variables = variables
+            .iter()
+            .chain(&[("OWNPG_DATABASE", "app")])
+            .map(|(name, given)| ((*name).to_owned(), (*given).to_owned()))
+            .collect();
+        let env = crate::config::Environment::new(variables, Some(folder.to_path_buf()), None);
+        let paths = crate::config::AppPaths::from_base(folder.join("c"), folder.join("d"));
+        crate::config::resolve(
             crate::config::FlagLayer {
-                pg_bindir: Some(directory.path().to_path_buf()),
+                pg_bindir: Some(folder.to_path_buf()),
                 ..crate::config::FlagLayer::default()
             },
             crate::config::Sources {
@@ -3467,7 +4074,203 @@ mod tests {
                 keychain: None,
             },
         )
-        .unwrap();
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn a_missing_program_is_reported_without_a_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = settings_in(directory.path(), &[]);
         assert!(find_program(&settings, "pg_dump").is_none());
+    }
+
+    #[test]
+    fn a_program_reaches_the_same_address_as_the_server() {
+        let directory = tempfile::tempdir().unwrap();
+        let address = |variables: &[(&str, &str)], changed: &[(&str, String)]| {
+            let settings = settings_in(directory.path(), variables);
+            host_address(&settings.connection, SignIn::At(changed))
+        };
+        let both = [("PGHOST", "db.example.com"), ("PGHOSTADDR", "192.0.2.7")];
+        assert_eq!(address(&both, &[]).as_deref(), Some("192.0.2.7"));
+        let other_port = [("PGPORT", "5444".to_owned())];
+        assert_eq!(address(&both, &other_port).as_deref(), Some("192.0.2.7"));
+        let other_host = [("PGHOST", "/run/new".to_owned())];
+        assert_eq!(address(&both, &other_host), None);
+        assert_eq!(address(&[("PGHOST", "db.example.com")], &[]), None);
+        assert_eq!(address(&[("PGHOSTADDR", "192.0.2.7")], &[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_starts_in_a_folder_that_is_there() {
+        let command = base_command(Path::new("/opt/pg/bin/pg_dump"));
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(Path::new("/opt/pg/bin"))
+        );
+        assert!(whole_path(Path::new("root.crt")).is_absolute());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_must_not_stop_outlives_the_call_that_started_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let sockets = tempfile::tempdir().unwrap();
+        let socket_place = sockets.path().to_path_buf();
+        let password =
+            private_file_in(folder.path(), leftover_files::PASSWORD_PREFIX, "x").unwrap();
+        let password_place = password.path().to_path_buf();
+        let script = "echo first; sleep 1; echo second; echo third >&2";
+        let command = detached_command(
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), script.to_owned()],
+            folder.path(),
+        )
+        .unwrap();
+        let child = tied_programs::start("sh", command).await.unwrap();
+        let kept = KeptForTheProgram {
+            login: Some(ConnectionEnv {
+                needs_a_refusal: false,
+                vars: Vec::new(),
+                passfile: Some(password),
+            }),
+            socket_folder: Some(sockets),
+            noted: None,
+            is_running: true,
+        };
+        drop(child);
+        drop(kept);
+        assert!(socket_place.is_dir() && password_place.is_file());
+        let output = folder.path().join(leftover_files::UPGRADE_OUTPUT);
+        assert!(std::fs::File::open(&output).unwrap().try_lock().is_err());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(end_of_the_file(&output), "first\nsecond\n");
+        assert_eq!(
+            end_of_the_file(&folder.path().join(leftover_files::UPGRADE_ERRORS)),
+            "third\n"
+        );
+        assert!(std::fs::File::open(&output).unwrap().try_lock().is_ok());
+        std::fs::remove_dir(&socket_place).unwrap();
+    }
+
+    #[test]
+    fn a_restore_names_the_schemas_that_stay_in_the_archive() {
+        let listing = "; Archive\n5; 2615 1 SCHEMA - app o\n6; 1259 2 TABLE app orders o\n7; 1259 3 TABLE audit log o\n8; 1255 4 FUNCTION tools now() o\n9; 0 2 TABLE DATA app orders o\n";
+        assert_eq!(
+            schemas_left_in_the_archive(listing, "public"),
+            ["app", "audit"]
+        );
+        assert_eq!(schemas_left_in_the_archive(listing, "app"), ["audit"]);
+        for (schema, is_there) in [
+            ("app", true),
+            ("tools", true),
+            ("public", false),
+            ("o", false),
+        ] {
+            assert_eq!(holds_something_of(listing, schema), is_there, "{schema}");
+        }
+        let many: Vec<String> = (0..12).map(|number| format!("s{number}")).collect();
+        assert!(shown_schemas(&many).ends_with("`s9` and 2 more"));
+        assert_eq!(
+            Restored::OneSchema("app").sentence("shop"),
+            "restored the schema `app` of the archive into the database `shop`"
+        );
+        assert!(way_to_the_other_schemas(false).contains("`new_database`"));
+        assert!(!way_to_the_other_schemas(true).contains("new_database"));
+    }
+
+    #[test]
+    fn a_file_that_no_program_reads_is_named_with_the_way_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.sql");
+        for (bytes, part) in [
+            (&b"\x1f\x8b\x08;--"[..], "gunzip -c"),
+            (&b"\x04\x22\x4d\x18;"[..], "lz4 -d -c"),
+            (&b"\x28\xb5\x2f\xfd;"[..], "zstd -q -d -c"),
+            (
+                &b"--\n-- PostgreSQL database cluster dump\n--\n"[..],
+                "psql -f",
+            ),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            let refused = archive_kind(&file).unwrap_err();
+            assert_eq!(refused.id().as_str(), "argument.invalid");
+            assert!(refused.to_string().contains(part), "{refused}");
+        }
+        for (format, compress, is_taken) in [
+            (DumpFormat::Plain, "6", false),
+            (DumpFormat::Plain, "zstd:3", false),
+            (DumpFormat::Plain, "none", true),
+            (DumpFormat::Plain, "0", true),
+            (DumpFormat::Custom, "6", true),
+        ] {
+            assert_eq!(
+                refuse_a_packed_plain_dump(format, compress).is_ok(),
+                is_taken,
+                "{format:?} {compress}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_that_failed_keeps_the_reason() {
+        let failed = |exit_code, stderr: &str, timed_out| {
+            let error = listing_failure(&Captured {
+                exit_code,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+                timed_out,
+            });
+            (error.to_string(), error.remedy())
+        };
+        let (told, _) = failed(
+            Some(1),
+            "pg_restore: error: input file does not appear to be a valid archive",
+            false,
+        );
+        assert!(
+            told.contains("valid archive") && told.contains("nothing was restored"),
+            "{told}"
+        );
+        let (_, remedy) = failed(
+            Some(1),
+            "pg_restore: error: unsupported version (1.16) in file header",
+            false,
+        );
+        assert!(remedy.contains("pg_bindir"), "{remedy}");
+        let (told, remedy) = failed(None, "", true);
+        assert!(told.contains("900 seconds"), "{told}");
+        assert!(!remedy.contains("timeout_seconds"), "{remedy}");
+        let (told, _) = failed(Some(0), "", false);
+        assert!(told.contains("256 MB"), "{told}");
+    }
+
+    #[test]
+    fn a_program_at_its_time_limit_is_told_to_get_more_time() {
+        let error = tail_error(
+            "pg_dump",
+            &Captured {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: true,
+            },
+        );
+        assert!(error.remedy().contains("timeout_seconds"), "{error}");
+    }
+
+    #[test]
+    fn a_backup_without_wal_needs_an_archive() {
+        let refused = note_of_missing_wal(Some("off")).unwrap_err();
+        assert!(refused.to_string().contains("stream"), "{refused}");
+        for archive_mode in [Some("on"), Some("always"), None] {
+            assert!(
+                note_of_missing_wal(archive_mode)
+                    .unwrap()
+                    .contains("archived WAL")
+            );
+        }
     }
 }

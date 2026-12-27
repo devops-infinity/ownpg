@@ -22,8 +22,8 @@ use crate::connect::{
 use crate::error::{Error, HandleTrouble, Result};
 use crate::shape::{Caps, Collector, Column, ResultSet};
 use lanes::{
-    BUSY_AFTER, HandleRegistry, HeldLane, OpenHandle, SharedLane, lock, owned_by_another,
-    unknown_cursor,
+    BUSY_AFTER, HandleRegistry, HeldLane, OpenHandle, SharedLane, lock, lost_handle,
+    owned_by_another, unknown_cursor,
 };
 
 pub use session_locks::{
@@ -230,6 +230,7 @@ struct Cursor {
     principal: String,
     columns: Vec<Column>,
     estimate: Option<i64>,
+    rows_read: u64,
     expires_at: Instant,
     pending_rows: VecDeque<Vec<Option<String>>>,
 }
@@ -242,9 +243,21 @@ pub enum HandleState {
     Committed,
     RolledBack,
     Lost,
+    OutcomeUnknown,
 }
 
 impl HandleState {
+    #[must_use]
+    pub const fn trouble(self, reason: Option<EndReason>) -> HandleTrouble {
+        match (self, reason) {
+            (Self::Open, _) => HandleTrouble::StillOpen,
+            (Self::Committed, _) => HandleTrouble::Committed,
+            (Self::OutcomeUnknown, _) => HandleTrouble::OutcomeUnknown,
+            (_, Some(EndReason::TransactionTimeout)) => HandleTrouble::TimeLimit,
+            (Self::Expired | Self::RolledBack | Self::Lost, _) => HandleTrouble::Ended,
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -253,6 +266,7 @@ impl HandleState {
             Self::Committed => "committed",
             Self::RolledBack => "rolled_back",
             Self::Lost => "lost",
+            Self::OutcomeUnknown => "outcome_unknown",
         }
     }
 }
@@ -265,6 +279,9 @@ pub struct HandleStatus {
     pub savepoints: Vec<String>,
     pub statement_count: u64,
     pub expires_in_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "What to do next with a transaction that has ended.")]
+    pub advice: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +323,7 @@ struct WriteHandle {
     is_opened_by_tool: bool,
     savepoints: Vec<String>,
     statement_count: u64,
+    may_have_notified: bool,
     expires_at: Instant,
     lifetime: Option<Duration>,
     lifetime_ends_at: Option<Instant>,
@@ -330,6 +348,7 @@ impl WriteHandle {
                 .deadline()
                 .saturating_duration_since(Instant::now())
                 .as_secs(),
+            advice: None,
         }
     }
 
@@ -471,14 +490,17 @@ struct Lane {
     next_cursor: u64,
     generation: u64,
     keeps_locks: bool,
+    serial: u64,
 }
+
+static LANE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Lane {
     fn new(session: Session, generation: u64) -> Self {
         Self::from_connection(Connection::Owned(session), generation)
     }
 
-    const fn from_connection(connection: Connection, generation: u64) -> Self {
+    fn from_connection(connection: Connection, generation: u64) -> Self {
         Self {
             connection,
             generation,
@@ -486,6 +508,7 @@ impl Lane {
             cursors: BTreeMap::new(),
             next_cursor: 0,
             keeps_locks: false,
+            serial: LANE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -499,10 +522,42 @@ impl Lane {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+const CLOSED_HANDLE_KEEP: Duration = Duration::from_secs(3_600);
+const CLOSED_HANDLE_CAP: usize = 1_024;
+
+#[derive(Debug, Clone)]
 struct ClosedHandle {
     state: HandleState,
+    reason: Option<EndReason>,
+    lost_commit: Option<String>,
     closed_at: Instant,
+}
+
+impl ClosedHandle {
+    fn new(state: HandleState, reason: Option<EndReason>, lost_commit: Option<String>) -> Self {
+        Self {
+            state,
+            reason,
+            lost_commit,
+            closed_at: Instant::now(),
+        }
+    }
+
+    const fn trouble(&self) -> HandleTrouble {
+        self.state.trouble(self.reason)
+    }
+
+    fn in_words(&self) -> String {
+        match (&self.lost_commit, self.trouble()) {
+            (Some(operation), _) => {
+                format!("of unknown outcome: the connection closed during {operation}")
+            }
+            (None, HandleTrouble::TimeLimit) => {
+                "expired: it reached the time limit of a whole transaction".to_owned()
+            }
+            (None, _) => self.state.as_str().to_owned(),
+        }
+    }
 }
 
 tokio::task_local! {
@@ -802,23 +857,24 @@ impl Engine {
     }
 
     fn note_closed(
-        &self,
         closed: &mut BTreeMap<String, ClosedHandle>,
         id: String,
-        state: HandleState,
+        closed_handle: ClosedHandle,
     ) {
-        let now = Instant::now();
-        let keep = self.settings.limits.handle_expiry.value;
-        closed.retain(|_, closed_handle| {
-            now.saturating_duration_since(closed_handle.closed_at) < keep
-        });
-        closed.insert(
-            id,
-            ClosedHandle {
-                state,
-                closed_at: now,
-            },
-        );
+        let now = closed_handle.closed_at;
+        closed
+            .retain(|_, known| now.saturating_duration_since(known.closed_at) < CLOSED_HANDLE_KEEP);
+        while closed.len() >= CLOSED_HANDLE_CAP {
+            let oldest = closed
+                .iter()
+                .min_by_key(|(_, known)| known.closed_at)
+                .map(|(id, _)| id.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            closed.remove(&oldest);
+        }
+        closed.insert(id, closed_handle);
     }
 
     #[must_use]
@@ -1026,7 +1082,7 @@ impl Engine {
     }
 
     async fn clean_up_lane(&self, lane: &Lane) {
-        if !lane.is_idle() {
+        if !lane.is_idle() || self.handle_registry().is_held(lane.serial) {
             return;
         }
         if let Err(error) = self.clean_session(lane).await {
@@ -1174,9 +1230,23 @@ impl Engine {
             && handle_registry.lock_lanes.is_empty()
     }
 
+    #[must_use]
+    pub fn work_in_progress(&self) -> &'static str {
+        let handle_registry = self.handle_registry();
+        if !handle_registry.open.is_empty() {
+            "an open transaction"
+        } else if !handle_registry.cursors.is_empty() {
+            "an open cursor"
+        } else if !handle_registry.lock_lanes.is_empty() {
+            "an advisory lock"
+        } else {
+            "a call"
+        }
+    }
+
     pub async fn close_cursor(&self, id: &str, principal: &str) -> Result<()> {
         let shared_lane = self.cursor_lane(id, principal)?;
-        let mut held = self.wait_for(shared_lane).await;
+        let mut held = self.wait_in_call(shared_lane).await?;
         let lane = held.lane().map_err(|_| unknown_cursor(id))?;
         check_cursor_owner(lane, id, principal)?;
         close_cursor_now(lane, id).await?;
@@ -1286,7 +1356,7 @@ impl Engine {
     pub async fn fetch(&self, id: &str, caps: Caps, principal: &str) -> Result<ResultSet> {
         let expiry = self.settings.limits.cursor_expiry.value;
         let shared_lane = self.cursor_lane(id, principal)?;
-        let mut held = self.wait_for(shared_lane).await;
+        let mut held = self.wait_in_call(shared_lane).await?;
         let lane = held.lane().map_err(|_| unknown_cursor(id))?;
         sweep_expired(lane).await?;
         check_cursor_owner(lane, id, principal)?;
@@ -1304,13 +1374,20 @@ impl Engine {
         Box::pin(async move {
             let mut held = self.read_lane().await?;
             let _tracked = self.enter(held.view()?).await?;
-            catalog_on_lane(
-                held.lane()?,
-                self.transaction_prefix().as_deref(),
-                sql,
-                params,
-            )
-            .await
+            let mut repeats = 0;
+            loop {
+                let answered = catalog_on_lane(
+                    held.lane()?,
+                    self.transaction_prefix().as_deref(),
+                    sql,
+                    params,
+                )
+                .await;
+                if repeats == DROPPED_DATABASE_REPEATS || !met_a_dropped_database(&answered) {
+                    return answered;
+                }
+                repeats += 1;
+            }
         })
     }
 
@@ -1337,6 +1414,7 @@ impl Engine {
             OpenHandle {
                 handle,
                 shared_lane: held.shared_lane(),
+                lane_serial: held.serial(),
             },
         );
         let session = held.session()?;
@@ -1369,6 +1447,7 @@ impl Engine {
             is_opened_by_tool,
             savepoints: Vec::new(),
             statement_count: 0,
+            may_have_notified: false,
             expires_at: now + self.settings.limits.handle_expiry.value,
             lifetime,
             lifetime_ends_at: lifetime.map(|lifetime| now + lifetime),
@@ -1388,9 +1467,11 @@ impl Engine {
     pub async fn commit(&self, id: &str, principal: &str) -> Result<HandleStatus> {
         let mut held = self.handle_lane(id, principal).await?;
         let owner = self.owner_of_handle(id, principal)?;
+        let owner_is_a_tool = self.is_opened_by_tool(id);
         let session = held.session()?;
         let tracked = self.track(session)?;
-        let outcome = commit_block(session, self.commit_probe(), id).await;
+        let sends = self.pending_notifications(id);
+        let outcome = commit_block(session, self.commit_probe(), sends, id, owner_is_a_tool).await;
         drop(tracked);
         self.settle_locks(&mut held, &owner, None).await;
         self.finish_handle(held, id, principal, HandleState::Committed, outcome)
@@ -1418,17 +1499,26 @@ impl Engine {
         state: HandleState,
         outcome: Result<()>,
     ) -> Result<HandleStatus> {
-        let settled = match &outcome {
-            Ok(()) => state,
-            Err(_) if held.is_lost() => HandleState::Lost,
-            Err(_) => HandleState::RolledBack,
+        let (settled, lost_commit) = match &outcome {
+            Ok(()) => (state, None),
+            Err(Error::CommitOutcomeUnknown { operation }) => {
+                (HandleState::OutcomeUnknown, Some(operation.clone()))
+            }
+            Err(_) if held.is_lost() => (HandleState::Lost, None),
+            Err(_) => (HandleState::RolledBack, None),
         };
         let described = {
             let mut handle_registry = self.handle_registry();
             let described = handle_registry
                 .open_for(id, principal)
                 .map(|open| open.handle.describe());
-            self.end_handle(&mut handle_registry, id, settled, None);
+            if handle_registry.open.remove(id).is_some() {
+                Self::note_closed(
+                    &mut handle_registry.closed,
+                    id.to_owned(),
+                    ClosedHandle::new(settled, None, lost_commit),
+                );
+            }
             described
         };
         drop(held);
@@ -1529,8 +1619,10 @@ impl Engine {
         backend_pid: Option<&std::sync::atomic::AtomicI32>,
     ) -> Result<ResultSet> {
         let held = self.handle_lane(id, principal).await?;
+        let is_opened_by_tool = self.is_opened_by_tool(id);
         let session = held.session()?;
         let _tracked = self.enter_write(held.view()?, sql, true).await?;
+        self.remember_a_notification(id, sql);
         report_backend_pid(&session.client, backend_pid).await;
         let call = timeout.map(|per_call| (Instant::now(), per_call));
         let mut statement = timed(session, self.timeout_plan(timeout), true, || {
@@ -1539,7 +1631,65 @@ impl Engine {
         .await;
         self.note_session_locks(session, sql, &mut statement).await;
         self.note_statement(&held, id, principal, statement.is_ok(), call);
-        statement
+        match statement {
+            Err(error) if held.is_lost() => Err(lost_handle(id, is_opened_by_tool, Some(&error))),
+            settled => settled,
+        }
+    }
+
+    fn pending_notifications(&self, id: &str) -> Notifications {
+        let may_have_notified = self
+            .handle_registry()
+            .open
+            .get(id)
+            .is_some_and(|open| open.handle.may_have_notified);
+        if may_have_notified {
+            Notifications::Possible
+        } else {
+            Notifications::None
+        }
+    }
+
+    fn remember_a_notification(&self, id: &str, sql: &str) {
+        if Notifications::of(sql) == Notifications::Possible
+            && let Some(open) = self.handle_registry().open.get_mut(id)
+        {
+            open.handle.may_have_notified = true;
+        }
+    }
+
+    fn is_opened_by_tool(&self, id: &str) -> bool {
+        self.handle_registry()
+            .open
+            .get(id)
+            .is_some_and(|open| open.handle.is_opened_by_tool)
+    }
+
+    pub async fn read_in_handle(
+        &self,
+        id: &str,
+        principal: &str,
+        sql: &str,
+        caps: Caps,
+    ) -> Result<ResultSet> {
+        let held = self.handle_lane(id, principal).await?;
+        let is_opened_by_tool = self.is_opened_by_tool(id);
+        let session = held.session()?;
+        let _tracked = self.enter_handle(session).await?;
+        let client = &session.client;
+        client
+            .batch_execute(&format!(
+                "SAVEPOINT {SAVEPOINT_NAME}; SET LOCAL transaction_read_only = on"
+            ))
+            .await
+            .map_err(|error| describe_sqlstate(&error))?;
+        let rows = statement_in_block(client, sql, caps).await;
+        rollback_savepoint(client).await;
+        self.note_statement(&held, id, principal, false, None);
+        match rows {
+            Err(error) if held.is_lost() => Err(lost_handle(id, is_opened_by_tool, Some(&error))),
+            settled => settled,
+        }
     }
 
     fn note_statement(
@@ -1574,7 +1724,7 @@ impl Engine {
         if let Some(id) = handle {
             if is_outside_transaction {
                 return Err(Error::StatementRefused { file: None,
-                    rule: "this statement cannot run inside a transaction block; call it without a transaction handle".to_owned(),
+                    rule: "this statement cannot run inside a transaction block; commit or roll back the transaction, then send it without `transaction`".to_owned(),
                     mode: self.settings.mode.value.to_string(),
                 });
             }
@@ -1916,8 +2066,30 @@ async fn query_backend_pid(client: &tokio_postgres::Client) -> Result<i32> {
 }
 
 const TRANSACTION_ID_SQL: &str = "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text";
+const CERTAIN_TRANSACTION_ID_SQL: &str = "SELECT CASE WHEN pg_catalog.pg_is_in_recovery() THEN NULL ELSE pg_catalog.pg_current_xact_id()::text END";
 const LOST_COMMIT_CHECKS: usize = 10;
 const LOST_COMMIT_WAIT: Duration = Duration::from_millis(250);
+const LOST_COMMIT_RECONNECT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notifications {
+    None,
+    Possible,
+}
+
+impl Notifications {
+    fn of(sql: &str) -> Self {
+        let only_reads = crate::classify::classify(sql).is_ok_and(|classification| {
+            classification.class == crate::classify::StatementClass::Read
+                && classification.functions.is_empty()
+        });
+        if only_reads {
+            Self::None
+        } else {
+            Self::Possible
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CommitResult {
@@ -1951,11 +2123,12 @@ fn connection_lost(client: &tokio_postgres::Client, error: &tokio_postgres::Erro
 async fn commit_checked(
     client: &tokio_postgres::Client,
     probe: Option<&Connector>,
+    notifications: Notifications,
 ) -> Result<CommitResult> {
-    let check = if probe.is_some() {
-        TRANSACTION_ID_SQL
-    } else {
-        "SELECT 1"
+    let check = match (probe, notifications) {
+        (None, _) => "SELECT 1",
+        (Some(_), Notifications::None) => TRANSACTION_ID_SQL,
+        (Some(_), Notifications::Possible) => CERTAIN_TRANSACTION_ID_SQL,
     };
     let transaction = match client.simple_query(check).await {
         Ok(messages) => messages.into_iter().find_map(|message| match message {
@@ -1980,13 +2153,20 @@ async fn commit_checked(
 }
 
 async fn lost_commit_outcome(connector: &Connector, transaction: String) -> CommitResult {
-    let session = match Box::pin(connector.connect()).await {
-        Ok(session) => session,
-        Err(error) => {
-            tracing::warn!(%error, transaction, "the commit outcome could not be checked");
-            return CommitResult::Unknown {
-                transaction: Some(transaction),
-            };
+    let started = Instant::now();
+    let session = loop {
+        match Box::pin(connector.connect()).await {
+            Ok(session) => break session,
+            Err(error) if started.elapsed() < LOST_COMMIT_RECONNECT => {
+                tracing::debug!(%error, transaction, "the server cannot be asked about the commit yet");
+                tokio::time::sleep(LOST_COMMIT_WAIT).await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, transaction, "the commit outcome could not be checked");
+                return CommitResult::Unknown {
+                    transaction: Some(transaction),
+                };
+            }
         }
     };
     for _ in 0..LOST_COMMIT_CHECKS {
@@ -2019,13 +2199,23 @@ async fn lost_commit_outcome(connector: &Connector, transaction: String) -> Comm
     }
 }
 
-async fn commit_block(session: &Session, probe: Option<&Connector>, id: &str) -> Result<()> {
+async fn commit_block(
+    session: &Session,
+    probe: Option<&Connector>,
+    notifications: Notifications,
+    id: &str,
+    is_opened_by_tool: bool,
+) -> Result<()> {
     let rolled_back = |state: String| Error::HandleState {
         handle: id.to_owned(),
         state,
-        trouble: HandleTrouble::Ended,
+        trouble: if is_opened_by_tool {
+            HandleTrouble::ChangeLost
+        } else {
+            HandleTrouble::Ended
+        },
     };
-    match commit_checked(&session.client, probe).await {
+    match commit_checked(&session.client, probe, notifications).await {
         Ok(CommitResult::Committed) => Ok(()),
         Ok(CommitResult::NeverSent) => Err(rolled_back(
             "rolled back: the connection closed before COMMIT was sent, so nothing was committed"
@@ -2094,6 +2284,16 @@ async fn catalog_on_lane(
     let outcome = guarded(client, || query_rows(client, sql, params)).await;
     settle_lane(lane, &outcome).await;
     outcome
+}
+
+const DROPPED_DATABASE_REPEATS: usize = 5;
+
+fn met_a_dropped_database<T>(answered: &Result<T>) -> bool {
+    matches!(
+        answered,
+        Err(Error::SqlFailed { sqlstate: Some(code), message })
+            if code == "42704" && message.starts_with("database with OID")
+    )
 }
 
 fn block_aborted(error: &Error) -> bool {
@@ -2170,13 +2370,14 @@ async fn autocommit(
         statement_in_block(client, sql, caps)
     })
     .await;
-    settle_transaction(client, probe, statement.is_ok()).await?;
+    settle_transaction(client, probe, Notifications::of(sql), statement.is_ok()).await?;
     statement
 }
 
 async fn settle_transaction(
     client: &tokio_postgres::Client,
     probe: Option<&Connector>,
+    notifications: Notifications,
     should_commit: bool,
 ) -> Result<()> {
     if !should_commit {
@@ -2187,7 +2388,7 @@ async fn settle_transaction(
         }
         return Ok(());
     }
-    match commit_checked(client, probe).await? {
+    match commit_checked(client, probe, notifications).await? {
         CommitResult::Committed => Ok(()),
         CommitResult::NeverSent => Err(Error::ProtocolFailed {
             detail: "the connection closed before COMMIT was sent, so the statement was rolled back and nothing was committed".to_owned(),
@@ -2248,7 +2449,7 @@ async fn copy_in_on(
         }
     }
     if wrap.is_some() {
-        settle_transaction(client, probe, copy.is_ok()).await?;
+        settle_transaction(client, probe, Notifications::of(sql), copy.is_ok()).await?;
     }
     copy
 }
@@ -2369,6 +2570,7 @@ async fn fetch_on_lane(
     let name = cursor.name.clone();
     let columns = cursor.columns.clone();
     let estimate = cursor.estimate;
+    let rows_before = cursor.rows_read;
     let mut pending_rows = std::mem::take(&mut cursor.pending_rows);
     let shared = lane.cursors.len() > 1;
     let client = lane.connection.client();
@@ -2394,15 +2596,19 @@ async fn fetch_on_lane(
         }
     };
     if has_more {
+        let page = collector
+            .finish(Some(id.to_owned()), estimate)
+            .starting_after(rows_before);
         if let Some(cursor) = lane.cursors.get_mut(id) {
             cursor.pending_rows = pending_rows;
+            cursor.rows_read = rows_before.saturating_add(page.row_count as u64);
             cursor.expires_at = Instant::now() + expiry;
         }
-        Ok(collector.finish(Some(id.to_owned()), estimate))
+        Ok(page)
     } else {
         close_cursor_now(lane, id).await?;
         finish_if_idle(lane).await?;
-        Ok(collector.finish(None, estimate))
+        Ok(collector.finish(None, estimate).starting_after(rows_before))
     }
 }
 
@@ -2468,6 +2674,9 @@ async fn read_through_cursor(
     if has_more {
         let estimate = estimate_rows(client, sql).await;
         let id = new_handle_id();
+        let page = collector
+            .finish(Some(id.clone()), estimate)
+            .starting_after(0);
         lane.cursors.insert(
             id.clone(),
             Cursor {
@@ -2477,11 +2686,12 @@ async fn read_through_cursor(
                 principal: owner.principal.to_owned(),
                 columns,
                 estimate,
+                rows_read: page.row_count as u64,
                 expires_at: Instant::now() + expiry,
                 pending_rows,
             },
         );
-        Ok(collector.finish(Some(id), estimate))
+        Ok(page)
     } else {
         client
             .batch_execute(&format!("CLOSE {name}"))
@@ -3070,6 +3280,48 @@ mod tests {
         transaction
     }
 
+    #[test]
+    fn only_a_read_without_a_function_can_send_no_notification() {
+        for (sql, expected) in [
+            ("SELECT id FROM app.t", Notifications::None),
+            ("NOTIFY jobs, 'x'", Notifications::Possible),
+            ("SELECT pg_notify('jobs', 'x')", Notifications::Possible),
+            ("SELECT app.enqueue(1)", Notifications::Possible),
+            ("CALL app.enqueue(1)", Notifications::Possible),
+            (
+                "DO $$ BEGIN PERFORM app.enqueue(1); END $$",
+                Notifications::Possible,
+            ),
+            (
+                "UPDATE app.t SET id = 1 WHERE false",
+                Notifications::Possible,
+            ),
+            ("no statement", Notifications::Possible),
+        ] {
+            assert_eq!(Notifications::of(sql), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_only_notified_has_an_id_to_ask_the_server_about() {
+        let Some((connector, _dir)) = live_connector().await else {
+            return;
+        };
+        let session = connector.connect().await.unwrap();
+        let run = async |sql: &str| session.client.batch_execute(sql).await.unwrap();
+        run("BEGIN; NOTIFY ownpg_test, 'x'").await;
+        let read = async |sql: &str| -> Option<String> {
+            session.client.query_one(sql, &[]).await.unwrap().get(0)
+        };
+        assert_eq!(read(TRANSACTION_ID_SQL).await, None);
+        let transaction = read(CERTAIN_TRANSACTION_ID_SQL).await.unwrap();
+        run("COMMIT").await;
+        assert_eq!(
+            lost_commit_outcome(&connector, transaction).await,
+            CommitResult::Committed
+        );
+    }
+
     #[tokio::test]
     async fn a_lost_commit_is_settled_from_the_server_transaction_status() {
         let Some((connector, _dir)) = live_connector().await else {
@@ -3101,7 +3353,7 @@ mod tests {
             .batch_execute("SELECT 1/0")
             .await
             .unwrap_err();
-        let error = commit_block(&session, Some(&connector), "h")
+        let error = commit_block(&session, Some(&connector), Notifications::None, "h", false)
             .await
             .unwrap_err();
         assert!(
@@ -3155,6 +3407,7 @@ mod tests {
             is_opened_by_tool: false,
             savepoints: Vec::new(),
             statement_count: 0,
+            may_have_notified: false,
             expires_at: now + idle,
             lifetime,
             lifetime_ends_at: lifetime.map(|lifetime| now + lifetime),
@@ -3234,11 +3487,181 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_read_is_repeated_only_for_a_database_dropped_meanwhile() {
+        let failed = |code: &str, message: &str| {
+            Err::<(), Error>(Error::SqlFailed {
+                sqlstate: Some(code.to_owned()),
+                message: message.to_owned(),
+            })
+        };
+        assert!(met_a_dropped_database(&failed(
+            "42704",
+            "database with OID 19251 does not exist"
+        )));
+        assert!(!met_a_dropped_database(&failed(
+            "42704",
+            "role \"x\" does not exist"
+        )));
+        assert!(!met_a_dropped_database(&failed(
+            "42501",
+            "database with OID 1"
+        )));
+        assert!(!met_a_dropped_database(&Ok(())));
+    }
+
+    #[test]
     fn handle_states_have_stable_names() {
         assert_eq!(HandleState::RolledBack.as_str(), "rolled_back");
         assert_eq!(
             serde_json::to_value(HandleState::Lost).unwrap(),
             serde_json::json!("lost")
         );
+    }
+
+    #[test]
+    fn every_way_a_transaction_ends_names_what_is_true_of_its_work() {
+        let reasons = [
+            None,
+            Some(EndReason::IdleExpiry),
+            Some(EndReason::TransactionTimeout),
+            Some(EndReason::ConnectionLost),
+            Some(EndReason::Shutdown),
+        ];
+        for state in [
+            HandleState::Expired,
+            HandleState::Committed,
+            HandleState::RolledBack,
+            HandleState::Lost,
+            HandleState::OutcomeUnknown,
+        ] {
+            for reason in reasons {
+                let trouble = state.trouble(reason);
+                let tells_to_repeat = trouble.remedy().contains("send the statements again");
+                let is_gone = matches!(trouble, HandleTrouble::Ended | HandleTrouble::TimeLimit);
+                assert_eq!(
+                    is_gone,
+                    !matches!(state, HandleState::Committed | HandleState::OutcomeUnknown),
+                    "{state:?} {reason:?}"
+                );
+                assert_eq!(
+                    tells_to_repeat,
+                    trouble == HandleTrouble::Ended,
+                    "{state:?} {reason:?}"
+                );
+                assert_eq!(
+                    trouble == HandleTrouble::TimeLimit,
+                    is_gone && reason == Some(EndReason::TransactionTimeout),
+                    "{state:?} {reason:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_transaction_keeps_the_commit_whose_outcome_nobody_knows() {
+        let closed = ClosedHandle::new(
+            HandleState::OutcomeUnknown,
+            None,
+            Some("COMMIT of transaction 7421".to_owned()),
+        );
+        assert!(closed.in_words().ends_with("transaction 7421"));
+        let mut kept = BTreeMap::new();
+        for index in 0..=CLOSED_HANDLE_CAP {
+            Engine::note_closed(
+                &mut kept,
+                format!("h{index}"),
+                ClosedHandle::new(HandleState::Committed, None, None),
+            );
+        }
+        assert_eq!(kept.len(), CLOSED_HANDLE_CAP);
+        assert!(!kept.contains_key("h0"));
+    }
+
+    #[test]
+    fn every_state_of_a_transaction_names_the_step_that_fits_it() {
+        let next_state = |state: &HandleState| match state {
+            HandleState::Open => Some(HandleState::Expired),
+            HandleState::Expired => Some(HandleState::Committed),
+            HandleState::Committed => Some(HandleState::RolledBack),
+            HandleState::RolledBack => Some(HandleState::Lost),
+            HandleState::Lost => Some(HandleState::OutcomeUnknown),
+            HandleState::OutcomeUnknown => None,
+        };
+        let next_reason = |reason: &Option<EndReason>| match reason {
+            None => Some(Some(EndReason::IdleExpiry)),
+            Some(EndReason::IdleExpiry) => Some(Some(EndReason::TransactionTimeout)),
+            Some(EndReason::TransactionTimeout) => Some(Some(EndReason::ConnectionLost)),
+            Some(EndReason::ConnectionLost) => Some(Some(EndReason::Shutdown)),
+            Some(EndReason::Shutdown) => None,
+        };
+        let lost_commit = "COMMIT of transaction 7421";
+        let mut registry = HandleRegistry::default();
+        for state in std::iter::successors(Some(HandleState::Open), next_state) {
+            for reason in std::iter::successors(Some(None), next_reason) {
+                for has_lost_commit in [false, true] {
+                    let facts = format!("{state:?} {reason:?} {has_lost_commit}");
+                    let lost = has_lost_commit.then(|| lost_commit.to_owned());
+                    registry
+                        .closed
+                        .insert("h1".to_owned(), ClosedHandle::new(state, reason, lost));
+                    let step = match (state, reason) {
+                        (HandleState::Open, _) => "pg_transaction `commit` or `rollback`",
+                        (HandleState::Committed, _) => "send none of them again",
+                        (HandleState::OutcomeUnknown, _) => {
+                            "read the rows, and send only what is missing"
+                        }
+                        (_, Some(EndReason::TransactionTimeout)) => "in smaller transactions",
+                        _ => "Open a new handle with `begin` and send the statements again",
+                    };
+                    let refused = registry.open_for("h1", "ana").unwrap_err();
+                    assert!(refused.remedy().contains(step), "{facts}: {refused}");
+                    assert_eq!(
+                        refused.to_string().contains(lost_commit),
+                        has_lost_commit,
+                        "{facts}: {refused}"
+                    );
+                    let told = registry.status_of("h1", "ana").unwrap();
+                    assert_eq!(told.state, state, "{facts}");
+                    assert!(told.advice.unwrap().contains(step), "{facts}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_transaction_is_open_to_its_caller_and_names_a_step_to_everybody_else() {
+        let mut registry = HandleRegistry::default();
+        let now = Instant::now();
+        registry.open.insert(
+            "h1".to_owned(),
+            OpenHandle {
+                handle: WriteHandle {
+                    id: "h1".to_owned(),
+                    principal: "ana".to_owned(),
+                    session: None,
+                    is_opened_by_tool: false,
+                    savepoints: Vec::new(),
+                    statement_count: 0,
+                    may_have_notified: false,
+                    expires_at: now + Duration::from_secs(60),
+                    lifetime: None,
+                    lifetime_ends_at: None,
+                },
+                shared_lane: Arc::new(Mutex::new(None)),
+                lane_serial: None,
+            },
+        );
+        for (id, principal, step) in [
+            ("h1", "ana", None),
+            ("h1", "ben", Some("Open one of your own")),
+            ("h2", "ana", Some("Read the rows before you send anything")),
+        ] {
+            let told = registry.status_of(id, principal);
+            assert_eq!(registry.open_for(id, principal).is_ok(), step.is_none());
+            match step {
+                Some(step) => assert!(told.unwrap_err().remedy().contains(step), "{id}"),
+                None => assert!((1..=60).contains(&told.unwrap().expires_in_seconds)),
+            }
+        }
     }
 }

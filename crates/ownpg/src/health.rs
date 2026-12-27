@@ -1,30 +1,56 @@
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use ownpg_core::config::{FlagLayer, HttpFlags, Sources, resolve_bind};
 use ownpg_core::server::http::{LIVE_PATH, READY_PATH, probe};
 use ownpg_core::{Error, ExitClass, Result};
+use serde_json::{Value, json};
 
-use crate::cli::HealthArgs;
+use crate::cli::{HealthArgs, OutputFormatOption};
 use crate::context::ProcessContext;
-use crate::output::{page, report_error, show};
+use crate::output::{FORMAT_VERSION, error_json, page, report_error, show, show_json};
 use crate::ui::Status;
 
-pub(crate) fn run(args: &HealthArgs, process: &ProcessContext) -> Result<ExitClass> {
-    match check(args, process) {
-        Ok(words) => {
-            let mut page = page();
-            page.result(Status::Ok, &words);
-            show(page)?;
-            Ok(ExitClass::Success)
-        }
-        Err(error) => {
-            report_error(&error);
-            Ok(ExitClass::Runtime)
-        }
-    }
+struct Answered {
+    server: SocketAddr,
+    words: String,
 }
 
-fn check(args: &HealthArgs, process: &ProcessContext) -> Result<String> {
+pub(crate) fn run(args: &HealthArgs, process: &ProcessContext) -> Result<ExitClass> {
+    let checked = check(args, process);
+    let class = if checked.is_ok() {
+        ExitClass::Success
+    } else {
+        ExitClass::Runtime
+    };
+    match (args.output.format, &checked) {
+        (OutputFormatOption::Json, checked) => show_json(&as_json(args.live, checked))?,
+        (OutputFormatOption::Text, Ok(answered)) => {
+            let mut page = page();
+            page.result(
+                Status::Ok,
+                &format!("The server at {} is {}.", answered.server, answered.words),
+            );
+            show(page)?;
+        }
+        (OutputFormatOption::Text, Err(error)) => report_error(error),
+    }
+    Ok(class)
+}
+
+fn as_json(is_live_only: bool, checked: &Result<Answered>) -> Value {
+    let answered = checked.as_ref().ok();
+    json!({
+        "format_version": FORMAT_VERSION,
+        "checked": if is_live_only { "live" } else { "ready" },
+        "has_passed": answered.is_some(),
+        "server": answered.map(|answered| answered.server.to_string()),
+        "answer": answered.map(|answered| &answered.words),
+        "error": checked.as_ref().err().map(error_json),
+    })
+}
+
+fn check(args: &HealthArgs, process: &ProcessContext) -> Result<Answered> {
     let flag_layer = FlagLayer {
         http: HttpFlags {
             enabled: true,
@@ -48,6 +74,9 @@ fn check(args: &HealthArgs, process: &ProcessContext) -> Result<String> {
         .map_err(|error| Error::ProtocolFailed {
             detail: format!("the runtime could not start: {error}"),
         })?;
-    let answer = runtime.block_on(probe(bind, path, Duration::from_secs(args.timeout_seconds)))?;
-    Ok(format!("The server at {bind} is {answer}."))
+    let words = runtime.block_on(probe(bind, path, Duration::from_secs(args.timeout_seconds)))?;
+    Ok(Answered {
+        server: bind,
+        words,
+    })
 }

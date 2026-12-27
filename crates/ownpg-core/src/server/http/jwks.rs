@@ -253,14 +253,31 @@ impl Cache {
     }
 
     fn is_throttled(&self) -> bool {
+        self.wait_before_the_next_fetch().is_some()
+    }
+
+    fn wait_before_the_next_fetch(&self) -> Option<Duration> {
+        let left = REFRESH_INTERVAL.checked_sub(self.last_attempt?.elapsed())?;
+        (!left.is_zero()).then_some(left)
+    }
+
+    fn was_fetched_since(&self, asked_at: Instant) -> bool {
         self.last_attempt
-            .is_some_and(|attempt| attempt.elapsed() < REFRESH_INTERVAL)
+            .zip(self.fetched_at)
+            .is_some_and(|(attempt, fetched)| attempt >= asked_at && fetched >= attempt)
     }
 
     fn is_stale(&self) -> bool {
         self.fetched_at
             .is_none_or(|fetched| fetched.elapsed() >= MAX_STALE)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyLookup {
+    Found(Arc<VerifyingKey>),
+    Unknown,
+    NotLookedYet { wait: Duration },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -307,7 +324,7 @@ impl JwksClient {
             .user_agent(format!("ownpg/{}", crate::VERSION))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|error| JwksError::Unreachable(error.to_string()))?;
+            .map_err(|error| JwksError::Unreachable(super::with_causes(&error)))?;
         Ok(Self {
             url,
             http,
@@ -348,7 +365,7 @@ impl JwksClient {
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|error| JwksError::Unreachable(error.to_string()))?;
+            .map_err(|error| JwksError::Unreachable(super::with_causes(&error)))?;
         if !jwks_response.status().is_success() {
             return Err(JwksError::Unreachable(format!(
                 "status {}",
@@ -371,7 +388,7 @@ impl JwksClient {
         while let Some(chunk) = jwks_response
             .chunk()
             .await
-            .map_err(|error| JwksError::Unreachable(error.to_string()))?
+            .map_err(|error| JwksError::Unreachable(super::with_causes(&error)))?
         {
             if body.len() + chunk.len() > BODY_CAP {
                 return Err(JwksError::Unusable(format!(
@@ -419,14 +436,15 @@ impl JwksClient {
         Ok(())
     }
 
-    pub async fn key(&self, kid: &str) -> Result<Option<Arc<VerifyingKey>>, JwksError> {
+    pub async fn key(&self, kid: &str) -> Result<KeyLookup, JwksError> {
+        let asked_at = Instant::now();
         let cache = self.snapshot();
         if cache.is_fresh() {
             if let Some(key) = cache.keys.get(kid) {
-                return Ok(Some(Arc::clone(key)));
+                return Ok(KeyLookup::Found(Arc::clone(key)));
             }
-            if cache.is_throttled() {
-                return Ok(None);
+            if let Some(wait) = cache.wait_before_the_next_fetch() {
+                return Ok(KeyLookup::NotLookedYet { wait });
             }
         }
         match self.refresh(cache.fetched_at).await {
@@ -436,7 +454,16 @@ impl JwksClient {
                 tracing::warn!(%error, "the key endpoint did not answer; the cached keys stay in use");
             }
         }
-        Ok(self.snapshot().keys.get(kid).cloned())
+        let cache = self.snapshot();
+        Ok(match cache.keys.get(kid) {
+            Some(key) => KeyLookup::Found(Arc::clone(key)),
+            None if cache.was_fetched_since(asked_at) => KeyLookup::Unknown,
+            None => KeyLookup::NotLookedYet {
+                wait: cache
+                    .wait_before_the_next_fetch()
+                    .unwrap_or(REFRESH_INTERVAL),
+            },
+        })
     }
 
     pub async fn ready(&self) -> Result<(), JwksError> {
@@ -490,6 +517,74 @@ mod tests {
         assert!(client.ready().await.is_err());
     }
 
+    fn ed25519_set(kid: &str) -> serde_json::Value {
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+        serde_json::json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": x}]})
+    }
+
+    async fn key_endpoint(set: serde_json::Value) -> (String, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new().route(
+            "/jwks.json",
+            axum::routing::get(move || async move { axum::Json(set) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks.json", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn a_key_is_unknown_only_after_a_fetch_for_this_lookup() {
+        let (url, task) = key_endpoint(ed25519_set("k1")).await;
+        let client = JwksClient::new(url, Arc::new(NoticeBoard::in_memory())).unwrap();
+        assert_eq!(client.key("k2").await.unwrap(), KeyLookup::Unknown);
+        assert!(matches!(
+            client.key("k1").await.unwrap(),
+            KeyLookup::Found(_)
+        ));
+        let KeyLookup::NotLookedYet { wait } = client.key("k2").await.unwrap() else {
+            panic!("a rotated key is not looked up again within a minute, so it is not unknown");
+        };
+        assert!(
+            wait > Duration::ZERO && wait <= REFRESH_INTERVAL,
+            "{wait:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_new_key_is_not_called_unknown_while_the_endpoint_is_away() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks.json", listener.local_addr().unwrap());
+        drop(listener);
+        let notices = Arc::new(NoticeBoard::in_memory());
+        let client = JwksClient::new(url, Arc::clone(&notices)).unwrap();
+        let keys = parse_key_set(ed25519_set("k1").to_string().as_bytes()).unwrap();
+        let Some(earlier) = Instant::now().checked_sub(REFRESH_INTERVAL * 2) else {
+            return;
+        };
+        client.store(|cache| {
+            cache.keys = Arc::new(keys);
+            cache.fetched_at = Some(earlier);
+            cache.last_attempt = Some(earlier);
+        });
+        assert!(matches!(
+            client.key("k2").await.unwrap(),
+            KeyLookup::NotLookedYet { .. }
+        ));
+        assert!(matches!(
+            client.key("k1").await.unwrap(),
+            KeyLookup::Found(_)
+        ));
+        let told = format!("{:?}", notices.take_news_for("ana", &[]));
+        assert!(
+            told.contains("refused"),
+            "the cause is named, not only the address: {told}"
+        );
+    }
+
     #[test]
     fn max_age_is_read_from_cache_control() {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -537,5 +632,115 @@ mod tests {
         assert_eq!(keys.len(), 1);
         assert!(keys.contains_key("ed"));
         assert!(parse_key_set(br#"{"keys": []}"#).is_err());
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Age {
+        Never,
+        Fresh,
+        PastItsTime,
+        Stale,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Endpoint {
+        PublishesTheKey,
+        PublishesAnother,
+        IsUnusable,
+        IsAway,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Told {
+        Found,
+        Unknown,
+        WaitForTheNextLook,
+        Unreachable,
+        Unusable,
+    }
+
+    const fn expected_answer(age: Age, holds_key: bool, is_recent: bool, at: Endpoint) -> Told {
+        match (age, holds_key, is_recent, at) {
+            (Age::Fresh, true, _, _) | (Age::PastItsTime, true, true, _) => Told::Found,
+            (Age::Fresh | Age::PastItsTime, false, true, _) => Told::WaitForTheNextLook,
+            (Age::Never | Age::Stale, _, true, _) => Told::Unreachable,
+            (_, _, false, Endpoint::PublishesTheKey) => Told::Found,
+            (_, _, false, Endpoint::PublishesAnother) => Told::Unknown,
+            (Age::PastItsTime, true, false, _) => Told::Found,
+            (Age::Fresh | Age::PastItsTime, false, false, _) => Told::WaitForTheNextLook,
+            (_, _, false, Endpoint::IsAway) => Told::Unreachable,
+            (_, _, false, Endpoint::IsUnusable) => Told::Unusable,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_state_of_the_known_keys_gives_a_key_or_a_wait_that_fits_it() {
+        let now = Instant::now();
+        let ago = |seconds: u64| now.checked_sub(Duration::from_secs(seconds));
+        if ago(MAX_STALE.as_secs() + 60).is_none() {
+            return;
+        }
+        let known = |kid: &str| {
+            let set = ed25519_set(kid).to_string();
+            Arc::new(parse_key_set(set.as_bytes()).unwrap())
+        };
+        for endpoint in [
+            Endpoint::PublishesTheKey,
+            Endpoint::PublishesAnother,
+            Endpoint::IsUnusable,
+            Endpoint::IsAway,
+        ] {
+            let set = match endpoint {
+                Endpoint::PublishesTheKey => ed25519_set("k1"),
+                Endpoint::PublishesAnother => ed25519_set("k9"),
+                Endpoint::IsUnusable | Endpoint::IsAway => serde_json::json!({"keys": []}),
+            };
+            let (url, mut task) = key_endpoint(set).await;
+            if endpoint == Endpoint::IsAway {
+                task.abort();
+                assert!((&mut task).await.unwrap_err().is_cancelled());
+            }
+            let client = JwksClient::new(url, Arc::new(NoticeBoard::in_memory())).unwrap();
+            for age in [Age::Never, Age::Fresh, Age::PastItsTime, Age::Stale] {
+                for (holds_key, is_recent) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let fetched_at = match age {
+                        Age::Never if holds_key => continue,
+                        Age::Never => None,
+                        Age::Fresh => ago(120),
+                        Age::PastItsTime => ago(600),
+                        Age::Stale => ago(MAX_STALE.as_secs() + 60),
+                    };
+                    let keys = match age {
+                        Age::Never => Arc::default(),
+                        _ => known(if holds_key { "k1" } else { "k8" }),
+                    };
+                    let last_attempt = if is_recent { ago(5) } else { fetched_at };
+                    client.store(|cache| {
+                        cache.keys = keys;
+                        cache.ttl = DEFAULT_TTL;
+                        cache.fetched_at = fetched_at;
+                        cache.last_attempt = last_attempt;
+                    });
+                    let told = match client.key("k1").await {
+                        Ok(KeyLookup::Found(_)) => Told::Found,
+                        Ok(KeyLookup::Unknown) => Told::Unknown,
+                        Ok(KeyLookup::NotLookedYet { wait }) => {
+                            assert!(!wait.is_zero() && wait <= REFRESH_INTERVAL, "{wait:?}");
+                            Told::WaitForTheNextLook
+                        }
+                        Err(JwksError::Unreachable(_)) => Told::Unreachable,
+                        Err(JwksError::Unusable(_)) => Told::Unusable,
+                    };
+                    assert_eq!(
+                        told,
+                        expected_answer(age, holds_key, is_recent, endpoint),
+                        "{endpoint:?} {age:?} {holds_key} {is_recent}"
+                    );
+                }
+            }
+            task.abort();
+        }
     }
 }

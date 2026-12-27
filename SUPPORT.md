@@ -6,13 +6,14 @@ Open an issue at [devops-infinity/ownpg-releases](https://github.com/devops-infi
 
 ## Bug or question
 
-- Bug: include the output of `ownpg --version`, the operating system, the PostgreSQL version, steps to reproduce, the expected result, what happened, and the error code.
-- Question about your setup: include the relevant part of `ownpg config show` (secrets masked) and the output of `ownpg doctor`.
+- Bug: include the output of `ownpg version` and `ownpg doctor --format json`, the operating system, the PostgreSQL version, steps to reproduce, the expected result, what happened, and the error code.
+- Question about your setup: include the output of `ownpg doctor --format json` and the relevant part of `ownpg config show`.
+- Both reports mask secrets, and they show host, role, database, and folder names. Replace the ones that should not be public.
 - Never post passwords, tokens, or row data in an issue.
 
 ## Supported versions
 
-`2.0.0` and later releases receive fixes. Releases before `2.0.0` are unsupported. See [SECURITY.md](SECURITY.md) for the policy.
+Only the latest release gets fixes. An older one gets them by upgrading, and [UPGRADING.md](UPGRADING.md) has the steps from `2.0.0` on. See [SECURITY.md](SECURITY.md) for the policy.
 
 ## Security reports
 

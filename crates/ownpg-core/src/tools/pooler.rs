@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route};
 use crate::config::presets::is_socket_directory;
+use crate::connect::CLEAR_TEXT_REFUSED;
 use crate::connect::{describe_sqlstate, tls};
 use crate::error::{Error, Result};
 use crate::tool_specs;
@@ -47,25 +48,64 @@ pub struct PoolStatusArgs {
     pub command: PoolCommand,
 }
 
+const NAME_PGBOUNCER: &str = "name the TCP host and the port where PgBouncer listens, 6432 by default, as `host` and `port` of OwnPG";
+
+fn unusable_host(host: &str, detail: String) -> Error {
+    Error::ConfigInvalid {
+        setting: "host".to_owned(),
+        value: host.to_owned(),
+        detail,
+    }
+}
+
+fn tcp_host(given: Option<&str>, has_tunnel: bool) -> Result<String> {
+    let host = given.unwrap_or_default();
+    if has_tunnel {
+        return Err(unusable_host(
+            host,
+            format!(
+                "OwnPG reaches it through an SSH tunnel, and pg_pool_status uses none; {NAME_PGBOUNCER}, with an address that this machine reaches directly"
+            ),
+        ));
+    }
+    if host.is_empty() || is_socket_directory(host) {
+        return Err(unusable_host(
+            host,
+            format!(
+                "pg_pool_status reads PgBouncer over TCP and not over a Unix socket; {NAME_PGBOUNCER}"
+            ),
+        ));
+    }
+    Ok(host.to_owned())
+}
+
+fn refused_by(error: Error, host: &str, port: u16) -> ToolFailure {
+    let Error::SqlFailed { sqlstate, message } = &error else {
+        return error.into();
+    };
+    match sqlstate.as_deref() {
+        None if message.contains(CLEAR_TEXT_REFUSED) => unusable_host(host, message.clone()).into(),
+        None => unusable_host(
+            host,
+            format!("port {port} takes no connection ({message}); {NAME_PGBOUNCER}"),
+        )
+        .into(),
+        Some("3D000") => ToolFailure::from(error).with_note(format!(
+            "PostgreSQL itself answered on port {port}, not PgBouncer: {NAME_PGBOUNCER}."
+        )),
+        Some("28000" | "28P01" | "08P01") => ToolFailure::from(error).with_note(
+            "When PgBouncer refused the sign-in, name this user in `stats_users` of pgbouncer.ini, with its password in the `auth_file`, and reload PgBouncer.",
+        ),
+        Some(_) => error.into(),
+    }
+}
+
 pub fn pool_status(call: Call, args: PoolStatusArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        if call.settings().ssh.is_some() {
-            return Err(ToolFailure::from(Error::ProtocolFailed {
-                detail: "pool status does not support an SSH-tunneled connection yet".to_owned(),
-            }));
-        }
         let connection = call.settings().connection.clone();
-        let host = connection
-            .host
-            .as_ref()
-            .filter(|host| !is_socket_directory(&host.value))
-            .ok_or_else(|| {
-                ToolFailure::from(Error::ProtocolFailed {
-                    detail: "pool status needs an explicit TCP host in the connection settings, not a Unix socket directory".to_owned(),
-                })
-            })?
-            .value
-            .clone();
+        let given_host = connection.host.as_ref().map(|host| host.value.as_str());
+        let host = tcp_host(given_host, call.settings().ssh.is_some())?;
+        let port = connection.port.value;
         let built_tls = {
             let connection = connection.clone();
             let target = host.clone();
@@ -80,31 +120,31 @@ pub fn pool_status(call: Call, args: PoolStatusArgs) -> BoxFuture<'static, Outco
         };
         let connector =
             crate::connect::Connector::new(std::sync::Arc::clone(call.engine().settings()));
-        let config = connector.admin_console_config(
-            &crate::connect::Candidate {
-                endpoint: crate::connect::Endpoint::Tcp {
-                    host: host.clone(),
-                    port: connection.port.value,
-                },
-                user: connection.user.value.clone(),
+        let candidate = crate::connect::Candidate {
+            endpoint: crate::connect::Endpoint::Tcp {
+                host: host.clone(),
+                port,
             },
-            "pgbouncer",
-        );
+            user: connection.user.value.clone(),
+        };
+        let config = connector.admin_console_config(&candidate, "pgbouncer");
+        let negotiator = connector.negotiator(&built_tls, &candidate.endpoint);
         let budget = connection.connect_timeout.value.max(Duration::from_secs(5));
         let connected = tokio::select! {
-            connected = tokio::time::timeout(budget, config.connect(built_tls.connector)) => connected,
+            connected = tokio::time::timeout(budget, config.connect(negotiator)) => connected,
             () = call.cancel.cancelled() => return Err(ToolFailure::from(Error::CallCancelled)),
         };
         let (client, wire) = connected
             .map_err(|_| {
-                ToolFailure::from(Error::ProtocolFailed {
-                    detail: format!(
-                        "PgBouncer at {host} did not accept the connection within {} seconds",
+                unusable_host(
+                    &host,
+                    format!(
+                        "nothing on port {port} accepted the connection within {} seconds; {NAME_PGBOUNCER}",
                         budget.as_secs()
                     ),
-                })
+                )
             })?
-            .map_err(|error| ToolFailure::from(describe_sqlstate(&error)))?;
+            .map_err(|error| refused_by(describe_sqlstate(&error), &host, port))?;
         tokio::spawn(async move {
             if let Err(error) = wire.await {
                 tracing::warn!(%error, "the pool status connection ended");
@@ -116,13 +156,14 @@ pub fn pool_status(call: Call, args: PoolStatusArgs) -> BoxFuture<'static, Outco
         };
         let messages = answered
             .map_err(|_| {
-                ToolFailure::from(Error::ProtocolFailed {
-                    detail: format!(
-                        "PgBouncer did not answer {} within {} seconds",
+                unusable_host(
+                    &host,
+                    format!(
+                        "port {port} took the connection and did not answer {} within {} seconds; see in the log of PgBouncer whether it is paused or overloaded",
                         args.command.sql(),
                         budget.as_secs()
                     ),
-                })
+                )
             })?
             .map_err(|error| ToolFailure::from(describe_sqlstate(&error)))?;
         let mut rows = crate::engine::collect_messages(messages, call.caps(0));
@@ -202,6 +243,7 @@ mod tests {
             truncated: false,
             truncated_by: None,
             cursor: None,
+            first_row: None,
             estimate: None,
             rows_affected: None,
             cells_cut: 0,
@@ -213,6 +255,35 @@ mod tests {
         assert_eq!(rows.row_count, 1);
         filter_to_database(&mut rows, PoolCommand::Pools, "app");
         assert_eq!(rows.rows.len(), 1);
+    }
+
+    #[test]
+    fn a_setup_that_does_not_fit_names_the_host_and_never_a_bug() {
+        assert_eq!(tcp_host(Some("db"), false).unwrap(), "db");
+        for (given, has_tunnel) in [
+            (Some("db"), true),
+            (Some("/var/run/postgresql"), false),
+            (None, false),
+        ] {
+            let refused = tcp_host(given, has_tunnel).unwrap_err();
+            assert_eq!(refused.id().as_str(), "config.invalid", "{given:?}");
+            assert!(refused.to_string().contains("6432"), "{refused}");
+            assert!(refused.remedy().contains("--host"), "{refused}");
+        }
+        let failed = |state: Option<&str>| Error::SqlFailed {
+            sqlstate: state.map(str::to_owned),
+            message: "x".to_owned(),
+        };
+        for (state, code, part) in [
+            (None, "config.invalid", "--host"),
+            (Some("3D000"), "sql.failed", "not PgBouncer"),
+            (Some("28P01"), "sql.failed", "stats_users"),
+            (Some("08P01"), "sql.failed", "stats_users"),
+        ] {
+            let failure = refused_by(failed(state), "db", 5432);
+            assert_eq!(failure.error().id().as_str(), code, "{state:?}");
+            assert!(failure.remedy().contains(part), "{}", failure.remedy());
+        }
     }
 
     #[test]

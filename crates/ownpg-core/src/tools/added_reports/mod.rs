@@ -4,6 +4,8 @@ pub(super) mod roles;
 pub(super) mod routine;
 pub(super) mod rows;
 pub(super) mod table;
+#[cfg(test)]
+mod typed_calls;
 pub(super) mod types;
 
 use rmcp::model::JsonObject;
@@ -230,6 +232,79 @@ mod tests {
         let table_result =
             json_object(json!({"plain": true, "kind": "function", "returns": "TABLE(a integer)"}));
         assert!(routine::routine_recreate_fields("app.f", &table_result, false).is_none());
+    }
+
+    #[test]
+    fn a_publication_that_the_tool_cannot_express_is_given_back_as_a_statement() {
+        let part = |sql: &str, is_narrowed: bool| json!({"name": "app.people", "sql": sql, "narrowed": is_narrowed});
+        let plain = json_object(json!({
+            "for_all_tables": false, "publish": "insert, update", "root": false,
+            "tables": ["app.people"], "parts": [part("TABLE app.people", false)]
+        }));
+        assert_eq!(types::beyond_the_tool(&plain), None);
+        let mut narrowed = plain.clone();
+        narrowed.insert(
+            "parts".to_owned(),
+            json!([part(
+                "TABLE app.people (id, town) WHERE ((tenant = 7))",
+                true
+            )]),
+        );
+        assert!(types::beyond_the_tool(&narrowed).is_some());
+        let definition = types::publication_definition("Out", &narrowed);
+        assert_eq!(
+            definition,
+            "CREATE PUBLICATION \"Out\" FOR TABLE app.people (id, town) WHERE ((tenant = 7)) WITH (publish = 'insert, update')"
+        );
+        let mut of_a_schema = plain.clone();
+        of_a_schema.insert("schemas".to_owned(), json!(["sales"]));
+        assert_eq!(types::beyond_the_tool(&of_a_schema), Some("a whole schema"));
+        let empty = json_object(json!({"publish": "insert", "parts": null}));
+        assert!(types::beyond_the_tool(&empty).is_some());
+        let everything = json_object(json!({"for_all_tables": true, "publish": "insert"}));
+        assert_eq!(types::beyond_the_tool(&everything), None);
+        for state in [&plain, &narrowed, &of_a_schema, &empty, &everything] {
+            let definition = types::publication_definition("p", state);
+            assert!(
+                verify(&definition, &["CreatePublicationStmt"]).is_ok(),
+                "{definition}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_half_done_detach_says_who_left_it_and_how_it_ends() {
+        for is_by_this_call in [false, true] {
+            let note = table::pending_detach_note("app.days", "app.days_one", is_by_this_call);
+            assert!(note.contains("finish_detach"), "{note}");
+            assert_eq!(note.contains("earlier"), !is_by_this_call, "{note}");
+        }
+    }
+
+    #[test]
+    fn a_half_built_index_is_built_again_and_a_copy_of_a_rebuild_is_only_dropped() {
+        let left = |text: &str, is_leftover: bool| index::invalid_index(name(text), is_leftover);
+        let known = [left("old", false)];
+        let found = || vec![left("old", false), left("i_ccnew", true), left("i", false)];
+        let new_ones = index::left_by_this_call(found(), &known, None);
+        assert_eq!(new_ones, [left("i_ccnew", true), left("i", false)]);
+        let named = index::left_by_this_call(found(), &known, Some(&name("old")));
+        assert_eq!(named.len(), 3);
+        let notes = index::left_notes(&new_ones);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("i_ccnew") && notes[0].contains("drop each one"));
+        assert!(notes[1].contains("build them again"), "{notes:?}");
+        assert_eq!(index::left_notes(&new_ones[1..]).len(), 1);
+        let table = name("t");
+        for place in [
+            index::IndexPlace::Table(&table),
+            index::IndexPlace::BesideIndex(&table),
+            index::IndexPlace::Schema("app"),
+        ] {
+            let (schema, sql) = index::invalid_indexes_in(place);
+            assert_eq!(schema, "app");
+            assert!(verify(&sql, &["SelectStmt"]).is_ok(), "{place:?}");
+        }
     }
 
     #[test]

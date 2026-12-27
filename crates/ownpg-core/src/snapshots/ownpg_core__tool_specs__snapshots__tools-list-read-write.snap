@@ -121,6 +121,9 @@ expression: tools
         },
         "sql": {
           "type": "string"
+        },
+        "transaction": {
+          "type": "string"
         }
       },
       "type": "object"
@@ -861,14 +864,15 @@ expression: tools
             "set_unlogged",
             "set_owner",
             "attach_partition",
-            "detach_partition"
+            "detach_partition",
+            "finish_detach"
           ]
         },
         "owner": {
           "type": "string"
         },
         "partition": {
-          "description": "attach_partition and detach_partition: the partition table.",
+          "description": "attach_partition, detach_partition, and finish_detach: the partition table.",
           "type": "string"
         },
         "partition_by": {
@@ -907,6 +911,10 @@ expression: tools
         },
         "temporary": {
           "type": "boolean"
+        },
+        "timeout_seconds": {
+          "default": 0,
+          "type": "integer"
         },
         "transaction": {
           "type": "string"
@@ -3389,6 +3397,9 @@ expression: tools
         "timeout_seconds": {
           "default": 3600,
           "type": "integer"
+        },
+        "user": {
+          "type": "string"
         }
       },
       "required": [
@@ -3460,7 +3471,7 @@ expression: tools
   },
   {
     "name": "pg_migration_status",
-    "description": "Compare a folder of migration files with the applied history: applied, pending, changed, or missing.",
+    "description": "Compare a folder of migration files with the applied history: applied, pending, unfinished, changed, or missing.",
     "inputSchema": {
       "properties": {
         "database": {
@@ -3658,6 +3669,10 @@ expression: tools
           "default": 3600,
           "type": "integer"
         },
+        "unfinished": {
+          "description": "Only for a version that pg_migration_status shows as unfinished: `run_again` runs its file from the start, and `mark_applied` runs nothing and completes its record, when all of the file is there.",
+          "type": "string"
+        },
         "version": {
           "description": "The migration version to apply, the file name without .sql.",
           "type": "string"
@@ -3785,6 +3800,24 @@ expression: tools
         },
         "dry_run": {
           "type": "boolean"
+        },
+        "replaces": {
+          "items": {
+            "properties": {
+              "column": {
+                "type": "string"
+              },
+              "strategy": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "column",
+              "strategy"
+            ],
+            "type": "object"
+          },
+          "type": "array"
         },
         "run_once_key": {
           "type": "string"
@@ -4197,6 +4230,14 @@ expression: tools
         },
         "to_version": {
           "description": "The version to go back to; it stays applied. Empty undoes the last migration only.",
+          "type": "string"
+        },
+        "unfinished": {
+          "description": "Only for a version that pg_migration_status shows as unfinished: `run_again` runs its undo file from the start, and `mark_undone` runs nothing and takes it out of the history, when all of it is undone.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The version to undo; nothing runs when it is not the last applied one. Empty takes the last.",
           "type": "string"
         }
       },
@@ -5044,6 +5085,9 @@ expression: tools
         },
         "dry_run": {
           "type": "boolean"
+        },
+        "expected_version": {
+          "type": "string"
         },
         "jobs": {
           "type": "string"

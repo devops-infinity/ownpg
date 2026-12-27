@@ -6,10 +6,12 @@ source "$REPO/scripts/tasks/lib.sh"
 require_bash 4.4 "$REPO/scripts/tasks/rehearse-artifacts.sh" "$@"
 shopt -s inherit_errexit
 source "$REPO/scripts/tasks/release-lib.sh"
+source "$REPO/scripts/tasks/release-build-env.sh"
 
 PUBLIC_RELEASE_REPO="devops-infinity/ownpg-releases"
 MINISIGN_PUB="${OWNPG_MINISIGN_PUB:-minisign.pub}"
 DISTRIBUTION_DIR="target/distrib"
+GLIBC_FLOOR=2.35
 BUILT=()
 
 usage() {
@@ -18,8 +20,8 @@ Usage: scripts/rehearse.sh artifacts
 
 Build every file a release sends into target/distrib and test it: the archives
 of the eight targets, the installers, the Homebrew formula, the npm package,
-the MCPB bundles, the SBOM, the notices, the registry manifest, and the
-checksums. The archive for this machine is unpacked, its version is checked,
+the MCPB bundles, the SBOM, the notices, the registry manifest, the checksums
+of every file, and, where docker is there, the container image. The archive for this machine is unpacked, its version is checked,
 and the whole end-to-end rehearsal runs with it. The version is the one the
 manifests carry. Nothing is published, tagged, or pushed.
 
@@ -31,21 +33,6 @@ Environment:
   OWNPG_MINISIGN_PUB        the minisign public key file name (default minisign.pub)
   OWNPG_ALLOW_PARTIAL       set to 1 to continue past a missing cross toolchain instead of stopping
 USAGE
-}
-
-c_flags_for() {
-	case "$1" in
-	aarch64-pc-windows-msvc) printf -- '-Wno-error=incompatible-pointer-types -D_mm_pause=__builtin_arm_yield -U__ARM_NEON' ;;
-	*-pc-windows-msvc) printf -- "-Wno-error=incompatible-pointer-types '/clang:-iquote%s'" "$REPO/scripts/tasks/windows-include" ;;
-	*) printf '' ;;
-	esac
-}
-
-xwin_compiler_for() {
-	case "$1" in
-	aarch64-pc-windows-msvc) printf 'clang' ;;
-	*) printf 'clang-cl' ;;
-	esac
 }
 
 skip_reason() {
@@ -64,11 +51,7 @@ skip_reason() {
 
 build_archives() {
 	export XWIN_INCLUDE_DEBUG_SYMBOLS=true
-	local repository_root
-	repository_root="$(pwd)"
-	export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repository_root=/ownpg --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-	SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-	export SOURCE_DATE_EPOCH
+	export_release_build_env "$REPO"
 	local target log manifest reason
 	local -a targets=() skipped=()
 	mapfile -t targets < <(distribution_targets)
@@ -77,6 +60,7 @@ build_archives() {
 	for target in "${targets[@]}"; do
 		log="$WORK_DIR/dist-build-$target.log"
 		manifest="$WORK_DIR/dist-build-$target.json"
+		use_the_older_glibc "$target"
 		if CFLAGS="$(c_flags_for "$target")" XWIN_CROSS_COMPILER="$(xwin_compiler_for "$target")" dist build --tag="v$VERSION" --artifacts=local --target="$target" --no-local-paths \
 			--output-format=json >"$manifest" 2>"$log"; then
 			mkdir -p -- "$DISTRIBUTION_DIR"
@@ -102,6 +86,68 @@ build_archives() {
 	fi
 }
 
+record_new_archive() {
+	local target="$1" archive="$2" name sum manifest
+	name="$(basename -- "$archive")"
+	manifest="$DISTRIBUTION_DIR/$target-dist-manifest.json"
+	sum="$(shasum -a 256 -- "$archive" | awk '{ print $1 }')"
+	[[ -n "$sum" ]] || die "could not read the checksum of $archive"
+	printf '%s *%s\n' "$sum" "$name" >"$archive.sha256" || die "could not write $archive.sha256"
+	jq --arg name "$name" --arg sum "$sum" '.artifacts[$name].checksums.sha256 = $sum' "$manifest" >"$WORK_DIR/manifest.json" ||
+		die "could not put the new checksum of $name into $manifest"
+	mv -- "$WORK_DIR/manifest.json" "$manifest" || die "could not replace $manifest"
+}
+
+report_program_facts() {
+	local program="$1" started ended
+	local -a ignores=()
+	if grep -qF -- "$HOME/" "$program"; then
+		say WARNING "the program holds paths of this machine under $HOME; look at them with: strings $program | grep $HOME"
+	fi
+	started="$(date +%s%N)"
+	"$program" version >/dev/null || die "$program did not start"
+	ended="$(date +%s%N)"
+	[[ ! "$started$ended" =~ ^[0-9]+$ ]] ||
+		say INFO "the program has $(wc -c <"$program" | tr -d ' ') bytes, and ownpg version took $(((ended - started) / 1000000)) ms"
+	mapfile -t ignores < <(advisory_ignores)
+	run "cargo audit bin" cargo audit --deny warnings "${ignores[@]}" bin "$program"
+}
+
+use_the_older_glibc() {
+	local target="$1" compiler
+	[[ "$target" == "$(host_triple)" && "$target" == *-linux-gnu ]] || return 0
+	command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1 || return 0
+	compiler="$WORK_DIR/cc-for-glibc-$GLIBC_FLOOR"
+	printf '#!/usr/bin/env bash\nexec cargo-zigbuild zig cc -- -target %s.%s "$@"\n' "${target/-unknown/}" "$GLIBC_FLOOR" >"$compiler"
+	chmod 0755 "$compiler"
+	export "CC_${target//-/_}=$compiler"
+	target="${target//-/_}"
+	export "CARGO_TARGET_${target^^}_LINKER=$compiler"
+}
+
+newest_glibc_in() {
+	LC_ALL=C grep -aoE 'GLIBC_[0-9]+\.[0-9]+' -- "$1" | sed 's/GLIBC_//' | sort -Vu | tail -n 1
+}
+
+check_glibc_floor() {
+	local target stage needed
+	for target in "$@"; do
+		[[ "$target" == *-linux-gnu ]] || continue
+		stage="$WORK_DIR/glibc-$target"
+		mkdir -p -- "$stage"
+		tar -xzf "$DISTRIBUTION_DIR/$BIN_CRATE-$target.tar.gz" -C "$stage" || die "could not unpack the archive for $target"
+		needed="$(newest_glibc_in "$stage/$BIN_CRATE-$target/$BIN_CRATE")"
+		version_at_least "$GLIBC_FLOOR" "$needed" ||
+			die "the $target program needs glibc $needed, and a release promises $GLIBC_FLOOR; install the older compiler with: brew install zig && cargo install --locked cargo-zigbuild"
+		say SUCCESS "the $target program runs on glibc $needed and newer"
+	done
+}
+
+write_shell_help() {
+	run "build the program for its help files" cargo build --locked -p "$BIN_CRATE"
+	run "manual pages and completions" python3 "$REPO/scripts/tasks/shell-help.py" "${CARGO_TARGET_DIR:-$REPO/target}/debug/$BIN_CRATE" "$REPO"
+}
+
 test_host_archive() {
 	local host target archive stage printed
 	host="$(host_triple)"
@@ -118,6 +164,9 @@ test_host_archive() {
 			die "the shipped $target binary prints '$printed', expected JSON with the version $VERSION"
 		[[ "$printed" != *'"unknown"'* ]] ||
 			die "the shipped $target binary carries an unknown build stamp: $printed"
+		[[ -s "$stage/$BIN_CRATE-$target/man/$BIN_CRATE.1" && -s "$stage/$BIN_CRATE-$target/completions/$BIN_CRATE.bash" ]] ||
+			die "$archive holds no manual page or no completions"
+		report_program_facts "$stage/$BIN_CRATE-$target/$BIN_CRATE"
 		say SUCCESS "the shipped $target archive runs and reports $VERSION"
 		run "rehearse the shipped binary" bash "$REPO/scripts/tasks/rehearse.sh" --binary "$stage/$BIN_CRATE-$target/$BIN_CRATE"
 		return 0
@@ -145,6 +194,7 @@ sign_macos_binaries() {
 		run "codesign ($target)" codesign --sign "$identity" --timestamp --options=runtime --force "$stage/$BIN_CRATE-$target/$BIN_CRATE"
 		run "codesign --verify ($target)" codesign --verify --strict --verbose=2 "$stage/$BIN_CRATE-$target/$BIN_CRATE"
 		tar -czf "$archive" -C "$stage" "$BIN_CRATE-$target" || die "could not repack $archive after signing"
+		record_new_archive "$target" "$archive"
 		say SUCCESS "signed $target; the release sends it to Apple for notarization"
 	done
 }
@@ -176,6 +226,7 @@ sign_windows_binaries() {
 		run "osslsigncode verify ($target)" osslsigncode verify -in "$exe"
 		rm -f -- "$archive"
 		(cd "$stage" && zip -q -r "$REPO/$archive" .) || die "could not repack $archive after signing"
+		record_new_archive "$target" "$archive"
 		say SUCCESS "signed $target"
 	done
 	rm -f -- "$pass_file"
@@ -273,6 +324,23 @@ place_public_key() {
 	fi
 }
 
+build_container_image() {
+	local image="$BIN_CRATE-rehearsal:$VERSION" printed
+	if ! command -v docker >/dev/null 2>&1; then
+		say WARNING "docker is not installed, so the container image was not built or tested here"
+		return 0
+	fi
+	run "container image" docker buildx build --platform linux/amd64 \
+		--build-arg OWNPG_VERSION="$VERSION" \
+		--build-arg OWNPG_BUILD_COMMIT="$(git rev-parse HEAD)" \
+		--build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+		-t "$image" --load .
+	printed="$(docker run --rm --platform linux/amd64 "$image" version --format json 2>&1 || true)"
+	[[ "$(jq -r '.version' <<<"$printed" 2>/dev/null || true)" == "$VERSION" ]] ||
+		die "the container image prints '$printed', expected JSON with the version $VERSION"
+	say SUCCESS "the container image starts and reports $VERSION"
+}
+
 on_exit() {
 	close_work_folder "$?"
 }
@@ -306,9 +374,16 @@ say INFO "the manifests carry $VERSION"
 step "third-party notices"
 write_attribution
 
+step "manual pages and completions"
+write_shell_help
+
+step "container image"
+build_container_image
+
 step "archives"
 rm -rf -- "$DISTRIBUTION_DIR"
 build_archives
+check_glibc_floor "${BUILT[@]}"
 
 step "binary signatures"
 sign_macos_binaries "${BUILT[@]}"
@@ -317,10 +392,12 @@ sign_windows_binaries "${BUILT[@]}"
 step "bundles, installers, and checksums"
 build_mcpb_bundles "${BUILT[@]}"
 run "dist build --artifacts=global" dist build --tag="v$VERSION" --artifacts=global --no-local-paths
+run "help files in the Homebrew formula" python3 "$REPO/scripts/tasks/complete-formula.py" "$DISTRIBUTION_DIR/$BIN_CRATE.rb"
 write_sbom
 cp -- "$ATTRIBUTION" "$DISTRIBUTION_DIR/" || die "could not place $ATTRIBUTION next to the archives"
 place_public_key
 write_registry_manifest
+run "checksums of every file" bash "$REPO/scripts/tasks/complete-checksums.sh" "$DISTRIBUTION_DIR"
 
 step "the archive for this machine"
 test_host_archive "${BUILT[@]}"

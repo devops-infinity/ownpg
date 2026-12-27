@@ -18,7 +18,7 @@ use crate::render::{
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const ROLE_DESCRIPTION: &str = "Create, alter, rename, or drop a role, grant or revoke membership in another role, and set or reset a configuration parameter for a role. Attributes cover login, createdb, createrole, inherit, replication, bypassrls, superuser, connection limit, password, and validity. A password is hashed on this side with SCRAM-SHA-256 before it is sent, so the clear text never reaches the server, its logs, or the audit trail; a value that is already a SCRAM-SHA-256 hash is stored as given. drop is destructive and needs confirm: true or the confirmation prompt.";
+const ROLE_DESCRIPTION: &str = "Create, alter, rename, or drop a role, grant or revoke membership in another role, and set or reset a configuration parameter for a role. Attributes cover login, createdb, createrole, inherit, replication, bypassrls, superuser, connection limit, password, and validity. A password is hashed on this side with SCRAM-SHA-256 before it is sent, so the clear text never reaches the server, its logs, or the audit trail; a value that is already a SCRAM-SHA-256 hash is stored as given. drop is destructive and needs confirm: true or the confirmation prompt, and so does an alter that would lock OwnPG out of the role it signs in with.";
 
 const GRANT_DESCRIPTION: &str = "Grant or revoke privileges on tables, sequences, routines, the schema of the call, the served database, or configuration parameters, including every table or sequence in the schema of the call, on single columns of a table with `columns`, and set default privileges for objects created later. revoke can cascade to dependent grants.";
 
@@ -180,6 +180,89 @@ fn role_options(args: &RoleArgs, password: Option<&str>) -> Result<Vec<String>> 
     Ok(parts)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnSignIn {
+    NoLogin,
+    NoConnections,
+    NoPassword,
+    Expired,
+    NewPassword,
+}
+
+impl OwnSignIn {
+    fn of(args: &RoleArgs, is_expired: bool) -> Option<Self> {
+        if args.operation != RoleOperation::Alter {
+            return None;
+        }
+        if args.can_login == Toggle::Off {
+            return Some(Self::NoLogin);
+        }
+        if args.connection_limit.trim() == "0" {
+            return Some(Self::NoConnections);
+        }
+        if args.clear_password {
+            return Some(Self::NoPassword);
+        }
+        if is_expired {
+            return Some(Self::Expired);
+        }
+        (!args.password.is_empty()).then_some(Self::NewPassword)
+    }
+
+    const fn lockout(self) -> Option<&'static str> {
+        match self {
+            Self::NoLogin => Some(
+                "OwnPG itself signs in with this role; without the right to log in, each new connection of OwnPG is refused, and another role has to give it back",
+            ),
+            Self::NoConnections => Some(
+                "OwnPG itself signs in with this role; with a connection limit of 0, each new connection of OwnPG is refused unless the role is a superuser, and another role has to raise it",
+            ),
+            Self::NoPassword => Some(
+                "OwnPG itself signs in with this role; without a password, each new connection of OwnPG that needs one is refused, and another role has to set one",
+            ),
+            Self::Expired => Some(
+                "OwnPG itself signs in with this role, and the date is in the past; each new connection of OwnPG that needs the password is refused, and another role has to set a later date",
+            ),
+            Self::NewPassword => None,
+        }
+    }
+
+    const fn note(self) -> &'static str {
+        match self {
+            Self::NoPassword => {
+                "OwnPG signs in with this role. Its open connections go on, and later ones that need a password are refused. Set one again now with alter and `password`, while one is open, or give OwnPG another role and restart it"
+            }
+            Self::NoLogin | Self::NoConnections | Self::Expired => {
+                "OwnPG signs in with this role. Its open connections go on, and later ones are refused. Send the undo call now, while one is open, or give OwnPG another role and restart it"
+            }
+            Self::NewPassword => {
+                "OwnPG signs in with this role. Its open connections go on, and later ones need the new password. The operator puts it where OwnPG reads it (OWNPG_PASSWORD, `ownpg config set-password PROFILE`, or the .pgpass file) and then restarts OwnPG, or reconnects it with /mcp in Claude Code"
+            }
+        }
+    }
+}
+
+async fn own_sign_in_change(call: &Call, args: &RoleArgs) -> Result<Option<OwnSignIn>> {
+    if args.operation != RoleOperation::Alter {
+        return Ok(None);
+    }
+    let sign_in_role = change::fetch_text(call, "SELECT session_user::text", "").await?;
+    if sign_in_role.as_deref() != Some(args.name.as_str()) {
+        return Ok(None);
+    }
+    let valid_until = args.valid_until.trim();
+    let is_expired = if valid_until.is_empty() {
+        false
+    } else {
+        let sql = format!(
+            "SELECT ({}::timestamptz <= pg_catalog.now())::text",
+            quote_literal(valid_until)
+        );
+        change::fetch_text(call, &sql, "").await?.as_deref() == Some("true")
+    };
+    Ok(OwnSignIn::of(args, is_expired))
+}
+
 pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         validate_identifier("name", &args.name)?;
@@ -308,11 +391,16 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
             }
         };
         let before = added_reports::roles::role_before(&call, &args).await;
-        let outcome = run_ddl(
+        let own_sign_in = own_sign_in_change(&call, &args).await?;
+        let mut classification = verify(&sql, kinds)?;
+        if let Some(reason) = own_sign_in.and_then(OwnSignIn::lockout) {
+            classification.destructive_reason = Some(reason.to_owned());
+        }
+        let outcome = execute(
             &call,
-            "pg_role",
-            sql.clone(),
-            kinds,
+            tool_specs::PG_ROLE.name,
+            &sql,
+            &classification,
             args.dry_run,
             args.confirm,
             &args.transaction,
@@ -321,11 +409,14 @@ pub fn role(call: Call, args: RoleArgs) -> BoxFuture<'static, Outcome> {
         if !change::is_done(&outcome) {
             return outcome;
         }
-        let added_report = added_reports::unless_unread(
+        let mut added_report = added_reports::unless_unread(
             added_reports::roles::role(&call, &args, &before),
             &before,
         )
         .ran(&sql);
+        if let Some(change) = own_sign_in {
+            added_report = added_report.note(change.note());
+        }
         change::add_report(&call, outcome, &args.transaction, added_report).await
     })
 }
@@ -1284,6 +1375,59 @@ pub fn routes() -> Result<Vec<Route>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_of_the_own_sign_in_is_named_and_a_lockout_asks_first() {
+        let sent = |fields: serde_json::Value| {
+            let mut all = serde_json::json!({"operation": "alter", "name": "app"});
+            for (name, field_value) in fields.as_object().unwrap() {
+                all[name] = field_value.clone();
+            }
+            serde_json::from_value::<RoleArgs>(all).unwrap()
+        };
+        for (fields, is_expired, found) in [
+            (
+                serde_json::json!({"can_login": "off", "password": "x"}),
+                false,
+                Some(OwnSignIn::NoLogin),
+            ),
+            (
+                serde_json::json!({"connection_limit": "0"}),
+                false,
+                Some(OwnSignIn::NoConnections),
+            ),
+            (
+                serde_json::json!({"clear_password": true}),
+                false,
+                Some(OwnSignIn::NoPassword),
+            ),
+            (
+                serde_json::json!({"valid_until": "2001-01-01"}),
+                true,
+                Some(OwnSignIn::Expired),
+            ),
+            (
+                serde_json::json!({"password": "x"}),
+                false,
+                Some(OwnSignIn::NewPassword),
+            ),
+            (serde_json::json!({"can_login": "on"}), false, None),
+            (serde_json::json!({"create_db": "on"}), false, None),
+        ] {
+            let args = sent(fields.clone());
+            assert_eq!(OwnSignIn::of(&args, is_expired), found, "{fields}");
+            if let Some(change) = found {
+                assert_eq!(
+                    change.lockout().is_none(),
+                    change == OwnSignIn::NewPassword,
+                    "{fields}"
+                );
+                assert!(change.note().contains("OwnPG signs in with this role"));
+            }
+        }
+        let created = sent(serde_json::json!({"operation": "create", "password": "x"}));
+        assert_eq!(OwnSignIn::of(&created, false), None);
+    }
 
     #[test]
     fn a_ready_hash_is_recognized_and_a_plain_password_is_not() {

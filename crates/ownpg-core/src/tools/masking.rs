@@ -13,7 +13,7 @@ use super::mask_guard::{self, Catalog, Copied, Found, Names, Origin, Output, ori
 use super::{AuditFacts, Call, Outcome, Route, ToolFailure, ToolOutput, route, write_private_json};
 use crate::audit::{Decision, Transport};
 use crate::error::{Error, Result};
-use crate::notices::{MASKING_RULES, NoticeBoard};
+use crate::notices::{MASKING_RULES, NoticeBoard, NoticeCall, private_file};
 use crate::render::{QualifiedName, quote_identifier, quote_literal};
 use crate::shape::{Caps, Cell, Column, ResultSet};
 use crate::tool_specs;
@@ -21,9 +21,10 @@ use crate::watched_file::WatchedFile;
 
 const RULES_DESCRIPTION: &str = "Read the column masking rules stored in masking.json in the data directory. Each rule names a column and a strategy: redact turns the value into three asterisks, email keeps the first character and hides the rest, and last4 keeps the final four characters of a value of five or more. A rule covers every column of its name, whatever table or schema is written before it. Any statement may use a masked column; an output that is one, or is computed from one, comes back masked whatever its name, and notes in the answer say why.";
 
-const RULES_SET_DESCRIPTION: &str = "Replace the column masking rules in masking.json in the data directory with columns; an empty list clears them, so send the rules that should stay as well. Each rule names a column and a strategy, redact, email, or last4, and covers every column of that name, in every table, also when a table is written before it. Filters, joins, sorting, and writes keep working on a masked column; the value is masked in rows, RETURNING, pg_copy out, and pg_sample, also under another name. A dump holds the real values, and its answer says so. It needs dry_run: true first and then confirm: true, because it changes what every caller can read. Each change is written to the audit log. The file is written with mode 0600.";
+const RULES_SET_DESCRIPTION: &str = "Replace the column masking rules in masking.json in the data directory with columns; an empty list clears them, so send the rules that should stay as well. The dry run names each rule that the list leaves out, and offers the call that writes it with `replaces`, the rules that are stored now. A list that leaves out a stored rule needs `replaces`, and is refused when other rules are stored by then. Each rule names a column and a strategy, redact, email, or last4, and covers every column of that name, in every table, also when a table is written before it. Filters, joins, sorting, and writes keep working on a masked column; the value is masked in rows, RETURNING, pg_copy out, and pg_sample, also under another name. A dump holds the real values, and its answer says so. It needs dry_run: true first and then confirm: true, because it changes what every caller can read. Each change is written to the audit log. The file is written with mode 0600.";
 
 const RULES_FILE: &str = "masking.json";
+const RULES_LOCK: &str = "masking.lock";
 const REDACTED: &str = "***";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -40,6 +41,12 @@ pub struct MaskingSetArgs {
         description = "The full set of rules: each column name and its strategy, redact, email, or last4. An empty list clears masking."
     )]
     pub columns: Vec<MaskRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "Vec<MaskRule>",
+        description = "The rules that are stored now, as pg_masking_rules or the dry run shows them. Needed when the list leaves one out; the write is refused when others are stored."
+    )]
+    pub replaces: Option<Vec<MaskRule>>,
     #[serde(default)]
     #[schemars(description = "Show the rules that would be written without changing the file.")]
     pub dry_run: bool,
@@ -52,6 +59,8 @@ pub struct MaskingSetArgs {
 pub struct MaskingReport {
     pub file: String,
     pub columns: Vec<MaskRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<MaskRule>,
     pub is_applied: bool,
     pub dry_run: bool,
 }
@@ -76,6 +85,9 @@ impl MaskingReport {
         };
         for rule in &self.columns {
             text.push_str(&format!("{}  {}\n", rule.column, rule.strategy));
+        }
+        for rule in &self.removed {
+            text.push_str(&format!("left out: {}  {}\n", rule.column, rule.strategy));
         }
         text
     }
@@ -248,6 +260,57 @@ fn with_every_name(rules: &[MaskRule]) -> Vec<MaskRule> {
     all
 }
 
+fn left_out(stored: &[MaskRule], wanted: &[MaskRule]) -> Vec<MaskRule> {
+    let covered: BTreeSet<String> = wanted
+        .iter()
+        .flat_map(|rule| names_of(&rule.column))
+        .collect();
+    stored
+        .iter()
+        .filter(|rule| {
+            let (part, is_qualified) = last_part(&rule.column);
+            let is_only_written_so = is_qualified || unquoted(part).is_some();
+            names_of(&rule.column)
+                .iter()
+                .filter(|name| !(is_only_written_so && **name == rule.column))
+                .any(|name| !covered.contains(name))
+        })
+        .cloned()
+        .collect()
+}
+
+fn weakened(stored: &[MaskRule], wanted: &[MaskRule]) -> Vec<MaskRule> {
+    let wanted = with_every_name(wanted);
+    let is_weaker = |rule: &&MaskRule| {
+        let names = names_of(&rule.column);
+        let mut new_rules = wanted
+            .iter()
+            .filter(|new| names.contains(&new.column))
+            .peekable();
+        new_rules.peek().is_some()
+            && !new_rules.any(|new| {
+                new.strategy == rule.strategy
+                    || Strategy::parse(&new.strategy) == Some(Strategy::Redact)
+            })
+    };
+    stored.iter().filter(is_weaker).cloned().collect()
+}
+
+fn listed(rules: &[MaskRule]) -> String {
+    if rules.is_empty() {
+        return "no rule".to_owned();
+    }
+    let rules: Vec<String> = rules
+        .iter()
+        .map(|rule| format!("`{}` {}", rule.column, rule.strategy))
+        .collect();
+    rules.join(", ")
+}
+
+fn holds_the_same(left: &[MaskRule], right: &[MaskRule]) -> bool {
+    left.iter().all(|rule| right.contains(rule)) && right.iter().all(|rule| left.contains(rule))
+}
+
 const KNOWN_COLUMNS_SQL: &str = "SELECT DISTINCT a.attname::text FROM pg_catalog.pg_attribute a \
      JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
      AND a.attnum > 0 AND NOT a.attisdropped AND a.attname::text = ANY($1)";
@@ -372,6 +435,7 @@ pub(crate) struct Guard {
     can_reach_masked: bool,
     outputs: Vec<Output>,
     copies: Vec<Copied>,
+    can_set_rules: bool,
     plan_constants: Option<BTreeSet<String>>,
     login: Login,
 }
@@ -568,12 +632,17 @@ impl Guard {
     }
 
     pub(crate) fn copy_notes(&self) -> Vec<String> {
+        let how = if self.can_set_rules {
+            "to mask it, add a rule for it with pg_masking_rules_set and keep the rules that exist in the list"
+        } else {
+            "to mask it, the operator adds a rule for it to masking.json"
+        };
         self.copies
             .iter()
             .take(NOTE_CAP)
             .map(|copied| {
                 format!(
-                    "the column `{}` of `{}` now holds values from {}, and no rule covers it, so later reads show them; to mask it, add a rule for it with pg_masking_rules_set and keep the rules that exist in the list",
+                    "the column `{}` of `{}` now holds values from {}, and no rule covers it, so later reads show them; {how}",
                     copied.column, copied.table, copied.source
                 )
             })
@@ -891,11 +960,9 @@ async fn load_catalog(
     call: &Call,
     handle: Option<&str>,
     masked_columns: Vec<String>,
-    trees: &[serde_json::Value],
+    mut names: Names,
 ) -> Result<Catalog> {
     let mut catalog = Catalog::new(&call.settings().schema.value, masked_columns);
-    let mut names = Names::default();
-    trees.iter().for_each(|tree| names.add_tree(tree));
     let mut known = Names::default();
     while let Some(sql) = catalog_sql(&names, &known) {
         let answer = catalog_text(call, &sql, handle).await?;
@@ -923,30 +990,95 @@ const STORED_LOGINS: &str = "SELECT o.option_value::text FROM pg_catalog.pg_user
      LATERAL pg_catalog.pg_options_to_table(u.umoptions) AS o(option_name, option_value) \
      WHERE o.option_name ~* 'passw|secret|token|credential|api_key|passphrase' AND o.option_name !~* '_required$' AND o.option_value <> ''";
 
-async fn login_of(call: &Call, statements: &[&str]) -> Login {
-    let can_be_read = statements
+struct ParsedStatements {
+    can_be_read: bool,
+    words: Vec<String>,
+    reads_options: bool,
+    names: Names,
+    trees: Vec<serde_json::Value>,
+}
+
+impl ParsedStatements {
+    fn of(statements: &[String], has_rules: bool) -> Self {
+        let can_be_read = statements
+            .iter()
+            .any(|sql| crate::secrets::names_a_connection_catalog(sql));
+        let words = statements
+            .iter()
+            .filter(|sql| {
+                crate::classify::classify(sql)
+                    .is_ok_and(|parsed| crate::secrets::may_hold_a_connection(&parsed.kind))
+            })
+            .flat_map(|sql| crate::secrets::secrets_in(sql))
+            .collect();
+        let reads_options = can_be_read
+            && statements.iter().any(|sql| {
+                let sql = sql.to_ascii_lowercase();
+                sql.contains("user_mapping")
+                    || sql.contains("umoptions")
+                    || sql.contains("to_table")
+            });
+        let trees: Vec<serde_json::Value> = if has_rules {
+            statements
+                .iter()
+                .filter_map(|sql| mask_guard::parse(sql))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut names = Names::default();
+        trees.iter().for_each(|tree| names.add_tree(tree));
+        Self {
+            can_be_read,
+            words,
+            reads_options,
+            names,
+            trees,
+        }
+    }
+}
+
+async fn stored_logins(call: &Call) -> Vec<String> {
+    let Ok(rows) = call.engine().catalog_rows(STORED_LOGINS, &[]).await else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| super::catalog::read_column::<String>(row, 0).ok())
+        .collect()
+}
+
+fn read_into(
+    guard: &mut Guard,
+    catalog: &mut Catalog,
+    trees: &[serde_json::Value],
+    statements: &[String],
+) {
+    if trees.len() != statements.len() {
+        guard.can_reach_masked = true;
+    }
+    guard.can_reach_masked |= trees
         .iter()
-        .any(|sql| crate::secrets::names_a_connection_catalog(sql));
-    let mut words: Vec<String> = statements
-        .iter()
-        .filter(|sql| {
-            crate::classify::classify(sql)
-                .is_ok_and(|parsed| crate::secrets::may_hold_a_connection(&parsed.kind))
-        })
-        .flat_map(|sql| crate::secrets::secrets_in(sql))
-        .collect();
-    let reads_options = can_be_read
-        && statements.iter().any(|sql| {
-            let sql = sql.to_ascii_lowercase();
-            sql.contains("user_mapping") || sql.contains("umoptions") || sql.contains("to_table")
-        });
-    if reads_options && let Ok(rows) = call.engine().catalog_rows(STORED_LOGINS, &[]).await {
-        words.extend(
-            rows.iter()
-                .filter_map(|row| super::catalog::read_column::<String>(row, 0).ok()),
+        .any(|tree| tree.pointer("/stmts/0/stmt/node/DoStmt").is_some());
+    for tree in trees {
+        let reading = catalog.read(tree);
+        guard.can_reach_masked |= reading.can_reach_masked;
+        guard.copies.extend(reading.copies);
+        guard.outputs = reading.outputs;
+        if trees.len() > 1 {
+            catalog.learn(tree);
+        }
+    }
+    let is_plan = trees
+        .last()
+        .is_some_and(|tree| tree.pointer("/stmts/0/stmt/node/ExplainStmt").is_some());
+    if is_plan && guard.can_reach_masked {
+        guard.plan_constants = Some(
+            statements
+                .iter()
+                .flat_map(|sql| constants_in(sql))
+                .collect(),
         );
     }
-    Login { can_be_read, words }
 }
 
 fn guard_statements<'a>(
@@ -956,47 +1088,34 @@ fn guard_statements<'a>(
 ) -> BoxFuture<'a, Result<Guard>> {
     Box::pin(async move {
         let rules = with_every_name(&rules_of(call)?);
-        let login = login_of(call, statements).await;
-        if rules.is_empty() {
-            return Ok(Guard {
-                login,
-                ..Guard::default()
-            });
+        let has_rules = !rules.is_empty();
+        let statements: Arc<[String]> = statements.iter().map(|sql| (*sql).to_owned()).collect();
+        let to_parse = Arc::clone(&statements);
+        let mut parsed =
+            super::off_the_runtime(move || ParsedStatements::of(&to_parse, has_rules)).await?;
+        if parsed.reads_options {
+            parsed.words.extend(stored_logins(call).await);
         }
         let masked_columns: Vec<String> = rules.iter().map(|rule| rule.column.clone()).collect();
         let mut guard = Guard {
             rules,
-            login,
+            login: Login {
+                can_be_read: parsed.can_be_read,
+                words: parsed.words,
+            },
+            can_set_rules: call.may_call(&tool_specs::PG_MASKING_RULES_SET),
             ..Guard::default()
         };
-        let trees: Vec<serde_json::Value> = statements
-            .iter()
-            .filter_map(|sql| mask_guard::parse(sql))
-            .collect();
-        if trees.len() != statements.len() {
-            guard.can_reach_masked = true;
+        if !has_rules {
+            return Ok(guard);
         }
-        guard.can_reach_masked |= trees
-            .iter()
-            .any(|tree| tree.pointer("/stmts/0/stmt/node/DoStmt").is_some());
-        let mut catalog = load_catalog(call, handle, masked_columns, &trees).await?;
-        for tree in &trees {
-            let reading = catalog.read(tree);
-            guard.can_reach_masked |= reading.can_reach_masked;
-            guard.copies.extend(reading.copies);
-            guard.outputs = reading.outputs;
-            if trees.len() > 1 {
-                catalog.learn(tree);
-            }
-        }
-        let is_plan = trees
-            .last()
-            .is_some_and(|tree| tree.pointer("/stmts/0/stmt/node/ExplainStmt").is_some());
-        if is_plan && guard.can_reach_masked {
-            guard.plan_constants =
-                Some(statements.iter().copied().flat_map(constants_in).collect());
-        }
-        Ok(guard)
+        let trees = parsed.trees;
+        let mut catalog = load_catalog(call, handle, masked_columns, parsed.names).await?;
+        super::off_the_runtime(move || {
+            read_into(&mut guard, &mut catalog, &trees, &statements);
+            guard
+        })
+        .await
     })
 }
 
@@ -1056,8 +1175,13 @@ pub(crate) fn file_notes(call: &Call) -> Vec<String> {
     let rules = match rules_of(call) {
         Ok(rules) => rules,
         Err(error) => {
+            let how = if call.may_call(&tool_specs::PG_MASKING_RULES_SET) {
+                "pg_masking_rules_set writes the rules anew"
+            } else {
+                "the operator corrects the rules"
+            };
             return vec![format!(
-                "the masking rules cannot be read ({error}), so this says only that the file holds every value as it is; only the user that OwnPG runs as can read it, and pg_masking_rules_set writes the rules anew"
+                "the masking rules cannot be read ({error}), so this says only that the file holds every value as it is; only the user that OwnPG runs as can read it, and {how}"
             )];
         }
     };
@@ -1071,35 +1195,171 @@ pub(crate) fn file_notes(call: &Call) -> Vec<String> {
     )]
 }
 
-fn set_rules(data_dir: &Path, args: &MaskingSetArgs) -> Result<MaskingReport> {
+fn other_rules_are_stored(stored: Option<&[MaskRule]>) -> Error {
+    let detail = match stored {
+        Some(stored) => format!(
+            "somebody changed the rules since you read them, so nothing was written; now {} is stored. Send the list again with what should stay, and these rules as `replaces`",
+            listed(stored)
+        ),
+        None => "the stored rules cannot be read, so nothing can be compared with them; leave `replaces` out to write the rules anew".to_owned(),
+    };
+    Error::ArgumentInvalid {
+        argument: "replaces".to_owned(),
+        detail,
+    }
+}
+
+fn removal_needs_the_stored_rules(
+    stored: &[MaskRule],
+    removed: &[MaskRule],
+    weakened: &[MaskRule],
+) -> Error {
+    let changes: Vec<String> = [
+        ("leaves out", removed),
+        ("replaces with another mask", weakened),
+    ]
+    .into_iter()
+    .filter(|(_, rules)| !rules.is_empty())
+    .map(|(verb, rules)| format!("{verb} {}", listed(rules)))
+    .collect();
+    Error::ArgumentInvalid {
+        argument: "replaces".to_owned(),
+        detail: format!(
+            "the list {}, so every caller could read more than now; nothing was written. To keep a rule, send it in `columns` as it is stored. To change it, send `replaces` with the rules that are stored now, which are {}",
+            changes.join(" and "),
+            listed(stored)
+        ),
+    }
+}
+
+fn hold_the_rules(data_dir: &Path) -> Result<std::fs::File> {
+    let path = data_dir.join(RULES_LOCK);
+    let unwritable = |source: std::io::Error| Error::ConfigUnwritable {
+        path: path.clone(),
+        source,
+    };
+    crate::config::profile::create_private_directory(data_dir).map_err(unwritable)?;
+    let file = private_file(&path).map_err(unwritable)?;
+    file.lock().map_err(unwritable)?;
+    Ok(file)
+}
+
+#[derive(Debug)]
+struct RulesChange {
+    report: MaskingReport,
+    before: Option<Vec<MaskRule>>,
+}
+
+fn set_rules(
+    data_dir: &Path,
+    args: &MaskingSetArgs,
+    in_force: impl Fn() -> Option<Vec<MaskRule>>,
+) -> Result<RulesChange> {
     let path = data_dir.join(RULES_FILE);
     if let Some(error) = args.columns.iter().find_map(unusable) {
         return Err(error);
     }
-    let report = MaskingReport {
-        file: path.display().to_string(),
-        columns: args.columns.clone(),
-        is_applied: !args.dry_run,
-        dry_run: args.dry_run,
+    let writes = args.confirm && !args.dry_run;
+    let _held = if writes {
+        Some(hold_the_rules(data_dir)?)
+    } else {
+        None
     };
-    if args.dry_run {
-        return Ok(report);
+    let before = in_force();
+    if let Some(expected) = &args.replaces
+        && !before
+            .as_ref()
+            .is_some_and(|stored| holds_the_same(stored, expected))
+    {
+        return Err(other_rules_are_stored(before.as_deref()));
     }
-    if !args.confirm {
+    let removed = left_out(before.as_deref().unwrap_or_default(), &args.columns);
+    if !args.dry_run && !args.confirm {
+        let mut reason =
+            "replacing the column masking rules changes what every read returns".to_owned();
+        if !removed.is_empty() {
+            reason.push_str(&format!(
+                "; the list leaves out {}, so every caller could read what that masks",
+                listed(&removed)
+            ));
+        }
         return Err(Error::ConfirmationRequired {
             operation: tool_specs::PG_MASKING_RULES_SET.name.to_owned(),
-            reason: "replacing the column masking rules changes what every read returns".to_owned(),
+            reason,
             accepts_dry_run: true,
         });
     }
-    crate::config::profile::create_private_directory(data_dir).map_err(|source| {
-        Error::ConfigUnwritable {
-            path: data_dir.to_path_buf(),
-            source,
+    if writes {
+        if let Some(stored) = &before
+            && args.replaces.is_none()
+        {
+            let weakened = weakened(stored, &args.columns);
+            if !(removed.is_empty() && weakened.is_empty()) {
+                return Err(removal_needs_the_stored_rules(stored, &removed, &weakened));
+            }
         }
-    })?;
-    write_rules(&path, &args.columns)?;
-    Ok(report)
+        write_rules(&path, &args.columns)?;
+    }
+    Ok(RulesChange {
+        report: MaskingReport {
+            file: path.display().to_string(),
+            columns: args.columns.clone(),
+            removed,
+            is_applied: writes,
+            dry_run: args.dry_run,
+        },
+        before,
+    })
+}
+
+fn remarks_on(change: &RulesChange) -> Vec<super::Remark> {
+    let report = &change.report;
+    let mut remarks = Vec::new();
+    if !report.removed.is_empty() {
+        let removed = listed(&report.removed);
+        remarks.push(super::Remark::new(if report.dry_run {
+            format!(
+                "the list leaves out {removed}, so the write removes that and every caller can read what it masks; add it to the list when it should stay"
+            )
+        } else {
+            format!(
+                "the list left out {removed}, so that is removed and every caller can read what it masked"
+            )
+        }));
+    }
+    let loosened = weakened(
+        change.before.as_deref().unwrap_or_default(),
+        &report.columns,
+    );
+    if report.dry_run && !loosened.is_empty() {
+        remarks.push(super::Remark::new(format!(
+            "the list replaces {} with another mask, so every caller can read another part of the value",
+            listed(&loosened)
+        )));
+    }
+    match &change.before {
+        Some(before) if report.dry_run => {
+            remarks.push(
+                super::Remark::new(
+                    "the call in `nextCalls` writes these rules, and is refused when somebody changed the stored ones in between",
+                )
+                .with_next_call(NoticeCall::new(
+                    tool_specs::PG_MASKING_RULES_SET.name,
+                    &serde_json::json!({
+                        "columns": report.columns,
+                        "replaces": before,
+                        "confirm": true
+                    }),
+                    "writes the rules of this dry run",
+                )),
+            );
+        }
+        Some(_) => {}
+        None => remarks.push(super::Remark::new(
+            "the rules stored before cannot be read, so what this list leaves out is not known",
+        )),
+    }
+    remarks
 }
 
 fn rules_answer(report: &MaskingReport, operation: &str, decision: Decision) -> Outcome {
@@ -1108,10 +1368,15 @@ fn rules_answer(report: &MaskingReport, operation: &str, decision: Decision) -> 
         .iter()
         .map(|rule| format!("{} {}", rule.column, rule.strategy))
         .collect();
+    let left_out = if report.removed.is_empty() {
+        String::new()
+    } else {
+        format!("left out: {}; ", listed(&report.removed))
+    };
     let facts = AuditFacts {
         operation: Some(operation.to_owned()),
         statement: Some(crate::shape::cut_graphemes(
-            &format!("masked columns: {}", masked_columns.join(", ")),
+            &format!("{left_out}masked columns: {}", masked_columns.join(", ")),
             crate::audit::SHORT_STATEMENT_CAP,
         )),
         decision: Some(decision),
@@ -1135,6 +1400,7 @@ pub fn rules(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
         let report = MaskingReport {
             file: shown_file(&call),
             columns: rules_of(&call)?,
+            removed: Vec::new(),
             is_applied: false,
             dry_run: false,
         };
@@ -1149,12 +1415,39 @@ pub fn rules(call: Call, _args: NoArgs) -> BoxFuture<'static, Outcome> {
     })
 }
 
+fn refused_write(call: &Call, args: &MaskingSetArgs, error: Error) -> super::ToolFailure {
+    let is_about_the_stored_rules =
+        matches!(&error, Error::ArgumentInvalid { argument, .. } if argument == "replaces");
+    let dry_run = is_about_the_stored_rules
+        .then(|| {
+            next_call(
+                call,
+                tool_specs::PG_MASKING_RULES_SET.name,
+                serde_json::json!({"columns": args.columns, "dry_run": true}),
+                "names each rule that the list leaves out, and offers the call that writes it",
+            )
+        })
+        .flatten()
+        .and_then(|typed| serde_json::to_value(typed).ok());
+    super::ToolFailure::from(error).with_next_calls(dry_run.into_iter().collect())
+}
+
 pub fn rules_set(call: Call, args: MaskingSetArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
-        let data_dir = &call.settings().paths.data_dir;
-        let old_rules = rules_of(&call);
-        let mut report = set_rules(data_dir, &args)?;
-        report.file = shown_file(&call);
+        let data_dir = call.settings().paths.data_dir.clone();
+        let masking = Arc::clone(&call.context.masking);
+        let wanted = args.clone();
+        let written = super::off_the_runtime(move || {
+            set_rules(&data_dir, &wanted, || match masking.current().as_ref() {
+                StoredRules::Known(rules) => Some(rules.clone()),
+                StoredRules::Unreadable(_) => None,
+            })
+        })
+        .await?;
+        let mut change = written.map_err(|error| refused_write(&call, &args, error))?;
+        change.report.file = shown_file(&call);
+        let remarks = remarks_on(&change);
+        let RulesChange { report, before } = change;
         let decision = if report.dry_run {
             Decision::DryRun
         } else {
@@ -1163,16 +1456,21 @@ pub fn rules_set(call: Call, args: MaskingSetArgs) -> BoxFuture<'static, Outcome
         let mut outcome = rules_answer(&report, "set", decision);
         if let Ok(super::Reply::Output(output)) = &mut outcome {
             let notes = notes_on_the_names(&call, &args.columns).await;
+            output.remarks.extend(remarks);
             output
                 .remarks
                 .extend(notes.into_iter().map(super::Remark::new));
         }
         let is_stored = rules_of(&call).is_ok_and(|stored| stored == args.columns);
-        let undo_call = old_rules.ok().and_then(|old_rules| {
+        let undo_call = before.and_then(|before| {
             next_call(
                 &call,
                 tool_specs::PG_MASKING_RULES_SET.name,
-                serde_json::json!({"columns": old_rules, "confirm": true}),
+                serde_json::json!({
+                    "columns": before,
+                    "replaces": args.columns,
+                    "confirm": true
+                }),
                 "puts the old rules back",
             )
         });
@@ -1292,6 +1590,7 @@ mod tests {
             truncated: false,
             truncated_by: None,
             cursor: None,
+            first_row: None,
             estimate: None,
             rows_affected: None,
             cells_cut: 0,
@@ -1478,11 +1777,19 @@ mod tests {
                 table: "log".to_owned(),
                 column: "note".to_owned(),
             }],
+            can_set_rules: true,
             ..guard_with(&[rule("redact")], Vec::new())
         };
         let notes = guard.copy_notes();
         assert!(notes[0].contains("`note` of `log`"), "{notes:?}");
         assert!(notes[0].contains("pg_masking_rules_set"), "{notes:?}");
+        let locked = Guard {
+            can_set_rules: false,
+            ..guard
+        };
+        let notes = locked.copy_notes();
+        assert!(!notes[0].contains("pg_masking_rules_set"), "{notes:?}");
+        assert!(notes[0].contains("the operator adds a rule"), "{notes:?}");
     }
 
     #[test]
@@ -1610,10 +1917,11 @@ mod tests {
             };
             let args = MaskingSetArgs {
                 columns: vec![rule.clone()],
+                replaces: None,
                 dry_run: true,
                 confirm: false,
             };
-            let refused = set_rules(folder.path(), &args).unwrap_err();
+            let refused = set_in(folder.path(), &args).unwrap_err();
             assert!(refused.to_string().contains("names no column"), "{refused}");
             write_rules(&folder.path().join(RULES_FILE), &[rule]).unwrap();
             assert_eq!(
@@ -1646,13 +1954,146 @@ mod tests {
         );
     }
 
+    fn set_in(data_dir: &Path, args: &MaskingSetArgs) -> Result<MaskingReport> {
+        set_rules(data_dir, args, || read_rules(data_dir).ok()).map(|change| change.report)
+    }
+
+    fn named(column: &str, strategy: &str) -> MaskRule {
+        MaskRule {
+            column: column.to_owned(),
+            strategy: strategy.to_owned(),
+        }
+    }
+
+    #[test]
+    fn each_rule_that_a_list_leaves_out_is_named_before_and_after_the_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let stored = vec![named("email", "redact"), named("phone", "last4")];
+        write_rules(&directory.path().join(RULES_FILE), &stored).unwrap();
+        let args = |dry_run: bool, confirm: bool| MaskingSetArgs {
+            columns: vec![named("iban", "redact"), named("app.people.email", "last4")],
+            replaces: None,
+            dry_run,
+            confirm,
+        };
+        let refused = set_in(directory.path(), &args(false, false)).unwrap_err();
+        assert!(refused.to_string().contains("`phone` last4"), "{refused}");
+        assert!(!refused.to_string().contains("`email`"), "{refused}");
+        let in_force = || read_rules(directory.path()).ok();
+        let dry = set_rules(directory.path(), &args(true, false), in_force).unwrap();
+        assert_eq!(dry.report.removed, [named("phone", "last4")]);
+        assert!(dry.report.render().contains("left out: phone  last4"));
+        let remarks = remarks_on(&dry);
+        assert!(remarks[0].note.contains("`phone` last4"), "{remarks:?}");
+        assert!(remarks[1].note.contains("`email` redact"), "{remarks:?}");
+        let offered = remarks[2].next_call.as_ref().unwrap();
+        let offered: MaskingSetArgs =
+            serde_json::from_value(serde_json::Value::Object(offered.arguments.clone())).unwrap();
+        assert!(offered.confirm && !offered.dry_run);
+        assert_eq!(offered.replaces, Some(stored));
+        let done = set_rules(directory.path(), &offered, in_force).unwrap();
+        assert_eq!(done.report.removed, [named("phone", "last4")]);
+        let remarks = remarks_on(&done);
+        assert_eq!(remarks.len(), 1, "{remarks:?}");
+        assert!(remarks[0].note.contains("is removed"), "{remarks:?}");
+    }
+
+    #[test]
+    fn a_weaker_mask_needs_the_stored_rules_and_a_stronger_one_does_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(RULES_FILE);
+        for (stored, wanted, is_refused) in [
+            ("redact", "last4", true),
+            ("redact", "email", true),
+            ("last4", "email", true),
+            ("last4", "redact", false),
+            ("last4", "last4", false),
+        ] {
+            write_rules(&path, &[named("app.people.email", stored)]).unwrap();
+            let args = MaskingSetArgs {
+                columns: vec![named("email", wanted)],
+                replaces: None,
+                dry_run: false,
+                confirm: true,
+            };
+            let done = set_in(directory.path(), &args);
+            assert_eq!(done.is_err(), is_refused, "{stored} {wanted}: {done:?}");
+            let kept = if is_refused { stored } else { wanted };
+            assert_eq!(read_rules(directory.path()).unwrap()[0].strategy, kept);
+        }
+    }
+
+    #[test]
+    fn a_write_over_rules_that_changed_since_is_refused_and_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(RULES_FILE);
+        let first = vec![named("email", "redact"), named("phone", "last4")];
+        write_rules(&path, &first).unwrap();
+        let add = |column: &str| {
+            let mut columns = first.clone();
+            columns.push(named(column, "redact"));
+            let mut replaces = first.clone();
+            replaces.reverse();
+            MaskingSetArgs {
+                columns,
+                replaces: Some(replaces),
+                dry_run: false,
+                confirm: true,
+            }
+        };
+        assert!(set_in(directory.path(), &add("iban")).is_ok());
+        let refused = set_in(directory.path(), &add("tax_id")).unwrap_err();
+        assert_eq!(refused.id(), crate::error::ErrorId::ArgumentInvalid);
+        assert!(refused.to_string().contains("`iban` redact"), "{refused}");
+        assert_eq!(read_rules(directory.path()).unwrap(), add("iban").columns);
+        std::fs::write(&path, "{").unwrap();
+        let refused = set_in(directory.path(), &add("tax_id")).unwrap_err();
+        assert!(
+            refused.to_string().contains("leave `replaces` out"),
+            "{refused}"
+        );
+        let anew = MaskingSetArgs {
+            replaces: None,
+            ..add("tax_id")
+        };
+        assert!(set_in(directory.path(), &anew).is_ok());
+        assert_eq!(read_rules(directory.path()).unwrap(), anew.columns);
+    }
+
+    #[test]
+    fn only_one_of_many_writers_at_once_replaces_the_rules_that_all_of_them_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let written: usize = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|number| {
+                    let folder = directory.path();
+                    scope.spawn(move || {
+                        let args = MaskingSetArgs {
+                            columns: vec![named(&format!("c{number}"), "redact")],
+                            replaces: Some(Vec::new()),
+                            dry_run: false,
+                            confirm: true,
+                        };
+                        usize::from(set_in(folder, &args).is_ok())
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .sum()
+        });
+        assert_eq!(written, 1);
+    }
+
     #[test]
     fn setting_rules_needs_a_dry_run_and_a_confirmation() {
         let directory = tempfile::tempdir().unwrap();
-        let refused = set_rules(
+        let refused = set_in(
             directory.path(),
             &MaskingSetArgs {
                 columns: vec![rule("email")],
+                replaces: None,
                 dry_run: false,
                 confirm: false,
             },
@@ -1661,10 +2102,11 @@ mod tests {
         assert_eq!(refused.id(), crate::error::ErrorId::ConfirmationRequired);
         assert!(refused.to_string().contains("pg_masking_rules"));
         assert!(!directory.path().join(RULES_FILE).exists());
-        let dry = set_rules(
+        let dry = set_in(
             directory.path(),
             &MaskingSetArgs {
                 columns: vec![rule("email")],
+                replaces: None,
                 dry_run: true,
                 confirm: false,
             },
@@ -1674,10 +2116,11 @@ mod tests {
         assert!(!dry.is_applied);
         assert_eq!(dry.columns, vec![rule("email")]);
         assert!(!directory.path().join(RULES_FILE).exists());
-        let applied = set_rules(
+        let applied = set_in(
             directory.path(),
             &MaskingSetArgs {
                 columns: vec![rule("email")],
+                replaces: None,
                 dry_run: false,
                 confirm: true,
             },
@@ -1692,10 +2135,11 @@ mod tests {
     fn clearing_the_rules_still_needs_confirmation() {
         let directory = tempfile::tempdir().unwrap();
         write_rules(&directory.path().join(RULES_FILE), &[rule("email")]).unwrap();
-        let refused = set_rules(
+        let refused = set_in(
             directory.path(),
             &MaskingSetArgs {
                 columns: Vec::new(),
+                replaces: None,
                 dry_run: false,
                 confirm: false,
             },
@@ -1703,16 +2147,22 @@ mod tests {
         .unwrap_err();
         assert_eq!(refused.id(), crate::error::ErrorId::ConfirmationRequired);
         assert_eq!(read_rules(directory.path()).unwrap(), vec![rule("email")]);
-        let applied = set_rules(
-            directory.path(),
-            &MaskingSetArgs {
-                columns: Vec::new(),
-                dry_run: false,
-                confirm: true,
-            },
-        )
-        .unwrap();
-        assert!(applied.is_applied);
+        let clear = |replaces: Option<Vec<MaskRule>>| {
+            set_in(
+                directory.path(),
+                &MaskingSetArgs {
+                    columns: Vec::new(),
+                    replaces,
+                    dry_run: false,
+                    confirm: true,
+                },
+            )
+        };
+        let refused = clear(None).unwrap_err();
+        assert_eq!(refused.id(), crate::error::ErrorId::ArgumentInvalid);
+        assert!(refused.to_string().contains("`email`"), "{refused}");
+        assert_eq!(read_rules(directory.path()).unwrap(), vec![rule("email")]);
+        assert!(clear(Some(vec![rule("email")])).unwrap().is_applied);
         assert!(read_rules(directory.path()).unwrap().is_empty());
     }
 

@@ -11,7 +11,7 @@ use super::change::{
     self, Change, Check, Probe, Report, RunOptions, Statement, next_call, no_undo,
 };
 use super::ddl::{Toggle, parse_integer};
-use super::host::{capture_offline, output_dir};
+use super::host::{capture_offline, output_dir, output_dir_for};
 use super::listing::{ListOrChange, list_answer, read_objects};
 use super::write::DryRun;
 use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
@@ -20,6 +20,7 @@ use crate::config::programs::find_program;
 use crate::error::{Error, Result};
 use crate::render::quote_literal;
 use crate::shape::UNTRUSTED_NOTICE;
+use crate::tied_programs;
 use crate::tool_specs;
 use tokio_util::sync::CancellationToken;
 
@@ -147,7 +148,15 @@ struct BaseBackup {
     major: String,
     started_at: Option<time::OffsetDateTime>,
     first_wal: Option<String>,
+    ends_at: Option<u64>,
+    written_at: Option<time::OffsetDateTime>,
     tablespaces: Vec<(String, PathBuf)>,
+}
+
+struct Label {
+    major: String,
+    started_at: Option<time::OffsetDateTime>,
+    first_wal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +187,7 @@ fn unwritable(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
     }
 }
 
-fn parsed_time(text: &str) -> Option<time::OffsetDateTime> {
+pub(super) fn parsed_time(text: &str) -> Option<time::OffsetDateTime> {
     use time::format_description::well_known::Rfc3339;
     let text = text.trim();
     let (day, rest) = text.split_once([' ', 'T'])?;
@@ -217,16 +226,101 @@ fn first_wal_of(label: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ServerFile {
+    None,
+    Running,
+    LeftBehind,
+}
+
+pub(super) fn server_file(folder: &Path) -> ServerFile {
+    let path = folder.join("postmaster.pid");
+    if !path.exists() {
+        return ServerFile::None;
+    }
+    let pid = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.lines().next()?.trim().parse::<i32>().ok())
+        .map(i32::unsigned_abs);
+    match pid {
+        Some(pid) if !tied_programs::may_be_running(pid) => ServerFile::LeftBehind,
+        _ => ServerFile::Running,
+    }
+}
+
 pub(super) fn has_running_server(folder: &Path) -> bool {
-    folder.join("postmaster.pid").exists()
+    server_file(folder) == ServerFile::Running
+}
+
+fn wal_position(text: &str) -> Option<u64> {
+    let (high, low) = text.trim().split_once('/')?;
+    let high = u32::from_str_radix(high, 16).ok()?;
+    let low = u32::from_str_radix(low, 16).ok()?;
+    Some((u64::from(high) << 32) | u64::from(low))
+}
+
+fn end_of_the_backup(folder: &Path) -> (Option<u64>, Option<time::OffsetDateTime>) {
+    const END: &str = "\"End-LSN\":";
+    const MANIFEST_END_BYTES: u64 = 65_536;
+    let path = folder.join("backup_manifest");
+    let written_at = std::fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(time::OffsetDateTime::from);
+    let mut last_part = Vec::new();
+    let read = std::fs::File::open(&path).and_then(|mut file| {
+        use std::io::{Read as _, Seek as _};
+        let length = file.metadata()?.len();
+        file.seek(std::io::SeekFrom::Start(
+            length.saturating_sub(MANIFEST_END_BYTES),
+        ))?;
+        file.read_to_end(&mut last_part)
+    });
+    if let Err(error) = read {
+        tracing::debug!(%error, path = %path.display(), "the manifest of a backup could not be read");
+    }
+    let ends_at = String::from_utf8_lossy(&last_part)
+        .split(END)
+        .skip(1)
+        .filter_map(|rest| wal_position(rest.split('"').nth(1)?))
+        .max();
+    (ends_at, written_at)
+}
+
+fn label_in(folder: &Path) -> Result<Label> {
+    let major = std::fs::read_to_string(folder.join("PG_VERSION")).map_err(|_| {
+        invalid(
+            "backup",
+            format!(
+                "{} is no base backup: it has neither PG_VERSION nor base.tar",
+                folder.display()
+            ),
+        )
+    })?;
+    let label = std::fs::read_to_string(folder.join("backup_label")).map_err(|_| {
+        invalid(
+            "backup",
+            format!(
+                "{} has no backup_label, so it is no base backup that PostgreSQL can recover from",
+                folder.display()
+            ),
+        )
+    })?;
+    Ok(Label {
+        major: major.trim().to_owned(),
+        started_at: label_value(&label, "START TIME:")
+            .filter(|text| text.ends_with("UTC") || text.ends_with("GMT"))
+            .and_then(parsed_time),
+        first_wal: first_wal_of(&label),
+    })
 }
 
 fn read_backup(path: &Path) -> Result<BaseBackup> {
-    if has_running_server(path) {
+    if server_file(path) != ServerFile::None {
         return Err(invalid(
             "backup",
             format!(
-                "{} holds postmaster.pid, so it is the folder of a running server and not a backup; pg_basebackup takes one",
+                "{} holds postmaster.pid, so it is the folder of a server and not a backup; pg_basebackup takes one",
                 path.display()
             ),
         ));
@@ -235,6 +329,7 @@ fn read_backup(path: &Path) -> Result<BaseBackup> {
         && ["base.tar", "base.tar.gz", "base.tar.lz4", "base.tar.zst"]
             .iter()
             .any(|name| path.join(name).is_file());
+    let (ends_at, written_at) = end_of_the_backup(path);
     if is_tar {
         return Ok(BaseBackup {
             path: path.to_path_buf(),
@@ -242,31 +337,16 @@ fn read_backup(path: &Path) -> Result<BaseBackup> {
             major: String::new(),
             started_at: None,
             first_wal: None,
+            ends_at,
+            written_at,
             tablespaces: Vec::new(),
         });
     }
-    let major = std::fs::read_to_string(path.join("PG_VERSION")).map_err(|_| {
-        invalid(
-            "backup",
-            format!(
-                "{} is no base backup: it has neither PG_VERSION nor base.tar",
-                path.display()
-            ),
-        )
-    })?;
-    let label_path = path.join("backup_label");
-    let label = std::fs::read_to_string(&label_path).map_err(|_| {
-        invalid(
-            "backup",
-            format!(
-                "{} has no backup_label, so it is no base backup that PostgreSQL can recover from",
-                path.display()
-            ),
-        )
-    })?;
-    let started_at = label_value(&label, "START TIME:")
-        .filter(|text| text.ends_with("UTC") || text.ends_with("GMT"))
-        .and_then(parsed_time);
+    let Label {
+        major,
+        started_at,
+        first_wal,
+    } = label_in(path)?;
     let mut tablespaces = Vec::new();
     let links = path.join("pg_tblspc");
     if let Ok(entries) = std::fs::read_dir(&links) {
@@ -282,9 +362,11 @@ fn read_backup(path: &Path) -> Result<BaseBackup> {
     Ok(BaseBackup {
         path: path.to_path_buf(),
         is_tar,
-        major: major.trim().to_owned(),
+        major,
         started_at,
-        first_wal: first_wal_of(&label),
+        first_wal,
+        ends_at,
+        written_at,
         tablespaces,
     })
 }
@@ -350,15 +432,18 @@ fn chosen_target(args: &RecoveryArgs, backup: &BaseBackup) -> Result<Option<Targ
                 );
             }
             "target_lsn" => {
-                let is_position = target_value.split_once('/').is_some_and(|(high, low)| {
-                    [high, low].iter().all(|part| {
-                        !part.is_empty() && part.chars().all(|digit| digit.is_ascii_hexdigit())
-                    })
-                });
-                if !is_position {
-                    return Err(invalid(
+                let position = wal_position(&target_value).ok_or_else(|| {
+                    invalid(
                         argument,
                         format!("`{target_value}` is not a WAL position such as 0/16B3748"),
+                    )
+                })?;
+                if backup.ends_at.is_some_and(|end| position < end) {
+                    return Err(invalid(
+                        argument,
+                        format!(
+                            "{target_value} lies before the end of this backup, and PostgreSQL can stop only after it; take an older backup"
+                        ),
                     ));
                 }
             }
@@ -632,6 +717,78 @@ fn tablespace_folder(data_folder: &Path) -> PathBuf {
     let mut name = data_folder.file_name().unwrap_or_default().to_os_string();
     name.push("-tablespaces");
     data_folder.with_file_name(name)
+}
+
+fn note_of_a_target_inside(
+    args: &RecoveryArgs,
+    written_at: Option<time::OffsetDateTime>,
+) -> Option<String> {
+    let target = parsed_time(&args.target_time)?;
+    let written_at = written_at.filter(|written_at| target < *written_at)?;
+    Some(format!(
+        "the files of this backup were written until {written_at}, and the target is earlier: when it falls inside the run of the backup, the new server stops with `requested recovery stop point is before consistent recovery point`, and an older backup is needed; a backup that was copied later carries the time of the copy, and then this means nothing"
+    ))
+}
+
+fn note_of_the_version(backup_major: &str, server_major: &str) -> Option<String> {
+    (!backup_major.is_empty() && backup_major != server_major).then(|| {
+        format!(
+            "this backup is of PostgreSQL {backup_major}, so start it with the programs of that version"
+        )
+    })
+}
+
+fn check_the_unpacked(
+    args: &RecoveryArgs,
+    data_folder: &Path,
+    archive: Option<&Path>,
+    server_major: &str,
+) -> Result<Vec<String>> {
+    let label = label_in(data_folder)?;
+    let unpacked = BaseBackup {
+        path: data_folder.to_path_buf(),
+        is_tar: false,
+        major: label.major,
+        started_at: label.started_at,
+        first_wal: label.first_wal,
+        ends_at: None,
+        written_at: None,
+        tablespaces: Vec::new(),
+    };
+    chosen_target(args, &unpacked)?;
+    if args.restore_command.trim().is_empty() {
+        check_the_first_wal(&unpacked, archive)?;
+    }
+    Ok(note_of_the_version(&unpacked.major, server_major)
+        .into_iter()
+        .collect())
+}
+
+fn check_the_first_wal(backup: &BaseBackup, archive: Option<&Path>) -> Result<()> {
+    let Some(first) = &backup.first_wal else {
+        return Ok(());
+    };
+    let is_archived = |folder: &Path| {
+        folder.join(first).exists()
+            || COMPRESSED_WAL_FORMATS
+                .iter()
+                .any(|(ending, ..)| folder.join(format!("{first}.{ending}")).exists())
+    };
+    if backup.path.join("pg_wal").join(first).exists() || archive.is_some_and(is_archived) {
+        return Ok(());
+    }
+    Err(invalid(
+        "archive_directory",
+        match archive {
+            Some(folder) => format!(
+                "{} does not hold {first}, the first WAL file this backup needs",
+                folder.display()
+            ),
+            None => format!(
+                "this backup was taken without WAL and cannot start without {first}, the first WAL file it needs; name the folder of the archive that holds it, or send restore_command"
+            ),
+        },
+    ))
 }
 
 async fn unpack(backup: &BaseBackup, data_folder: &Path, cancel: &CancellationToken) -> Result<()> {
@@ -925,7 +1082,7 @@ async fn base_backup_folders(call: &Call) -> Vec<PathBuf> {
     let identity = served.known_identity();
     let mut folders: Vec<PathBuf> = [
         output_dir(call).await,
-        super::host::output_dir_of(served.settings(), identity.as_deref()),
+        output_dir_for(std::sync::Arc::clone(served.settings()), identity).await,
     ]
     .into_iter()
     .filter_map(std::result::Result::ok)
@@ -938,6 +1095,7 @@ async fn note_of_a_short_archive(
     call: &Call,
     args: &RecoveryArgs,
     target: Option<&Target>,
+    wal_switch: WalSwitch,
 ) -> Option<String> {
     if !args.restore_command.trim().is_empty()
         || !args.archive_directory.trim().is_empty()
@@ -961,16 +1119,75 @@ async fn note_of_a_short_archive(
     let archived = change::fetch_text(call, &sql, "").await.ok().flatten()?;
     (archived != "past").then(|| {
         format!(
-            "the running server archived its last WAL file {archived}, so the archive may end before {}; run SELECT pg_switch_wal() with pg_run_write before the start, because without that WAL the new server stops with `recovery ended before configured recovery target was reached`",
-            target.shown
+            "the running server archived its last WAL file {archived}, so the archive may end before {}; {} before the start, because without that WAL the new server stops with `recovery ended before configured recovery target was reached`",
+            target.shown,
+            wal_switch.sentence()
         )
     })
 }
 
-async fn restore_command_for(
-    call: &Call,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalSwitch {
+    Here,
+    ByAnother,
+    OnThePrimary,
+}
+
+impl WalSwitch {
+    const fn of(is_standby: bool, may_write: bool) -> Self {
+        match (is_standby, may_write) {
+            (true, _) => Self::OnThePrimary,
+            (false, true) => Self::Here,
+            (false, false) => Self::ByAnother,
+        }
+    }
+
+    async fn in_the_call(call: &Call) -> Self {
+        let sql = "SELECT pg_catalog.pg_is_in_recovery()::text";
+        let is_standby = match change::fetch_text(call, sql, "").await {
+            Ok(answer) => answer.as_deref() == Some("true"),
+            Err(error) => {
+                tracing::debug!(%error, "whether the server is a standby could not be read");
+                false
+            }
+        };
+        Self::of(is_standby, call.may_call(&tool_specs::PG_RUN_WRITE))
+    }
+
+    const fn sentence(self) -> &'static str {
+        match self {
+            Self::Here => {
+                "SELECT pg_switch_wal() with pg_run_write archives the WAL file that is written now, so run it"
+            }
+            Self::ByAnother => {
+                "SELECT pg_switch_wal() archives the WAL file that is written now, and this server of OwnPG may not run it, so a superuser runs it with psql"
+            }
+            Self::OnThePrimary => {
+                "SELECT pg_switch_wal() archives the WAL file that is written now, and this server is a standby, where it is refused, so run it on the primary"
+            }
+        }
+    }
+}
+
+async fn archive_of_the_call(call: &Call, args: &RecoveryArgs) -> Result<Option<PathBuf>> {
+    let folder = args.archive_directory.trim();
+    if folder.is_empty() {
+        return Ok(archive_folder_in(&setting(call, "archive_command").await));
+    }
+    let path = PathBuf::from(folder);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(invalid(
+            "archive_directory",
+            "the absolute path of an existing folder on this host is required",
+        ));
+    }
+    Ok(Some(path))
+}
+
+fn restore_command_for(
     args: &RecoveryArgs,
     backup: &BaseBackup,
+    archive: Option<&Path>,
     notes: &mut Vec<String>,
 ) -> Result<String> {
     let given = args.restore_command.trim();
@@ -983,21 +1200,9 @@ async fn restore_command_for(
         }
         return Ok(given.to_owned());
     }
-    let folder = args.archive_directory.trim();
-    let folder = if folder.is_empty() {
-        archive_folder_in(&setting(call, "archive_command").await)
-    } else {
-        let path = PathBuf::from(folder);
-        if !path.is_absolute() || !path.is_dir() {
-            return Err(invalid(
-                "archive_directory",
-                "the absolute path of an existing folder on this host is required",
-            ));
-        }
-        Some(path)
-    };
-    let Some(folder) = folder else {
+    let Some(folder) = archive else {
         if args.stop_when_consistent {
+            check_the_first_wal(backup, None)?;
             return Ok("false".to_owned());
         }
         return Err(invalid(
@@ -1005,24 +1210,9 @@ async fn restore_command_for(
             "the WAL archive was not found from archive_command; name its folder, or send restore_command, or stop_when_consistent: true to stop at the end of the backup",
         ));
     };
-    if let Some(first) = &backup.first_wal {
-        let is_there = folder.join(first).exists()
-            || COMPRESSED_WAL_FORMATS
-                .iter()
-                .any(|(ending, ..)| folder.join(format!("{first}.{ending}")).exists())
-            || backup.path.join("pg_wal").join(first).exists();
-        if !is_there {
-            return Err(invalid(
-                "archive_directory",
-                format!(
-                    "{} does not hold {first}, the first WAL file this backup needs",
-                    folder.display()
-                ),
-            ));
-        }
-    }
+    check_the_first_wal(backup, Some(folder))?;
     notes.push(format!("the WAL comes from {}", folder.display()));
-    let ending = wal_compression_ending(&folder, backup.first_wal.as_deref());
+    let ending = wal_compression_ending(folder, backup.first_wal.as_deref());
     if let Some((_, program, _)) = COMPRESSED_WAL_FORMATS
         .iter()
         .find(|(known, ..)| Some(*known) == ending)
@@ -1036,7 +1226,7 @@ async fn restore_command_for(
             }
         ));
     }
-    Ok(copy_command(&folder, ending))
+    Ok(copy_command(folder, ending))
 }
 
 fn start_commands(bindir: &str, data_folder: &Path, port: u16) -> Value {
@@ -1065,15 +1255,14 @@ async fn prepare(call: &Call, args: &RecoveryArgs) -> Outcome {
         .into());
     }
     let major = call.engine().features().major().to_string();
-    let mut notes = Vec::new();
-    if !backup.major.is_empty() && backup.major != major {
-        notes.push(format!(
-            "this backup is of PostgreSQL {}, so start it with the programs of that version",
-            backup.major
-        ));
-    }
-    let command = restore_command_for(call, args, &backup, &mut notes).await?;
-    let short_archive = note_of_a_short_archive(call, args, target.as_ref()).await;
+    let mut notes: Vec<String> = note_of_the_version(&backup.major, &major)
+        .into_iter()
+        .chain(note_of_a_target_inside(args, backup.written_at))
+        .collect();
+    let archive = archive_of_the_call(call, args).await?;
+    let command = restore_command_for(args, &backup, archive.as_deref(), &mut notes)?;
+    let wal_switch = WalSwitch::in_the_call(call).await;
+    let short_archive = note_of_a_short_archive(call, args, target.as_ref(), wal_switch).await;
     let port = free_port(&args.port)?;
     let settings = recovery_settings(args, target.as_ref(), timeline, &command, port);
     let bindir = find_program(call.settings(), "pg_ctl")
@@ -1121,7 +1310,15 @@ async fn prepare(call: &Call, args: &RecoveryArgs) -> Outcome {
             .with_facts(facts(Decision::DryRun))
             .into());
     }
-    let written = write_data_folder(&backup, &data_folder, &settings, &call.cancel).await;
+    let written = write_data_folder(&backup, &data_folder, &settings, &call.cancel)
+        .await
+        .and_then(|mut folder_notes| {
+            if backup.is_tar {
+                let archive = archive.as_deref();
+                folder_notes.extend(check_the_unpacked(args, &data_folder, archive, &major)?);
+            }
+            Ok(folder_notes)
+        });
     let folder_notes = match written {
         Ok(folder_notes) => folder_notes,
         Err(error) => {
@@ -1175,7 +1372,7 @@ async fn prepare(call: &Call, args: &RecoveryArgs) -> Outcome {
             json!({"sql": "SELECT pg_switch_wal()"}),
             "puts the WAL up to now into the archive, before the new server starts",
         )
-        .filter(|_| short_archive.is_some())
+        .filter(|_| short_archive.is_some() && wal_switch == WalSwitch::Here)
         .into_iter()
         .chain(next_call(
             call,
@@ -1238,31 +1435,50 @@ async fn physical_backups(call: &Call) -> Vec<Value> {
     backups
 }
 
-const fn archive_reach(has_backup: bool, has_archived: bool) -> &'static str {
+fn archive_reach(has_backup: bool, has_archived: bool, wal_switch: WalSwitch) -> String {
     match (has_backup, has_archived) {
-        (true, true) => {
-            "a point in time can be reached from the start of a base backup up to the newest archived WAL file; SELECT pg_switch_wal() with pg_run_write archives what was written since then"
-        }
-        (true, false) => {
-            "no WAL file was archived yet, so only the end of a base backup can be reached; SELECT pg_switch_wal() with pg_run_write archives the current one, and failed_count counts what went wrong"
-        }
+        (true, true) => format!(
+            "a point in time can be reached from the end of a base backup up to the newest archived WAL file; {}",
+            wal_switch.sentence()
+        ),
+        (true, false) => format!(
+            "no WAL file was archived yet, so only the end of a base backup can be reached; {}, and failed_count counts what went wrong",
+            wal_switch.sentence()
+        ),
         (false, _) => {
-            "no base backup is in the backup folder, so no point in time can be reached yet; pg_basebackup takes one, and every moment after it can be reached"
+            "no base backup is in the backup folder, so no point in time can be reached yet; pg_basebackup takes one, and every moment after its end can be reached".to_owned()
         }
     }
+}
+
+fn note_of_a_failing_archive(row: &JsonObject) -> Option<String> {
+    let is_failing = row.get("is_archiving_failing") == Some(&Value::Bool(true));
+    let text = |name: &str| row.get(name).and_then(Value::as_str);
+    is_failing.then(|| {
+        format!(
+            "archiving fails: the last try failed at {}, and {}, so no later moment can be reached; the WAL files stay in pg_wal until the disk of the server is full; correct archive_command or free its target, the server log names the reason",
+            text("last_failed_time").unwrap_or("an unknown time"),
+            text("last_archived_time").map_or_else(
+                || "no file was archived before".to_owned(),
+                |time| format!("the last file was archived at {time}")
+            )
+        )
+    })
 }
 
 async fn status(call: &Call) -> Outcome {
     let mut rows = read_objects(
         call,
         "SELECT pg_catalog.current_setting('wal_level') AS wal_level, pg_catalog.current_setting('archive_mode') AS archive_mode, \
-         a.archived_count, a.last_archived_wal, a.last_archived_time::text, a.failed_count, a.last_failed_time::text \
+         a.archived_count, a.last_archived_wal, a.last_archived_time::text, a.failed_count, a.last_failed_time::text, \
+         (a.last_failed_time IS NOT NULL AND (a.last_archived_time IS NULL OR a.last_failed_time > a.last_archived_time)) AS is_archiving_failing \
          FROM pg_catalog.pg_stat_archiver a",
         &[],
     )
     .await?;
     let command = setting(call, "archive_command").await;
     let folder = archive_folder_in(&command);
+    let wal_switch = WalSwitch::in_the_call(call).await;
     let mut notes = Vec::new();
     if let Some(row) = rows.first_mut() {
         let is_archiving = row.get("archive_mode").is_some_and(|mode| mode != "off");
@@ -1279,7 +1495,8 @@ async fn status(call: &Call) -> Outcome {
             .get("last_archived_wal")
             .is_some_and(|wal| !wal.is_null());
         if is_archiving {
-            notes.push(archive_reach(!backups.is_empty(), has_archived).to_owned());
+            notes.extend(note_of_a_failing_archive(row));
+            notes.push(archive_reach(!backups.is_empty(), has_archived, wal_switch));
         } else {
             notes.push("the server does not archive its WAL, so only the end of a base backup can be reached; pg_configure sets archive_mode to on (needs a restart) and archive_command, for example test ! -f /absolute/archive/%f && cp %p /absolute/archive/%f".to_owned());
         }
@@ -1294,6 +1511,14 @@ async fn create_restore_point(call: &Call, args: &RecoveryArgs) -> Outcome {
         return Err(invalid(
             "target_name",
             "create_restore_point needs a name of 1 to 63 characters",
+        )
+        .into());
+    }
+    let wal_switch = WalSwitch::in_the_call(call).await;
+    if wal_switch == WalSwitch::OnThePrimary {
+        return Err(invalid(
+            "operation",
+            "this server is a standby, and PostgreSQL writes a restore point only on the primary; connect OwnPG to the primary and send the call there",
         )
         .into());
     }
@@ -1335,9 +1560,10 @@ async fn create_restore_point(call: &Call, args: &RecoveryArgs) -> Outcome {
             json!({"operation": "status"}),
             "see whether the WAL is archived, which a later recovery needs",
         )],
-        notes: vec![
-            "it can be reached with target_name once the WAL file that holds it is archived; SELECT pg_switch_wal() with pg_run_write archives it now".to_owned(),
-        ],
+        notes: vec![format!(
+            "it can be reached with target_name once the WAL file that holds it is archived; {}",
+            wal_switch.sentence()
+        )],
         details: JsonObject::from_iter([("target_name".to_owned(), json!(name))]),
     };
     change::run(call, run, statements, &required_privilege, report).await
@@ -1376,6 +1602,8 @@ mod tests {
             major: "18".to_owned(),
             started_at: parsed_time("2026-01-02 03:04:05 UTC"),
             first_wal: None,
+            ends_at: wal_position("0/2000100"),
+            written_at: None,
             tablespaces: Vec::new(),
         }
     }
@@ -1398,11 +1626,124 @@ mod tests {
 
     #[test]
     fn a_point_in_time_is_promised_only_with_a_backup_and_an_archive() {
-        assert!(archive_reach(true, true).starts_with("a point in time can be reached"));
-        assert!(archive_reach(true, false).contains("no WAL file was archived yet"));
+        let here = WalSwitch::Here;
+        let whole = archive_reach(true, true, here);
+        assert!(
+            whole.starts_with("a point in time can be reached from the end of a base backup"),
+            "{whole}"
+        );
+        assert!(archive_reach(true, false, here).contains("no WAL file was archived yet"));
         for has_archived in [true, false] {
-            assert!(archive_reach(false, has_archived).starts_with("no base backup"));
+            assert!(archive_reach(false, has_archived, here).starts_with("no base backup"));
         }
+    }
+
+    #[test]
+    fn a_wal_switch_is_offered_only_where_it_can_run() {
+        for (is_standby, may_write, expected, part) in [
+            (false, true, WalSwitch::Here, "pg_run_write"),
+            (false, false, WalSwitch::ByAnother, "with psql"),
+            (true, true, WalSwitch::OnThePrimary, "on the primary"),
+            (true, false, WalSwitch::OnThePrimary, "on the primary"),
+        ] {
+            let found = WalSwitch::of(is_standby, may_write);
+            assert_eq!(found, expected);
+            assert!(found.sentence().contains(part), "{}", found.sentence());
+            assert_eq!(
+                found.sentence().contains("pg_run_write"),
+                found == WalSwitch::Here
+            );
+        }
+    }
+
+    #[test]
+    fn a_failing_archive_is_said() {
+        let row = |fields: Value| fields.as_object().cloned().unwrap();
+        let failing = row(json!({
+            "is_archiving_failing": true, "last_failed_time": "2026-01-03 01:00", "last_archived_time": "2026-01-02 01:00"
+        }));
+        let note = note_of_a_failing_archive(&failing).unwrap();
+        assert!(
+            note.contains("2026-01-03") && note.contains("archived at 2026-01-02"),
+            "{note}"
+        );
+        let never = row(
+            json!({"is_archiving_failing": true, "last_failed_time": "2026-01-03", "last_archived_time": null}),
+        );
+        assert!(
+            note_of_a_failing_archive(&never)
+                .unwrap()
+                .contains("no file was archived before")
+        );
+        assert_eq!(
+            note_of_a_failing_archive(&row(json!({"is_archiving_failing": false}))),
+            None
+        );
+    }
+
+    const LABEL: &str = "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nCHECKPOINT LOCATION: 0/2000060\nSTART TIME: 2026-01-02 03:04:05 UTC\n";
+
+    #[test]
+    fn an_unpacked_backup_gets_the_checks_of_a_plain_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        let first = "000000010000000000000002";
+        std::fs::write(folder.path().join("PG_VERSION"), "18\n").unwrap();
+        std::fs::write(folder.path().join("backup_label"), LABEL).unwrap();
+        std::fs::create_dir(folder.path().join("pg_wal")).unwrap();
+        let check = |fields: Value, archive: Option<&Path>| {
+            check_the_unpacked(&args(fields), folder.path(), archive, "19")
+                .map_err(|error| error.to_string())
+        };
+        let end = || json!({"operation": "prepare", "stop_when_consistent": true});
+        assert!(check(end(), None).unwrap_err().contains("without WAL"));
+        assert!(
+            check(end(), Some(archive.path()))
+                .unwrap_err()
+                .contains(first)
+        );
+        std::fs::write(archive.path().join(format!("{first}.gz")), "x").unwrap();
+        let notes = check(end(), Some(archive.path())).unwrap();
+        assert!(notes[0].contains("PostgreSQL 18"), "{notes:?}");
+        std::fs::write(folder.path().join("pg_wal").join(first), "x").unwrap();
+        check(end(), None).unwrap();
+        let early = json!({"operation": "prepare", "target_time": "2026-01-01 00:00:00"});
+        assert!(
+            check(early, None)
+                .unwrap_err()
+                .contains("before this backup began")
+        );
+    }
+
+    #[test]
+    fn a_target_inside_the_run_of_a_backup_is_found() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(end_of_the_backup(folder.path()), (None, None));
+        std::fs::write(
+            folder.path().join("backup_manifest"),
+            "{ \"PostgreSQL-Backup-Manifest-Version\": 2,\n\"WAL-Ranges\": [\n{ \"Timeline\": 1, \"Start-LSN\": \"0/2000028\", \"End-LSN\": \"0/2000100\" }\n],\n",
+        )
+        .unwrap();
+        let (ends_at, written_at) = end_of_the_backup(folder.path());
+        assert_eq!(ends_at, wal_position("0/2000100"));
+        let target = |lsn: &str| {
+            let given = args(json!({"operation": "prepare", "target_lsn": lsn}));
+            chosen_target(&given, &backup()).map_err(|error| error.to_string())
+        };
+        assert!(
+            target("0/2000050")
+                .unwrap_err()
+                .contains("before the end of this backup")
+        );
+        target("0/2000100").unwrap();
+        target("1/0").unwrap();
+        let at = |time: &str| {
+            let given = args(json!({"operation": "prepare", "target_time": time}));
+            note_of_a_target_inside(&given, written_at)
+        };
+        assert!(at("2026-01-02 03:04:06").unwrap().contains("older backup"));
+        assert_eq!(at("2999-01-01 00:00:00"), None);
+        assert_eq!(at(""), None);
     }
 
     #[test]

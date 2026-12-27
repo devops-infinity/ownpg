@@ -8,12 +8,13 @@ use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, CompleteRequestParams,
-    CompleteResult, DiscoverResult, ErrorData, GetPromptRequestParams, GetPromptResponse,
-    GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult, InitializeRequestParams,
-    InitializeResult, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListSkillsResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerConfig,
-    SubscribeRequestParams, SubscriptionFilter, Tool, UnsubscribeRequestParams, UpdateTaskParams,
+    CompleteResult, DiscoverResult, ErrorCode, ErrorData, GetPromptRequestParams,
+    GetPromptResponse, GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult,
+    InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    ServerConfig, SubscribeRequestParams, SubscriptionFilter, Tool, UnsubscribeRequestParams,
+    UpdateTaskParams,
 };
 use rmcp::service::{NotificationContext, Peer, RequestContext, SubscriptionContext};
 use rmcp::{RoleServer, ServerHandler};
@@ -35,7 +36,6 @@ const RETRY_NOTE: &str = "No restart is needed for a change of a file or of the 
 const UPGRADE_NEEDS_THE_CONNECTION: &str = "pg_upgrade with operation run works while no server runs, but only in an OwnPG that was connected before: start the old server again, send one call here, stop the server with pg_ctl -m fast, and send this call again without a reconnect. The command pg_upgrade of the plan works too.";
 const STILL_STARTING: &str =
     "OwnPG is still connecting. A tool call waits for it and answers when it is ready.";
-const NOT_READY_YET: &str = "OwnPG is not ready, and a tool call names the reason and the fix";
 
 pub type ReadSettings = Arc<dyn Fn() -> Result<(Settings, Vec<Warning>)> + Send + Sync>;
 
@@ -73,14 +73,16 @@ impl StartFault {
     }
 
     fn message(&self) -> String {
-        if let Error::StartFailed { message, .. } = &self.error {
-            return message.clone();
-        }
-        let mut message = self.error.to_string();
-        let causes = cause_chain(&self.error);
-        if !causes.is_empty() {
-            message.push_str(&format!(" ({})", causes.join(": ")));
-        }
+        let message = if let Error::StartFailed { message, .. } = &self.error {
+            message.clone()
+        } else {
+            let causes = cause_chain(&self.error);
+            if causes.is_empty() {
+                self.error.to_string()
+            } else {
+                format!("{} ({})", self.error, causes.join(": "))
+            }
+        };
         crate::secrets::text_without_secrets(&message)
     }
 
@@ -136,6 +138,7 @@ pub struct StdioFront {
     every_route: OnceLock<Vec<Route>>,
     peers: Mutex<Vec<Peer<RoleServer>>>,
     was_opened: AtomicBool,
+    has_heard_a_stop_signal: AtomicBool,
     opened_at: Instant,
 }
 
@@ -306,6 +309,7 @@ impl StdioFront {
             every_route: OnceLock::new(),
             peers: Mutex::default(),
             was_opened: AtomicBool::new(false),
+            has_heard_a_stop_signal: AtomicBool::new(false),
             opened_at: Instant::now(),
         }
     }
@@ -335,6 +339,15 @@ impl StdioFront {
     #[must_use]
     pub fn was_opened(&self) -> bool {
         self.was_opened.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn has_heard_a_stop_signal(&self) -> bool {
+        self.has_heard_a_stop_signal.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn note_a_stop_signal(&self) {
+        self.has_heard_a_stop_signal.store(true, Ordering::Relaxed);
     }
 
     fn latest_attempt(&self) -> Attempt {
@@ -440,8 +453,10 @@ impl StdioFront {
         let settings = fault.and_then(|fault| fault.settings.as_deref());
         let routes = self.routes_before_the_start(settings);
         let rules = settings
-            .and_then(|settings| {
-                opening::initialize_result_for(settings, &routes, Transport::Stdio).instructions
+            .map(|settings| {
+                opening::rules_for(settings, Transport::Stdio, |tool| {
+                    routes.iter().any(|route| route.spec.name == tool)
+                })
             })
             .unwrap_or_else(|| {
                 "OwnPG manages the databases of one PostgreSQL server. The resource skill://ownpg/SKILL.md says how to work with it."
@@ -465,10 +480,7 @@ impl StdioFront {
     async fn opening_instructions(&self) -> String {
         self.was_opened.store(true, Ordering::Relaxed);
         match self.opened().await {
-            Ok(server) => {
-                let caller = &self.starter.plan.principal.name;
-                server.opening_instructions(caller)
-            }
+            Ok(server) => server.opening_instructions(&self.starter.plan.principal),
             Err(fault) => self.opening_without_a_server(fault.as_deref()),
         }
     }
@@ -538,9 +550,9 @@ impl StdioFront {
     }
 
     async fn served(&self) -> std::result::Result<Arc<Server>, ErrorData> {
-        self.ready()
-            .await
-            .map_err(|fault| ErrorData::internal_error(fault.as_error().to_string(), None))
+        self.ready().await.map_err(|fault| {
+            super::error_data(ErrorCode::INTERNAL_ERROR, &fault.as_error(), Vec::new())
+        })
     }
 
     pub(super) fn note_a_broken_handshake(&self, cause: &str) {
@@ -814,11 +826,7 @@ impl ServerHandler for StdioFront {
     }
 
     async fn listen(&self, context: SubscriptionContext) -> std::result::Result<(), ErrorData> {
-        self.ready()
-            .await
-            .map_err(|_| ErrorData::internal_error(NOT_READY_YET, None))?
-            .listen(context)
-            .await
+        self.served().await?.listen(context).await
     }
 
     async fn on_cancelled(
@@ -854,5 +862,35 @@ mod tests {
         assert!(upgrade.contains("without a reconnect"), "{upgrade}");
         let other = fault.as_failure_of("pg_count").remedy();
         assert!(!other.contains("pg_upgrade"), "{other}");
+    }
+
+    #[test]
+    fn a_password_in_a_wrong_command_line_reaches_no_client() {
+        let typed = "its command line is wrong: unexpected argument 'postgresql://app:hunter2@db/app' found";
+        for error in [
+            Error::StartFailed {
+                id: crate::error::ErrorId::ArgumentInvalid,
+                message: typed.to_owned(),
+                remedy: "Correct the arguments.".to_owned(),
+            },
+            Error::ProtocolFailed {
+                detail: typed.to_owned(),
+            },
+        ] {
+            let fault = StartFault::new(error, None);
+            for shown in [
+                fault.message(),
+                fault.as_error().to_string(),
+                fault
+                    .as_failure_of("pg_count")
+                    .into_call_result()
+                    .structured_content
+                    .unwrap()
+                    .to_string(),
+            ] {
+                assert!(!shown.contains("hunter2"), "{shown}");
+                assert!(shown.contains("unexpected argument"), "{shown}");
+            }
+        }
     }
 }

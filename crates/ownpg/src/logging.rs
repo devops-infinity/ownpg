@@ -10,6 +10,7 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use ownpg_core::config::AppPaths;
 use ownpg_core::notices::{LOG_FILE, TRACE_EXPORT, failing_outside, recovered_outside};
 use ownpg_core::{Error, Result};
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -22,45 +23,49 @@ pub(crate) struct LogGuard {
     _tracer: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
 }
 
+const fn own_directives(global: &GlobalArgs) -> &'static str {
+    match (global.quiet, global.verbose) {
+        (true, _) => "ownpg=error,ownpg_core=error",
+        (false, 0) => "",
+        (false, 1) => "ownpg=debug,ownpg_core=debug",
+        (false, _) => "ownpg=trace,ownpg_core=trace",
+    }
+}
+
+fn names_a_level_for_everything(directives: &str) -> bool {
+    directives
+        .split(',')
+        .map(str::trim)
+        .any(|directive| !directive.is_empty() && directive.parse::<LevelFilter>().is_ok())
+}
+
 pub(crate) fn log_filter(global: &GlobalArgs, rust_log: Option<&str>) -> EnvFilter {
+    let added = rust_log.map(str::trim).unwrap_or_default();
+    let has_new_level = names_a_level_for_everything(added);
     let base = match (global.quiet, global.verbose) {
+        _ if has_new_level => own_directives(global),
         (true, _) => "error",
         (false, 0) => "warn,ownpg=info,ownpg_core=info,rmcp=warn",
         (false, 1) => "info,ownpg=debug,ownpg_core=debug",
         (false, _) => "trace",
     };
-    let mut env_filter = rust_log.map_or_else(
-        || EnvFilter::new(base),
-        |filter_text| EnvFilter::builder().parse_lossy(filter_text),
-    );
-    let names_protocol_target =
-        rust_log.is_some_and(|filter_text| filter_text.contains(PROTOCOL_TARGET));
-    if !global.quiet
-        && !names_protocol_target
-        && (global.verbose > 0 || rust_log.is_some())
-        && let Ok(parsed) = PROTOCOL_PAYLOAD_CAP.parse()
-    {
-        env_filter = env_filter.add_directive(parsed);
-    }
-    if global.quiet {
-        for directive in ["ownpg=error", "ownpg_core=error"] {
-            if let Ok(parsed) = directive.parse() {
-                env_filter = env_filter.add_directive(parsed);
-            }
-        }
-    } else if global.verbose > 0 && rust_log.is_some() {
-        let level = if global.verbose == 1 {
-            "debug"
-        } else {
-            "trace"
-        };
-        for target in ["ownpg", "ownpg_core"] {
-            if let Ok(parsed) = format!("{target}={level}").parse() {
-                env_filter = env_filter.add_directive(parsed);
-            }
-        }
-    }
-    env_filter
+    let caps_the_protocol =
+        !global.quiet && !added.contains(PROTOCOL_TARGET) && (global.verbose > 0 || has_new_level);
+    let cap = if caps_the_protocol {
+        PROTOCOL_PAYLOAD_CAP
+    } else {
+        ""
+    };
+    let last = if global.quiet {
+        own_directives(global)
+    } else {
+        ""
+    };
+    let directives: Vec<&str> = [base, cap, added, last]
+        .into_iter()
+        .filter(|directives| !directives.is_empty())
+        .collect();
+    EnvFilter::builder().parse_lossy(directives.join(","))
 }
 
 #[derive(Default)]
@@ -122,9 +127,80 @@ fn escape_controls(text: &str) -> String {
     out
 }
 
+const SECONDS_PER_DAY: u64 = 86_400;
+
+fn today() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .div_euclid(SECONDS_PER_DAY)
+}
+
+fn is_a_date(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    let number = |part: &str, length: usize| {
+        (part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    let [year, month, day] = parts.as_slice() else {
+        return false;
+    };
+    number(year, 4).is_some()
+        && number(month, 2).is_some_and(|month| (1..=12).contains(&month))
+        && number(day, 2).is_some_and(|day| (1..=31).contains(&day))
+}
+
+#[derive(Debug)]
+struct RolledFiles {
+    folder: PathBuf,
+    stem: String,
+    extension: Option<String>,
+    pruned_on: u64,
+}
+
+impl RolledFiles {
+    fn date_of<'name>(&self, name: &'name str) -> Option<&'name str> {
+        let rest = name.strip_prefix(self.stem.as_str())?.strip_prefix('.')?;
+        let date = match &self.extension {
+            Some(extension) => rest.strip_suffix(extension.as_str())?.strip_suffix('.')?,
+            None => rest,
+        };
+        is_a_date(date).then_some(date)
+    }
+
+    fn prune(&mut self, today: u64) {
+        self.pruned_on = today;
+        let mut own_files: Vec<(String, PathBuf)> = std::fs::read_dir(&self.folder)
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+            .filter(|found| found.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|found| {
+                let name = found.file_name().into_string().ok()?;
+                Some((self.date_of(&name)?.to_owned(), found.path()))
+            })
+            .collect();
+        own_files.sort_unstable();
+        let old_count = own_files.len().saturating_sub(MAX_LOG_FILES);
+        for (_, path) in own_files.into_iter().take(old_count) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn prune_once_a_day(&mut self) {
+        let today = today();
+        if self.pruned_on != today {
+            self.prune(today);
+        }
+    }
+}
+
 struct NotedLogFile<W> {
     appender: W,
     has_failed: bool,
+    rolled: Option<RolledFiles>,
 }
 
 impl<W> NotedLogFile<W> {
@@ -151,6 +227,9 @@ impl<W> NotedLogFile<W> {
 impl<W: io::Write> io::Write for NotedLogFile<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let written = self.appender.write(bytes);
+        if let Some(rolled) = &mut self.rolled {
+            rolled.prune_once_a_day();
+        }
         self.follow(written)
     }
 
@@ -194,7 +273,7 @@ impl SpanExporter for NotedSpanExporter {
 
 fn open_log_file(
     target: &Path,
-) -> Result<(tracing_appender::rolling::RollingFileAppender, PathBuf)> {
+) -> Result<(tracing_appender::rolling::RollingFileAppender, RolledFiles)> {
     let directory = target.parent().unwrap_or(Path::new("."));
     let unwritable = |source: io::Error| Error::OutputUnwritable {
         target: directory.display().to_string(),
@@ -204,16 +283,22 @@ fn open_log_file(
     ownpg_core::config::profile::create_private_directory(directory).map_err(unwritable)?;
     let builder = tracing_appender::rolling::RollingFileAppender::builder()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .max_log_files(MAX_LOG_FILES)
-        .filename_prefix(prefix);
-    let builder = match suffix {
+        .filename_prefix(&prefix);
+    let builder = match &suffix {
         Some(suffix) => builder.filename_suffix(suffix),
         None => builder,
     };
     let appender = builder
         .build(directory)
         .map_err(|error| unwritable(io::Error::other(error.to_string())))?;
-    Ok((appender, directory.to_path_buf()))
+    let mut rolled = RolledFiles {
+        folder: directory.to_path_buf(),
+        stem: prefix,
+        extension: suffix,
+        pruned_on: 0,
+    };
+    rolled.prune(today());
+    Ok((appender, rolled))
 }
 
 pub(crate) fn init(
@@ -253,10 +338,12 @@ pub(crate) fn init(
         None => None,
     };
     let (file_layer, worker) = match opened {
-        Some((appender, directory)) => {
+        Some((appender, rolled)) => {
+            let directory = rolled.folder.clone();
             let (writer, guard) = tracing_appender::non_blocking(NotedLogFile {
                 appender,
                 has_failed: false,
+                rolled: Some(rolled),
             });
             let layer = tracing_subscriber::fmt::layer()
                 .with_ansi(false)
@@ -319,6 +406,9 @@ pub(crate) fn init(
         .map_err(|error| Error::ProtocolFailed {
             detail: format!("the log subscriber could not start: {error}"),
         })?;
+    if tracer.is_some() {
+        ownpg_core::server::http::announce_proxy("trace export");
+    }
     if let Some(directory) = shared_directory {
         tracing::warn!(
             directory = %directory.display(),
@@ -470,6 +560,107 @@ mod tests {
     }
 
     #[test]
+    fn rust_log_adds_to_the_default_and_only_a_bare_level_replaces_it() {
+        let directives = |verbose: u8, rust_log: &str| -> Vec<String> {
+            log_filter(&global(verbose, false), Some(rust_log))
+                .to_string()
+                .split(',')
+                .map(str::to_owned)
+                .collect()
+        };
+        let has = |found: &[String], wanted: &str| found.iter().any(|one| one == wanted);
+        let one_crate = directives(0, "hyper=debug");
+        for wanted in [
+            "hyper=debug",
+            "ownpg_core=info",
+            "ownpg=info",
+            "rmcp=warn",
+            "warn",
+        ] {
+            assert!(has(&one_crate, wanted), "{wanted}: {one_crate:?}");
+        }
+        for empty in ["", "  "] {
+            assert!(has(&directives(0, empty), "ownpg_core=info"), "{empty:?}");
+        }
+        let own = directives(0, "ownpg_core=trace");
+        assert!(has(&own, "ownpg_core=trace"), "{own:?}");
+        assert!(!has(&own, "ownpg_core=info"), "{own:?}");
+        assert!(has(&own, "ownpg=info"), "{own:?}");
+        let every_crate = directives(0, "debug");
+        assert!(has(&every_crate, "debug"), "{every_crate:?}");
+        assert!(!has(&every_crate, "ownpg_core=info"), "{every_crate:?}");
+        let with_a_flag = directives(1, "warn");
+        assert!(has(&with_a_flag, "warn"), "{with_a_flag:?}");
+        assert!(has(&with_a_flag, "ownpg_core=debug"), "{with_a_flag:?}");
+    }
+
+    #[test]
+    fn the_rotation_removes_only_dated_files_of_its_own_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = |name: &str| folder.path().join(name);
+        let strangers = [
+            "pgbouncer.log",
+            "pgbackrest.log",
+            "pg.log",
+            "pg.backup.log",
+            "pg-http.2026-01-01.log",
+            "pg.http.2026-01-01.log",
+            "pg.2026-01-01.log.gz",
+            "pg.2026-13-01.log",
+            "pg.2026-1-01.log",
+            "pg.2026-01-01",
+        ];
+        for name in strangers {
+            std::fs::write(place(name), "x").unwrap();
+        }
+        for day in 1..=12 {
+            std::fs::write(place(&format!("pg.2025-02-{day:02}.log")), "x").unwrap();
+        }
+        std::fs::create_dir(place("pg.2024-01-01.log")).unwrap();
+        let (_appender, mut rolled) = open_log_file(&place("pg.log")).unwrap();
+        for name in strangers {
+            assert!(place(name).exists(), "{name}");
+        }
+        assert!(place("pg.2024-01-01.log").is_dir());
+        let own_dates = |rolled: &RolledFiles| {
+            let mut dates: Vec<String> = std::fs::read_dir(folder.path())
+                .unwrap()
+                .map(|found| found.unwrap())
+                .filter(|found| found.file_type().unwrap().is_file())
+                .filter_map(|found| {
+                    let name = found.file_name().into_string().unwrap();
+                    rolled.date_of(&name).map(str::to_owned)
+                })
+                .collect();
+            dates.sort();
+            dates
+        };
+        let kept = own_dates(&rolled);
+        assert_eq!(kept.len(), MAX_LOG_FILES);
+        assert_eq!(kept[0], "2025-02-06", "the oldest files go first");
+        std::fs::write(place("pg.2025-01-31.log"), "x").unwrap();
+        rolled.prune_once_a_day();
+        assert!(place("pg.2025-01-31.log").exists(), "once a day is enough");
+        rolled.pruned_on = 0;
+        rolled.prune_once_a_day();
+        assert!(!place("pg.2025-01-31.log").exists());
+    }
+
+    #[test]
+    fn a_log_without_an_extension_keeps_its_neighbors_too() {
+        let rolled = RolledFiles {
+            folder: PathBuf::new(),
+            stem: "server".to_owned(),
+            extension: None,
+            pruned_on: 0,
+        };
+        assert_eq!(rolled.date_of("server.2026-12-27"), Some("2026-12-27"));
+        for name in ["server.2026-12-27.log", "server.log", "servers.2026-12-27"] {
+            assert_eq!(rolled.date_of(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn rotated_log_files_keep_the_extension_as_a_suffix() {
         assert_eq!(
             rolled_file_name(Path::new("/var/log/ownpg.log")),
@@ -552,6 +743,7 @@ mod trace_tests {
         let mut file = NotedLogFile {
             appender: Full,
             has_failed: false,
+            rolled: None,
         };
         assert!(file.write(b"x").is_err());
         assert!(file.write(b"x").is_err());

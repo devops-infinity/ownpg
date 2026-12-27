@@ -33,14 +33,7 @@ pub(super) struct PlannedWork {
 
 fn is_long(spec: &ToolSpec) -> bool {
     super::tasks::is_task_tool(spec.name)
-        || matches!(
-            spec.name,
-            "pg_backup_run"
-                | "pg_restore_rehearsal"
-                | "pg_migration_apply"
-                | "pg_migration_undo"
-                | "pg_recovery"
-        )
+        || matches!(spec.name, "pg_migration_undo" | "pg_recovery")
 }
 
 pub(super) fn plan(spec: &ToolSpec, arguments: &JsonObject, database: &str) -> Option<PlannedWork> {
@@ -125,7 +118,7 @@ fn next_call(spec: &ToolSpec, arguments: &JsonObject, had_secrets: bool) -> Opti
         "pg_migration_apply" | "pg_migration_undo" => NoticeCall::new(
             tool_specs::PG_MIGRATION_STATUS.name,
             &json!({"directory": text_of(arguments, "directory")}),
-            "shows which versions are applied",
+            "shows which versions are applied, and which one was started and never finished, with the calls that go on from there",
         ),
         "pg_upgrade" | "pg_recovery" => {
             let mut dry_run = arguments.clone();
@@ -137,11 +130,25 @@ fn next_call(spec: &ToolSpec, arguments: &JsonObject, had_secrets: bool) -> Opti
                 "shows what is in the way before it runs again",
             )
         }
-        "pg_index" => NoticeCall::new(
+        "pg_index" | "pg_reindex" => NoticeCall::new(
             tool_specs::PG_INDEXES_HEALTH.name,
             &json!({}),
             "names an index that was left invalid",
         ),
+        "pg_table"
+            if text_of(arguments, "operation") == "detach_partition"
+                && arguments.get("concurrently") == Some(&Value::Bool(true)) =>
+        {
+            NoticeCall::new(
+                name,
+                &json!({
+                    "operation": "finish_detach",
+                    "name": text_of(arguments, "name"),
+                    "partition": text_of(arguments, "partition"),
+                }),
+                "ends the detach when it stopped halfway; PostgreSQL refuses it when nothing is pending",
+            )
+        }
         "pg_subscription" | "pg_replication_slot" | "pg_database" | "pg_tablespace" => {
             NoticeCall::new(
                 name,
@@ -201,6 +208,15 @@ mod tests {
         let next = restore.next_call.unwrap();
         assert_eq!(next.tool, "pg_database");
         assert_eq!(next.arguments["name"], "copy");
+        let migration = planned(
+            "pg_migration_apply",
+            json!({"directory": "/d", "version": "0001"}),
+        )
+        .unwrap();
+        assert!(migration.is_long);
+        let next = migration.next_call.unwrap();
+        assert_eq!(next.tool, "pg_migration_status");
+        assert!(next.reason.contains("never finished"), "{}", next.reason);
         let write = planned("pg_run_write", json!({"sql": "DELETE FROM t"})).unwrap();
         assert!(!write.is_long);
         assert!(!write.text.contains("DELETE"), "{}", write.text);

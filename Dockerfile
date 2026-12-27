@@ -6,10 +6,12 @@ ENV OWNPG_BUILD_COMMIT=$OWNPG_BUILD_COMMIT \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends clang libclang-dev python3 \
     && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install
 RUN cargo install --locked cargo-auditable@0.7.8 \
     && cargo install --locked cargo-about@0.9.3 --features cli
 RUN install -d -m 0700 /out/var/lib/ownpg /out/var/lib/ownpg/config /out/var/lib/ownpg/data /out/var/lib/ownpg/state
-WORKDIR /src
 COPY Cargo.toml Cargo.lock about.toml LICENSE-MIT LICENSE-APACHE ./
 COPY crates ./crates
 COPY scripts/tasks/third-party-notices.py ./scripts/tasks/third-party-notices.py

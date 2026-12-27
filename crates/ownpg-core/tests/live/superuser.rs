@@ -738,9 +738,13 @@ impl SecondServer {
     }
 
     async fn run(&self, user: &str, sql: &str) {
+        self.run_in("postgres", user, sql).await;
+    }
+
+    async fn run_in(&self, database: &str, user: &str, sql: &str) {
         let (client, connection) = tokio_postgres::connect(
             &format!(
-                "host=127.0.0.1 port={} user={user} dbname=postgres",
+                "host=127.0.0.1 port={} user={user} dbname={database}",
                 self.port
             ),
             tokio_postgres::NoTls,
@@ -848,6 +852,80 @@ async fn a_transfer_that_failed_in_the_middle_can_be_sent_again() {
         ))
         .await
         .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a superuser on a throwaway server and initdb with pg_ctl on the PATH"]
+async fn a_transfer_that_was_cut_off_never_counts_as_finished() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    scratch
+        .client()
+        .await
+        .batch_execute("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1), (2)")
+        .await
+        .unwrap();
+    let second = SecondServer::start(&scratch.user);
+    let rig = plain(&scratch).await;
+    let transfer = json!({
+        "operation": "transfer", "new_host": "127.0.0.1", "new_port": second.port.to_string(),
+        "databases": [scratch.database, scratch.database]
+    });
+    for left_by_the_first_try in [
+        "CREATE TABLE t (id int)",
+        "CREATE TABLE t (id int); INSERT INTO t VALUES (1), (2)",
+        "CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1), (2)",
+    ] {
+        second
+            .run(
+                &scratch.user,
+                &format!("CREATE DATABASE {}", scratch.database),
+            )
+            .await;
+        second
+            .run_in(&scratch.database, &scratch.user, left_by_the_first_try)
+            .await;
+        let refused = rig.failed("pg_upgrade", transfer.clone()).await;
+        assert!(
+            refused["message"].to_string().contains("cut off"),
+            "{left_by_the_first_try}: {refused}"
+        );
+        second
+            .run(
+                &scratch.user,
+                &format!("DROP DATABASE {} WITH (FORCE)", scratch.database),
+            )
+            .await;
+    }
+    let done = rig.changed("pg_upgrade", transfer.clone()).await;
+    let databases = done["details"]["databases"].as_array().unwrap();
+    assert_eq!(databases.len(), 1, "{done}");
+    assert!(
+        databases[0]["new_counts"]
+            .as_str()
+            .unwrap()
+            .contains("1 index(es), 1 constraint(s)"),
+        "{done}"
+    );
+    let again = rig.changed("pg_upgrade", transfer.clone()).await;
+    assert!(again["notes"].to_string().contains("left alone"), "{again}");
+    second
+        .run_in(
+            &scratch.database,
+            &scratch.user,
+            "ALTER TABLE t DROP CONSTRAINT t_pkey",
+        )
+        .await;
+    let changed = rig.failed("pg_upgrade", transfer).await;
+    assert!(
+        changed["message"]
+            .to_string()
+            .contains("does not hold the same"),
+        "{changed}"
+    );
+    rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

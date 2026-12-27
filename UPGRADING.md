@@ -2,6 +2,48 @@
 
 OwnPG 2.0.0 is the supported baseline. Releases before 2.0.0 are retired: they receive no security fixes and have no supported upgrade path.
 
+## Going back to an earlier version
+
+An earlier version starts with the files of a later one, with these limits:
+
+- Settings files: the first start of a new version edits `profiles.toml`, `callers.json`, and `backup-policy.json` where a key changed, and keeps the old file beside each one for 30 days. When the earlier version refuses a key, put that old file back.
+- Backups: an earlier version looks in the folder it knows, so it does not list backups that a later one moved or made.
+- The tables `ownpg_migrations` and `ownpg_approvals` only gain columns, and an earlier version leaves columns alone that it does not know. Close an `unfinished` migration first, because an earlier version takes it for an applied one.
+
+Install a named version from the same place as before:
+
+- cargo: `cargo install ownpg --locked --version X.Y.Z`
+- npm: `npm install -g @devops-infinity/ownpg@X.Y.Z`
+- The installers: use `https://github.com/devops-infinity/ownpg-releases/releases/download/vX.Y.Z/` in place of `releases/latest/download/`.
+- Container: name the image `ghcr.io/devops-infinity/ownpg:X.Y.Z`.
+- Homebrew: the tap holds the newest version only, so use one of the others.
+
+Then reconnect each client, or restart `ownpg serve --http`.
+
+## From 7.0.1 to the next release
+
+Look at these first:
+
+- Did you move a server with `pg_upgrade` and `transfer`, and was a run cut off? A copy that was cut off could count as finished. Compare the tables and indexes of each database before you delete the old server.
+- Restart every OwnPG server that shares a data directory. An earlier version that still runs drops the `run_once_key` lines of the new one.
+
+What can need a change:
+
+- `ownpg serve --http` with `--auth none` behind a public name answers 403 on `/v1` and `/metrics` now. Turn on `--auth bearer` or `--auth oauth`.
+- A remote PostgreSQL server that offers no TLS and asks for the password in clear text (`password`, `ldap`, `pam`, or `radius` in `pg_hba.conf`) no longer gets it by default. Turn TLS on there and set `sslmode=require` or `verify-full`, or use `scram-sha-256`. `sslmode=disable` keeps the old way, without protection.
+- Send `replaces` with `pg_masking_rules_set` when a list leaves out a stored rule. The dry run gives you the whole call.
+- Read `is_update_available` in place of `updateAvailable` in the JSON of `ownpg update`.
+- Read the new codes in a client of your own: `policy.budget_spent`, `approval.required`, `confirmation.declined`, `tool.not_loaded`, and `prompt.not_loaded`. A spent budget answers 429 over REST.
+- A migration that stopped halfway outside a transaction is `unfinished`. Send `pg_migration_apply` with `unfinished` set to `run_again` or `mark_applied`.
+- A service name in `service` or `PGSERVICE` needs its section in the service file. It was ignored before when it was missing.
+- When a profile sets both `host` and `hostaddr`, and you name another host with `--host` or `OWNPG_HOST`, OwnPG goes to that host now. Before, it still went to the `hostaddr`.
+- A relative path in a profile counts from the folder of the profile file, not from the folder where the client started OwnPG.
+- Send `pg_dump` with `format: custom` in place of plain SQL with `compress`.
+- Store a backup policy again when it had `schedule_hours: 0`: it counts as damaged now.
+- Correct `alerts.json` when it has a key that OwnPG does not know, because the file counts as damaged now.
+- Grant `pg_read_all_stats` to the role of OwnPG when `pg_health` or `pg_triage` answers `unknown`.
+- Keep other log rotation, such as `logrotate`, away from the audit log. OwnPG closes and removes its files by itself.
+
 ## From 7.0.0 to 7.0.1
 
 Nothing has to be set, and no file has to be moved.

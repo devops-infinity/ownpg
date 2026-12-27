@@ -9,6 +9,7 @@ use crate::notices::{LOCK_LEFT, NoticeBoard, NoticeCall, Report, RunningWork};
 use crate::tools::{Remark, held_locks, off_the_runtime};
 
 const RELEASED_BY_THE_SERVER: &str = "its connection closed, and PostgreSQL released it";
+pub(super) const SESSION_WENT_IDLE: &str = "its MCP session sent no request for 5 minutes and was closed, and PostgreSQL released the lock with it";
 const GONE_AFTER: Duration = Duration::from_secs(900);
 const STOPPED: &str = "the server stopped, and PostgreSQL released it";
 
@@ -131,18 +132,40 @@ impl LockNotes {
 
     pub(super) async fn catch_up(self: &Arc<Self>, databases: &Databases) {
         let _turn = self.turn.lock().await;
-        let news = databases.take_lock_news();
+        self.note(databases.take_lock_news(), None).await;
+    }
+
+    pub(super) async fn release_for_ended_callers(
+        self: &Arc<Self>,
+        databases: &Databases,
+        has_ended: &(dyn Fn(&LockOwner) -> bool + Sync),
+        lost_because: Option<&'static str>,
+    ) {
+        let _turn = self.turn.lock().await;
+        self.note(databases.take_lock_news(), None).await;
+        databases.release_locks_of_ended_sessions(has_ended).await;
+        let (ended, others): (Vec<LockNews>, Vec<LockNews>) = databases
+            .take_lock_news()
+            .into_iter()
+            .partition(|news| has_ended(&news.owner));
+        self.note(others, None).await;
+        self.note(ended, lost_because).await;
+    }
+
+    async fn note(self: &Arc<Self>, news: Vec<LockNews>, lost_because: Option<&'static str>) {
         if news.is_empty() {
             return;
         }
         let noted = Arc::clone(self);
-        if let Err(error) = off_the_runtime(move || noted.follow(news)).await {
+        if let Err(error) = off_the_runtime(move || noted.follow_with(news, lost_because)).await {
             tracing::debug!(%error, "the held locks could not be noted");
         }
     }
 
-    fn follow(&self, all_news: Vec<LockNews>) {
+    fn follow_with(&self, all_news: Vec<LockNews>, lost_because: Option<&'static str>) {
         for news in all_news {
+            let lost_because = lost_because
+                .or_else(|| (news.change == LockChange::Lost).then_some(RELEASED_BY_THE_SERVER));
             let key = (news.database.clone(), news.owner.clone());
             let before = self.noted().held.remove(&key);
             if let Some(before) = before {
@@ -150,10 +173,9 @@ impl LockNotes {
                     self.notices
                         .end(topic, "a lock whose caller was gone is released");
                 }
-                if news.change == LockChange::Lost {
-                    before.running.cut_off(RELEASED_BY_THE_SERVER);
-                } else {
-                    before.running.done();
+                match lost_because {
+                    Some(cause) => before.running.cut_off(cause),
+                    None => before.running.done(),
                 }
             }
             if news.remaining.is_empty() {
@@ -204,7 +226,10 @@ mod tests {
     fn notes(transport: Transport) -> (LockNotes, Arc<NoticeBoard>) {
         let notices = Arc::new(NoticeBoard::in_memory());
         let notes = LockNotes::new(Arc::clone(&notices), "app".to_owned(), transport);
-        notes.follow(vec![news(LockChange::Held, vec![SessionLock::of_key(42)])]);
+        notes.follow_with(
+            vec![news(LockChange::Held, vec![SessionLock::of_key(42)])],
+            None,
+        );
         (notes, notices)
     }
 
@@ -247,8 +272,33 @@ mod tests {
         assert!(notices.open_codes().is_empty());
         notes.look_for_callers_gone_since(Duration::ZERO);
         assert_eq!(notices.open_codes().len(), 1);
-        notes.follow(vec![news(LockChange::Released, Vec::new())]);
+        notes.follow_with(vec![news(LockChange::Released, Vec::new())], None);
         assert!(notices.open_codes().is_empty());
+    }
+
+    #[test]
+    fn a_lock_that_goes_with_an_idle_session_is_told_as_lost_and_a_released_one_is_not() {
+        let codes = |cause: Option<&'static str>| -> Vec<(String, String)> {
+            let (notes, notices) = notes(Transport::Http);
+            notes.follow_with(vec![news(LockChange::Released, Vec::new())], cause);
+            notices
+                .take_news_for("ana", &[])
+                .into_iter()
+                .map(|problem| (problem.code, problem.message))
+                .collect()
+        };
+        let lost = codes(Some(SESSION_WENT_IDLE));
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert_eq!(lost[0].0, "lock.lost");
+        assert!(lost[0].1.contains("5 minutes"), "{lost:?}");
+        assert!(lost[0].1.contains("the advisory lock 42"), "{lost:?}");
+        assert!(codes(None).is_empty(), "the caller released it himself");
+    }
+
+    #[test]
+    fn the_idle_time_in_the_text_is_the_one_of_the_sessions() {
+        use rmcp::transport::streamable_http_server::session::local::SessionConfig;
+        assert_eq!(SessionConfig::DEFAULT_KEEP_ALIVE, Duration::from_secs(300));
     }
 
     #[test]

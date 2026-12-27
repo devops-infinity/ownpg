@@ -26,14 +26,59 @@ pub(super) struct AuditWriter {
 
 pub(super) type Unrecorded = String;
 
+fn counted(count: u64, one: &str, many: &str) -> String {
+    let noun = if count == 1 { one } else { many };
+    format!("{count} {noun}")
+}
+
 fn follow_the_log(sink: &Sink, notices: &NoticeBoard, failure: Option<&Error>) {
-    let Some(error) = failure else {
-        notices.recovered(
-            &AUDIT_LOG,
-            "the audit log is written again, and a line in it counts the calls that are missing",
-        );
+    match failure {
+        Some(error) => tell_of_the_failure(sink, notices, error),
+        None if notices.is_failing(&AUDIT_LOG) => tell_of_the_end(sink, notices),
+        None => {}
+    }
+}
+
+fn tell_of_the_end(sink: &Sink, notices: &NoticeBoard) {
+    let missing = notices.take_missing_of_dead_runs(&AUDIT_LOG);
+    sink.expect_missing(missing.lines, missing.changes);
+    if let Err(error) = sink.tend() {
+        tell_of_the_failure(sink, notices, &error);
         return;
+    }
+    if sink.is_degraded() {
+        return;
+    }
+    let ended = if notices.missing_so_far(&AUDIT_LOG).is_nothing() {
+        "the audit log is written again, and no call is missing in it"
+    } else {
+        "the audit log is written again, and a line in it counts the calls that are missing"
     };
+    notices.recovered(&AUDIT_LOG, ended);
+}
+
+fn tell_that_the_log_is_off(notices: &NoticeBoard) {
+    if notices.is_failing(&AUDIT_LOG) {
+        let _ = notices.take_missing_of_dead_runs(&AUDIT_LOG);
+        let missing = notices.missing_so_far(&AUDIT_LOG);
+        let ended = if missing.is_nothing() {
+            "the audit log is off now".to_owned()
+        } else {
+            format!(
+                "the audit log is off now; {} not recorded, {} among them, and no line of the log counts them",
+                counted(missing.lines, "call was", "calls were"),
+                counted(missing.changes, "change", "changes")
+            )
+        };
+        notices.recovered(&AUDIT_LOG, &ended);
+    }
+    notices.recovered(
+        &AUDIT_UPKEEP,
+        "the audit log is off now, so its files are left as they are",
+    );
+}
+
+fn tell_of_the_failure(sink: &Sink, notices: &NoticeBoard, error: &Error) {
     let effect = match sink.on_failure() {
         AuditFailure::Continue => "calls go on and are not recorded",
         AuditFailure::RefuseWrites => "the tools that can change something are refused",
@@ -47,10 +92,8 @@ fn follow_the_log(sink: &Sink, notices: &NoticeBoard, failure: Option<&Error>) {
 }
 
 fn follow_the_upkeep(sink: &Sink, notices: &NoticeBoard) {
-    if let Some(file) = sink.take_lost_file() {
-        notices.happened(AUDIT_FILE_GONE.report(&format!(
-            "the audit file {file} was removed or moved while the server wrote to it"
-        )));
+    if let Some(loss) = sink.take_loss() {
+        notices.happened(AUDIT_FILE_GONE.report(&loss));
     }
     match sink.upkeep_trouble() {
         None => notices.recovered(&AUDIT_UPKEEP, "the audit files are cared for again"),
@@ -90,6 +133,9 @@ impl AuditWriter {
         let sink = Arc::clone(&self.sink);
         let notices = Arc::clone(&self.notices);
         self.writes.spawn_blocking(move || {
+            if !sink.is_enabled() {
+                return Ok(());
+            }
             let recorded = sink.record(&audit_entry);
             follow_the_log(&sink, &notices, recorded.as_ref().err());
             follow_the_upkeep(&sink, &notices);
@@ -104,12 +150,18 @@ impl AuditWriter {
     }
 
     pub(super) fn start(&self) {
-        let missing = self.notices.missing_of_an_earlier_run(&AUDIT_LOG);
-        self.sink.expect_missing(missing.lines, missing.changes);
+        if self.sink.is_enabled() {
+            let missing = self.notices.take_missing_of_dead_runs(&AUDIT_LOG);
+            self.sink.expect_missing(missing.lines, missing.changes);
+        }
         self.tend();
     }
 
     pub(super) fn tend(&self) {
+        if !self.sink.is_enabled() {
+            tell_that_the_log_is_off(&self.notices);
+            return;
+        }
         let tended = self.sink.tend();
         follow_the_log(&self.sink, &self.notices, tended.as_ref().err());
         follow_the_upkeep(&self.sink, &self.notices);
@@ -186,5 +238,159 @@ impl AuditWriter {
 
     pub(super) async fn wait(&self) {
         self.writes.wait().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::{AppPaths, Environment, FlagLayer, Sources, resolve};
+    use crate::notices::Problem;
+
+    fn settings(folder: &Path, log: &Path, is_on: bool) -> Arc<Settings> {
+        let env = Environment::default()
+            .with_var("OWNPG_DATABASE", "app")
+            .with_var("OWNPG_HOST", "127.0.0.1")
+            .with_var("OWNPG_USER", "tester")
+            .with_var("OWNPG_AUDIT", if is_on { "true" } else { "false" })
+            .with_var("OWNPG_AUDIT_PATH", log.to_str().unwrap());
+        let settings = resolve(
+            FlagLayer::default(),
+            Sources {
+                env: &env,
+                paths: AppPaths::from_base(folder.join("config"), folder.join("data")),
+                keychain: None,
+            },
+        )
+        .unwrap()
+        .0;
+        Arc::new(settings)
+    }
+
+    fn started(settings: &Arc<Settings>) -> AuditWriter {
+        let sink = Sink::open(&settings.audit, &settings.paths.data_dir, None).unwrap();
+        let writer = AuditWriter::new(
+            Arc::new(sink),
+            Arc::clone(settings),
+            Transport::Stdio,
+            false,
+            PrincipalKind::Local,
+            Arc::new(NoticeBoard::open(settings)),
+        );
+        writer.start();
+        writer
+    }
+
+    fn lose(writer: &AuditWriter, changes: &[bool]) {
+        for is_change in changes {
+            let failure = Error::AuditUnwritable {
+                path: "audit.jsonl".into(),
+                source: std::io::ErrorKind::StorageFull.into(),
+            };
+            follow_the_log(&writer.sink, &writer.notices, Some(&failure));
+            writer.notices.count_missing(&AUDIT_LOG, *is_change);
+        }
+    }
+
+    fn told(writer: &AuditWriter) -> Vec<Problem> {
+        writer.notices.take_news_for("ana", &[])
+    }
+
+    fn gaps(log: &Path) -> Vec<(u64, u64)> {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["marker"] == "gap")
+            .map(|line| {
+                (
+                    line["dropped"].as_u64().unwrap(),
+                    line["dropped_changes"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_log_that_is_switched_off_says_how_many_calls_it_lost_and_claims_no_line() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("audit.jsonl");
+        let first = started(&settings(folder.path(), &log, true));
+        lose(&first, &[true, true, false]);
+        assert_eq!(told(&first).len(), 1);
+        drop(first);
+        let second = started(&settings(folder.path(), &log, false));
+        let news = told(&second);
+        assert_eq!(news.len(), 1, "{news:?}");
+        assert!(!news[0].is_open);
+        assert!(
+            news[0]
+                .message
+                .contains("3 calls were not recorded, 2 changes among them"),
+            "{news:?}"
+        );
+        assert!(!news[0].message.contains("written again"), "{news:?}");
+        assert!(gaps(&log).is_empty());
+    }
+
+    #[test]
+    fn the_calls_that_dead_servers_lost_reach_one_line_of_the_server_that_goes_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = |name: &str| folder.path().join(format!("{name}.jsonl"));
+        let of = |name: &str| started(&settings(folder.path(), &log(name), true));
+        let (first, second, third) = (of("a"), of("b"), of("c"));
+        lose(&first, &[true, false]);
+        lose(&second, &[true]);
+        third.tend();
+        assert!(gaps(&log("c")).is_empty(), "both servers still run");
+        drop(first);
+        drop(second);
+        third.notices.refresh();
+        third.tend();
+        assert_eq!(gaps(&log("c")), [(3, 2)]);
+        third.tend();
+        assert_eq!(gaps(&log("c")).len(), 1, "each call is counted once");
+        assert!(third.notices.opening_problems("ana").is_empty());
+        let fourth = of("d");
+        assert!(gaps(&log("d")).is_empty());
+        drop(fourth);
+    }
+
+    #[test]
+    fn a_restart_counts_the_calls_that_the_dead_run_lost() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("audit.jsonl");
+        let settings = settings(folder.path(), &log, true);
+        let first = started(&settings);
+        lose(&first, &[true]);
+        assert_eq!(told(&first).len(), 1);
+        drop(first);
+        let second = started(&settings);
+        assert_eq!(gaps(&log), [(1, 1)]);
+        let news = told(&second);
+        assert!(
+            news[0]
+                .message
+                .contains("a line in it counts the calls that are missing"),
+            "{news:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_that_cost_no_line_ends_without_a_word_about_missing_calls() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("audit.jsonl");
+        let writer = started(&settings(folder.path(), &log, true));
+        let failure = Error::AuditUnwritable {
+            path: "audit.jsonl".into(),
+            source: std::io::ErrorKind::StorageFull.into(),
+        };
+        follow_the_log(&writer.sink, &writer.notices, Some(&failure));
+        assert_eq!(told(&writer).len(), 1);
+        writer.tend();
+        let news = told(&writer);
+        assert!(news[0].message.contains("no call is missing"), "{news:?}");
     }
 }

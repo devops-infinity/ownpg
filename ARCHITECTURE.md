@@ -113,7 +113,7 @@ What ends a call early:
 
 ### Run-once keys
 
-`tools/run_once.rs` holds the keys of 24 hours with their answers in memory. `run_once/journal.rs` keeps the caller, the tool, the key, a keyed fingerprint, the state, and the time in the data directory, in one file per server and database, behind a lock file that every server of that directory takes for a moment. A key that another process or an earlier run claimed is never run again. A file that cannot be written costs only the memory across restarts, and a damaged one is moved aside.
+`tools/run_once.rs` holds the keys of 24 hours with their answers in memory. `run_once/journal.rs` keeps the caller, the tool, the key, a keyed fingerprint, the state, and the time in the data directory, in one file per server and database, behind a lock file that every server of that directory takes for a moment. A key that another process or an earlier run claimed is never run again. A line names the run of its server, and a locked `.live` file shows whether that server still works. A file that cannot be written costs only the memory across restarts, and a damaged one is moved aside.
 
 ### Problems
 
@@ -121,7 +121,7 @@ What ends a call early:
 
 - `kinds.rs` lists every kind with its code, area, level, effect, remedy, and who can fix it. A test asks for each code in `docs/troubleshooting.md` and in the guide of `pg_doctor`.
 - `record.rs` holds the stored record, the `Report` that makes one, and the `Problem` that a caller sees.
-- `store.rs` keeps the records in `notices/` in the data directory, in one file per server and database, behind a lock file, for 7 days. `start.json` is for a start whose settings could not be read. Each process holds a lock on a `.live` file of its own; work that still says running when nobody holds that lock is interrupted. A record that cannot be written stays in memory, is a problem itself, and never fails a call.
+- `store.rs` keeps the records in `notices/` in the data directory, in one file per server and database, behind a lock file, a solved record for 7 days and an open one until it is solved. `start.json` is for a start whose settings could not be read. Each process holds a lock on a `.live` file of its own; work that still says running when nobody holds that lock is interrupted. A record that cannot be written stays in memory, is a problem itself, and never fails a call.
 - `mod.rs` is the `NoticeBoard`: who was told, what a new session hears again, and the channel for `notifications/message`.
 - `outside.rs` takes reports from places without a board: the panic hook, the trace exporter, the log file, and the SSH client. The board of the server takes them in before each answer.
 
@@ -137,11 +137,11 @@ Report a new background failure with a kind of its own: `notices.failing(KIND.re
 
 ### Files read again
 
-`watched_file.rs` holds `callers.json`, `masking.json`, `alerts.json`, and the bearer token file. Each use compares the file with what was read last and reads it again when it changed. A version that cannot be read, or a file that is gone, leaves the last good one in force and becomes a problem. Only a file that is not there counts as absent; a folder that cannot be read does not.
+`watched_file.rs` holds `callers.json`, `masking.json`, `alerts.json`, and the bearer token file. Each use compares the file with what was read last and reads it again when it changed. A version that cannot be read, or a file that is gone, leaves the last good one in force and becomes a problem. Only a file that is not there counts as absent; a folder that cannot be read does not. After a restart without the file, nothing of it counts, and the problem stays open and says so.
 
 ### Saved state of earlier releases
 
-`server/saved_tables.rs` gives the tables `ownpg_migrations` and `ownpg_approvals` of an earlier release the columns they lack, when a server that may write starts. It is the one place that knows the older forms.
+`server/saved_tables.rs` gives the tables `ownpg_migrations` and `ownpg_approvals` of an earlier release the columns they lack, when a server that may write starts or a migration tool first writes there. It is the one place that knows the older forms.
 
 ### Statements newer than the parser
 
@@ -204,7 +204,11 @@ The newer tools build their statements and call `change::run`. The older ones ke
 
 ### Audit
 
-Each tool call writes one hash-chained line with the caller, the tool, the decision, the statement hash, the duration, and the outcome. `ownpg audit verify` checks the chain. While the log cannot be written, calls go on: `Server::run` waits for the audit line of a call that changed something and puts the cause into its answer, and the first line that can be written again is a gap marker with the number of missing lines and changes. `Sink::tend` runs at the start and once an hour. It removes old files before it opens or writes one, so a full disk gets its space back, and closes a file whose first line is a day old.
+Each tool call writes one hash-chained line with the caller, the tool, the decision, the statement hash, the duration, and the outcome. `audit/verify.rs` checks the chain for `ownpg audit verify`, and `audit/export.rs` writes a time range. While the log cannot be written, calls go on: `Server::run` waits for the audit line of a call that changed something and puts the cause into its answer, and the first line that can be written again is a gap marker with the number of missing lines and changes. `Sink::tend` runs at the start and once an hour. It removes old files before it opens or writes one, so a full disk gets its space back, and closes a file whose first line is a day old.
+
+### Build profiles
+
+`dist` is the profile of the released files, with the whole program optimized at once and the symbols stripped. It keeps `panic = "unwind"`, because `main` catches a panic to save the problems that wait, and it keeps the overflow checks, because a wrong number in a database tool is worse than a slower one. `release` is lighter, so that `cargo install` ends in a reasonable time.
 
 ### Observability
 

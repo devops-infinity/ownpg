@@ -49,7 +49,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -207,7 +207,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -334,7 +334,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -389,6 +389,10 @@ Options:
           Give up after this many seconds, from 1 to 60.
           Default: 5.
 
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
 Global options:
   -v, --verbose...
           Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
@@ -403,7 +407,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -469,7 +473,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -595,7 +599,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -654,7 +658,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -696,11 +700,12 @@ Examples:
 
 Options:
       --force
-          Replace a profile file that exists. The old one is kept beside it with
-          the ending .bak.
+          Replace a profile file that exists. The old one is kept beside it,
+          with the date in its name.
 
       --dry-run
-          Print the file instead of writing it.
+          Print the file instead of writing it, and say on stderr what would
+          happen to a file that exists.
 
 Global options:
   -v, --verbose...
@@ -716,7 +721,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -779,7 +784,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -841,7 +846,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -904,7 +909,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -966,7 +971,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1024,7 +1029,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1070,6 +1075,11 @@ Arguments:
   <FILE>
           Audit log to check.
 
+Options:
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
 Global options:
   -v, --verbose...
           Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
@@ -1084,7 +1094,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1126,7 +1136,7 @@ Examples:
 
 Options:
       --file <FILE>
-          Audit log to read.
+          Audit log to read, or - for stdin.
 
       --since <TIME>
           Keep records at or after this RFC 3339 time, such as
@@ -1137,7 +1147,7 @@ Options:
           2026-12-31T23:59:59Z. Without it, there is no upper limit.
 
       --out <FILE>
-          Write the records here instead of stdout.
+          Write the records here instead of stdout, which is also -.
 
 Global options:
   -v, --verbose...
@@ -1153,7 +1163,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1212,7 +1222,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1271,7 +1281,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1324,6 +1334,10 @@ Options:
       --dry-run
           Say what would change and write nothing.
 
+      --format <FORMAT>
+          Shape of the output: text for a person, json for a program.
+          Default: text. Values: text, json.
+
 Global options:
   -v, --verbose...
           Write more log detail to stderr. Repeat it for trace. RUST_LOG adds to
@@ -1338,7 +1352,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1397,7 +1411,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1452,7 +1466,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1505,7 +1519,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1564,7 +1578,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1617,7 +1631,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1676,7 +1690,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1735,7 +1749,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>
@@ -1794,7 +1808,7 @@ Global options:
 
       --color <WHEN>
           When to color the output, also this help. auto follows NO_COLOR, then
-          CLICOLOR_FORCE, then the terminal.
+          CLICOLOR_FORCE, then CLICOLOR, then the terminal.
           Default: auto. Values: auto, always, never.
 
       --log-format <FORMAT>

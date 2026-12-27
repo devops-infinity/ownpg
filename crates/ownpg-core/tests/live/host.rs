@@ -434,10 +434,7 @@ async fn the_host_tools_dump_restore_and_report_their_programs() {
     assert_eq!(cleaned["exit_code"], 0, "{cleaned}");
 
     let backup = rig
-        .failed(
-            "pg_basebackup",
-            json!({"directory": "base", "wal_method": "none"}),
-        )
+        .failed("pg_basebackup", json!({"directory": "base"}))
         .await;
     assert_eq!(backup["code"], "privilege.missing", "{backup}");
     assert!(

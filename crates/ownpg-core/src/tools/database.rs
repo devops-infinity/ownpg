@@ -17,11 +17,12 @@ use crate::render::{quote_identifier, quote_literal, validate_identifier};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const DESCRIPTION: &str = "Manage the databases of the server. list shows every database with its owner, encoding, locale, size, limit, and sessions. create makes one, with an owner, a template, an encoding, a locale, and a connection limit. copy makes new_name from name with all its content. rename, alter (owner, connection limit, template mark, whether it accepts connections, tablespace), and drop change one. alter with only the name records a changed collation version, which an operating system upgrade leaves behind; rebuild the indexes on text first. PostgreSQL cannot copy, rename, or drop a database that has sessions: the answer names them, with the call that ends each one, and drop takes force: true to end them itself. A drop needs confirm. pg_configure sets a setting for one database. Every change answers with a check of its own, the call that undoes it, and useful next calls.";
+const DESCRIPTION: &str = "Manage the databases of the server. list shows every database with its owner, encoding, locale, size, limit, and sessions. create makes one, with an owner, a template, an encoding, a locale, and a connection limit. copy makes new_name from name with all its content. rename, alter (owner, connection limit, template mark, whether it accepts connections, tablespace), and drop change one. alter with only the name records a changed collation version, which an operating system upgrade leaves behind; rebuild the indexes on text first. PostgreSQL cannot copy, rename, move, or drop a database that has sessions or prepared transactions: the answer names them, with the call that ends each one, and drop takes force: true to end the sessions itself. list marks a database that a cut-off drop left invalid; only a drop is left for it. A drop needs confirm. pg_configure sets a setting for one database. Every change answers with a check of its own, the call that undoes it, and useful next calls.";
 
 const FALLBACK_DATABASES: [&str; 2] = ["postgres", "template1"];
 const LISTED_SESSIONS: i64 = 20;
 const IN_USE_STATE: &str = "55006";
+const INVALID_DATABASE_LIMIT: i64 = -2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +108,10 @@ pub struct DatabaseRow {
     pub is_template: bool,
     pub allow_connections: bool,
     pub connection_limit: i64,
+    #[schemars(
+        description = "True when a drop was cut off or runs right now: nobody can connect, and only a drop is left."
+    )]
+    pub is_invalid: bool,
     pub tablespace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<i64>,
@@ -119,6 +124,10 @@ pub struct DatabaseRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct DatabaseList {
     pub databases: Vec<DatabaseRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(rename = "nextCalls", skip_serializing_if = "Vec::is_empty")]
+    pub next_calls: Vec<TypedCall>,
     pub notice: &'static str,
 }
 
@@ -147,6 +156,7 @@ async fn read_databases(call: &Call, name: &str) -> Result<Vec<DatabaseRow>> {
     rows.iter()
         .map(|row| {
             let name: String = read_column(row, 0)?;
+            let connection_limit: i64 = read_column(row, 7)?;
             Ok(DatabaseRow {
                 is_served: call.context.databases.is_served(&name),
                 name,
@@ -156,7 +166,8 @@ async fn read_databases(call: &Call, name: &str) -> Result<Vec<DatabaseRow>> {
                 locale_provider: read_column(row, 4)?,
                 is_template: read_column(row, 5)?,
                 allow_connections: read_column(row, 6)?,
-                connection_limit: read_column(row, 7)?,
+                connection_limit,
+                is_invalid: connection_limit == INVALID_DATABASE_LIMIT,
                 tablespace: read_column(row, 8)?,
                 size_bytes: read_column(row, 9)?,
                 session_count: read_column(row, 10)?,
@@ -177,6 +188,35 @@ async fn require_database(call: &Call, name: &str) -> Result<DatabaseRow> {
         })
 }
 
+fn invalid_note(name: &str) -> String {
+    format!(
+        "the database `{name}` is invalid, because a drop of it was cut off, or runs right now; nobody can connect to it, nothing in it can be read or copied, and only a drop is left"
+    )
+}
+
+fn finish_the_drop(call: &Call, name: &str) -> Option<TypedCall> {
+    next_call(
+        call,
+        tool_specs::PG_DATABASE.name,
+        json!({"operation": "drop", "name": name}),
+        "finishes a drop that was cut off; when another session drops it now, it is gone already",
+    )
+}
+
+fn with_the_drop_of_an_invalid_one(
+    call: &Call,
+    failure: ToolFailure,
+    database: &DatabaseRow,
+) -> ToolFailure {
+    if !database.is_invalid {
+        return failure;
+    }
+    let calls = change::as_values([finish_the_drop(call, &database.name)]);
+    failure
+        .with_note(format!("In short, {}.", invalid_note(&database.name)))
+        .with_next_calls(calls)
+}
+
 async fn list_databases(call: &Call) -> Outcome {
     let databases = read_databases(call, "").await?;
     let rows = databases
@@ -190,11 +230,20 @@ async fn list_databases(call: &Call) -> Outcome {
                 Some(database.connection_limit.to_string()),
                 database.size_bytes.map(|size| size.to_string()),
                 Some(database.session_count.to_string()),
-                Some(if database.is_served { "served" } else { "" }.to_owned()),
+                Some(
+                    if database.is_served {
+                        "served"
+                    } else if database.is_invalid {
+                        "invalid"
+                    } else {
+                        ""
+                    }
+                    .to_owned(),
+                ),
             ]
         })
         .collect();
-    let text = text_rows(
+    let mut text = text_rows(
         &[
             ("name", "text"),
             ("owner", "text"),
@@ -214,8 +263,21 @@ async fn list_databases(call: &Call) -> Outcome {
         row_count: Some(databases.len() as u64),
         ..AuditFacts::default()
     };
+    let invalid = || databases.iter().filter(|database| database.is_invalid);
+    let notes: Vec<String> = invalid()
+        .map(|database| invalid_note(&database.name))
+        .collect();
+    let next_calls: Vec<TypedCall> = invalid()
+        .filter_map(|database| finish_the_drop(call, &database.name))
+        .collect();
+    for note in &notes {
+        text.push_str(&format!("note: {note}\n"));
+    }
+    change::push_next_calls(&mut text, &next_calls);
     let database_list = DatabaseList {
         databases,
+        notes,
+        next_calls,
         notice: UNTRUSTED_NOTICE,
     };
     Ok(ToolOutput::structured(&database_list, text)?
@@ -399,12 +461,47 @@ fn first_steps(call: &Call, name: &str, owner: &str) -> Vec<Option<TypedCall>> {
     ]
 }
 
-struct BlockingSession {
-    pid: i32,
-    label: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    KeepTheContent,
+    Drop,
 }
 
-async fn sessions_in(call: &Call, database: &str) -> Result<Vec<BlockingSession>> {
+struct Blocker {
+    label: String,
+    calls: Vec<Option<TypedCall>>,
+}
+
+#[derive(Default)]
+struct InUse {
+    replication: Vec<Blocker>,
+    prepared: Vec<Blocker>,
+    sessions: Vec<Blocker>,
+}
+
+const fn in_use_remedy(
+    has_replication: bool,
+    has_prepared: bool,
+    has_sessions: bool,
+) -> &'static str {
+    match (has_replication, has_prepared, has_sessions) {
+        (true, false, _) => {
+            "Drop these subscriptions and end the readers of these slots, because PostgreSQL drops no database that has them, not even with force. Then send the call again."
+        }
+        (true, true, _) => {
+            "Drop these subscriptions, end the readers of these slots, and end each prepared transaction with COMMIT PREPARED or ROLLBACK PREPARED in pg_run_write, because PostgreSQL drops no database that has them, not even with force. Then send the call again."
+        }
+        (false, true, false) => {
+            "A prepared transaction belongs to no session and waits until somebody ends it. End each one with COMMIT PREPARED or ROLLBACK PREPARED in pg_run_write, in this database and as the role that prepared it or a superuser. Then send the call again. `force: true` does not end one."
+        }
+        (false, true, true) => {
+            "End these sessions with pg_backend. End each prepared transaction with COMMIT PREPARED or ROLLBACK PREPARED in pg_run_write, in this database and as the role that prepared it or a superuser. Then send the call again. `force: true` ends the sessions and no prepared transaction."
+        }
+        (false, false, _) => crate::error::END_THE_SESSIONS,
+    }
+}
+
+async fn sessions_in(call: &Call, database: &str) -> Result<Vec<Blocker>> {
     let named = database.to_owned();
     let limit = LISTED_SESSIONS;
     let rows = call
@@ -420,55 +517,60 @@ async fn sessions_in(call: &Call, database: &str) -> Result<Vec<BlockingSession>
         .await?;
     rows.iter()
         .map(|row| {
-            Ok(BlockingSession {
-                pid: read_column(row, 0)?,
-                label: read_column(row, 1)?,
+            let pid: i32 = read_column(row, 0)?;
+            let label: String = read_column(row, 1)?;
+            let ends_it = next_call(
+                call,
+                tool_specs::PG_BACKEND.name,
+                json!({"operation": "terminate", "pid": pid}),
+                format!("ends this session ({label})"),
+            );
+            Ok(Blocker {
+                label,
+                calls: vec![ends_it],
             })
         })
         .collect()
 }
 
-async fn with_blocking_sessions(
+async fn prepared_transactions_in(
     call: &Call,
-    failure: ToolFailure,
     database: &str,
-    retry: Option<TypedCall>,
-) -> ToolFailure {
-    if failure.sqlstate().as_deref() != Some(IN_USE_STATE) {
-        return failure;
-    }
-    let Ok(sessions) = sessions_in(call, database).await else {
-        return failure;
-    };
-    if sessions.is_empty() {
-        return failure;
-    }
-    let facts = failure.facts().clone();
-    let mut calls: Vec<serde_json::Value> = sessions
-        .iter()
-        .filter_map(|session| {
-            next_call(
-                call,
-                tool_specs::PG_BACKEND.name,
-                json!({"operation": "terminate", "pid": session.pid}),
-                format!("ends this session ({})", session.label),
-            )
+    purpose: Purpose,
+) -> Result<Vec<Blocker>> {
+    let named = database.to_owned();
+    let limit = LISTED_SESSIONS;
+    let rows = call
+        .engine()
+        .catalog_rows(
+            "SELECT p.gid::text, p.owner::text, pg_catalog.to_char(p.prepared, 'YYYY-MM-DD HH24:MI:SSOF') \
+             FROM pg_catalog.pg_prepared_xacts p WHERE p.database = $1 ORDER BY p.prepared LIMIT $2::int8",
+            &[&named, &limit],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let gid: String = read_column(row, 0)?;
+            let owner: String = read_column(row, 1)?;
+            let since: String = read_column(row, 2)?;
+            let ending = |verb: &str, effect: &str| {
+                next_call(
+                    call,
+                    tool_specs::PG_RUN_WRITE.name,
+                    json!({"sql": format!("{verb} PREPARED {}", quote_literal(&gid)), "database": database}),
+                    format!("{effect} the prepared transaction {gid}; the program that prepared it may still want to decide this"),
+                )
+            };
+            let mut calls = vec![ending("ROLLBACK", "gives up")];
+            if purpose == Purpose::KeepTheContent {
+                calls.insert(0, ending("COMMIT", "keeps the changes of"));
+            }
+            Ok(Blocker {
+                label: format!("prepared transaction {gid} of the role {owner} since {since}"),
+                calls,
+            })
         })
-        .filter_map(|typed| serde_json::to_value(typed).ok())
-        .collect();
-    calls.extend(retry.and_then(|typed| serde_json::to_value(typed).ok()));
-    ToolFailure::from(Error::ObjectBusy {
-        object: format!("the database `{database}`"),
-        sessions: sessions.into_iter().map(|session| session.label).collect(),
-        remedy: crate::error::END_THE_SESSIONS,
-    })
-    .with_facts(facts)
-    .with_next_calls(calls)
-}
-
-struct Blocker {
-    label: String,
-    calls: Vec<Option<TypedCall>>,
+        .collect()
 }
 
 async fn replication_blockers(call: &Call, database: &str) -> Result<Vec<Blocker>> {
@@ -486,33 +588,17 @@ async fn replication_blockers(call: &Call, database: &str) -> Result<Vec<Blocker
             &[&named],
         )
         .await?;
-    let closed = engine
-        .catalog_rows(
-            "SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1 AND NOT datallowconn",
-            &[&named],
-        )
-        .await?;
     let mut blockers = Vec::new();
     for row in &subscriptions {
         let name = read_column::<String>(row, 0)?;
-        let mut calls = Vec::new();
-        if !closed.is_empty() && blockers.is_empty() {
-            calls.push(next_call(
-                call,
-                tool_specs::PG_DATABASE.name,
-                json!({"operation": "alter", "name": database, "allow_connections": "on"}),
-                "opens the database again, because a subscription is dropped from inside it",
-            ));
-        }
-        calls.push(next_call(
-            call,
-            tool_specs::PG_SUBSCRIPTION.name,
-            json!({"operation": "drop", "name": name, "database": database}),
-            "ends the subscription and drops its slot on the publisher",
-        ));
         blockers.push(Blocker {
+            calls: vec![next_call(
+                call,
+                tool_specs::PG_SUBSCRIPTION.name,
+                json!({"operation": "drop", "name": name, "database": database}),
+                "ends the subscription and drops its slot on the publisher",
+            )],
             label: format!("subscription {name}"),
-            calls,
         });
     }
     for row in &slots {
@@ -541,37 +627,122 @@ async fn replication_blockers(call: &Call, database: &str) -> Result<Vec<Blocker
     Ok(blockers)
 }
 
-async fn with_drop_blockers(
+async fn opening_call(call: &Call, database: &str) -> Result<Option<TypedCall>> {
+    let named = database.to_owned();
+    let closed = call
+        .engine()
+        .catalog_rows(
+            "SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1 AND NOT datallowconn",
+            &[&named],
+        )
+        .await?;
+    if closed.is_empty() {
+        return Ok(None);
+    }
+    Ok(next_call(
+        call,
+        tool_specs::PG_DATABASE.name,
+        json!({"operation": "alter", "name": database, "allow_connections": "on"}),
+        "opens the database again, because a subscription and a prepared transaction are ended from inside it",
+    ))
+}
+
+async fn what_uses(call: &Call, database: &str, purpose: Purpose) -> Result<InUse> {
+    Ok(InUse {
+        replication: match purpose {
+            Purpose::Drop => replication_blockers(call, database).await?,
+            Purpose::KeepTheContent => Vec::new(),
+        },
+        prepared: prepared_transactions_in(call, database, purpose).await?,
+        sessions: sessions_in(call, database).await?,
+    })
+}
+
+fn same_call(call: &Call, reason: &str) -> Option<TypedCall> {
+    next_call(
+        call,
+        tool_specs::PG_DATABASE.name,
+        serde_json::Value::Object(call.arguments.clone()),
+        reason,
+    )
+}
+
+fn busy_failure(
     call: &Call,
     failure: ToolFailure,
     database: &str,
+    in_use: InUse,
+    opening: Option<TypedCall>,
+    forced: Option<TypedCall>,
+) -> ToolFailure {
+    let has_replication = !in_use.replication.is_empty();
+    let has_prepared = !in_use.prepared.is_empty();
+    let has_sessions = !in_use.sessions.is_empty();
+    let last = forced
+        .filter(|_| has_replication || has_sessions)
+        .or_else(|| {
+            same_call(
+                call,
+                "the same call, once nothing uses the database any more",
+            )
+        });
+    let listed_sessions = if has_replication {
+        Vec::new()
+    } else {
+        in_use.sessions
+    };
+    let (labels, calls): (Vec<String>, Vec<Vec<Option<TypedCall>>>) = in_use
+        .prepared
+        .into_iter()
+        .chain(in_use.replication)
+        .chain(listed_sessions)
+        .map(|blocker| (blocker.label, blocker.calls))
+        .unzip();
+    let calls = [opening]
+        .into_iter()
+        .chain(calls.into_iter().flatten())
+        .chain([last]);
+    let calls = change::as_values(calls);
+    failure
+        .replaced_by(Error::ObjectBusy {
+            object: format!("the database `{database}`"),
+            sessions: labels,
+            remedy: in_use_remedy(has_replication, has_prepared, has_sessions),
+        })
+        .with_next_calls(calls)
+}
+
+async fn with_blockers(
+    call: &Call,
+    failure: ToolFailure,
+    database: &str,
+    purpose: Purpose,
     forced: Option<TypedCall>,
 ) -> ToolFailure {
     if failure.sqlstate().as_deref() != Some(IN_USE_STATE) {
         return failure;
     }
-    let blockers = match replication_blockers(call, database).await {
-        Ok(blockers) if !blockers.is_empty() => blockers,
-        _ => return with_blocking_sessions(call, failure, database, forced).await,
+    let Ok(in_use) = what_uses(call, database, purpose).await else {
+        return failure;
     };
-    let (labels, calls): (Vec<String>, Vec<Vec<Option<TypedCall>>>) = blockers
-        .into_iter()
-        .map(|blocker| (blocker.label, blocker.calls))
-        .unzip();
-    let calls = calls
-        .into_iter()
-        .flatten()
-        .chain([forced])
-        .flatten()
-        .filter_map(|typed| serde_json::to_value(typed).ok())
-        .collect();
-    failure
-        .replaced_by(Error::ObjectBusy {
-            object: format!("the database `{database}`"),
-            sessions: labels,
-            remedy: "Drop these subscriptions and end the readers of these slots, because PostgreSQL drops no database that has them, not even with force. Then send the call again.",
-        })
-        .with_next_calls(calls)
+    let is_ended_from_inside = !in_use.replication.is_empty() || !in_use.prepared.is_empty();
+    if !is_ended_from_inside && in_use.sessions.is_empty() {
+        let calls = change::as_values([same_call(
+            call,
+            "nothing uses the database any more, so the same call can work now",
+        )]);
+        return failure
+            .with_note(format!(
+                "Whatever used the database `{database}` has left since, so send the same call again."
+            ))
+            .with_next_calls(calls);
+    }
+    let opening = if is_ended_from_inside {
+        opening_call(call, database).await.ok().flatten()
+    } else {
+        None
+    };
+    busy_failure(call, failure, database, in_use, opening, forced)
 }
 
 async fn ensure_released(call: &Call, database: &str) -> Result<()> {
@@ -580,7 +751,7 @@ async fn ensure_released(call: &Call, database: &str) -> Result<()> {
     }
     Err(Error::HandleState {
         handle: database.to_owned(),
-        state: "in use by another call, a transaction, or a cursor of this OwnPG server; finish it first".to_owned(),
+        state: "in use by another call, a transaction, a cursor, or an advisory lock of this OwnPG server; finish it first".to_owned(),
         trouble: HandleTrouble::InUse,
     })
 }
@@ -618,10 +789,42 @@ fn refuse_served_database(call: &Call, name: &str, verb: &str, sql: &str) -> Res
     })
 }
 
-async fn refuse_beyond_the_limit(call: &Call, name: &str) -> Result<()> {
+fn closed_beyond_the_limit(call: &Call, name: &str, schema: &str) -> ToolFailure {
+    let calls = change::as_values([
+        next_call(
+            call,
+            tool_specs::PG_DATABASE.name,
+            json!({"operation": "alter", "name": name, "allow_connections": "on"}),
+            "opens the database, so that OwnPG can see which schemas it holds",
+        ),
+        next_call(
+            call,
+            tool_specs::PG_DATABASE.name,
+            json!({"operation": "drop", "name": name}),
+            "drops it, once it is open and holds only the schema of the limit",
+        ),
+    ]);
+    ToolFailure::from(Error::StatementRefused {
+        file: None,
+        rule: format!(
+            "the operator limited this server to the schema `{schema}`, and the database `{name}` accepts no connections, so OwnPG cannot see whether it holds other schemas; open it with pg_database alter and `allow_connections: on`, then drop it"
+        ),
+        mode: call.settings().mode.value.to_string(),
+    })
+    .with_next_calls(calls)
+}
+
+async fn refuse_beyond_the_limit(
+    call: &Call,
+    database: &DatabaseRow,
+) -> std::result::Result<(), ToolFailure> {
+    let name = database.name.as_str();
     let reach = call.settings().reach();
-    if !reach.is_limit {
+    if !reach.is_limit || database.is_invalid {
         return Ok(());
+    }
+    if !database.allow_connections {
+        return Err(closed_beyond_the_limit(call, name, reach.schema));
     }
     let engine = call.context.databases.open(name).await?;
     let limit = reach.schema.to_owned();
@@ -648,7 +851,8 @@ async fn refuse_beyond_the_limit(call: &Call, name: &str) -> Result<()> {
             others.join(", ")
         ),
         mode: call.settings().mode.value.to_string(),
-    })
+    }
+    .into())
 }
 
 fn needed_name(args: &DatabaseArgs, operation: &str, needs_new_name: bool) -> Result<()> {
@@ -727,7 +931,9 @@ async fn create(call: &Call, args: &DatabaseArgs) -> Outcome {
     )
     .await
     {
-        Err(failure) => Err(with_blocking_sessions(call, failure, source, None).await),
+        Err(failure) => {
+            Err(with_blockers(call, failure, source, Purpose::KeepTheContent, None).await)
+        }
         done => done,
     }
 }
@@ -742,7 +948,7 @@ async fn copy(call: &Call, args: &DatabaseArgs) -> Outcome {
         call.clone()
     };
     let call = &elsewhere;
-    require_database(call, source).await?;
+    let copied = require_database(call, source).await?;
     let sql = create_sql(args, name, source)?;
     let required_privilege = create_privilege(call, args, Some(source)).await?;
     if !args.dry_run {
@@ -751,7 +957,7 @@ async fn copy(call: &Call, args: &DatabaseArgs) -> Outcome {
         } else if !call.context.databases.served().release_connections().await {
             return Err(Error::HandleState {
                 handle: source.to_owned(),
-                state: "in use by another call, a transaction, or a cursor of this OwnPG server; finish it first, because PostgreSQL copies only a database without sessions".to_owned(),
+                state: "in use by another call, a transaction, a cursor, or an advisory lock of this OwnPG server; finish it first, because PostgreSQL copies only a database without sessions".to_owned(),
                 trouble: HandleTrouble::InUse,
             }
             .into());
@@ -796,7 +1002,10 @@ async fn copy(call: &Call, args: &DatabaseArgs) -> Outcome {
     )
     .await
     {
-        Err(failure) => Err(with_blocking_sessions(call, failure, source, None).await),
+        Err(failure) => {
+            let failure = with_blockers(call, failure, source, Purpose::KeepTheContent, None).await;
+            Err(with_the_drop_of_an_invalid_one(call, failure, &copied))
+        }
         done => done,
     }
 }
@@ -854,7 +1063,9 @@ async fn rename(call: &Call, args: &DatabaseArgs) -> Outcome {
     )
     .await
     {
-        Err(failure) => Err(with_blocking_sessions(call, failure, name, None).await),
+        Err(failure) => {
+            Err(with_blockers(call, failure, name, Purpose::KeepTheContent, None).await)
+        }
         done => done,
     }
 }
@@ -1101,7 +1312,10 @@ async fn alter(call: &Call, args: &DatabaseArgs) -> Outcome {
     )
     .await
     {
-        Err(failure) => Err(with_blocking_sessions(call, failure, name, None).await),
+        Err(failure) => {
+            let failure = with_blockers(call, failure, name, Purpose::KeepTheContent, None).await;
+            Err(with_the_drop_of_an_invalid_one(call, failure, &before))
+        }
         done => done,
     }
 }
@@ -1120,7 +1334,7 @@ async fn drop_database(call: &Call, args: &DatabaseArgs) -> Outcome {
     let mut details = JsonObject::new();
     match &found {
         Some(database) => {
-            refuse_beyond_the_limit(call, name).await?;
+            refuse_beyond_the_limit(call, database).await?;
             details.insert("size_bytes".to_owned(), json!(database.size_bytes));
             details.insert("owner".to_owned(), json!(database.owner));
         }
@@ -1186,7 +1400,7 @@ async fn drop_database(call: &Call, args: &DatabaseArgs) -> Outcome {
         }
     };
     match ended {
-        Err(failure) => Err(with_drop_blockers(call, failure, name, forced).await),
+        Err(failure) => Err(with_blockers(call, failure, name, Purpose::Drop, forced).await),
         done => done,
     }
 }
@@ -1266,6 +1480,7 @@ mod tests {
             is_template: false,
             allow_connections: true,
             connection_limit: -1,
+            is_invalid: false,
             tablespace: "pg_default".to_owned(),
             size_bytes: None,
             session_count: 0,
@@ -1296,5 +1511,28 @@ mod tests {
             "operation": "alter", "name": "shop", "owner": "b", "tablespace": "fast"
         }));
         assert!(alter_statements(&both, "shop").is_err());
+    }
+
+    #[test]
+    fn the_remedy_names_a_step_for_each_thing_that_uses_a_database() {
+        for has_replication in [false, true] {
+            for has_prepared in [false, true] {
+                for has_sessions in [false, true] {
+                    let remedy = in_use_remedy(has_replication, has_prepared, has_sessions);
+                    let facts =
+                        format!("{has_replication} {has_prepared} {has_sessions}: {remedy}");
+                    assert!(remedy.contains("send the call again"), "{facts}");
+                    assert_eq!(
+                        remedy.contains("ROLLBACK PREPARED"),
+                        has_prepared,
+                        "{facts}"
+                    );
+                    assert_eq!(remedy.contains("subscriptions"), has_replication, "{facts}");
+                    if has_sessions && !has_replication {
+                        assert!(remedy.contains("pg_backend"), "{facts}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,5 +1,8 @@
+mod export;
+mod verify;
+
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -13,6 +16,9 @@ use crate::hash::sha256_hex;
 use crate::identity::PrincipalKind;
 use crate::notices::file_name_of;
 
+pub use export::{Exported, TimeRange, export_records, export_to_file};
+pub use verify::{Verified, verify_chain};
+
 pub const FORMAT_VERSION: u32 = 1;
 const CHAIN_START: &str = "chain-start";
 const GAP: &str = "gap";
@@ -22,7 +28,9 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const SECONDS_PER_DAY_SIGNED: i64 = 86_400;
 const HEAD_SUFFIX: &str = ".head";
 const DEFAULT_LABEL: &str = "default";
+#[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const READONLY_FILE_MODE: u32 = 0o400;
 const LABEL_DIGEST_HEX_CHARS: usize = 8;
 
@@ -137,6 +145,8 @@ struct Marker<'a> {
     dropped_changes: Option<u64>,
     #[serde(rename = "pruned", skip_serializing_if = "<[PrunedFile]>::is_empty")]
     pruned_files: &'a [PrunedFile],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cut_off: Option<&'a str>,
     #[serde(rename = "prev")]
     previous: &'a str,
 }
@@ -154,6 +164,7 @@ impl<'a> Marker<'a> {
             dropped: None,
             dropped_changes: None,
             pruned_files: &[],
+            cut_off: None,
             previous,
         }
     }
@@ -178,10 +189,16 @@ struct LogState {
     unrecorded_pruned: Vec<PrunedFile>,
     prune_trouble: Option<String>,
     rotation_trouble: Option<String>,
-    lost_file: Option<String>,
+    loss: Option<String>,
 }
 
 impl OpenLog {
+    fn is_cut_short(&self) -> bool {
+        self.file
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() < self.written)
+    }
+
     fn is_a_day_old(&self, now: i64) -> bool {
         self.first_line_at
             .is_some_and(|started| now.saturating_sub(started) >= SECONDS_PER_DAY_SIGNED)
@@ -469,8 +486,8 @@ impl Sink {
     }
 
     #[must_use]
-    pub fn take_lost_file(&self) -> Option<String> {
-        self.inner.lock().ok()?.lost_file.take()
+    pub fn take_loss(&self) -> Option<String> {
+        self.inner.lock().ok()?.loss.take()
     }
 
     #[must_use]
@@ -495,7 +512,7 @@ impl Sink {
                 if self.on_failure.refuses(is_read_only) {
                     Err(Error::AuditDegraded {
                         policy: self.on_failure.as_str().to_owned(),
-                        detail: error.to_string(),
+                        detail: reason_of(&error),
                     })
                 } else {
                     Ok(())
@@ -537,7 +554,7 @@ impl Sink {
 
     fn remember(&self, error: &Error) {
         if let Ok(mut held) = self.last_failure.lock() {
-            *held = Some(error.to_string());
+            *held = Some(reason_of(error));
         }
     }
 
@@ -637,15 +654,48 @@ impl Sink {
                 },
                 &open.previous,
             )?;
-            state.lost_file = Some(file_name_of(&open.path));
+            state.loss = Some(format!(
+                "the audit file {} was removed or moved while the server wrote to it",
+                file_name_of(&open.path)
+            ));
+            *open = fresh;
+        } else if open.is_cut_short() {
+            let file = open
+                .file
+                .try_clone()
+                .map_err(|source| Error::AuditUnwritable {
+                    path: open.path.clone(),
+                    source,
+                })?;
+            let mut fresh = begin(
+                file,
+                &open.path,
+                Start::CutShort {
+                    on_failure: self.on_failure,
+                },
+                &open.previous,
+            )?;
+            state.loss = Some(format!(
+                "the audit file {} was emptied or cut short while the server wrote to it",
+                file_name_of(&open.path)
+            ));
+            fresh.rotated_to = open.rotated_to.take();
             *open = fresh;
         }
         let is_too_large = self.max_bytes > 0 && open.written >= self.max_bytes;
         let is_too_old = self.keep_days > 0 && open.is_a_day_old(unix_now());
         if is_too_large || is_too_old {
             if open.rotated_to.is_none() {
-                let rotated = rotate(open)?;
-                open.rotated_to = Some(rotated);
+                match rotate(open) {
+                    Ok(rotated) => open.rotated_to = Some(rotated),
+                    Err(error) => {
+                        state.rotation_trouble = Some(format!(
+                            "the open file cannot be closed, so it still grows: {}",
+                            reason_of(&error)
+                        ));
+                        return Ok(());
+                    }
+                }
             }
             let rotated_from = open.rotated_to.clone().unwrap_or_default();
             match open_file(
@@ -844,17 +894,29 @@ fn last_line_hash(file: &mut File) -> std::io::Result<String> {
     if length == 0 {
         return Ok(String::new());
     }
-    file.seek(SeekFrom::Start(length.saturating_sub(TAIL_SCAN_BYTES)))?;
-    let mut tail_lines = Vec::new();
-    file.read_to_end(&mut tail_lines)?;
-    if tail_lines.last() == Some(&b'\n') {
-        tail_lines.pop();
-    }
-    let last_line = tail_lines
+    let tail = last_two_lines(file, length)?;
+    let last_line = tail
+        .strip_suffix(b"\n")
+        .unwrap_or(tail.as_slice())
         .rsplit(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default();
     Ok(sha256_hex(last_line))
+}
+
+fn last_two_lines(file: &mut File, length: u64) -> std::io::Result<Vec<u8>> {
+    let mut window = TAIL_SCAN_BYTES;
+    loop {
+        let start = length.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        let line_ends = tail.iter().filter(|byte| **byte == b'\n').count();
+        if start == 0 || line_ends > 2 {
+            return Ok(tail);
+        }
+        window = window.saturating_mul(2);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -868,6 +930,9 @@ enum Start<'a> {
     Rotated {
         on_failure: AuditFailure,
         from: &'a str,
+    },
+    CutShort {
+        on_failure: AuditFailure,
     },
 }
 
@@ -896,20 +961,33 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(PRIVATE_FILE_MODE);
     }
-    let mut file = options.open(path).map_err(unwritable)?;
+    let file = options.open(path).map_err(unwritable)?;
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => unwritable(std::io::Error::other(
             "another process holds this audit file; give each server its own audit_path",
         )),
         std::fs::TryLockError::Error(source) => unwritable(source),
     })?;
-    let (written, tail) = recover_tail(&mut file).map_err(unwritable)?;
+    begin(file, path, start, carried)
+}
+
+fn begin(mut file: File, path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
+    let unwritable = |source: std::io::Error| Error::AuditUnwritable {
+        path: path.to_path_buf(),
+        source,
+    };
+    let Tail {
+        written,
+        last_hash,
+        cut_off,
+    } = recover_tail(&mut file).map_err(unwritable)?;
     let first_line_at = first_line_time(&mut file, written).map_err(unwritable)?;
     let is_new_file = written == 0;
-    let previous_hash = if is_new_file {
+    let is_cut_short = matches!(start, Start::CutShort { .. });
+    let previous_hash = if is_new_file || is_cut_short {
         carried.to_owned()
     } else {
-        tail
+        last_hash
     };
     let mut open = OpenLog {
         file,
@@ -921,6 +999,7 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
         head_trouble: None,
     };
     let mut marker = Marker::new(CHAIN_START, &open.previous);
+    marker.cut_off = cut_off.as_deref();
     match start {
         Start::Fresh { on_failure } => marker.on_failure = Some(on_failure.as_str()),
         Start::Resumed { on_failure } => {
@@ -931,8 +1010,12 @@ fn open_file(path: &Path, start: Start<'_>, carried: &str) -> Result<OpenLog> {
             marker.on_failure = Some(on_failure.as_str());
             marker.rotated_from = Some(from);
         }
+        Start::CutShort { on_failure } => {
+            marker.on_failure = Some(on_failure.as_str());
+            marker.resumed = true;
+        }
     }
-    if !is_new_file {
+    if !is_new_file && !is_cut_short {
         marker.rotated_from = None;
         marker.resumed = false;
     }
@@ -971,30 +1054,40 @@ fn first_line_time(file: &mut File, written: u64) -> std::io::Result<Option<i64>
     Ok(oldest_marker.filter(|_| written > TAIL_SCAN_BYTES))
 }
 
-fn recover_tail(file: &mut File) -> std::io::Result<(u64, String)> {
+#[derive(Debug, Default)]
+struct Tail {
+    written: u64,
+    last_hash: String,
+    cut_off: Option<String>,
+}
+
+fn recover_tail(file: &mut File) -> std::io::Result<Tail> {
     let mut written = file.metadata()?.len();
     if written == 0 {
-        return Ok((0, String::new()));
+        return Ok(Tail::default());
     }
-    let start = written.saturating_sub(TAIL_SCAN_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut tail_lines = Vec::new();
-    file.read_to_end(&mut tail_lines)?;
-    if tail_lines.last() != Some(&b'\n') {
+    let tail = last_two_lines(file, written)?;
+    if tail.last() != Some(&b'\n') {
         file.write_all(b"\n")?;
         written += 1;
-        let torn = tail_lines
-            .rsplit(|byte| *byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        return Ok((written, sha256_hex(torn)));
     }
-    tail_lines.pop();
-    let last_line = tail_lines
-        .rsplit(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    Ok((written, sha256_hex(last_line)))
+    let mut lines = tail
+        .strip_suffix(b"\n")
+        .unwrap_or(tail.as_slice())
+        .rsplit(|byte| *byte == b'\n');
+    let last_line = lines.next().unwrap_or_default();
+    if serde_json::from_slice::<serde_json::Value>(last_line).is_ok() {
+        return Ok(Tail {
+            written,
+            last_hash: sha256_hex(last_line),
+            cut_off: None,
+        });
+    }
+    Ok(Tail {
+        written,
+        last_hash: lines.next().map(sha256_hex).unwrap_or_default(),
+        cut_off: Some(sha256_hex(last_line)),
+    })
 }
 
 fn head_path(path: &Path) -> PathBuf {
@@ -1028,7 +1121,11 @@ fn write_line(open: &mut OpenLog, text: &str) -> Result<()> {
     bytes.extend_from_slice(text.as_bytes());
     bytes.push(b'\n');
     if let Err(source) = open.file.write_all(&bytes).and_then(|()| open.file.flush()) {
-        if let Err(error) = open.file.set_len(open.written) {
+        let is_longer = open
+            .file
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() > open.written);
+        if is_longer && let Err(error) = open.file.set_len(open.written) {
             tracing::warn!(%error, "a partly written audit line could not be cut back");
         }
         return Err(Error::AuditUnwritable {
@@ -1039,7 +1136,7 @@ fn write_line(open: &mut OpenLog, text: &str) -> Result<()> {
     open.written += bytes.len() as u64;
     open.previous = sha256_hex(text.as_bytes());
     open.head_trouble = write_head(open).err().map(|error| {
-        format!("the checkpoint beside the log cannot be written, so a cut at its end would not be noticed: {error}")
+        format!("the checkpoint beside the log cannot be written, so a cut of the lines after the last checkpoint would not be noticed: {error}")
     });
     Ok(())
 }
@@ -1074,92 +1171,6 @@ fn rotate(open: &mut OpenLog) -> Result<String> {
     }
     open.path = rotated;
     Ok(rotated_name)
-}
-
-pub fn verify_chain(path: &Path) -> std::result::Result<usize, String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file);
-    let mut line_bytes = Vec::new();
-    let mut previous_hash = String::new();
-    let mut entry_count = 0usize;
-    let mut line_number = 0usize;
-    loop {
-        line_bytes.clear();
-        let read = reader
-            .read_until(b'\n', &mut line_bytes)
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
-            break;
-        }
-        line_number += 1;
-        if line_bytes.pop() != Some(b'\n') {
-            return Err(format!(
-                "line {line_number}: the line has no newline, so it was cut off while being written"
-            ));
-        }
-        let audit_line: serde_json::Value = serde_json::from_slice(&line_bytes)
-            .map_err(|error| format!("line {line_number}: {error}"))?;
-        let version = audit_line
-            .get("v")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| format!("line {line_number}: the format version `v` is missing"))?;
-        if version > u64::from(FORMAT_VERSION) {
-            return Err(format!(
-                "line {line_number}: format version {version} is newer than this OwnPG reads ({FORMAT_VERSION}); check the file with a newer ownpg"
-            ));
-        }
-        let recorded = audit_line
-            .get("prev")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("line {line_number}: `prev` is missing"))?;
-        let marker = audit_line.get("marker").and_then(serde_json::Value::as_str);
-        let is_new_file = marker == Some(CHAIN_START)
-            && (audit_line.get("rotated_from").is_some()
-                || audit_line
-                    .get("resumed")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true));
-        if line_number == 1 {
-            if marker != Some(CHAIN_START) {
-                return Err(
-                    "line 1: the file does not open with a chain-start marker, so its head may be missing"
-                        .to_owned(),
-                );
-            }
-            if !recorded.is_empty() && !is_new_file {
-                return Err(
-                    "line 1: the chain-start marker links to a line that is not in this file, so its head may be missing"
-                        .to_owned(),
-                );
-            }
-        } else if is_new_file {
-            return Err(format!(
-                "line {line_number}: a marker that opens a new file appears in the middle of this one"
-            ));
-        } else if recorded != previous_hash {
-            return Err(match marker {
-                Some(_) => {
-                    format!(
-                        "line {line_number}: the chain marker does not link to the previous line"
-                    )
-                }
-                None => format!("line {line_number}: prev does not match the previous line"),
-            });
-        }
-        previous_hash = sha256_hex(&line_bytes);
-        if marker.is_none() {
-            entry_count += 1;
-        }
-    }
-    if let Some(last) = recorded_head(path)
-        && last != previous_hash
-    {
-        return Err(
-            "the last line does not match the recorded head, so entries were removed from the end of the log"
-                .to_owned(),
-        );
-    }
-    Ok(entry_count)
 }
 
 fn recorded_head(path: &Path) -> Option<String> {
@@ -1244,6 +1255,14 @@ mod tests {
             .collect()
     }
 
+    fn entries(path: &Path) -> usize {
+        verify_chain(path).unwrap().entry_count
+    }
+
+    fn broken(path: &Path) -> String {
+        verify_chain(path).unwrap_err().to_string()
+    }
+
     #[cfg(unix)]
     fn break_directory(nested: &Path) {
         fs::remove_dir_all(nested).unwrap();
@@ -1266,7 +1285,7 @@ mod tests {
         let sink = Sink::open(&settings(directory.path(), 0), directory.path(), None).unwrap();
         sink.record(&audit_entry("pg_describe")).unwrap();
         drop(sink);
-        assert_eq!(verify_chain(&path).unwrap(), 2);
+        assert_eq!(entries(&path), 2);
         let text = fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         let second_marker: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
@@ -1276,7 +1295,7 @@ mod tests {
             lines[0], lines[1], lines[3]
         );
         fs::write(&path, spliced).unwrap();
-        assert!(verify_chain(&path).unwrap_err().contains("line 3"));
+        assert!(broken(&path).contains("line 3"));
     }
 
     #[test]
@@ -1287,12 +1306,12 @@ mod tests {
         sink.record(&audit_entry("pg_run_query")).unwrap();
         sink.record(&audit_entry("pg_describe")).unwrap();
         drop(sink);
-        assert_eq!(verify_chain(&path).unwrap(), 2);
+        assert_eq!(entries(&path), 2);
         let text = fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         let cut = format!("{}\n{}\n", lines[0], lines[1]);
         fs::write(&path, cut).unwrap();
-        let error = verify_chain(&path).unwrap_err();
+        let error = broken(&path);
         assert!(error.contains("removed from the end"), "{error}");
     }
 
@@ -1315,7 +1334,33 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert!(lines[2].ends_with("cut"));
         assert!(lines[3].contains("chain-start"));
-        assert!(verify_chain(&path).unwrap_err().contains("line 3"));
+        let marker: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(marker["cut_off"], sha256_hex(lines[2].as_bytes()));
+        assert_eq!(marker["prev"], sha256_hex(lines[1].as_bytes()));
+        let verified = verify_chain(&path).unwrap();
+        assert_eq!((verified.entry_count, verified.cut_off_count), (2, 1));
+        fs::write(&path, text.replace(":\"cut", ":\"CUT")).unwrap();
+        assert!(broken(&path).contains("line 3"), "{}", broken(&path));
+    }
+
+    #[test]
+    fn a_long_line_before_a_cut_one_is_still_linked() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.jsonl");
+        let long = Entry {
+            relations: vec!["x".repeat(200_000)],
+            ..audit_entry("pg_run_query")
+        };
+        {
+            let sink = Sink::open(&settings(directory.path(), 0), directory.path(), None).unwrap();
+            sink.record(&long).unwrap();
+        }
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"v\":1,").unwrap();
+        drop(file);
+        drop(Sink::open(&settings(directory.path(), 0), directory.path(), None).unwrap());
+        let verified = verify_chain(&path).unwrap();
+        assert_eq!((verified.entry_count, verified.cut_off_count), (1, 1));
     }
 
     #[test]
@@ -1359,7 +1404,7 @@ mod tests {
         sink.record(&audit_entry("pg_run_query")).unwrap();
         sink.record(&audit_entry("pg_describe")).unwrap();
         let path = sink.path().unwrap().to_path_buf();
-        assert_eq!(verify_chain(&path).unwrap(), 2);
+        assert_eq!(entries(&path), 2);
         let text = fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3);
@@ -1398,7 +1443,7 @@ mod tests {
         let mut tampered = text.clone();
         tampered = tampered.replace("pg_run_query", "pg_run_write");
         fs::write(&path, tampered).unwrap();
-        assert!(verify_chain(&path).unwrap_err().contains("line 3"));
+        assert!(broken(&path).contains("line 3"));
     }
 
     #[test]
@@ -1519,7 +1564,7 @@ mod tests {
         assert_eq!(gap_line["dropped"], 2);
         assert_eq!(gap_line["dropped_changes"], 1);
         assert_eq!(written.first().unwrap()["resumed"], true);
-        assert_eq!(verify_chain(&path).unwrap(), 1);
+        assert_eq!(entries(&path), 1);
     }
 
     #[cfg(unix)]
@@ -1556,7 +1601,7 @@ mod tests {
             .map(|line| format!("{line}\n"))
             .collect();
         fs::write(&path, cut).unwrap();
-        assert!(verify_chain(&path).unwrap_err().starts_with("line 1:"));
+        assert!(broken(&path).contains("line 1:"));
         let later_marker: String = text
             .lines()
             .skip(1)
@@ -1565,7 +1610,7 @@ mod tests {
             .map(|line| format!("{line}\n"))
             .collect();
         fs::write(&path, later_marker).unwrap();
-        assert!(verify_chain(&path).unwrap_err().contains("line 1"));
+        assert!(broken(&path).contains("line 1"));
     }
 
     #[test]
@@ -1577,11 +1622,11 @@ mod tests {
             "{\"v\":9,\"marker\":\"chain-start\",\"prev\":\"\"}\n",
         )
         .unwrap();
-        assert!(verify_chain(&path).unwrap_err().contains("newer"));
+        assert!(broken(&path).contains("is format 9"));
         fs::write(&path, "{\"marker\":\"chain-start\",\"prev\":\"\"}\n").unwrap();
-        assert!(verify_chain(&path).unwrap_err().contains("`v` is missing"));
+        assert!(broken(&path).contains("`v` is missing"));
         fs::write(&path, "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}").unwrap();
-        assert!(verify_chain(&path).unwrap_err().contains("no newline"));
+        assert!(broken(&path).contains("no newline"));
     }
 
     #[test]
@@ -1757,7 +1802,7 @@ mod tests {
             after.first().unwrap()["prev"],
             sha256_hex(before.lines().last().unwrap().as_bytes())
         );
-        assert_eq!(verify_chain(&path).unwrap(), 1);
+        assert_eq!(entries(&path), 1);
     }
 
     #[test]
@@ -1805,7 +1850,7 @@ mod tests {
         sink.record(&audit_entry("pg_run_write")).unwrap();
         let path = nested.join("audit.jsonl");
         assert!(lines(&path).iter().any(|line| line["dropped"] == 1));
-        assert_eq!(verify_chain(&path).unwrap(), 1);
+        assert_eq!(entries(&path), 1);
     }
 
     fn write_day_old_log(path: &Path) {
@@ -1855,7 +1900,7 @@ mod tests {
         sink.tend().unwrap();
         assert!(!closed.exists(), "the old file goes while the server runs");
         assert_eq!(lines(&path)[1]["marker"], "pruned");
-        assert_eq!(verify_chain(&path).unwrap(), 0);
+        assert_eq!(entries(&path), 0);
     }
 
     #[test]
@@ -1885,7 +1930,7 @@ mod tests {
             .find(|line| line["marker"] == "pruned")
             .unwrap();
         assert_eq!(pruned["pruned"][0]["name"], "audit-default-11.jsonl");
-        assert_eq!(verify_chain(&own).unwrap(), 1);
+        assert_eq!(entries(&own), 1);
     }
 
     #[test]
@@ -1902,16 +1947,100 @@ mod tests {
         let log = directory.path().join("audit.jsonl");
         sink.record(&audit_entry("pg_health")).unwrap();
         assert_eq!(sink.upkeep_trouble(), None);
-        assert_eq!(sink.take_lost_file(), None);
+        assert_eq!(sink.take_loss(), None);
         fs::remove_file(&log).unwrap();
         fs::remove_file(head_path(&log)).unwrap();
         fs::create_dir(head_path(&log)).unwrap();
         sink.record(&audit_entry("pg_health")).unwrap();
-        assert_eq!(sink.take_lost_file().as_deref(), Some("audit.jsonl"));
-        assert_eq!(sink.take_lost_file(), None);
+        let loss = sink.take_loss().unwrap();
+        assert!(loss.contains("audit.jsonl was removed or moved"), "{loss}");
+        assert_eq!(sink.take_loss(), None);
         assert!(sink.upkeep_trouble().unwrap().contains("checkpoint"));
         fs::remove_dir(head_path(&log)).unwrap();
         sink.record(&audit_entry("pg_health")).unwrap();
         assert_eq!(sink.upkeep_trouble(), None);
+    }
+    #[test]
+    fn a_log_that_is_emptied_in_place_is_a_loss_and_goes_on_without_a_hole() {
+        let directory = tempfile::tempdir().unwrap();
+        let sink = Sink::open(&settings(directory.path(), 0), directory.path(), None).unwrap();
+        let log = directory.path().join("audit.jsonl");
+        sink.record(&audit_entry("pg_health")).unwrap();
+        let before = fs::read_to_string(&log).unwrap();
+        let file = OpenOptions::new().write(true).open(&log).unwrap();
+        file.set_len(0).unwrap();
+        sink.record(&audit_entry("pg_describe")).unwrap();
+        let loss = sink.take_loss().unwrap();
+        assert!(loss.contains("audit.jsonl was emptied or cut short"));
+        let after = lines(&log);
+        assert_eq!(after[0]["resumed"], true);
+        assert_eq!(
+            after[0]["prev"],
+            sha256_hex(before.lines().last().unwrap().as_bytes())
+        );
+        assert_eq!(after[1]["tool"], "pg_describe");
+        assert_eq!(entries(&log), 1);
+        sink.record(&audit_entry("pg_health")).unwrap();
+        assert_eq!(sink.take_loss(), None, "one loss is told once");
+        let second = Sink::open(&settings(directory.path(), 0), directory.path(), None);
+        assert!(second.is_err(), "the server still holds its file");
+    }
+
+    #[test]
+    fn a_log_that_is_cut_in_part_is_a_loss_and_does_not_verify_as_whole() {
+        for rest in [0_usize, 9] {
+            let directory = tempfile::tempdir().unwrap();
+            let sink = Sink::open(&settings(directory.path(), 0), directory.path(), None).unwrap();
+            let log = directory.path().join("audit.jsonl");
+            sink.record(&audit_entry("pg_health")).unwrap();
+            let first = fs::read_to_string(&log).unwrap().find('\n').unwrap() + 1;
+            let file = OpenOptions::new().write(true).open(&log).unwrap();
+            file.set_len((first + rest) as u64).unwrap();
+            sink.tend().unwrap();
+            assert!(sink.take_loss().unwrap().contains("cut short"));
+            sink.record(&audit_entry("pg_describe")).unwrap();
+            let text = fs::read(&log).unwrap();
+            assert!(!text.contains(&0), "no hole of zero bytes");
+            assert!(broken(&log).contains("in the middle"), "{}", broken(&log));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_closed_still_takes_its_lines() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("data");
+        let sink = Sink::open(&settings(&nested, 300), &nested, None).unwrap();
+        sink.record(&audit_entry("pg_health")).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(nested.join("probe"), "").is_ok() {
+            return;
+        }
+        sink.record(&audit_entry("pg_describe")).unwrap();
+        assert!(!sink.is_degraded());
+        let trouble = sink.upkeep_trouble().unwrap();
+        assert!(trouble.contains("cannot be closed"), "{trouble}");
+        assert_eq!(entries(&nested.join("audit.jsonl")), 2);
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+        sink.record(&audit_entry("pg_health")).unwrap();
+        assert_eq!(sink.upkeep_trouble(), None);
+        assert_eq!(entries(&nested.join("audit.jsonl")), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cause_of_a_failing_log_is_named_without_its_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("data");
+        let sink = Sink::open(&settings(&nested, 0), &nested, None).unwrap();
+        break_directory(&nested);
+        sink.record(&audit_entry("pg_run_write")).unwrap_err();
+        let refused = sink.admit(false).unwrap_err();
+        let folder = directory.path().to_str().unwrap();
+        for text in [refused.remedy(), sink.warning().unwrap()] {
+            assert!(!text.contains("the audit log at"), "{text}");
+            assert!(!text.contains(folder), "{text}");
+        }
     }
 }

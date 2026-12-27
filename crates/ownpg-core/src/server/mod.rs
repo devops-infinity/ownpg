@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt as _;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-    CompleteRequestParams, CompleteResult, CreateTaskResult, DiscoverResult, ErrorData,
+    CompleteRequestParams, CompleteResult, CreateTaskResult, DiscoverResult, ErrorCode, ErrorData,
     GetPromptRequestParams, GetPromptResponse, GetSkillRequestParams, GetSkillResult,
     GetTaskParams, GetTaskResult, InitializeRequestParams, InitializeResult, ListPromptsResult,
     ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
@@ -52,7 +52,7 @@ use crate::notices::{
     ACCESS_SETTINGS, AUDIT_LOG, DATABASE, NoticeBoard, Problem, RunningWork, SETTINGS,
     SETTINGS_UPDATED, SHUTDOWN, SKILL_INSTALL,
 };
-use crate::tool_specs::{self, TargetLevel};
+use crate::tool_specs::{self, Obstacle, Standing, TargetLevel};
 use crate::tools::run_once::Admission;
 use crate::tools::{self, Call, Context, Outcome, Remark, Reply, Route, ToolFailure};
 pub use replaced_program::ProgramFile;
@@ -118,6 +118,7 @@ const HANDLE_OWNER_CAP: usize = 256;
 const MAX_OLDER_SUBSCRIPTIONS: usize = 1024;
 const MAX_SUBSCRIPTIONS_PER_PEER: usize = 64;
 const MAX_SUBSCRIPTION_SINKS: usize = 256;
+const IDLE_CHECK: Duration = Duration::from_millis(50);
 const SERVER_REQUEST_ID: &str = "server";
 
 impl Drop for Server {
@@ -210,7 +211,9 @@ impl Server {
             &settings,
             Arc::clone(&notices),
         ));
-        let initialize_result = opening::initialize_result_for(&settings, &routes, transport);
+        let initialize_result = opening::initialize_result_for(&settings, transport, |tool| {
+            loaded_tools.contains(&tool)
+        });
         let metrics = match (&settings.http.otel_endpoint, transport) {
             (Some(endpoint), Transport::Http) => Some(metrics::Metrics::start(
                 &endpoint.value,
@@ -239,6 +242,9 @@ impl Server {
             settings.database.value.clone(),
             transport,
         ));
+        if transport == Transport::Http {
+            notices.serve_over_http();
+        }
         let log = log_stream::LogStream::new(transport == Transport::Http);
         let log_follower = log.follow(&notices);
         let sweeper = sweeper::start(sweeper::Sweeper {
@@ -389,11 +395,25 @@ impl Server {
         &self,
         has_ended: &(dyn Fn(&crate::engine::LockOwner) -> bool + Sync),
     ) {
-        self.context
-            .databases
-            .release_locks_of_ended_sessions(has_ended)
+        self.locks
+            .release_for_ended_callers(&self.context.databases, has_ended, None)
             .await;
-        self.locks.catch_up(&self.context.databases).await;
+    }
+
+    pub async fn lose_locks_of_idle_sessions(
+        &self,
+        went_idle: &(dyn Fn(&crate::engine::LockOwner) -> bool + Sync),
+    ) {
+        let cause = Some(lock_notes::SESSION_WENT_IDLE);
+        self.locks
+            .release_for_ended_callers(&self.context.databases, went_idle, cause)
+            .await;
+    }
+
+    pub async fn wait_until_idle(&self) {
+        while self.counters.in_flight() > 0 || self.tasks.running_count() > 0 {
+            tokio::time::sleep(IDLE_CHECK).await;
+        }
     }
 
     pub fn note_http_rejection(&self, reason: &'static str) {
@@ -410,11 +430,6 @@ impl Server {
     #[must_use]
     pub fn counters(&self) -> &metrics::Counters {
         &self.counters
-    }
-
-    #[must_use]
-    pub fn policy_permits(&self, caller: &str, tool: &str) -> bool {
-        self.policy.permits(caller, tool)
     }
 
     pub async fn answer(
@@ -615,8 +630,12 @@ impl Server {
                 Some(Answer::InputRequired(result))
             }
             Err(failure) => {
-                if let Some(held) = held.filter(|_| failure.changed_nothing()) {
-                    held.release();
+                if let Some(held) = held {
+                    if failure.changed_nothing() {
+                        held.release();
+                    } else if !failure.error().leaves_outcome_unknown() {
+                        held.stop_partway();
+                    }
                 }
                 tracing::info!(
                     code = failure.error().id().as_str(),
@@ -636,12 +655,66 @@ impl Server {
         }
     }
 
+    fn standing_of(&self, principal: &Principal, spec: &tool_specs::ToolSpec) -> Standing {
+        self.context
+            .standing(spec, &principal.name, principal.scopes.as_deref())
+    }
+
     fn callable_by(&self, principal: &Principal) -> impl Fn(&tool_specs::ToolSpec) -> bool + Sync {
-        move |spec| {
-            principal.allows(spec.scope)
-                && self.index.contains_key(spec.name)
-                && self.policy.permits(&principal.name, spec.name)
+        move |spec| self.standing_of(principal, spec) == Standing::Open
+    }
+
+    #[must_use]
+    pub fn may_call(&self, principal: &Principal, tool: &str) -> bool {
+        tool_specs::spec(tool)
+            .is_some_and(|spec| self.standing_of(principal, spec) == Standing::Open)
+    }
+
+    #[must_use]
+    pub fn why_absent(&self, tool: &str) -> Obstacle {
+        tool_specs::why_absent(tool, self.context.settings())
+    }
+
+    #[must_use]
+    pub fn obstacle_for(
+        &self,
+        principal: &Principal,
+        spec: &tool_specs::ToolSpec,
+    ) -> Option<Obstacle> {
+        self.context
+            .obstacle(spec, &principal.name, principal.scopes.as_deref())
+    }
+
+    fn where_the_guide_is(&self, principal: &Principal, tool: &str) -> String {
+        let has_guide = self.may_call(principal, tool_specs::PG_GUIDE.name);
+        match (has_guide, self.context.transport == Transport::Http) {
+            (true, true) => format!(
+                "pg_guide with the name {tool} gives the full guide, and so does GET /v1/tools/{tool}."
+            ),
+            (true, false) => format!("pg_guide with the name {tool} gives the full guide."),
+            (false, true) => format!("GET /v1/tools/{tool} gives the full guide."),
+            (false, false) => format!("The resource ownpg://tools/{tool} holds the full guide."),
         }
+    }
+
+    pub(crate) fn protocol_error(
+        &self,
+        error: &Error,
+        tool: &str,
+        principal: &Principal,
+    ) -> ErrorData {
+        let next_calls = tool_specs::spec(tool).map_or_else(Vec::new, |spec| {
+            tools::recovery::suggestions(
+                spec,
+                error,
+                &rmcp::model::JsonObject::new(),
+                &self.callable_by(principal),
+            )
+            .into_iter()
+            .filter(|call| call.get("tool").and_then(serde_json::Value::as_str) != Some(spec.name))
+            .collect()
+        });
+        error_data(protocol_code(error), error, next_calls)
     }
 
     async fn claim_key(
@@ -778,7 +851,30 @@ impl Server {
             Some(format!("token lacks scope {scope}")),
             Some(error.id().as_str().to_owned()),
         );
-        Err(ErrorData::invalid_request(error.to_string(), None))
+        Err(error_data(protocol_code(&error), &error, Vec::new()))
+    }
+
+    fn require_plan(
+        &self,
+        principal: &Principal,
+        plan: &str,
+        request: &str,
+        request_id: &str,
+        started: Instant,
+    ) -> std::result::Result<(), ErrorData> {
+        let Some(obstacle) = self.plans_for(principal).obstacle(plan) else {
+            return Ok(());
+        };
+        self.record_protocol_request(
+            request,
+            request_id.to_owned(),
+            started.elapsed(),
+            principal,
+            Decision::Refused,
+            Some(obstacle.reason.clone()),
+            Some(obstacle.code.to_owned()),
+        );
+        Err(obstacle_data(obstacle, ErrorCode::INVALID_PARAMS))
     }
 
     fn require_policy(
@@ -796,7 +892,7 @@ impl Server {
             return Ok(());
         };
         let rule = match &error {
-            Error::PolicyRefused { reason } => reason.clone(),
+            Error::PolicyRefused { reason } | Error::BudgetSpent { reason, .. } => reason.clone(),
             other => other.to_string(),
         };
         self.record_protocol_request(
@@ -808,7 +904,7 @@ impl Server {
             Some(rule),
             Some(error.id().as_str().to_owned()),
         );
-        Err(ErrorData::invalid_request(error.to_string(), None))
+        Err(error_data(protocol_code(&error), &error, Vec::new()))
     }
 
     fn record_protocol_request(
@@ -866,9 +962,11 @@ impl Server {
         if let Err(error) = self.policy.check(&principal.name, name, started) {
             return Some(error);
         }
-        if !principal.allows(route.spec.scope) {
+        if let Some(scope) = route.spec.needed_scope()
+            && !principal.allows(scope)
+        {
             return Some(crate::error::Error::ScopeInsufficient {
-                scope: route.spec.scope.to_owned(),
+                scope: scope.to_owned(),
             });
         }
         self.audit_admits(route.spec.is_read_only).await.err()
@@ -1053,7 +1151,7 @@ impl Server {
                 &own_call, failure,
             )
             .await
-            .with_guide(route)),
+            .with_guide(route, &self.where_the_guide_is(&principal, name))),
             done => done,
         };
         let is_recorded = self.record_tool_call(
@@ -1453,14 +1551,15 @@ impl WatchedFiles {
 
 const UNRECORDED: &str = "this change is not in the audit log";
 
-const fn tells_of_no_connection(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::ConnectFailed { .. }
-            | Error::SshFailed { .. }
-            | Error::SshHostKeyUnknown { .. }
-            | Error::TlsFailed { .. }
-    )
+fn tells_of_no_connection(error: &Error) -> bool {
+    crate::connect::refusal_state(error) != Some("53300")
+        && matches!(
+            error,
+            Error::ConnectFailed { .. }
+                | Error::SshFailed { .. }
+                | Error::SshHostKeyUnknown { .. }
+                | Error::TlsFailed { .. }
+        )
 }
 
 fn topics_said_in(answer: &Answer) -> Vec<&'static str> {
@@ -1560,6 +1659,7 @@ impl Server {
     async fn require_subscribed_tables(
         &self,
         uris: &[String],
+        principal: &Principal,
     ) -> std::result::Result<(), ErrorData> {
         let settings = self.context.settings();
         for uri in uris {
@@ -1579,10 +1679,12 @@ impl Server {
                     ],
                 )
                 .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                .map_err(|error| {
+                    self.protocol_error(&error, resources::DESCRIBING_TOOL, principal)
+                })?;
             if rows.is_empty() {
                 return Err(ErrorData::resource_not_found(
-                    format!("{uri} is not a table in the served schema"),
+                    format!("{uri} is not a table in the default schema"),
                     None,
                 ));
             }
@@ -1606,10 +1708,10 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
-        let caller = self.principal_for(&context).name;
-        self.log.add(context.peer.clone(), &caller);
+        let principal = self.principal_for(&context);
+        self.log.add(context.peer.clone(), &principal.name);
         let mut opened = self.negotiate_initialize(&request)?;
-        opened.instructions = Some(self.opening_instructions(&caller));
+        opened.instructions = Some(self.opening_instructions(&principal));
         Ok(opened)
     }
 
@@ -1617,10 +1719,10 @@ impl ServerHandler for Server {
         &self,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<DiscoverResult, ErrorData> {
-        let caller = self.principal_for(&context).name;
+        let principal = self.principal_for(&context);
         let opened = self
             .get_info()
-            .with_instructions(self.opening_instructions(&caller));
+            .with_instructions(self.opening_instructions(&principal));
         Ok(DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             opened,
@@ -1643,10 +1745,16 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
         let principal = self.principal_for(&context);
+        let can_ask_for_more = principal.kind == PrincipalKind::TokenSubject;
         let tools = self
-            .tools()
-            .into_iter()
-            .filter(|tool| self.policy.permits(&principal.name, &tool.name))
+            .routes
+            .iter()
+            .filter(|route| match self.standing_of(&principal, route.spec) {
+                Standing::Open => true,
+                Standing::NoScope(_) => can_ask_for_more,
+                Standing::NotLoaded(_) | Standing::DeniedByPolicy => false,
+            })
+            .map(|route| route.brief.clone())
             .collect();
         Ok(ListToolsResult::with_all_items(tools)
             .with_ttl_ms(LIST_TTL_MS)
@@ -1670,9 +1778,9 @@ impl ServerHandler for Server {
             let arguments = request.arguments.unwrap_or_default();
             let principal = self.principal_for(&context);
             if self.route(&name).is_none() {
-                return Err(ErrorData::invalid_params(
-                    format!("tool not found: {span_name}"),
-                    None,
+                return Err(obstacle_data(
+                    self.why_absent(&name),
+                    ErrorCode::INVALID_PARAMS,
                 ));
             }
             if tasks::is_task_tool(&name)
@@ -1721,9 +1829,7 @@ impl ServerHandler for Server {
             let answer = self
                 .answer(&name, arguments, request_id, context.ct.clone(), round_trip)
                 .await
-                .ok_or_else(|| {
-                    ErrorData::invalid_params(format!("tool not found: {name}"), None)
-                })?;
+                .ok_or_else(|| obstacle_data(self.why_absent(&name), ErrorCode::INVALID_PARAMS))?;
             let reply = match answer {
                 Answer::Complete(call_result) => CallToolResponse::Complete(call_result),
                 Answer::InputRequired(result) => CallToolResponse::InputRequired(result),
@@ -1764,7 +1870,7 @@ impl ServerHandler for Server {
             started,
         )?;
         let cursor = request.and_then(|request| request.cursor);
-        let listed = without_a_panic(self.list_resource_items(cursor.as_deref())).await;
+        let listed = without_a_panic(self.list_resource_items(cursor.as_deref(), &principal)).await;
         self.record_protocol_request(
             "resources/list",
             request_id,
@@ -1783,9 +1889,8 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListResourceTemplatesResult, ErrorData> {
         let principal = self.principal_for(&context);
-        Ok(resources::list_templates(|tool| {
-            self.policy.permits(&principal.name, tool)
-        }))
+        let may_call = |tool: &str| self.may_call(&principal, tool);
+        Ok(resources::list_templates(may_call))
     }
 
     async fn read_resource(
@@ -1798,22 +1903,23 @@ impl ServerHandler for Server {
         let span = tracing::info_span!("resource", uri = ?request.uri, request_id = %request_id);
         async move {
             let principal = self.principal_for(&context);
-            self.require_scope(
-                &principal,
-                tool_specs::SCOPE_READ,
-                "resources/read",
-                &request_id,
-                started,
-            )?;
+            let guided_route =
+                resources::guided_tool(&request.uri).and_then(|tool| self.route(tool));
+            let needed_scope = if resources::holds_no_data(&request.uri) {
+                guided_route.and_then(|route| route.spec.needed_scope())
+            } else {
+                Some(tool_specs::SCOPE_READ)
+            };
+            if let Some(scope) = needed_scope {
+                self.require_scope(&principal, scope, "resources/read", &request_id, started)?;
+            }
             let settings = self.context.settings();
             let target = resources::parse_uri(
                 &request.uri,
                 &settings.database.value,
                 &settings.schema.value,
             );
-            if let Some(tool) = resources::guided_tool(&request.uri)
-                && let Some(route) = self.route(tool)
-            {
+            if let Some(route) = guided_route {
                 self.require_policy(
                     &principal,
                     &[route.spec.name],
@@ -1823,6 +1929,7 @@ impl ServerHandler for Server {
                 )?;
             }
             if let Some(prompt) = resources::named_prompt(&request.uri) {
+                self.require_plan(&principal, prompt, "resources/read", &request_id, started)?;
                 self.require_policy(
                     &principal,
                     prompts::required_tools(prompt),
@@ -1908,9 +2015,8 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListPromptsResult, ErrorData> {
         let principal = self.principal_for(&context);
-        Ok(prompts::list_prompts(|tool| {
-            self.route(tool).is_some() && self.policy.permits(&principal.name, tool)
-        }))
+        let may_call = |tool: &str| self.may_call(&principal, tool);
+        Ok(prompts::list_prompts(may_call))
     }
 
     async fn get_prompt(
@@ -1921,9 +2027,9 @@ impl ServerHandler for Server {
         let started = Instant::now();
         let request_id = request_id_from(&context);
         let principal = self.principal_for(&context);
-        self.require_scope(
+        self.require_plan(
             &principal,
-            tool_specs::SCOPE_READ,
+            &request.name,
             "prompts/get",
             &request_id,
             started,
@@ -1935,7 +2041,7 @@ impl ServerHandler for Server {
             &request_id,
             started,
         )?;
-        self.prompt_result(&request)
+        self.prompt_result(&request, &principal)
             .map(GetPromptResponse::Complete)
     }
 
@@ -1963,7 +2069,7 @@ impl ServerHandler for Server {
                 started,
             )?;
         }
-        let completions = without_a_panic(self.completion(&request)).await;
+        let completions = without_a_panic(self.completion(&request, &principal)).await;
         self.record_protocol_request(
             "completion/complete",
             request_id,
@@ -2014,7 +2120,7 @@ impl ServerHandler for Server {
             &request_id,
             started,
         )?;
-        self.require_subscribed_tables(std::slice::from_ref(&request.uri))
+        self.require_subscribed_tables(std::slice::from_ref(&request.uri), &principal)
             .await?;
         if let Ok(mut held) = self.older_subscriptions.lock() {
             held.retain(|(peer, _)| !peer.is_transport_closed());
@@ -2102,11 +2208,15 @@ impl ServerHandler for Server {
             &request_id,
             started,
         )?;
-        self.require_subscribed_tables(&subscribed_tables).await?;
+        self.require_subscribed_tables(&subscribed_tables, &principal)
+            .await?;
+        let most_streams = most_streams_of(self.context.settings().http.max_connections.value);
         if let Ok(mut sinks) = self.sinks.lock() {
-            if sinks.len() >= MAX_SUBSCRIPTION_SINKS {
+            if sinks.len() >= most_streams {
                 return Err(ErrorData::invalid_request(
-                    "too many active subscriptions on this server",
+                    format!(
+                        "this server keeps at most {most_streams} subscription streams, and all are in use; end one that is not needed, or send this request again later"
+                    ),
                     None,
                 ));
             }
@@ -2233,6 +2343,52 @@ async fn without_a_panic<T>(
         })
 }
 
+fn most_streams_of(max_connections: u32) -> usize {
+    usize::try_from(max_connections.div_euclid(2))
+        .unwrap_or(MAX_SUBSCRIPTION_SINKS)
+        .clamp(1, MAX_SUBSCRIPTION_SINKS)
+}
+
+const fn protocol_code(error: &Error) -> ErrorCode {
+    match error {
+        Error::ArgumentInvalid { .. } => ErrorCode::INVALID_PARAMS,
+        Error::ScopeInsufficient { .. }
+        | Error::PolicyRefused { .. }
+        | Error::BudgetSpent { .. } => ErrorCode::INVALID_REQUEST,
+        _ => ErrorCode::INTERNAL_ERROR,
+    }
+}
+
+fn error_data(code: ErrorCode, error: &Error, next_calls: Vec<serde_json::Value>) -> ErrorData {
+    let (message, remedy) = (tools::shown_message(error), error.remedy());
+    let mut facts = serde_json::Map::new();
+    facts.insert("code".to_owned(), serde_json::json!(error.id().as_str()));
+    facts.insert("remedy".to_owned(), serde_json::json!(remedy));
+    if let Error::BudgetSpent { wait_seconds, .. } = error {
+        facts.insert("afterSecs".to_owned(), serde_json::json!(wait_seconds));
+    }
+    if !next_calls.is_empty() {
+        facts.insert("nextCalls".to_owned(), serde_json::Value::Array(next_calls));
+    }
+    ErrorData::new(
+        code,
+        format!("{}. {remedy}", message.trim_end_matches('.')),
+        Some(serde_json::Value::Object(facts)),
+    )
+}
+
+fn obstacle_data(obstacle: Obstacle, when_absent: ErrorCode) -> ErrorData {
+    let code = match obstacle.standing {
+        Standing::DeniedByPolicy | Standing::NoScope(_) => ErrorCode::INVALID_REQUEST,
+        Standing::Open | Standing::NotLoaded(_) => when_absent,
+    };
+    ErrorData::new(
+        code,
+        crate::shape::sanitize(&obstacle.sentence()),
+        Some(serde_json::json!({ "code": obstacle.code, "remedy": obstacle.remedy })),
+    )
+}
+
 fn protocol_outcome(error: &ErrorData) -> String {
     format!("jsonrpc.{}", error.code.0)
 }
@@ -2287,6 +2443,40 @@ pub fn audit_probe(settings: &crate::config::Settings) -> Result<Option<std::pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_outside_a_tool_call_carries_its_code_its_cause_and_its_remedy() {
+        let away = Error::ConnectFailed {
+            tried_addresses: vec!["127.0.0.1:5432 as app".to_owned()],
+            source: "connection refused".into(),
+        };
+        let told = error_data(protocol_code(&away), &away, Vec::new());
+        assert_eq!(told.code, ErrorCode::INTERNAL_ERROR);
+        assert!(told.message.contains("connection refused"), "{told:?}");
+        let facts = told.data.unwrap();
+        assert_eq!(facts["code"], "connect.failed");
+        assert!(
+            facts["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("Start PostgreSQL")
+        );
+        let spent = Error::BudgetSpent {
+            reason: "ana has used its 2 calls for this minute".to_owned(),
+            wait_seconds: 17,
+        };
+        let told = error_data(protocol_code(&spent), &spent, Vec::new());
+        assert_eq!(told.code, ErrorCode::INVALID_REQUEST);
+        assert!(told.message.contains("Wait 17 seconds"), "{told:?}");
+        assert_eq!(told.data.unwrap()["afterSecs"], 17);
+    }
+
+    #[test]
+    fn subscription_streams_leave_room_for_other_connections() {
+        for (connections, streams) in [(1, 1), (2, 1), (10, 5), (256, 128), (10_000, 256)] {
+            assert_eq!(most_streams_of(connections), streams, "{connections}");
+        }
+    }
 
     #[test]
     fn an_invalid_subscription_uri_is_dropped_from_the_accepted_filter() {

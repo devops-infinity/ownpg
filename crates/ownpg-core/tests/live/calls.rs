@@ -801,13 +801,13 @@ async fn a_migration_outside_a_transaction_always_has_a_way_on() {
     );
     client
         .batch_execute(
-            "CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'not now'; END $$; CREATE TRIGGER no BEFORE INSERT ON ownpg_migrations FOR EACH ROW EXECUTE FUNCTION no()",
+            "CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'not now'; END $$; CREATE TRIGGER no BEFORE UPDATE ON ownpg_migrations FOR EACH ROW EXECUTE FUNCTION no()",
         )
         .await
         .unwrap();
     let unrecorded = rig.failed("pg_migration_apply", apply("0002_id")).await;
     assert!(
-        unrecorded["remedy"].to_string().contains("INSERT INTO"),
+        unrecorded["remedy"].to_string().contains("mark_applied"),
         "{unrecorded}"
     );
     client

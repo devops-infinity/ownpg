@@ -231,6 +231,26 @@ fn checked_lsn(text: &str) -> Result<Option<String>> {
     })
 }
 
+fn recreate_fields(name: &str, slot_row: &JsonObject) -> JsonObject {
+    let mut fields = JsonObject::from_iter([
+        ("operation".to_owned(), json!("create")),
+        ("name".to_owned(), json!(name)),
+        ("kind".to_owned(), json!(field(slot_row, "kind"))),
+    ]);
+    for column in ["plugin", "database"] {
+        let given = field(slot_row, column);
+        if !given.is_empty() {
+            fields.insert(column.to_owned(), json!(given));
+        }
+    }
+    for column in ["two_phase", "failover"] {
+        if is_on(slot_row, column) {
+            fields.insert(column.to_owned(), json!("on"));
+        }
+    }
+    fields
+}
+
 async fn plan(call: &Call, args: &SlotArgs) -> Result<(Statement, Report)> {
     let name = args.name.trim();
     let report = |operation, changed: String, check, undo| Report {
@@ -363,16 +383,6 @@ async fn plan(call: &Call, args: &SlotArgs) -> Result<(Statement, Report)> {
         }
         SlotOperation::Drop => {
             let slot_row = require_slot(call, name).await?;
-            let mut again =
-                json!({"operation": "create", "name": name, "kind": field(&slot_row, "kind")});
-            if let Some(fields) = again.as_object_mut() {
-                if !field(&slot_row, "plugin").is_empty() {
-                    fields.insert("plugin".to_owned(), json!(field(&slot_row, "plugin")));
-                }
-                if is_on(&slot_row, "failover") {
-                    fields.insert("failover".to_owned(), json!("on"));
-                }
-            }
             (
                 Statement::new(drop_sql(name), SELECT).with_destructive_reason(format!(
                     "dropping the slot `{name}` gives up the WAL its reader still needs"
@@ -384,7 +394,7 @@ async fn plan(call: &Call, args: &SlotArgs) -> Result<(Statement, Report)> {
                     undo_with(
                         slot_call(
                             call,
-                            again,
+                            Value::Object(recreate_fields(name, &slot_row)),
                             "makes a slot of that name that starts now; the old position is gone",
                         ),
                         "make it again; it starts at the current position, and its reader needs a fresh copy",
@@ -467,6 +477,26 @@ pub fn routes() -> Result<Vec<Route>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_slot_is_made_again_in_its_own_database_with_its_options() {
+        let row = json!({
+            "name": "s", "kind": "logical", "plugin": "pgoutput", "database": "crm",
+            "two_phase": true, "failover": false
+        });
+        assert_eq!(
+            Value::Object(recreate_fields("s", row.as_object().unwrap())),
+            json!({
+                "operation": "create", "name": "s", "kind": "logical", "plugin": "pgoutput",
+                "database": "crm", "two_phase": "on"
+            })
+        );
+        let physical = json!({"name": "p", "kind": "physical", "plugin": null, "database": null, "two_phase": false});
+        assert_eq!(
+            Value::Object(recreate_fields("p", physical.as_object().unwrap())),
+            json!({"operation": "create", "name": "p", "kind": "physical"})
+        );
+    }
 
     #[test]
     fn the_list_and_the_positions_follow_the_version() {

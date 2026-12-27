@@ -16,6 +16,7 @@ use crate::audit::{Decision, Sink};
 use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::notices::{METRICS_EXPORT, NoticeBoard};
+use crate::secrets::text_without_secrets;
 
 pub const EXPORT_INTERVAL: Duration = Duration::from_secs(30);
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,8 +97,10 @@ impl Metrics {
             .build()
             .map_err(|error| Error::ConfigInvalid {
                 setting: "http.otel_endpoint".to_owned(),
-                value: endpoint.to_owned(),
-                detail: format!("the metrics exporter could not be built: {error}"),
+                value: text_without_secrets(endpoint),
+                detail: text_without_secrets(&format!(
+                    "the metrics exporter could not be built: {error}"
+                )),
             })?;
         let reader = PeriodicReader::builder(NotedExporter { exporter, notices })
             .with_interval(EXPORT_INTERVAL)
@@ -156,7 +159,7 @@ impl Metrics {
             })
             .build();
         Self::observe_pool(&meter, &engine);
-        tracing::info!(endpoint, "metrics export is on");
+        tracing::info!(endpoint = %text_without_secrets(endpoint), "metrics export is on");
         Ok(Self {
             provider,
             calls,
@@ -290,6 +293,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_password_in_the_collector_address_is_never_shown() {
+        let shown = text_without_secrets("http://sender:hunter2@collector:4318/v1/metrics");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("collector:4318"), "{shown}");
+    }
+
+    #[test]
     fn the_metrics_path_is_appended_once() {
         assert_eq!(
             Metrics::metrics_url("http://collector:4318"),
@@ -380,6 +390,11 @@ impl Counters {
     }
 
     #[must_use]
+    pub fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "calls": self.calls.load(Ordering::Relaxed),
@@ -454,6 +469,7 @@ mod counter_tests {
         counters.record_call(false, false);
         counters.record_call(true, true);
         counters.record_http_rejection();
+        assert_eq!(counters.in_flight(), 1);
         drop(in_flight);
         let snapshot = counters.snapshot();
         assert_eq!(snapshot["calls"], 2);

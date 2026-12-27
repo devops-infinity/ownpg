@@ -2,10 +2,10 @@
 
 ## Running the server
 
-- `ownpg serve` serves MCP over stdio. A local MCP client starts it and stops it. Ctrl-C stops it, and the shutdown drains the service for up to a second, then closes the audit log.
+- `ownpg serve` serves MCP over stdio. A local MCP client starts it and stops it. Ctrl-C stops it, and SIGTERM and a closed terminal (SIGHUP) stop it the same way; a server started with `nohup` ignores the closed terminal. The shutdown drains the service for up to a second, then closes the audit log.
 - `ownpg serve --http` serves MCP at `/mcp`, the REST routes under `/v1`, health at `/healthz/live` and `/healthz/ready`, and the OAuth protected-resource metadata. The default bind is `127.0.0.1:8765`.
 - `ownpg` with no subcommand is the same as `ownpg serve`.
-- `ownpg health` asks `/healthz/ready` and exits 0 when the server is ready and 1 when it is not. `--live` checks only that the process answers.
+- `ownpg health` asks `/healthz/ready` and exits 0 when the server is ready and 1 when it is not. `--format json` gives a program the same answer. `--live` checks only that the process answers.
 
 ## Connecting clients
 
@@ -33,15 +33,14 @@
 
 - OwnPG does not limit how many requests a caller sends. Set such a limit in the reverse proxy, such as Caddy, when the server is public.
 - The request body cap is 1 MiB. `OWNPG_BODY_CAP_BYTES` sets another value.
-- `/mcp` admits the bind address, the public URL, and every local address or name, and refuses a public `Host` or `Origin` that is not listed, which blocks DNS-rebinding requests. `/v1` and `/metrics` admit any `Host` and `Origin` by default. `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS` admit only the named values, on all of these routes; REST then refuses with a 403 and the code `source.refused`. The health routes answer any host.
-- With `--auth none`, set `OWNPG_ALLOWED_HOSTS=localhost,127.0.0.1` when a browser on this machine opens pages you do not trust: a page that points its own host name at `127.0.0.1` can otherwise call `/v1`. A bearer token closes that way too.
+- `/mcp` admits the bind address, the public URL, and every local address or name, and refuses a public `Host` or `Origin` that is not listed, which blocks DNS-rebinding requests. With a token, `/v1` and `/metrics` admit any `Host` and `Origin` by default; with `--auth none` they follow the same rule as `/mcp`. `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS` admit only the named values, on all of these routes; REST then refuses with a 403 and the code `source.refused`. The health routes answer any host.
 - `OWNPG_TRUSTED_PROXIES` names the proxies whose forwarded client address is trusted.
-- `OWNPG_MAX_CONNECTIONS` caps concurrent connections at 256 by default. A connection beyond the cap waits until another one ends; it is not refused.
+- `OWNPG_MAX_CONNECTIONS` caps concurrent connections at 256 by default. A connection beyond the cap waits until another one ends; it is not refused. When all are in use for 2 seconds, `pg_doctor` and the log say so.
 - Failed sign-ins are limited to 300 a minute per address, so a token guess cannot run at full speed. A good token from that address still works.
 
 ## Long-running tasks
 
-When a client declares the tasks extension (`io.modelcontextprotocol/tasks`), seven host tools (`pg_dump`, `pg_dumpall_globals`, `pg_restore`, `pg_basebackup`, `pg_upgrade_check`, `pg_upgrade`, and `pg_copy_objects`) and `pg_vacuum` run as MCP tasks. The call returns a task id with a one hour keep time and a two second poll interval, the client polls `tasks/get`, and `tasks/cancel` stops the work: the program is ended, an open transaction is rolled back, and a database made for the call is dropped. `pg_upgrade` with `operation: run` is the one exception. It can be cancelled until `pg_upgrade` starts, and then it runs to its end, because a half-moved data directory is worse than a late answer. Only the caller that started a task can read or cancel it. A client that does not declare the extension gets the same call as a normal, blocking tool result.
+When a client declares the tasks extension (`io.modelcontextprotocol/tasks`), the long tools run as MCP tasks: `pg_dump`, `pg_dumpall_globals`, `pg_restore`, `pg_basebackup`, `pg_upgrade_check`, `pg_upgrade`, `pg_copy_objects`, `pg_backup_run`, `pg_restore_rehearsal`, `pg_migration_apply`, and `pg_vacuum`. The call returns a task id with a two second poll interval. The work has no time limit of the task itself, and its result is kept for one hour after its end, the client polls `tasks/get`, and `tasks/cancel` stops the work: the program is ended, an open transaction is rolled back, and a database made for the call is dropped. `pg_upgrade` with `operation: run` is the one exception. It can be cancelled until `pg_upgrade` starts, and then it runs to its end, because a half-moved data directory is worse than a late answer. Only the caller that started a task can read or cancel it. A client that does not declare the extension gets the same call as a normal, blocking tool result.
 
 ## Health and readiness
 
@@ -55,7 +54,7 @@ With `OTEL_EXPORTER_OTLP_ENDPOINT` set, or `otel_endpoint` in the `http` table o
 
 `GET /metrics` returns a JSON snapshot of the process counters behind the same authentication as the rest of the HTTP surface: calls, errors, refusals, refused HTTP requests, and calls that are still running. `GET /metrics/prometheus` returns the same counters as Prometheus text for a scrape. The same numbers are also pushed over OTLP when an endpoint is set. `GET /metrics/history` returns the last 200 samples of those counters.
 
-The REST routes answer CORS for a local origin, or for the origins named in `OWNPG_ALLOWED_ORIGINS` when it is set, including the preflight request. They carry no CORS header for any other origin.
+The REST routes and `/mcp` answer CORS for a local origin, or for the origins named in `OWNPG_ALLOWED_ORIGINS` when it is set, including the preflight request. They carry no CORS header for any other origin.
 
 `ownpg sbom` prints a CycloneDX 1.7 bill of materials read from the lockfile built into the binary. It carries tool metadata, one component per locked crate with its package URL, version, SHA-256 hash where the lockfile has one, and SPDX license, plus the dependency graph. The license data comes from the build's crate metadata embedded beside the lockfile.
 
@@ -63,12 +62,12 @@ The REST routes answer CORS for a local origin, or for the origins named in `OWN
 
 - The log lives in the data directory that `ownpg config path` prints, unless `--audit-path` names a file. `--no-audit` turns it off.
 - Each line chains to the line before it. `ownpg audit verify FILE` checks the chain and names the first line that breaks it.
-- Beside the open log, a hidden `.audit.jsonl.head` file holds the hash of its last line, so a removed tail is caught as well. A log with no head file verifies its links only.
+- Beside the open log, a hidden `.audit.jsonl.head` file holds the hash of its last line, so a removed tail is caught as well. A log with no head file verifies its links only. Lines after the last checkpoint are named and verify by their links.
 - The open file is closed once its first line is a day old, and a closed file is removed after 7 days, so no line gets much older than 8 days. Both happen at the start and once an hour, also without a call and also on a full disk. `audit_keep_file_count` keeps at most 30 closed files per profile by default. `audit_keep_days` sets another number of days and `audit_keep_file_count` sets another cap; `0` turns each limit off, and without a limit in days a file closes by size only.
 - While the log cannot be written, every tool keeps working. Each answer that changed something says in `notes` that the change is not in the audit log, and why. Once a line can be written again, a gap line counts what is missing: `dropped` lines, of which `dropped_changes` changed something. The chain verifies with it.
 - `audit_on_failure` set to `refuse-writes` refuses the tools that can change something while the log cannot be written, and `refuse-all` refuses every tool. With either, a server without a writable log refuses every tool over stdio and does not start over HTTP.
 - The log holds statement hashes and decisions, not row values.
-- `ownpg audit export --file LOG [--since T] [--until T] [--out FILE]` writes the records inside an RFC 3339 range, with both bounds parsed as instants.
+- `ownpg audit export --file LOG [--since T] [--until T] [--out FILE]` writes the records inside an RFC 3339 range, with both bounds parsed as instants. `--file -` reads stdin. The file of `--out` is private to its owner, and an audit log is never replaced.
 
 ## Failures and interruptions
 
@@ -81,7 +80,7 @@ OwnPG says when something of its own fails, was damaged, was lost, or was cut of
 - A call was cut off, because the server was killed, the machine went down, or the client left: the tool, its file or table, when it started, and the call that goes on from there. Only the caller who sent it hears of it. This covers dumps, restores, copies, upgrades, migrations, and every other change that ran longer than two seconds.
 - An advisory lock was lost because its connection ended.
 - Over HTTP, a lock is still held by a caller who sent no call for 15 minutes. Nobody releases it for him. The caller and the operator see since when it is held and which statement releases it.
-- The program file was replaced by another version while a server runs. The server goes on with its own version, and a reconnect of the client (`/mcp` in Claude Code) loads the new one.
+- The program file was replaced by another version while a server runs. The server goes on with its own version, and a reconnect of the client (`/mcp` in Claude Code) loads the new one. Over HTTP, the operator restarts the server.
 
 Every problem has the same fields: `code`, `level`, `area`, `message`, `effect`, `is_open`, `first_at`, `last_at`, `count`, `who_can_fix`, `remedy`, `version`, and sometimes `place` and `nextCall`. The levels are `data_lost`, `damaged`, `failed`, `reduced`, and `recovered`. "Problems of OwnPG itself" in [troubleshooting.md](troubleshooting.md#problems-of-ownpg-itself) lists the codes.
 
@@ -91,7 +90,7 @@ They are told in these places:
 - The `instructions` of the MCP `initialize` answer: the two worst open problems and the number of the others.
 - `notifications/message`, at once, for clients with an `initialize` session. `logging/setLevel` sets the lowest level they get.
 - `pg_doctor`, under `problems`, with the solved ones of the last 7 days. `ownpg doctor` shows them for every caller, also in `--format json`.
-- `/healthz/ready`, which lists the codes of the open ones.
+- `/healthz/ready`, which says that problems are open, and names their codes when no token is required.
 - The log.
 
 A note reads like this:
@@ -101,7 +100,7 @@ note: pg_dump (file nightly.dump) in the database app, started at 2026-12-23T10:
 next: pg_dump {"file":"nightly.dump"} (runs it again; a file it left half-written is removed on its own)
 ```
 
-They are kept for 7 days in `notices/` in the data directory, also over a restart. A caller sees nothing about the calls of another one, and a caller over HTTP sees file names without their folders. No message leaves the machine.
+A solved one is kept for 7 days in `notices/`, and an open one until it is solved, in the data directory, also over a restart. A caller sees nothing about the calls of another one, and a caller over HTTP sees file names without their folders. No message leaves the machine.
 
 ## A start with a fault
 
@@ -119,9 +118,9 @@ They are kept for 7 days in `notices/` in the data directory, also over a restar
 - A temporary file with a password or a dump, left by a run that was killed, is removed at the next start and then once an hour. A killed dump does not block its file name.
 - Files the host tools write go into the output directory: a folder per server and database in the data directory, or the one the operator set.
 - OwnPG takes no backup by itself: not at start, not before a migration, a drop, or a restore, and not on a schedule. No tool asks for one first. A stored policy is the way to get a reminder.
-- `pg_backup_policy_set` records how often to take a backup, how many to keep, the format, and, when wanted, one schema, in `backup-policy.json` in the data directory. A policy of an earlier version covers the whole database from its first start with this one on. `pg_backup_status` reads it, reports the newest backup and its age, the WAL archive state from `pg_stat_archiver`, and whether a backup is due. `pg_backup_run` saves the whole database under the policy, or one schema with `schema`; `dry_run: true` checks the setup and returns the planned file, and a run asks for `confirm: true` only when it deletes older backups. The kept count counts per server, database, and content, so a smaller or an empty backup never pushes out a fuller one. An older backup with more tables than the newer ones stays beyond the count, and the answer names it. Beside each dump OwnPG keeps a small hidden file, `.NAME.contents.json`, that says what is in it and which server it is of. A backup without that, or of another server, is never deleted and does not count as the one that the policy asks for. `pg_restore_rehearsal` restores a named archive into a scratch database, looks whether every table of the archive is there, and drops the scratch database; it takes `dry_run: true` and needs a role that can create databases.
+- `pg_backup_policy_set` records how often to take a backup, how many to keep, the format, and, when wanted, one schema, in `backup-policy.json` in the data directory. A policy of an earlier version covers the whole database from its first start with this one on. `pg_backup_status` reads it, reports the newest backup and its age, the WAL archive state from `pg_stat_archiver`, and whether a backup is due. `pg_backup_run` saves the whole database under the policy, or one schema with `schema`; `dry_run: true` looks for `pg_dump`, its version, and the connection, and returns the planned file, and a run asks for `confirm: true` only when it deletes older backups. The kept count counts per server, database, and content, so a smaller or an empty backup never pushes out a fuller one. An older backup with more tables than the newer ones stays beyond the count, and the answer names it. Beside each dump OwnPG keeps a small hidden file, `.NAME.contents.json`, that says what is in it and which server it is of. A backup without that, or of another server, is never deleted and does not count as the one that the policy asks for. `pg_restore_rehearsal` restores a named archive into a scratch database, looks whether every table of the archive is there, and drops the scratch database; it takes `dry_run: true` and needs a role that can create databases.
 
-- When OwnPG is killed, the `pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, and `psql` that it started end with it on Linux. On another system, and `pg_upgrade` everywhere, the program goes on by itself. The next start says which of the two happened, with the process id while the program still runs, and again when it has ended.
+- When OwnPG is killed, the `pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, and `psql` that it started end with it on Linux. On another system, and `pg_upgrade` everywhere, the program goes on by itself. The output of `pg_upgrade run` is in `pg_upgrade.out` in the folder `upgrade-to-VERSION-TIME` of the output directory. The next start says which of the two happened, with the process id while the program still runs, and again when it has ended.
 
 ## Recovery to a point in time
 
@@ -140,7 +139,7 @@ OwnPG runs on the machine that holds the backup and the archive, because it copi
 `pg_upgrade` with `operation: plan` checks the server and gives two ways, and each step names its call or its command.
 
 - By `pg_upgrade`: fast, on the same host, with both servers stopped. `copy` and `clone` leave the old folder as it was. `link` and `swap` do not.
-- By dump and restore: `transfer` fills a second, running server and compares the row counts. The old server stays untouched. Rows that applications write during the copy are missing on the new side, so stop the writes first.
+- By dump and restore: `transfer` fills a second, running server and compares the number of tables, rows, indexes, constraints, and triggers. The old server stays untouched. Rows that applications write during the copy are missing on the new side, so stop the writes first.
 
 You stop and start the servers. This release was tested by moving PostgreSQL 18 to PostgreSQL 19 both ways, with the methods `copy` and `link`, extensions, roles, identity columns, and a database with an ICU locale. Every row was the same after each move. The step from another major version follows the documentation of PostgreSQL and was not run.
 
@@ -197,4 +196,6 @@ The image serves Streamable HTTP by default on `0.0.0.0:8765`, runs as user 6553
 
 ## Releases and upgrades
 
-`RELEASING.md` holds the release checklist. `ownpg doctor` is the first thing to run after an upgrade: it reports the version, each check, and each problem with its fix, and `--format json` adds the build commit and every resolved setting. A breaking change is recorded in `CHANGELOG.md`, with the names it replaces when a name changes.
+`RELEASING.md` holds the release checklist. `ownpg doctor` is the first thing to run after an upgrade: it reports the version, each check, and each problem with its fix, and `--format json` adds the build commit and every resolved setting. A breaking change is recorded in `CHANGELOG.md`, with the names it replaces when a name changes, and [UPGRADING.md](../UPGRADING.md) has the steps.
+
+What a version number covers: commands, flags, exit codes, the JSON output, error codes, environment variables, profile keys, tool names and their arguments, and the files in the data directory. A change that breaks one of them raises the first number. Text output and log lines are for people and can change in any release. A release comes out when it is ready. There are no fixed dates and no pre-releases.

@@ -320,6 +320,19 @@ fn the_color_flag_wins_then_no_color_then_the_force_then_a_dumb_terminal() {
         choose(ColorWhen::Auto, &[("TERM", "xterm")]),
         ColorChoice::Auto
     );
+    let refused = [("CLICOLOR", "0"), ("TERM", "xterm")];
+    assert_eq!(choose(ColorWhen::Auto, &refused), ColorChoice::Never);
+    let over = [("CLICOLOR", "0"), ("CLICOLOR_FORCE", "1")];
+    assert_eq!(choose(ColorWhen::Auto, &over), ColorChoice::Always);
+    let allowed = [("CLICOLOR", "1"), ("TERM", "xterm")];
+    assert_eq!(choose(ColorWhen::Auto, &allowed), ColorChoice::Auto);
+    let without_a_name = if cfg!(windows) {
+        ColorChoice::Auto
+    } else {
+        ColorChoice::Never
+    };
+    assert_eq!(choose(ColorWhen::Auto, &[]), without_a_name);
+    assert_eq!(choose(ColorWhen::Auto, &[("TERM", "")]), without_a_name);
 }
 
 #[test]

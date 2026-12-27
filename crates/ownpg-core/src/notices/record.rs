@@ -142,6 +142,15 @@ pub struct Report {
     pub(super) place: Option<String>,
     pub(super) caller: Option<String>,
     pub(super) next_call: Option<NoticeCall>,
+    pub(super) is_news: bool,
+    who_can_fix: WhoCanFix,
+}
+
+fn over_at(kind: &ProblemKind, now: u64) -> Option<u64> {
+    match kind.lifetime {
+        Lifetime::Hours(hours) => Some(now.saturating_add(hours.saturating_mul(3_600))),
+        Lifetime::UntilSolved | Lifetime::WithItsProcess => None,
+    }
 }
 
 impl ProblemKind {
@@ -157,11 +166,19 @@ impl ProblemKind {
             place: None,
             caller: None,
             next_call: None,
+            is_news: false,
+            who_can_fix: self.who_can_fix,
         }
     }
 }
 
 impl Report {
+    #[must_use]
+    pub fn told_as_news(mut self) -> Self {
+        self.is_news = true;
+        self
+    }
+
     #[must_use]
     pub fn because(mut self, cause: &str) -> Self {
         self.cause = Some(cleaned(cause)).filter(|cause| !cause.is_empty());
@@ -177,6 +194,12 @@ impl Report {
     #[must_use]
     pub fn with_remedy(mut self, remedy: &str) -> Self {
         self.remedy = cleaned(remedy);
+        self
+    }
+
+    #[must_use]
+    pub fn fixed_by(mut self, who: WhoCanFix) -> Self {
+        self.who_can_fix = who;
         self
     }
 
@@ -208,6 +231,8 @@ impl Report {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Record {
+    #[serde(default)]
+    id: String,
     pub(super) topic: String,
     pub(super) code: String,
     pub(super) area: String,
@@ -228,8 +253,14 @@ pub(super) struct Record {
     pub(super) last_at_seconds: u64,
     pub(super) changed_at_seconds: u64,
     pub(super) count: u64,
+    #[serde(default)]
+    pub(super) events: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) solved_at_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) is_over: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) is_folded: bool,
     #[serde(default)]
     pub(super) ends_with_its_process: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +281,8 @@ pub(super) struct Record {
     pub(super) told: Vec<String>,
     #[serde(default, skip_serializing_if = "Missing::is_nothing")]
     pub(super) missing: Missing,
+    #[serde(skip)]
+    pub(super) uncounted: Missing,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,8 +292,18 @@ pub struct Missing {
 }
 
 impl Missing {
-    pub(super) fn is_nothing(&self) -> bool {
+    pub(crate) fn is_nothing(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub(super) fn add(&mut self, other: Self) {
+        self.lines = self.lines.saturating_add(other.lines);
+        self.changes = self.changes.saturating_add(other.changes);
+    }
+
+    fn take_off(&mut self, other: Self) {
+        self.lines = self.lines.saturating_sub(other.lines);
+        self.changes = self.changes.saturating_sub(other.changes);
     }
 }
 
@@ -284,11 +327,12 @@ pub(super) fn cleaned(text: &str) -> String {
 impl Record {
     pub(super) fn new(report: Report, state: NoticeState, now: u64) -> Self {
         Self {
+            id: super::new_run(),
             topic: report.topic,
             code: report.kind.code.to_owned(),
             area: report.kind.area.to_owned(),
             level: report.kind.level,
-            who_can_fix: report.kind.who_can_fix,
+            who_can_fix: report.who_can_fix,
             state,
             message: report.message,
             cause: report.cause,
@@ -300,10 +344,10 @@ impl Record {
             last_at_seconds: now,
             changed_at_seconds: now,
             count: 1,
-            solved_at_seconds: match report.kind.lifetime {
-                Lifetime::Hours(hours) => Some(now.saturating_add(hours.saturating_mul(3_600))),
-                Lifetime::UntilSolved | Lifetime::WithItsProcess => None,
-            },
+            events: 1,
+            solved_at_seconds: over_at(report.kind, now),
+            is_over: false,
+            is_folded: false,
             ends_with_its_process: report.kind.lifetime == Lifetime::WithItsProcess,
             run: None,
             caller: report.caller,
@@ -314,6 +358,7 @@ impl Record {
             audience: None,
             told: Vec::new(),
             missing: Missing::default(),
+            uncounted: Missing::default(),
         }
     }
 
@@ -321,6 +366,9 @@ impl Record {
         let is_known = self.cause == report.cause && self.message == report.message;
         self.count = self.count.saturating_add(1);
         self.last_at_seconds = now;
+        self.level = report.kind.level;
+        self.who_can_fix = report.who_can_fix;
+        self.solved_at_seconds = over_at(report.kind, now);
         self.message = report.message;
         self.cause = report.cause;
         self.effect = report.effect;
@@ -333,8 +381,74 @@ impl Record {
         is_known
     }
 
+    pub(super) fn tell_again(&mut self, now: u64) {
+        self.told.clear();
+        self.audience = None;
+        self.is_over = false;
+        self.events = self.events.saturating_add(1);
+        self.changed_at_seconds = now;
+    }
+
+    pub(super) fn run_out(&mut self, now: u64) {
+        if self.state == NoticeState::Happened && self.solved_at_seconds.is_some_and(|at| at <= now)
+        {
+            self.is_over = true;
+            self.solved_at_seconds = None;
+            self.audience = Some(Vec::new());
+        }
+    }
+
+    pub(super) fn adopt(&mut self, run: &str) {
+        if self.run.as_deref() != Some(run) {
+            self.run = Some(run.to_owned());
+            self.uncounted = self.missing;
+        }
+    }
+
+    pub(super) fn leave_to_the_other_run(&mut self) {
+        self.missing.take_off(self.uncounted);
+        self.uncounted = Missing::default();
+        self.id = super::new_run();
+    }
+
+    pub(super) fn fold(&mut self, now: u64) -> Missing {
+        let missing = self.missing;
+        let message = self.message.clone();
+        self.end(&message, now);
+        self.is_folded = true;
+        missing
+    }
+
+    pub(super) fn follow_the_stored(&mut self, mut stored: Self, own_run: &str) {
+        let is_own = |record: &Self| record.run.as_deref() == Some(own_run);
+        if self.state != stored.state {
+            if !is_own(&stored) && stored.is_later_than(self) {
+                *self = stored;
+            }
+            return;
+        }
+        if stored.events > self.events && !is_own(self) {
+            *self = stored;
+            return;
+        }
+        if stored.events < self.events {
+            return;
+        }
+        let has_an_owner = self.run.is_some() || stored.run.is_some();
+        let is_newer = stored.last_at_seconds > self.last_at_seconds;
+        if !is_own(self) && (has_an_owner || is_newer) {
+            std::mem::swap(self, &mut stored);
+        }
+        for name in stored.told {
+            if !self.told.contains(&name) {
+                self.told.push(name);
+            }
+        }
+    }
+
     pub(super) fn is_same_event(&self, other: &Self) -> bool {
-        self.topic == other.topic
+        self.id == other.id
+            && self.topic == other.topic
             && self.first_at_seconds == other.first_at_seconds
             && self.caller == other.caller
     }
@@ -357,13 +471,21 @@ impl Record {
     pub(super) fn is_open(&self) -> bool {
         match self.state {
             NoticeState::Failing => true,
-            NoticeState::Happened => self.is_told_in_every_session(),
+            NoticeState::Happened => !self.is_over && self.is_told_in_every_session(),
             NoticeState::Running | NoticeState::Interrupted | NoticeState::Recovered => false,
         }
     }
 
     pub(super) fn may_be_seen_by(&self, caller: &str) -> bool {
-        self.caller.as_deref().is_none_or(|owner| owner == caller)
+        !self.is_folded && self.caller.as_deref().is_none_or(|owner| owner == caller)
+    }
+
+    pub(super) fn is_known_only_here(&self) -> bool {
+        (self.state == NoticeState::Happened && self.is_open()) || !self.missing.is_nothing()
+    }
+
+    pub(super) fn waits_for_its_end(&self) -> bool {
+        self.is_open() && super::KINDS.iter().any(|kind| kind.code == self.code)
     }
 
     pub(super) fn concerns(&self, caller: &str) -> bool {
@@ -393,6 +515,7 @@ impl Record {
         }
         self.next_call = None;
         self.missing = Missing::default();
+        self.uncounted = Missing::default();
         self.audience = Some(std::mem::take(&mut self.told));
     }
 
@@ -478,6 +601,7 @@ impl Record {
         self.program = None;
         self.changed_at_seconds = now;
         self.last_at_seconds = now;
+        self.events = self.events.saturating_add(1);
         self.told.clear();
         true
     }

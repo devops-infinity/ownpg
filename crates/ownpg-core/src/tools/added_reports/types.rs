@@ -4,6 +4,7 @@ use super::super::ddl::types::{
     CommentArgs, CommentTarget, ExtensionArgs, ExtensionOperation, TypeArgs, TypeOperation,
 };
 use super::*;
+use crate::render::quote_identifier;
 
 const TYPE: &str = tool_specs::PG_TYPE.name;
 const EXTENSION: &str = tool_specs::PG_EXTENSION.name;
@@ -400,6 +401,138 @@ pub(crate) fn extension(call: &Call, args: &ExtensionArgs, before: &JsonObject) 
     }
 }
 
+fn published_parts_sql(features: crate::engine::Features) -> String {
+    if !features.supports_publication_filters() {
+        return "'parts', (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object('name', n.nspname || '.' || c.relname, 'sql', pg_catalog.format('TABLE %I.%I', n.nspname, c.relname), 'narrowed', false)) \
+             FROM pg_catalog.pg_publication_rel r JOIN pg_catalog.pg_class c ON c.oid = r.prrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE r.prpubid = p.oid)".to_owned();
+    }
+    let listed = if features.supports_publication_of_all_sequences() {
+        " AND NOT r.prexcept"
+    } else {
+        ""
+    };
+    let generated = if features.supports_publication_generated_columns() {
+        "p.pubgencols = 's'"
+    } else {
+        "false"
+    };
+    format!(
+        "'generated_columns', {generated}, \
+         'schemas', (SELECT pg_catalog.jsonb_agg(pg_catalog.quote_ident(n.nspname) ORDER BY n.nspname) FROM pg_catalog.pg_publication_namespace s JOIN pg_catalog.pg_namespace n ON n.oid = s.pnnspid WHERE s.pnpubid = p.oid), \
+         'parts', (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object('name', n.nspname || '.' || c.relname, \
+             'sql', pg_catalog.format('TABLE %I.%I', n.nspname, c.relname) \
+                 || coalesce(' (' || (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY a.attnum) FROM pg_catalog.pg_attribute a WHERE a.attrelid = r.prrelid AND a.attnum = ANY (r.prattrs::int2[])) || ')', '') \
+                 || coalesce(' WHERE (' || pg_catalog.pg_get_expr(r.prqual, r.prrelid) || ')', ''), \
+             'narrowed', r.prattrs IS NOT NULL OR r.prqual IS NOT NULL) ORDER BY n.nspname, c.relname) \
+             FROM pg_catalog.pg_publication_rel r JOIN pg_catalog.pg_class c ON c.oid = r.prrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE r.prpubid = p.oid{listed})"
+    )
+}
+
+fn published_tables(before: &JsonObject) -> Vec<&JsonObject> {
+    before
+        .get("parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .collect()
+}
+
+fn published_parts(before: &JsonObject) -> Vec<String> {
+    published_tables(before)
+        .into_iter()
+        .map(|part| field(part, "sql").to_owned())
+        .chain(
+            text_list(before, "schemas")
+                .into_iter()
+                .map(|schema| format!("TABLES IN SCHEMA {schema}")),
+        )
+        .collect()
+}
+
+pub(super) fn publication_definition(name: &str, before: &JsonObject) -> String {
+    let mut parts = Vec::new();
+    if is_on(before, "for_all_tables") {
+        let left_out = text_list(before, "except_tables");
+        parts.push(if left_out.is_empty() {
+            "ALL TABLES".to_owned()
+        } else {
+            format!("ALL TABLES EXCEPT (TABLE {})", left_out.join(", "))
+        });
+    }
+    if is_on(before, "for_all_sequences") {
+        parts.push("ALL SEQUENCES".to_owned());
+    }
+    parts.extend(published_parts(before));
+    let target = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" FOR {}", parts.join(", "))
+    };
+    let mut options = vec![format!(
+        "publish = {}",
+        quote_literal(field(before, "publish"))
+    )];
+    if is_on(before, "root") {
+        options.push("publish_via_partition_root = true".to_owned());
+    }
+    if is_on(before, "generated_columns") {
+        options.push("publish_generated_columns = stored".to_owned());
+    }
+    format!(
+        "CREATE PUBLICATION {}{target} WITH ({})",
+        quote_identifier(name),
+        options.join(", ")
+    )
+}
+
+pub(super) fn beyond_the_tool(before: &JsonObject) -> Option<&'static str> {
+    let is_everything = is_on(before, "for_all_tables") || is_on(before, "for_all_sequences");
+    let is_narrowed = published_tables(before)
+        .into_iter()
+        .any(|part| is_on(part, "narrowed"));
+    if is_narrowed {
+        Some("a row filter or a column list")
+    } else if !text_list(before, "schemas").is_empty() {
+        Some("a whole schema")
+    } else if !is_everything && published_tables(before).is_empty() {
+        Some("a publication without a table")
+    } else {
+        None
+    }
+}
+
+fn undo_by_statement(what: &str, statement: &str) -> Undo {
+    no_undo(format!(
+        "pg_publication cannot express {what}, and a call without it would publish something else, so none is offered; this statement brings it back, from a migration file with pg_migration_apply: {statement}"
+    ))
+}
+
+fn dropped_with_a_filter(
+    call: &Call,
+    args: &PublicationArgs,
+    before: &JsonObject,
+) -> Option<String> {
+    let names: Vec<String> = args
+        .tables
+        .iter()
+        .filter_map(|table| crate::tools::ddl::scoped_name(call, "tables", table).ok())
+        .map(|table| table.display())
+        .collect();
+    let dropped: Vec<&JsonObject> = published_tables(before)
+        .into_iter()
+        .filter(|part| names.iter().any(|name| name == field(part, "name")))
+        .collect();
+    dropped.iter().any(|part| is_on(part, "narrowed")).then(|| {
+        let parts: Vec<&str> = dropped.iter().map(|part| field(part, "sql")).collect();
+        format!(
+            "ALTER PUBLICATION {} ADD {}",
+            quote_identifier(&args.name),
+            parts.join(", ")
+        )
+    })
+}
+
 pub(crate) async fn publication_before(call: &Call, args: &PublicationArgs) -> JsonObject {
     let tables = |filter: &str| {
         format!(
@@ -420,12 +553,13 @@ pub(crate) async fn publication_before(call: &Call, args: &PublicationArgs) -> J
     } else {
         format!("'tables', {}", tables(""))
     };
+    let part_fields = published_parts_sql(call.engine().features());
     read_state(
         call,
         &format!(
             "SELECT pg_catalog.jsonb_build_object('for_all_tables', p.puballtables, 'owner', pg_catalog.pg_get_userbyid(p.pubowner), 'root', p.pubviaroot, \
              'publish', pg_catalog.concat_ws(', ', CASE WHEN p.pubinsert THEN 'insert' END, CASE WHEN p.pubupdate THEN 'update' END, CASE WHEN p.pubdelete THEN 'delete' END, CASE WHEN p.pubtruncate THEN 'truncate' END), \
-             {table_fields})::text \
+             {table_fields}, {part_fields})::text \
              FROM pg_catalog.pg_publication p WHERE p.pubname = {}",
             quote_literal(&args.name)
         ),
@@ -488,7 +622,11 @@ pub(crate) fn publication(call: &Call, args: &PublicationArgs, before: &JsonObje
                     "publishes what it published before",
                 )
                 .filter(|_| is_on(before, "for_all_tables") || is_on(before, "for_all_sequences")),
-                "set what it published before; a publication that was empty is dropped and made again",
+                if is_on(before, "for_all_tables") || is_on(before, "for_all_sequences") {
+                    "set what it published before".to_owned()
+                } else {
+                    format!("drop it and make it again as it was: {}", publication_definition(name, before))
+                },
             ),
         )
         .note(refresh)
@@ -505,22 +643,40 @@ pub(crate) fn publication(call: &Call, args: &PublicationArgs, before: &JsonObje
         PublicationOperation::DropTables => AddedReport::new(
             format!("took {} out of the publication `{name}`", args.tables.join(", ")),
             there(name, true),
-            undo_with(
-                tool_call(json!({"operation": "add_tables", "tables": args.tables}), "adds them again"),
-                "add the tables again",
+            dropped_with_a_filter(call, args, before).map_or_else(
+                || {
+                    undo_with(
+                        tool_call(json!({"operation": "add_tables", "tables": args.tables}), "adds them again"),
+                        "add the tables again",
+                    )
+                },
+                |statement| undo_by_statement("a row filter or a column list", &statement),
             ),
         )
         .note(stops),
         PublicationOperation::SetTables => AddedReport::new(
             format!("the publication `{name}` has these tables now: {}", args.tables.join(", ")),
             there(name, true),
-            undo_with(
-                tool_call(
-                    json!({"operation": "set_tables", "tables": text_list(before, "tables")}),
-                    "sets the old tables",
+            match beyond_the_tool(before) {
+                Some(_) if published_parts(before).is_empty() => {
+                    no_undo("it held no table before; drop_tables takes out the ones it has now")
+                }
+                Some(what) => undo_by_statement(
+                    what,
+                    &format!(
+                        "ALTER PUBLICATION {} SET {}",
+                        quote_identifier(name),
+                        published_parts(before).join(", ")
+                    ),
                 ),
-                "set the old tables again",
-            ),
+                None => undo_with(
+                    tool_call(
+                        json!({"operation": "set_tables", "tables": text_list(before, "tables")}),
+                        "sets the old tables",
+                    ),
+                    "set the old tables again",
+                ),
+            },
         )
         .note(refresh)
         .note(stops),
@@ -558,20 +714,26 @@ pub(crate) fn publication(call: &Call, args: &PublicationArgs, before: &JsonObje
         PublicationOperation::Drop => AddedReport::new(
             format!("dropped the publication `{name}`"),
             there(name, false),
-            undo_with(
-                tool_call(
-                    json!({
-                        "operation": "create", "for_all_tables": is_on(before, "for_all_tables"),
-                        "for_all_sequences": is_on(before, "for_all_sequences"),
-                        "except_tables": text_list(before, "except_tables"),
-                        "tables": text_list(before, "tables"), "publish": field(before, "publish"),
-                        "publish_via_partition_root": if is_on(before, "root") { "on" } else { "" },
-                    }),
-                    "makes it again",
+            match beyond_the_tool(before).or_else(|| {
+                is_on(before, "generated_columns").then_some("the publishing of generated columns")
+            }) {
+                Some(what) => undo_by_statement(what, &publication_definition(name, before)),
+                None => undo_with(
+                    tool_call(
+                        json!({
+                            "operation": "create", "for_all_tables": is_on(before, "for_all_tables"),
+                            "for_all_sequences": is_on(before, "for_all_sequences"),
+                            "except_tables": text_list(before, "except_tables"),
+                            "tables": text_list(before, "tables"), "publish": field(before, "publish"),
+                            "publish_via_partition_root": if is_on(before, "root") { "on" } else { "" },
+                        }),
+                        "makes it again",
+                    ),
+                    "make it again; its subscribers stop with an error until then",
                 ),
-                "make it again; its subscribers stop with an error until then",
-            ),
-        ),
+            },
+        )
+        .detail("before", json!(publication_definition(name, before))),
     }
 }
 

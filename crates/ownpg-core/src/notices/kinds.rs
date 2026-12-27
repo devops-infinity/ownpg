@@ -64,7 +64,14 @@ pub struct ProblemKind {
     pub who_can_fix: WhoCanFix,
     pub effect: &'static str,
     pub remedy: &'static str,
+    pub(super) remedy_over_http: Option<&'static str>,
     pub(super) lifetime: Lifetime,
+}
+
+impl ProblemKind {
+    pub(super) fn is_news_only_when_it_changed(&self) -> bool {
+        [&LOGIN_WARNING, &BACKUP_POLICY, &RUN_ONCE_DAMAGED].contains(&self)
+    }
 }
 
 const fn kind(
@@ -82,12 +89,24 @@ const fn kind(
         who_can_fix,
         effect,
         remedy,
+        remedy_over_http: None,
         lifetime: Lifetime::UntilSolved,
     }
 }
 
 const fn lasting(kind: ProblemKind, lifetime: Lifetime) -> ProblemKind {
     ProblemKind { lifetime, ..kind }
+}
+
+const fn of_its_process(kind: ProblemKind) -> ProblemKind {
+    lasting(kind, Lifetime::WithItsProcess)
+}
+
+const fn with_http_remedy(kind: ProblemKind, remedy: &'static str) -> ProblemKind {
+    ProblemKind {
+        remedy_over_http: Some(remedy),
+        ..kind
+    }
 }
 
 use ProblemLevel::{Damaged, DataLost, Failed, Reduced};
@@ -109,10 +128,10 @@ pub static AUDIT_FILE_GONE: ProblemKind = lasting(
         "audit log",
         DataLost,
         Operator,
-        "the lines written before are no longer there; a new file goes on from the last one",
-        "find out who removed or moved the file, and bring it back from a copy when its lines are needed",
+        "the lines written before are no longer there; the log goes on from the last one",
+        "find out who removed, moved, or emptied the file, and bring its lines back from a copy when they are needed; OwnPG closes and removes its audit files itself, so keep any other log rotation away from them",
     ),
-    Lifetime::Hours(24),
+    Lifetime::Hours(24 * 7),
 );
 pub static AUDIT_LOG: ProblemKind = kind(
     "audit_log.unwritten",
@@ -184,7 +203,7 @@ pub static DATABASE: ProblemKind = kind(
     Failed,
     Operator,
     "no call that needs the database works",
-    "start PostgreSQL, or correct the address, the role, or the password; the next call connects on its own",
+    "start PostgreSQL, and the next call connects on its own; after a corrected address, role, or password, reconnect the server (/mcp in Claude Code) or restart `ownpg serve --http`",
 );
 pub static FILE_SWEEP: ProblemKind = kind(
     "files.left_behind",
@@ -194,22 +213,22 @@ pub static FILE_SWEEP: ProblemKind = kind(
     "files of ended runs stay on the disk, and some can hold rows",
     "check the permissions of the files named here, or remove them",
 );
-pub static HOST_KEY: ProblemKind = kind(
+pub static HOST_KEY: ProblemKind = of_its_process(kind(
     "ssh.host_key_unrecorded",
     "SSH tunnel",
     Reduced,
     Operator,
     "the next connection cannot notice when the bastion shows another key",
     "make the known hosts file writable, or connect once with ssh",
-);
-pub static HTTP_ACCEPT: ProblemKind = kind(
+));
+pub static HTTP_ACCEPT: ProblemKind = of_its_process(kind(
     "http.unaccepted",
     "HTTP server",
     Reduced,
     Operator,
     "new clients can wait or fail to connect",
     "raise the number of open files the process may have, or stop clients that hold connections",
-);
+));
 pub static INTERNAL: ProblemKind = kind(
     "internal.error",
     "OwnPG itself",
@@ -218,14 +237,14 @@ pub static INTERNAL: ProblemKind = kind(
     "the call that hit it did not do its work to the end; other calls go on",
     "report it with the code, the version, the time, the count, and the place",
 );
-pub static KEY_SET: ProblemKind = kind(
+pub static KEY_SET: ProblemKind = of_its_process(kind(
     "key_set.unreachable",
     "sign-in",
     Reduced,
     Operator,
     "the known keys count for up to 30 minutes; after that no token is accepted",
     "check that the key endpoint answers",
-);
+));
 pub static LOGIN_WARNING: ProblemKind = lasting(
     kind(
         "login.warned",
@@ -237,14 +256,14 @@ pub static LOGIN_WARNING: ProblemKind = lasting(
     ),
     Lifetime::Hours(24),
 );
-pub static LOCK_LEFT: ProblemKind = kind(
+pub static LOCK_LEFT: ProblemKind = of_its_process(kind(
     "lock.caller_gone",
     "locks",
     Reduced,
     Operator,
     "every session that wants this lock waits for it",
     "the caller releases it with the statement named here; without him, remove his token or restart the server",
-);
+));
 pub static LOCK_LOST: ProblemKind = kind(
     "lock.lost",
     "locks",
@@ -253,30 +272,30 @@ pub static LOCK_LOST: ProblemKind = kind(
     "the lock no longer protects the work it was taken for",
     "take the lock again before that work goes on",
 );
-pub static LOG_FILE: ProblemKind = kind(
+pub static LOG_FILE: ProblemKind = of_its_process(kind(
     "log_file.unwritten",
     "log file",
     Reduced,
     Operator,
     "log lines reach stderr only",
     "make the log folder writable, or free space on its disk",
-);
+));
 pub static MASKING_RULES: ProblemKind = kind(
     "masking_rules.unreadable",
     "masking",
     Damaged,
     Operator,
     "the last good rules stay in force; when none were read since the start, every read is refused",
-    "correct the file named here, or write the rules anew with pg_masking_rules_set",
+    "the operator corrects the file named here; where pg_masking_rules_set is loaded, it writes the rules anew",
 );
-pub static METRICS_EXPORT: ProblemKind = kind(
+pub static METRICS_EXPORT: ProblemKind = of_its_process(kind(
     "metrics.unsent",
     "metrics",
     Reduced,
     Operator,
     "the collector misses the numbers of this time",
     "check that the collector answers at the address of the setting",
-);
+));
 pub static PROBLEM_FILE: ProblemKind = kind(
     "problems.unwritten",
     "problem record",
@@ -292,29 +311,29 @@ pub static PROBLEM_FILE_DAMAGED: ProblemKind = lasting(
         Damaged,
         ToolItself,
         "problems and cut-off calls from before are no longer listed",
-        "nothing has to be done; the damaged file is kept for a look",
+        "nothing has to be done; the damaged file is kept for 30 days",
     ),
     Lifetime::Hours(24),
 );
-pub static PROGRAM: ProblemKind = lasting(
+pub static PROGRAM: ProblemKind = of_its_process(with_http_remedy(
     kind(
         "program.replaced",
         "installation",
         Reduced,
         Operator,
-        "this session goes on with the older version",
+        "this server goes on with the older version",
         "reconnect the server to load the new one (/mcp in Claude Code)",
     ),
-    Lifetime::WithItsProcess,
-);
-pub static RUN_ONCE_FILE: ProblemKind = kind(
+    "the operator restarts `ownpg serve --http` to load the new one; a reconnect of the client reaches the same old process",
+));
+pub static RUN_ONCE_FILE: ProblemKind = of_its_process(kind(
     "run_once.unwritten",
     "run-once keys",
     Reduced,
     Operator,
-    "a run_once_key protects a call only until this server stops",
+    "a run_once_key protects a call only in this server, and only until it stops",
     "make the data folder writable, or free space on its disk",
-);
+));
 pub static RUN_ONCE_DAMAGED: ProblemKind = lasting(
     kind(
         "run_once.damaged",
@@ -326,14 +345,14 @@ pub static RUN_ONCE_DAMAGED: ProblemKind = lasting(
     ),
     Lifetime::Hours(24),
 );
-pub static SAVED_TABLES: ProblemKind = kind(
+pub static SAVED_TABLES: ProblemKind = of_its_process(kind(
     "saved_tables.old_form",
     "tables of OwnPG",
     Failed,
     Operator,
     "the migration and approval tools that write these tables can fail",
     "let the owner of the tables start OwnPG once with a mode that writes",
-);
+));
 pub static SESSION_SWEEP: ProblemKind = kind(
     "sessions.unreleased",
     "database connection",
@@ -342,21 +361,27 @@ pub static SESSION_SWEEP: ProblemKind = kind(
     "an expired cursor or transaction can hold its locks a little longer",
     "nothing has to be done; the next sweep tries again",
 );
-pub static ACCESS_SETTINGS: ProblemKind = kind(
-    "settings.access_ignored",
-    "settings",
-    Failed,
-    Operator,
-    "a limit or a sign-in that the operator set is not in force, so callers can have more access than he meant",
-    "correct the name of the variable, give it a value, or remove it, then reconnect; pg_doctor shows the mode and schema that count now",
+pub static ACCESS_SETTINGS: ProblemKind = with_http_remedy(
+    kind(
+        "settings.access_ignored",
+        "settings",
+        Failed,
+        Operator,
+        "a limit or a sign-in that the operator set is not in force, so callers can have more access than he meant",
+        "correct the name of the variable, give it a value, or remove it, then reconnect; pg_doctor shows the mode and schema that count now",
+    ),
+    "the operator corrects the name of the variable, gives it a value, or removes it, then restarts `ownpg serve --http`; pg_doctor shows the mode and schema that count now",
 );
-pub static SETTINGS: ProblemKind = kind(
-    "settings.ignored",
-    "settings",
-    Reduced,
-    Operator,
-    "OwnPG works without the settings named here",
-    "correct or remove them, then reconnect",
+pub static SETTINGS: ProblemKind = with_http_remedy(
+    kind(
+        "settings.ignored",
+        "settings",
+        Reduced,
+        Operator,
+        "OwnPG works without the settings named here",
+        "correct or remove them, then reconnect",
+    ),
+    "the operator corrects or removes them, then restarts `ownpg serve --http`",
 );
 pub static SETTINGS_UPDATED: ProblemKind = lasting(
     kind(
@@ -373,17 +398,20 @@ pub static SHUTDOWN: ProblemKind = kind(
     "shutdown.unfinished",
     "last stop of the server",
     Failed,
-    ToolItself,
+    Agent,
     "PostgreSQL rolled back what was open; the audit log can miss the last lines",
     "look at the last change of that session before you build on it",
 );
-pub static SKILL_INSTALL: ProblemKind = kind(
-    "skill.not_installed",
-    "agent skill",
-    Reduced,
-    Operator,
-    "an agent can read an older skill file; the resource skill://ownpg/SKILL.md is current",
-    "do what the message says, then run `ownpg skill install`",
+pub static SKILL_INSTALL: ProblemKind = with_http_remedy(
+    kind(
+        "skill.not_installed",
+        "agent skill",
+        Reduced,
+        Operator,
+        "an agent can read an older skill file; the resource skill://ownpg/SKILL.md is current",
+        "do what the message says, run `ownpg skill install`, then reconnect",
+    ),
+    "the operator does what the message says, runs `ownpg skill install`, and restarts `ownpg serve --http`",
 );
 pub static START: ProblemKind = kind(
     "server.start_failed",
@@ -393,30 +421,30 @@ pub static START: ProblemKind = kind(
     "no tool works until this is solved",
     "do what the message says; the next call tries again",
 );
-pub static TOKEN_LINES: ProblemKind = kind(
+pub static TOKEN_LINES: ProblemKind = of_its_process(kind(
     "token_list.line_ignored",
     "sign-in",
     Reduced,
     Operator,
     "the other tokens work as before",
     "correct the lines named here; the next request reads the file again",
-);
-pub static TOKEN_LIST: ProblemKind = kind(
+));
+pub static TOKEN_LIST: ProblemKind = of_its_process(kind(
     "token_list.unreadable",
     "sign-in",
     Damaged,
     Operator,
     "no new token is accepted, and a removed one still opens its access",
     RIGHT_FILE,
-);
-pub static TRACE_EXPORT: ProblemKind = kind(
+));
+pub static TRACE_EXPORT: ProblemKind = of_its_process(kind(
     "traces.unsent",
     "traces",
     Reduced,
     Operator,
     "the collector misses the traces of this time",
     "check that the collector answers at the address of the setting",
-);
+));
 pub static WORK: ProblemKind = kind(
     "work.interrupted",
     "a call",
