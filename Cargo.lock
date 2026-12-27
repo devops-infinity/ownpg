@@ -2191,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "ownpg"
-version = "7.0.1"
+version = "8.0.0"
 dependencies = [
  "anstream",
  "apple-native-keyring-store",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "ownpg-core"
-version = "7.0.1"
+version = "8.0.0"
 dependencies = [
  "axum",
  "base64",

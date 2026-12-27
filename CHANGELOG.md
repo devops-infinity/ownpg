@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+## [8.0.0] - 2026-12-27
+
 Check two things first. A `commit` could answer that it saved every change after the connection behind the transaction was lost and replaced, and then nothing was saved. And `pg_upgrade` with `transfer` could take a copy that was cut off for a finished one. When you moved a server with `transfer` and a run was interrupted, compare the tables and indexes of each database before you delete the old server.
 
 ### Security
@@ -15,7 +17,7 @@ Check two things first. A `commit` could answer that it saved every change after
 - A connection string given as `--database`, `--host`, or `--user` is refused, and its password is no longer printed. The same holds for a password in a mistyped command line, in the Patroni address, in the address of the metrics collector, and in a panic report.
 - A request body has a deadline as a whole, not only between two parts of it.
 - With a token required, `/healthz/ready` no longer names the codes of open problems.
-- **Breaking:** a remote server that offers no TLS no longer gets the password in clear text while `sslmode` is `prefer`, the default, or `allow`. Somebody on the way could take TLS away and ask for it. The PostgreSQL programs that OwnPG starts follow the same rule. SCRAM works as before, and `sslmode=disable` still sends what the server asks for.
+- **Breaking:** a remote server that offers no TLS no longer gets the password in clear text while `sslmode` is `prefer`, the default, or `allow`. Somebody on the way could take TLS away and ask for it. The PostgreSQL programs that OwnPG starts follow the same rule, and one older than version 16, which cannot refuse, does not run in that case. SCRAM works as before, and `sslmode=disable` still sends what the server asks for.
 - An OAuth token whose header marks a parameter as critical is refused.
 - `zvariant`, `zvariant_derive`, and `zbus_names`, which nobody maintains any more, are gone from the dependencies. OwnPG uses the keychain stores directly, and stored passwords stay where they are.
 - The release workflow takes the signing keys from the protected environment `release`, and attests on GitHub which files it published.
@@ -41,7 +43,7 @@ Check two things first. A `commit` could answer that it saved every change after
 - `pg_run_query` takes `transaction` and then sees the changes of that open transaction. Each page of a read says which row it starts from.
 - The message of a failed statement carries the hint of PostgreSQL, and the message of a failed connection its cause. The remedy fits the cause: the sign-in, no free connection, a server that is starting, a certificate, or a standby.
 - `pg_backup_run`, `pg_restore_rehearsal`, and `pg_migration_apply` run as MCP tasks.
-- **Breaking:** `pg_masking_rules_set` refuses a list that leaves out a stored rule until `replaces` holds the rules that are stored now. The dry run names each such rule and offers the call.
+- **Breaking:** `pg_masking_rules_set` refuses a list that leaves out a stored rule, or gives its column a weaker mask, until `replaces` holds the rules that are stored now. The dry run names each such rule and offers the call.
 - **Breaking:** the JSON of `ownpg update` says `is_update_available` in place of `updateAvailable`.
 - **Breaking:** in `ownpg-core`, `SessionDetails::is_tls_used` is a `bool`, `TlsPlan` holds `mode` in place of `driver_mode`, and `Connector::driver_config` takes only the candidate and needs the `Negotiator` of `Connector::negotiator`.
 - `ownpg health`, `ownpg audit verify`, and `ownpg skill install` take `--format json`.
@@ -66,7 +68,7 @@ Check two things first. A `commit` could answer that it saved every change after
 - A subscription that is switched off after an error is told to remove the cause, enable, and refresh, in that order. It was told to disable it again and to refresh, which PostgreSQL refuses.
 - An answer 401 says what to do, such as how long to wait until the token counts or which audience it needs, and approving an approved request says who sends which call next.
 - The Linux files named `musl` keep their memory flat. A server under load could grow past 1 GiB, because the C library held on to freed memory. They use jemalloc now, for the SQL parser too.
-- A `commit` that loses its connection no longer reports success when the transaction sent a `NOTIFY` and wrote no row, because the message can be lost.
+- A `commit` that loses its connection asks the server what happened also when the transaction wrote no row. It reported success, although a `NOTIFY` can be lost with the connection.
 - `ownpg doctor`, `pg_doctor`, and the TLS warning know whether the connection is encrypted. With `sslmode=prefer` they could say the wrong one.
 - The empty socket folder of a `pg_upgrade run` that outlived OwnPG is removed.
 - The cleaning between calls no longer resets the settings of an open transaction or releases its advisory locks.
@@ -699,7 +701,8 @@ An entry without `--mode` can now change data: a plain `ownpg serve --database N
 - `ownpg completions`, shell completion scripts for bash, elvish, fish, powershell, and zsh.
 - `--log-file`, which also writes logs to a file rotated daily with the newest eight kept, and `--log-format text|json`.
 
-[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v7.0.1...HEAD
+[Unreleased]: https://github.com/devops-infinity/ownpg/compare/v8.0.0...HEAD
+[8.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v8.0.0
 [7.0.1]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v7.0.1
 [7.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v7.0.0
 [6.0.0]: https://github.com/devops-infinity/ownpg-releases/releases/tag/v6.0.0
