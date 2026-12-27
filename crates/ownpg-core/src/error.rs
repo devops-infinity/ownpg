@@ -70,6 +70,9 @@ pub enum ErrorId {
     ServerNotReady,
     UpdateCheckFailed,
     PolicyRefused,
+    BudgetSpent,
+    ApprovalRequired,
+    ConfirmationDeclined,
     RunOnceFull,
     RunOnceAnswered,
     PrivilegeMissing,
@@ -121,6 +124,9 @@ impl ErrorId {
             Self::ServerNotReady => "server.not_ready",
             Self::UpdateCheckFailed => "update.failed",
             Self::PolicyRefused => "policy.refused",
+            Self::BudgetSpent => "policy.budget_spent",
+            Self::ApprovalRequired => "approval.required",
+            Self::ConfirmationDeclined => "confirmation.declined",
             Self::RunOnceFull => "run_once.full",
             Self::RunOnceAnswered => "run_once.answered",
             Self::PrivilegeMissing => "privilege.missing",
@@ -144,6 +150,11 @@ pub struct StatementFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandleTrouble {
     Ended,
+    TimeLimit,
+    Committed,
+    OutcomeUnknown,
+    UnknownHandle,
+    ChangeLost,
     StillOpen,
     OfAnother,
     NoSavepoint,
@@ -161,14 +172,31 @@ impl HandleTrouble {
             Self::Ended => {
                 "Open a new handle with `begin` and send the statements again; what this one had not committed is gone."
             }
+            Self::TimeLimit => {
+                "What this one had not committed is gone, and the same work in one transaction would reach the limit again. Send it in smaller transactions, or let the operator raise `transaction_timeout_seconds`."
+            }
+            Self::Committed => {
+                "Its changes are saved, so send none of them again. Open a new handle with `begin` only for further changes."
+            }
+            Self::OutcomeUnknown => {
+                "Its changes may be saved or not. Ask for the state of the transaction or read the rows, and send only what is missing."
+            }
+            Self::UnknownHandle => {
+                "It ended long ago, belongs to a server that was restarted, or was never opened here, so its changes may be saved or not. Read the rows before you send anything again."
+            }
             Self::StillOpen => {
-                "Pass this handle as `transaction`, or end it with pg_transaction `commit` or `rollback`, then send the call again."
+                "End it with pg_transaction `commit` or `rollback`, or pass it as `transaction` where the tool takes that argument, then send the call again."
             }
             Self::OfAnother => "Only the caller who opened it can use it. Open one of your own.",
             Self::NoSavepoint => {
                 "The transaction itself is fine. pg_transaction `status` lists its savepoints."
             }
-            Self::CursorGone => "Run the query again; it starts from the first page.",
+            Self::ChangeLost => {
+                "The change that was running was rolled back. Read what is there, then send the same call again."
+            }
+            Self::CursorGone => {
+                "Run the query again; it starts from the first page. A paged read also ends at `transaction_timeout_seconds`, so read a long one by its key, as in `WHERE id > LAST ORDER BY id`, or in larger pages with `row_cap`."
+            }
             Self::CursorsOpen => {
                 "Read the open cursors to the end, close them, or wait until they expire, then send the call again."
             }
@@ -179,7 +207,7 @@ impl HandleTrouble {
                 "A change that this server runs for another call ends on its own. Send the call again in a moment."
             }
             Self::InUse => {
-                "Let the call, transaction, or cursor that works there finish, then send the call again."
+                "Let the call, transaction, or cursor that works there finish, then send the call again. An advisory lock stays until its caller releases it."
             }
         }
     }
@@ -404,8 +432,28 @@ pub enum Error {
     )]
     RunOnceAnswered { started_at: String },
 
+    #[error(
+        "the first call with this run_once_key, started at {started_at}, failed after a part of its work took effect, so nothing ran now"
+    )]
+    RunOnceStopped { started_at: String },
+
     #[error("the policy of this server refused the call: {reason}")]
     PolicyRefused { reason: String },
+
+    #[error("the policy of this server refused the call: {reason}")]
+    BudgetSpent { reason: String, wait_seconds: u64 },
+
+    #[error(
+        "the operator of this server requires an approval for `{subject}`, and `{tool}` got none"
+    )]
+    ApprovalRequired {
+        tool: String,
+        subject: String,
+        checksum: String,
+    },
+
+    #[error("the person at the client said no to `{operation}`, so nothing ran: {reason}")]
+    ConfirmationDeclined { operation: String, reason: String },
 
     #[error("the role `{role}` lacks a privilege for this: {privilege}")]
     PrivilegeMissing {
@@ -473,8 +521,12 @@ impl Error {
             Self::StartFailed { id, .. } => *id,
             Self::UpdateCheckFailed { .. } => ErrorId::UpdateCheckFailed,
             Self::PolicyRefused { .. } => ErrorId::PolicyRefused,
+            Self::BudgetSpent { .. } => ErrorId::BudgetSpent,
+            Self::ApprovalRequired { .. } => ErrorId::ApprovalRequired,
+            Self::ConfirmationDeclined { .. } => ErrorId::ConfirmationDeclined,
             Self::RunOnceFull { .. } => ErrorId::RunOnceFull,
             Self::RunOnceAnswered { .. } => ErrorId::RunOnceAnswered,
+            Self::RunOnceStopped { .. } => ErrorId::CommitOutcomeUnknown,
             Self::PrivilegeMissing { .. } => ErrorId::PrivilegeMissing,
             Self::ObjectBusy { .. } => ErrorId::ObjectBusy,
         }
@@ -505,6 +557,7 @@ impl Error {
             | Self::ExtensionOutdated { .. }
             | Self::CommitOutcomeUnknown { .. }
             | Self::RunOnceAnswered { .. }
+            | Self::RunOnceStopped { .. }
             | Self::ObjectBusy { .. }
             | Self::StartFailed { .. }
             | Self::ServerNotReady { .. } => ExitClass::Runtime,
@@ -517,7 +570,10 @@ impl Error {
             | Self::ScopeInsufficient { .. }
             | Self::AuditDegraded { .. }
             | Self::PrivilegeMissing { .. }
-            | Self::PolicyRefused { .. } => ExitClass::Refused,
+            | Self::PolicyRefused { .. }
+            | Self::BudgetSpent { .. }
+            | Self::ApprovalRequired { .. }
+            | Self::ConfirmationDeclined { .. } => ExitClass::Refused,
             Self::ConnectFailed { .. }
             | Self::DatabaseNotCreated { .. }
             | Self::TlsFailed { .. }
@@ -572,6 +628,7 @@ impl Error {
             | Self::StartFailed { .. }
             | Self::RunOnceFull { .. }
             | Self::RunOnceAnswered { .. }
+            | Self::RunOnceStopped { .. }
             | Self::PrivilegeMissing { .. }
             | Self::ObjectBusy { .. }
             | Self::CallCancelled => self.remedy_runtime(),
@@ -579,7 +636,10 @@ impl Error {
             Self::ConfirmationRequired { .. }
             | Self::ScopeInsufficient { .. }
             | Self::UpdateCheckFailed { .. }
-            | Self::PolicyRefused { .. } => self.remedy_policy(),
+            | Self::PolicyRefused { .. }
+            | Self::BudgetSpent { .. }
+            | Self::ApprovalRequired { .. }
+            | Self::ConfirmationDeclined { .. } => self.remedy_policy(),
         }
     }
 
@@ -653,12 +713,23 @@ impl Error {
                 "Correct the file at the place named above, or write {\"callers\": {}} into it, which sets no limit for anybody.".to_owned()
             }
             Self::ConfigMalformed { .. } => {
-                "Fix the line named above; `ownpg config init` writes a fresh example.".to_owned()
+                "Fix the line named above; `ownpg config init --dry-run` prints a fresh example."
+                    .to_owned()
             }
             Self::ConfigFormat { .. } => {
                 "Upgrade OwnPG to a version that reads this format.".to_owned()
             }
             Self::ConfigInvalid { setting, .. } => config_invalid_remedy(setting),
+            Self::ConfigUnwritable { source, .. }
+                if source.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                "Look at the file that is there first. `--force` writes a new one and keeps the old one beside it.".to_owned()
+            }
+            Self::ConfigUnwritable { source, .. }
+                if source.kind() == std::io::ErrorKind::ResourceBusy =>
+            {
+                "Another command or a person is changing this file. Try again when that has ended.".to_owned()
+            }
             Self::ConfigUnwritable { .. } => {
                 "Check that the directory exists, that you can write to it, and that its disk has free space.".to_owned()
             }
@@ -676,7 +747,7 @@ impl Error {
     fn remedy_connection(&self) -> String {
         match self {
             Self::DatabaseMissing => {
-                "Pass `--database <name>`, set OWNPG_DATABASE or PGDATABASE, or name it in the profile."
+                "Pass `--database <name>`, or set OWNPG_DATABASE or PGDATABASE. A database that stands in a profile counts only when `--profile <name>` or OWNPG_PROFILE chooses that profile."
                     .to_owned()
             }
             Self::DsnInvalid { .. } => {
@@ -691,6 +762,12 @@ impl Error {
                 if crate::connect::names_no_database(self) {
                     "The server answers, but this database does not exist. Start with `--database postgres` and create it with pg_database, or name one that exists."
                         .to_owned()
+                } else if let Some(remedy) =
+                    crate::connect::refusal_state(self).and_then(connection_remedy)
+                {
+                    remedy.to_owned()
+                } else if crate::connect::is_about_a_certificate(self) {
+                    CERTIFICATE_REMEDY.to_owned()
                 } else if tried_addresses.is_empty() {
                     "Run `ownpg doctor` to see what was tried.".to_owned()
                 } else {
@@ -701,15 +778,14 @@ impl Error {
                 }
             }
             Self::TlsFailed { .. } => {
-                "Check `sslmode` and `sslrootcert`; `verify-full` needs a certificate whose name matches the host."
-                    .to_owned()
+                CERTIFICATE_REMEDY.to_owned()
             }
             Self::RoleRefused { .. } => {
                 "Connect as a role without that attribute, or set `strict_role = false` for a local database."
                     .to_owned()
             }
             Self::SshFailed { .. } => {
-                "Check the host, the user, the key or agent, and that `ssh <user>@<host>` works from this machine."
+                "Take the step that the message names. When it names none, check the host, the user, the key or agent, and that `ssh <user>@<host>` works from this machine."
                     .to_owned()
             }
             Self::SshHostKeyUnknown { .. } => {
@@ -726,7 +802,7 @@ impl Error {
     fn remedy_audit(&self) -> String {
         match self {
             Self::AuditTampered { .. } => {
-                "Treat every line from the named one onward as unverified; a rotated or edited file breaks the chain there."
+                "Treat every line from the named one onward as unverified, because a line was edited, removed, or cut off there."
                     .to_owned()
             }
             Self::AuditUnwritable { .. } => {
@@ -750,13 +826,13 @@ impl Error {
                 sql_remedy(sqlstate.as_deref(), message).to_owned()
             }
             Self::ExtensionMissing { name } => {
-                format!("Run `CREATE EXTENSION {name}` as a role that may install extensions.")
+                format!("Install it with pg_extension, operation create and name `{name}`, or let an administrator run `CREATE EXTENSION {name}`.")
             }
             Self::ExtensionOutdated { name, .. } => {
-                format!("Run `ALTER EXTENSION {name} UPDATE` as a role that may alter extensions.")
+                format!("Update it with pg_extension, operation update and name `{name}`, or let an administrator run `ALTER EXTENSION {name} UPDATE`.")
             }
-            Self::CommitOutcomeUnknown { .. } => {
-                "Read the affected rows before you retry, or the cluster state after a cluster action: the change may have taken effect, and running it again could apply it twice.".to_owned()
+            Self::CommitOutcomeUnknown { .. } | Self::RunOnceStopped { .. } => {
+                "Read the affected rows before you retry, or the cluster state after a cluster action: the change may have taken effect, and running it again could apply it twice. When it is missing, send it again with a new `run_once_key`, because the old key stays held.".to_owned()
             }
             Self::ServerNotReady { .. } => {
                 "Start `ownpg serve --http`, or point --bind or OWNPG_BIND at the address it listens on; a 503 answer names the part that is not ready.".to_owned()
@@ -781,6 +857,9 @@ impl Error {
 
     fn remedy_host(&self) -> String {
         match self {
+            Self::HostBinaryMissing { name } if name == "tar" || name == "gzip" => {
+                format!("Install `{name}` on the machine that runs OwnPG, and see that it is on the PATH of the server.")
+            }
             Self::HostBinaryMissing { name } => {
                 let instead = match name.as_str() {
                     "pg_dump" => {
@@ -801,7 +880,14 @@ impl Error {
             Self::SubprocessFailed { status, .. } if names_an_older_program(status) => {
                 "The PostgreSQL programs that ran are older than the server or the file. Install the client programs of the newer major version, and name their folder in `pg_bindir`. pg_doctor lists the programs with their versions.".to_owned()
             }
-            Self::SubprocessFailed { .. } => "Read the program's own message above.".to_owned(),
+            Self::SubprocessFailed { program, status }
+                if matches!(program.as_str(), "transfer" | "pg_upgrade")
+                    && !status.contains(PROGRAM_TIMED_OUT)
+                    && !status.contains("No space left on device") =>
+            {
+                "Remove the reason that the message names, then follow the steps it gives.".to_owned()
+            }
+            Self::SubprocessFailed { status, .. } => program_remedy(status).to_owned(),
             _ => String::new(),
         }
     }
@@ -823,11 +909,22 @@ impl Error {
             }
             Self::ScopeInsufficient { scope } => {
                 format!(
-                    "Ask the identity provider for a token that carries the `{scope}` scope, or use a bearer token bound to a mode that allows this tool."
+                    "Ask the operator of this server for a token that carries the `{scope}` scope. The same token is refused each time, so do not repeat the call with it."
                 )
             }
+            Self::BudgetSpent { wait_seconds, .. } => {
+                format!("Wait {wait_seconds} seconds, then send the same call again.")
+            }
+            Self::ApprovalRequired { subject, .. } => {
+                format!(
+                    "Request one with pg_approval, operation request and subject `{subject}`. Another caller than the one who asks has to approve it. Then send this call again with the id as `approval_id`."
+                )
+            }
+            Self::ConfirmationDeclined { .. } => {
+                "Do not send it again in another form. Ask the person what they want in its place.".to_owned()
+            }
             Self::UpdateCheckFailed { .. } => {
-                "Check the network and the release page, then run `ownpg update` again.".to_owned()
+                "Take the step that the message names. When it names none, check the network, then run `ownpg update` again. The releases are at https://github.com/devops-infinity/ownpg-releases/releases.".to_owned()
             }
             Self::PolicyRefused { .. } => {
                 "Ask the operator of this server to allow it, or make a call the policy allows."
@@ -843,12 +940,52 @@ pub const CALLERS_FILE: &str = "callers.json";
 pub const END_THE_SESSIONS: &str =
     "End these sessions with pg_backend, or wait until they are gone, then send the call again.";
 
+pub const CONNECTION_ENDED: &str = "the connection to PostgreSQL ended while the statement ran";
+
+const CERTIFICATE_REMEDY: &str = "Check `sslmode` and `sslrootcert`; `verify-full` needs a certificate whose name matches the host. A server that already runs keeps the settings of its start, so reconnect it (/mcp in Claude Code) or restart `ownpg serve --http` after a change.";
+
+fn connection_remedy(sqlstate: &str) -> Option<&'static str> {
+    Some(match sqlstate {
+        "28P01" | "28000" => {
+            "PostgreSQL refused the sign-in. Correct the role, the password, or the pg_hba.conf of the server. An OwnPG server that already runs keeps the settings of its start, so reconnect it (/mcp in Claude Code) or restart `ownpg serve --http` after a change."
+        }
+        "53300" => {
+            "PostgreSQL runs and has no free connection left for this role or for the whole server. End an open transaction or cursor, or send the call again later; the operator can raise `max_connections` or the CONNECTION LIMIT of the role."
+        }
+        "57P03" => {
+            "PostgreSQL is starting, stopping, or recovering. Send the same call again in a moment."
+        }
+        "57P01" | "57P02" | "57P05" | "25P03" | "25P04" => {
+            "The server ended this connection, and what was not committed on it is gone. The next call connects anew, so send the work again."
+        }
+        _ => return None,
+    })
+}
+
 pub const MESSAGE_WITHHELD: &str = "the server's message is withheld";
 
 fn names_an_older_program(status: &str) -> bool {
     status.contains("server version: ")
         || status.contains("incompatible server version")
         || status.contains("unsupported version (")
+}
+
+pub const PROGRAM_TIMED_OUT: &str = "it was stopped at the time limit of the call";
+
+fn program_remedy(status: &str) -> &'static str {
+    if status.contains(PROGRAM_TIMED_OUT) {
+        "Send the call again with a larger `timeout_seconds`."
+    } else if status.contains("No space left on device") {
+        "Free space on the disk that is full, then send the call again."
+    } else if status.contains("role \"") && status.contains("does not exist") {
+        "The file names a role that this server does not have. Make it with pg_role, or restore with `no_owner: true`."
+    } else if status.contains("schema \"") && status.contains("does not exist") {
+        "Make the schema with pg_schema first, or restore into a new database."
+    } else if status.contains("already exists") {
+        "The target holds objects of the same name. Restore into a new database with `new_database`, or replace them with `clean: true`, which gives up what was written to them since."
+    } else {
+        "Read the program's own message above."
+    }
 }
 
 fn sql_remedy(sqlstate: Option<&str>, message: &str) -> &'static str {
@@ -877,6 +1014,9 @@ fn sql_remedy(sqlstate: Option<&str>, message: &str) -> &'static str {
         Some("42704") if message.starts_with("role ") => {
             "Read the role names in pg_roles, or make the role with pg_role, then send the call again."
         }
+        Some("42704") if message.starts_with("user mapping ") => {
+            "This role has no login for the foreign server. Make one with pg_user_mapping, operation create."
+        }
         Some("42704") if message.starts_with("extension ") => {
             "pg_extension list_available shows what this server can install."
         }
@@ -903,18 +1043,27 @@ fn sql_remedy(sqlstate: Option<&str>, message: &str) -> &'static str {
             "Somebody cancelled the statement, here or with pg_backend. Send the call again when the work is still wanted."
         }
         Some("57014") => {
-            "The statement ran out of time. Narrow it, look at its plan with pg_explain, or use a tool that takes `timeout_seconds`."
+            "The statement ran out of time. Send a larger `timeout_seconds` where the tool takes it, narrow the statement, or look at its plan with pg_explain."
         }
         Some("25P02") => {
             "An earlier statement in this transaction failed. Roll back with pg_transaction, to a savepoint or as a whole."
         }
-        _ => "Read the PostgreSQL message above; the SQLSTATE code names the failure class.",
+        Some("25006") => {
+            "PostgreSQL itself refuses changes here: this server is a standby, or `default_transaction_read_only` is on for the role or the database. The access mode of OwnPG is not the reason. Connect to the primary, or have the setting turned off; pg_topology shows which server this is."
+        }
+        None if message == CONNECTION_ENDED => {
+            "What was not committed on it is gone. The next call connects anew; read the rows before you send a change again."
+        }
+        Some(state) => connection_remedy(state).unwrap_or(
+            "Read the PostgreSQL message above; the SQLSTATE code names the failure class.",
+        ),
+        None => "Read the PostgreSQL message above.",
     }
 }
 
 fn argument_remedy(argument: &str) -> String {
     if argument == crate::tools::run_once::ARGUMENT {
-        return "Wait for the first call to finish, or send a new key of 8 to 128 characters for a different call.".to_owned();
+        return "Do what the message says: wait for the first call to finish, leave the key out for a tool that only reads, or send a new key of 8 to 128 characters for a different call.".to_owned();
     }
     "Check the tool's input schema for the accepted shape.".to_owned()
 }
@@ -968,12 +1117,32 @@ fn config_invalid_remedy(setting: &str) -> String {
             "OWNPG_SSH_TRUST_NEW_HOST",
             "ssh.trust_new_host",
         ),
-        "bind" => ("--bind", "OWNPG_BIND", "bind"),
-        "auth" => ("--auth", "OWNPG_AUTH", "auth"),
-        "profile" => ("--profile", "OWNPG_PROFILE", "profile"),
-        "config" => ("--config", "OWNPG_CONFIG", "config"),
+        "bind" | "auth" => {
+            return format!(
+                "Set it with `--{setting}` or `OWNPG_{}`, or the `{setting}` key in the `http` table of the profile.",
+                setting.to_ascii_uppercase()
+            );
+        }
+        "profile" | "config" => {
+            return format!(
+                "Set it with `--{setting}` or `OWNPG_{}`.",
+                setting.to_ascii_uppercase()
+            );
+        }
+        "hostaddr" => {
+            return "Set PGHOSTADDR, or the `hostaddr` key of the profile.".to_owned();
+        }
+        "service" => {
+            return "Correct the name in the `service` key of the profile or in PGSERVICE, or add the section to the service file; PGSERVICEFILE names another file.".to_owned();
+        }
+        "keychain" | "password_keychain" | "ssh.passphrase_keychain" => {
+            return "This machine has no keychain that can be reached now. Unlock it, or name the password in another way: OWNPG_PASSWORD, `password_env` in the profile, or a `.pgpass` file. `ownpg config unset-password PROFILE` takes the setting out of the profile.".to_owned();
+        }
+        "ssh tunnel" => {
+            return "Host programs such as pg_dump cannot use the SSH tunnel of OwnPG. Give OwnPG an address that it reaches directly, or run the program on the far host.".to_owned();
+        }
         "masking" => {
-            return "pg_masking_rules_set writes the rules anew, over the damaged file; or fix the JSON file named in the message by hand.".to_owned();
+            return "The operator corrects the JSON file named in the message. Where pg_masking_rules_set is loaded, it writes the rules anew over the damaged file.".to_owned();
         }
         "http.tokens_file" => {
             return "Write a file with one token per line, each as `TOKEN GRANT NAME`, for example a line that ends in `read-write agent`, and name it in OWNPG_BEARER_TOKENS_FILE or in the `tokens_file` key under `http` in the profile file.".to_owned();
@@ -1166,6 +1335,19 @@ mod tests {
             Error::UpdateCheckFailed {
                 detail: "the request timed out".to_owned(),
             },
+            Error::BudgetSpent {
+                reason: "ana has used its 60 calls for this minute".to_owned(),
+                wait_seconds: 12,
+            },
+            Error::ApprovalRequired {
+                tool: "pg_migration_apply".to_owned(),
+                subject: "0001".to_owned(),
+                checksum: "abc".to_owned(),
+            },
+            Error::ConfirmationDeclined {
+                operation: "pg_table".to_owned(),
+                reason: "it drops a table".to_owned(),
+            },
             Error::PolicyRefused {
                 reason: "the caller policy does not allow this tool".to_owned(),
             },
@@ -1327,7 +1509,10 @@ mod tests {
                 | ErrorId::ScopeInsufficient
                 | ErrorId::AuditDegraded
                 | ErrorId::PrivilegeMissing
-                | ErrorId::PolicyRefused => ExitClass::Refused,
+                | ErrorId::PolicyRefused
+                | ErrorId::BudgetSpent
+                | ErrorId::ApprovalRequired
+                | ErrorId::ConfirmationDeclined => ExitClass::Refused,
                 ErrorId::ConnectFailed
                 | ErrorId::DatabaseNotCreated
                 | ErrorId::TlsFailed
@@ -1494,7 +1679,16 @@ mod tests {
             detail: "not usable".to_owned(),
         };
         assert!(invalid("row_cap").remedy().contains("input schema"));
-        assert!(invalid("run_once_key").remedy().contains("Wait"));
+        assert!(
+            invalid("run_once_key")
+                .remedy()
+                .contains("wait for the first call")
+        );
+        let stopped = Error::RunOnceStopped {
+            started_at: "2026-12-22T00:00:00Z".to_owned(),
+        };
+        assert_eq!(stopped.id(), ErrorId::CommitOutcomeUnknown);
+        assert!(stopped.remedy().contains("new `run_once_key`"));
     }
 
     #[test]

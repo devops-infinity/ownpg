@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use self::toml_edit_in_place::OldDefault;
+pub(super) use self::toml_edit_in_place::set_keys;
 use super::AppPaths;
 use super::profile::{
     create_private_directory, lock_profiles, open_private, read_capped_handle, sync_directory,
@@ -165,7 +166,8 @@ fn is_ours_to_write(metadata: &Metadata, _state_dir: &Path) -> bool {
     !metadata.permissions().readonly()
 }
 
-fn keep_old_file(file: &Path, text: &str, now: u64) -> Option<String> {
+pub(super) fn keep_old_file(file: &Path, text: impl AsRef<[u8]>, now: u64) -> Option<String> {
+    let text = text.as_ref();
     let stem = file.file_stem()?.to_string_lossy();
     let extension = file
         .extension()
@@ -182,11 +184,11 @@ fn keep_old_file(file: &Path, text: &str, now: u64) -> Option<String> {
         };
         let name = format!("{stem}.{day}{number}{extension}");
         let kept = file.with_file_name(&name);
-        if super::profile::create_private(&kept, text.as_bytes()).is_ok() {
+        if super::profile::create_private(&kept, text).is_ok() {
             return Some(name);
         }
         match std::fs::read(&kept) {
-            Ok(bytes) if bytes == text.as_bytes() => return Some(name),
+            Ok(bytes) if bytes == text => return Some(name),
             Ok(_) => {}
             Err(_) => return None,
         }
@@ -194,7 +196,12 @@ fn keep_old_file(file: &Path, text: &str, now: u64) -> Option<String> {
     None
 }
 
-fn replace(file: &Path, text: &str, like: &Metadata, before: &str) -> std::io::Result<()> {
+pub(super) fn replace(
+    file: &Path,
+    text: &str,
+    like: &Metadata,
+    before: &str,
+) -> std::io::Result<()> {
     let folder = file.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     super::profile::sweep_stale_temporaries(folder, NEW_FILE_PREFIX);
     let mut fresh = tempfile::Builder::new()

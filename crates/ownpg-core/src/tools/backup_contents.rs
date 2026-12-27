@@ -144,6 +144,68 @@ pub(crate) fn write(backup: &Path, contents: &Contents) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Rehearsed {
+    pub(crate) is_restored: bool,
+    pub(crate) at_seconds: u64,
+    file_changed_at_seconds: u64,
+}
+
+const REHEARSAL_KEY: &str = "rehearsal";
+
+fn changed_at_seconds(backup: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(backup)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_secs())
+}
+
+fn described_fields(backup: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let bytes = std::fs::read(description_path(backup)?).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn put_rehearsal(backup: &Path, rehearsed: &Rehearsed) -> Result<()> {
+    let Some(path) = description_path(backup) else {
+        return Ok(());
+    };
+    let mut fields = described_fields(backup).unwrap_or_default();
+    fields.insert(REHEARSAL_KEY.to_owned(), serde_json::json!(rehearsed));
+    write_private_json(&path, &fields, "description of a backup")
+}
+
+pub(crate) fn note_rehearsal(backup: &Path, is_restored: bool, at_seconds: u64) -> Result<()> {
+    let Some(file_changed_at_seconds) = changed_at_seconds(backup) else {
+        return Ok(());
+    };
+    put_rehearsal(
+        backup,
+        &Rehearsed {
+            is_restored,
+            at_seconds,
+            file_changed_at_seconds,
+        },
+    )
+}
+
+pub(crate) fn rehearsal_of(backup: &Path) -> Option<Rehearsed> {
+    let noted = described_fields(backup)?.remove(REHEARSAL_KEY)?;
+    let rehearsed: Rehearsed = serde_json::from_value(noted).ok()?;
+    (changed_at_seconds(backup) == Some(rehearsed.file_changed_at_seconds)).then_some(rehearsed)
+}
+
+pub(crate) fn describe_again(backup: &Path, contents: &Contents) -> Result<()> {
+    let rehearsed = rehearsal_of(backup);
+    write(backup, contents)?;
+    match rehearsed {
+        Some(rehearsed) => put_rehearsal(backup, &rehearsed),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn remove(backup: &Path) {
     if let Some(path) = description_path(backup) {
         let _ = std::fs::remove_file(path);
@@ -400,6 +462,31 @@ mod tests {
         let old = r#"{"server": "s", "database": "shop", "schema": null, "table_count": 8, "has_missed_tables": false, "is_part": false}"#;
         let contents: Contents = serde_json::from_str(old).unwrap();
         assert_eq!(contents.table_count, None);
+    }
+
+    #[test]
+    fn a_rehearsal_is_kept_beside_its_backup_until_the_file_changes() {
+        let folder = tempfile::tempdir().unwrap();
+        let backup = folder.path().join("a.dump");
+        std::fs::write(&backup, "PGDMP").unwrap();
+        note_rehearsal(&backup, true, 1_790_000_000).unwrap();
+        assert_eq!(read(&backup), None, "a proof alone describes nothing");
+        let proof = rehearsal_of(&backup).unwrap();
+        assert!(proof.is_restored);
+        assert_eq!(proof.at_seconds, 1_790_000_000);
+        let described = kept("a.dump", "shop", None, Some(2)).contents;
+        describe_again(&backup, &described).unwrap();
+        assert_eq!(read(&backup), Some(described.clone()));
+        assert_eq!(rehearsal_of(&backup), Some(proof));
+        std::fs::File::options()
+            .append(true)
+            .open(&backup)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3_600))
+            .unwrap();
+        assert_eq!(rehearsal_of(&backup), None, "another file of the same name");
+        write(&backup, &described).unwrap();
+        assert_eq!(rehearsal_of(&backup), None);
     }
 
     #[test]

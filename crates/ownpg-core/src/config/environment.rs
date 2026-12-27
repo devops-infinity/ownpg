@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use secrecy::zeroize::Zeroizing;
+
 pub const REMOVED_REQUEST_LIMIT_VARIABLE: &str = "OWNPG_RATE_LIMIT_PER_MINUTE";
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Environment {
-    vars: BTreeMap<String, String>,
+    vars: BTreeMap<String, Zeroizing<String>>,
     home: Option<PathBuf>,
     os_user: Option<String>,
     unreadable_variables: Vec<String>,
@@ -32,7 +34,7 @@ impl std::fmt::Debug for Environment {
             {
                 vars.entry(name, &"<redacted>");
             } else {
-                vars.entry(name, env_value);
+                vars.entry(name, &crate::secrets::text_without_secrets(env_value));
             }
         }
         vars.finish()?;
@@ -51,7 +53,10 @@ impl Environment {
         os_user: Option<String>,
     ) -> Self {
         Self {
-            vars,
+            vars: vars
+                .into_iter()
+                .map(|(name, env_value)| (name, Zeroizing::new(env_value)))
+                .collect(),
             home,
             os_user,
             unreadable_variables: Vec::new(),
@@ -73,7 +78,7 @@ impl Environment {
     pub fn var(&self, name: &str) -> Option<&str> {
         self.vars
             .get(name)
-            .map(String::as_str)
+            .map(|env_value| env_value.as_str())
             .filter(|env_value| !env_value.trim().is_empty())
     }
 
@@ -114,7 +119,8 @@ impl Environment {
 
     #[must_use]
     pub fn with_var(mut self, name: &str, env_value: &str) -> Self {
-        self.vars.insert(name.to_owned(), env_value.to_owned());
+        self.vars
+            .insert(name.to_owned(), Zeroizing::new(env_value.to_owned()));
         self
     }
 
@@ -151,11 +157,16 @@ mod tests {
             .with_var("PGPASSWORD", "hunter2")
             .with_var("OWNPG_BEARER_TOKENS", "abc")
             .with_var("OWNPG_DSN", "postgresql://app:inline-secret@db.example/app")
+            .with_var(
+                "OWNPG_PATRONI_URL",
+                "http://admin:patroni-pw@db.example:8008",
+            )
             .with_var("PGHOST", "db.example");
         let rendered = format!("{env:?}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
         assert!(!rendered.contains("abc"), "{rendered}");
         assert!(!rendered.contains("inline-secret"), "{rendered}");
+        assert!(!rendered.contains("patroni-pw"), "{rendered}");
         assert!(rendered.contains("db.example"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
     }

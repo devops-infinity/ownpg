@@ -2,6 +2,7 @@ use std::io::Write;
 
 use clap_mangen::Man;
 use clap_mangen::roff::{Roff, bold, roman};
+use ownpg_core::config::key_table::{KeyFact, key_tables};
 
 use crate::guide::HELP_PAGES;
 use crate::ui::Page;
@@ -162,8 +163,8 @@ pub(crate) const ENVIRONMENT: &[(&str, &str)] = &[
     ),
     ("RUST_BACKTRACE", "whether a Rust panic prints a backtrace"),
     (
-        "NO_COLOR, CLICOLOR_FORCE, TERM",
-        "color: --color wins, then a NO_COLOR that is not empty turns it off, then a CLICOLOR_FORCE that is neither empty nor 0 turns it on, then a terminal gets color unless TERM is dumb",
+        "NO_COLOR, CLICOLOR_FORCE, CLICOLOR, TERM",
+        "color: --color wins, then a NO_COLOR that is not empty turns it off, then a CLICOLOR_FORCE that is neither empty nor 0 turns it on, then CLICOLOR=0 turns it off, then a terminal gets color unless TERM is dumb or, outside Windows, not set",
     ),
     (
         "COLUMNS",
@@ -187,7 +188,7 @@ pub(crate) fn render(
     path: &str,
     writer: &mut dyn Write,
 ) -> std::io::Result<()> {
-    let page = Man::new(command.clone());
+    let page = Man::new(command.clone()).source(format!("ownpg {}", ownpg_core::VERSION));
     page.render_title(writer)?;
     page.render_name_section(writer)?;
     page.render_synopsis_section(writer)?;
@@ -255,14 +256,31 @@ fn render_profile_file(writer: &mut dyn Write) -> std::io::Result<()> {
     let mut roff = Roff::default();
     roff.control("SH", ["PROFILE FILE"]);
     roff.text([roman(
-        "A TOML file at the path `ownpg config path` prints; `ownpg config init` writes a starter. Every key is optional. Each key under profiles.<name> maps to the flag and variable of the same name in ENVIRONMENT; the ssh and http tables hold the bastion route and the HTTP listener.",
+        "A TOML file at the path `ownpg config path` prints; `ownpg config init` writes a starter. Every key is optional, except host in the ssh table. A relative path counts from the folder of this file. A key without a flag or a variable can be set only here.",
     )]);
-    for table in ownpg_core::config::profile::key_reference() {
-        roff.control("TP", []);
-        roff.text([bold(format!("[{}]", table.table))]);
-        roff.text([roman(table.keys.join(", "))]);
+    for (table, facts) in key_tables() {
+        roff.control("SS", [format!("[{table}]").as_str()]);
+        for fact in facts {
+            roff.control("TP", []);
+            roff.text([bold(fact.key)]);
+            roff.text([roman(described(fact))]);
+        }
     }
     roff.to_writer(writer)
+}
+
+fn described(fact: &KeyFact) -> String {
+    let mut text = format!("{} Type: {}.", fact.meaning, fact.kind);
+    for (label, value) in [
+        ("Default", fact.default),
+        ("Flag", fact.flag),
+        ("Variable", fact.variable),
+    ] {
+        if !value.is_empty() {
+            text.push_str(&format!(" {label}: {value}."));
+        }
+    }
+    text
 }
 
 fn render_bug_reporting(writer: &mut dyn Write) -> std::io::Result<()> {
@@ -306,6 +324,65 @@ mod tests {
         assert!(text.contains("CLICOLOR_FORCE"));
         assert!(text.contains(".SH EXAMPLES"));
         assert!(!text.contains("writer"));
+    }
+
+    #[test]
+    fn a_nested_page_names_the_command_as_it_is_typed_and_its_global_options() {
+        let mut root = crate::cli::command(None);
+        root.build();
+        let show = root
+            .find_subcommand("config")
+            .and_then(|config| config.find_subcommand("show"))
+            .unwrap();
+        let mut rendered = Vec::new();
+        render(show, "config show", &mut rendered).unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(text.contains(".TH ownpg-config-show"), "{text}");
+        assert!(text.contains("ownpg config show"), "{text}");
+        for option in ["config", "color", "no\\-input", "log\\-file"] {
+            assert!(
+                text.contains(&format!("\\-\\-{option}")),
+                "{option}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_flag_in_the_key_table_is_an_option_and_agrees_with_the_help() {
+        fn collect(command: &clap::Command, found: &mut Vec<String>) {
+            found.extend(
+                command
+                    .get_arguments()
+                    .filter_map(|option| option.get_long().map(|long| format!("--{long}"))),
+            );
+            for subcommand in command.get_subcommands() {
+                collect(subcommand, found);
+            }
+        }
+        let mut options = Vec::new();
+        collect(&crate::cli::command(None), &mut options);
+        for fact in key_tables().iter().flat_map(|(_, facts)| facts.iter()) {
+            if fact.flag.is_empty() {
+                continue;
+            }
+            assert!(options.iter().any(|option| option == fact.flag), "{fact:?}");
+            let in_the_help = crate::guide::VARIABLES
+                .iter()
+                .find(|(long, _)| fact.flag == format!("--{long}"))
+                .map(|(_, variable)| variable.trim_end_matches("=false"));
+            assert_eq!(in_the_help, Some(fact.variable), "{fact:?}");
+        }
+    }
+
+    #[test]
+    fn the_profile_section_gives_each_key_with_its_own_variable() {
+        let mut rendered = Vec::new();
+        render_profile_file(&mut rendered).unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        for part in ["OWNPG_AUDIT_KEEP_FILES", "52428800", "[USER@]HOST[:PORT]"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("of the same name"), "{text}");
     }
 
     #[test]

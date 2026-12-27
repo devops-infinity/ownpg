@@ -28,12 +28,50 @@ pub fn suggestions(
         may_call,
     };
     match error {
+        Error::BudgetSpent { wait_seconds, .. } => {
+            offers.same_call_after(*wait_seconds, "the budget of this caller was spent")
+        }
+        Error::ApprovalRequired {
+            subject, checksum, ..
+        } => {
+            let mut request = json!({ "operation": "request", "subject": subject });
+            if !checksum.is_empty()
+                && let Some(fields) = request.as_object_mut()
+            {
+                fields.insert("checksum".to_owned(), json!(checksum));
+            }
+            offers.offer(
+                "pg_approval",
+                request,
+                "asks for the approval; another caller has to decide it",
+            )
+        }
+        Error::ExtensionMissing { name } => offers.offer(
+            "pg_extension",
+            json!({ "operation": "create", "name": name }),
+            "installs the extension that this tool needs",
+        ),
+        Error::ExtensionOutdated { name, .. } => offers.offer(
+            "pg_extension",
+            json!({ "operation": "update", "name": name }),
+            "updates the extension to the version this tool needs",
+        ),
         Error::ServerNotReady { .. } | Error::PoolExhausted { .. } => {
             offers.same_call_later("the server was busy or not ready")
         }
+        Error::ConnectFailed { .. }
+            if matches!(
+                crate::connect::refusal_state(error),
+                Some("53300" | "57P03")
+            ) =>
+        {
+            offers.same_call_later("the server had no room for the connection yet")
+        }
         Error::HandleState {
-            handle, trouble, ..
-        } => offers.after_a_handle(handle, *trouble),
+            handle,
+            state,
+            trouble,
+        } => offers.after_a_handle(handle, state, *trouble),
         Error::SqlFailed {
             sqlstate: Some(state),
             message,
@@ -102,6 +140,10 @@ impl Offers<'_> {
     }
 
     fn same_call_later(&self, why: &str) -> Vec<Value> {
+        self.same_call_after(RETRY_AFTER_SECS, why)
+    }
+
+    fn same_call_after(&self, wait_seconds: u64, why: &str) -> Vec<Value> {
         let (arguments, had_secrets) = crate::secrets::arguments_without_secrets(self.arguments);
         let reason = if had_secrets {
             format!("{why}; wait, add the password that is left out here, and retry this call once")
@@ -112,7 +154,7 @@ impl Offers<'_> {
         if let Some(first) = call.first_mut()
             && let Some(object) = first.as_object_mut()
         {
-            object.insert("afterSecs".to_owned(), json!(RETRY_AFTER_SECS));
+            object.insert("afterSecs".to_owned(), json!(wait_seconds));
         }
         call
     }
@@ -130,6 +172,7 @@ impl Offers<'_> {
                 json!({ "sql": "SELECT rolname FROM pg_catalog.pg_roles ORDER BY 1" }),
                 "see the roles of this server",
             ),
+            "42704" if lower.starts_with("user mapping ") => Vec::new(),
             "42704" if lower.starts_with("extension ") => self.offer(
                 "pg_extension",
                 json!({ "operation": "list_available" }),
@@ -165,6 +208,14 @@ impl Offers<'_> {
                     )
                 })
             }
+            "25006" => self.offer(
+                "pg_topology",
+                json!({}),
+                "says whether this server is a standby, and of which primary",
+            ),
+            "53300" | "57P03" => {
+                self.same_call_later("the server had no room for the connection yet")
+            }
             "25P02" => self.given("transaction").map_or_else(Vec::new, |handle| {
                 self.offer(
                     "pg_transaction",
@@ -190,7 +241,7 @@ impl Offers<'_> {
         })
     }
 
-    fn after_a_handle(&self, handle: &str, trouble: HandleTrouble) -> Vec<Value> {
+    fn after_a_handle(&self, handle: &str, state: &str, trouble: HandleTrouble) -> Vec<Value> {
         let transaction = |operation: &str, reason: &str| {
             self.offer(
                 "pg_transaction",
@@ -199,11 +250,12 @@ impl Offers<'_> {
             )
         };
         match trouble {
-            HandleTrouble::Ended | HandleTrouble::OfAnother => self.offer(
-                "pg_transaction",
-                json!({ "operation": "begin" }),
-                "this handle cannot be used; begin a transaction of your own",
-            ),
+            HandleTrouble::Ended | HandleTrouble::TimeLimit | HandleTrouble::OfAnother => self
+                .offer(
+                    "pg_transaction",
+                    json!({ "operation": "begin" }),
+                    "this handle cannot be used; begin a transaction of your own",
+                ),
             HandleTrouble::StillOpen => {
                 let mut calls = transaction("commit", "keeps what the open transaction did");
                 calls.extend(transaction("rollback", "gives up what it did"));
@@ -212,10 +264,17 @@ impl Offers<'_> {
             HandleTrouble::NoSavepoint => {
                 transaction("status", "see the savepoints of this transaction")
             }
-            HandleTrouble::ChangeRunning | HandleTrouble::InUse | HandleTrouble::AtTheLimit => {
+            HandleTrouble::ChangeLost
+            | HandleTrouble::ChangeRunning
+            | HandleTrouble::InUse
+            | HandleTrouble::AtTheLimit => {
                 self.same_call_later("the server was busy with other work")
             }
-            HandleTrouble::CursorGone | HandleTrouble::CursorsOpen => Vec::new(),
+            HandleTrouble::OutcomeUnknown => self.after_a_lost_commit(state),
+            HandleTrouble::Committed
+            | HandleTrouble::UnknownHandle
+            | HandleTrouble::CursorGone
+            | HandleTrouble::CursorsOpen => Vec::new(),
         }
     }
 }
@@ -274,6 +333,13 @@ mod tests {
         let missing = offered(HandleTrouble::NoSavepoint);
         assert_eq!(missing[0]["arguments"]["operation"], "status");
         assert!(offered(HandleTrouble::CursorGone).is_empty());
+        assert!(offered(HandleTrouble::Committed).is_empty());
+        assert!(offered(HandleTrouble::UnknownHandle).is_empty());
+        assert!(offered(HandleTrouble::OutcomeUnknown).is_empty());
+        assert_eq!(
+            offered(HandleTrouble::TimeLimit)[0]["arguments"]["operation"],
+            "begin"
+        );
     }
 
     #[test]
@@ -359,6 +425,11 @@ mod tests {
                 "pg_explain",
             ),
             ("25P02", "current transaction is aborted", "pg_transaction"),
+            (
+                "25006",
+                "cannot execute INSERT in a read-only transaction",
+                "pg_topology",
+            ),
         ] {
             let calls = offered(state, message);
             assert_eq!(calls[0]["tool"], tool, "{state} {message}");

@@ -40,7 +40,22 @@ Do this once per machine. `scripts/rehearse.sh` checks the build tools, the `dis
 - GitHub: run `gh auth login` with push access to `devops-infinity/ownpg`, `devops-infinity/ownpg-releases`, and `devops-infinity/homebrew-tap`.
 - Container registry: run `docker login ghcr.io` with a token that carries `write:packages` for this account, so the release can push the image. A host without docker skips the image step with a warning. When docker is present but the `ghcr.io` login is missing, or the push fails, set `OWNPG_SKIP_CONTAINER=1` and push the image from the host that has the login.
 - Signed tags: when `user.signingkey` is set in your git config, the release tag is signed. Without it, the tag is annotated but unsigned.
-- minisign: the release signs `sha256.sum` with the secret key at `~/.minisign/minisign.key`. The key has no password, because a release step has no terminal to ask for one. Its public key is `minisign.pub` at the repository root (key ID `E60F7CB18005C98F`), and the README prints it for users. Keep a copy of the secret key in your password manager. If it's ever lost, generate a replacement pair with `minisign -G -W -p ~/.minisign/minisign.pub -s ~/.minisign/minisign.key`, then commit the replacement `minisign.pub` and update the key in the README.
+- minisign: the release signs `sha256.sum` with the secret key at `~/.minisign/minisign.key`. The key has no password, because a release step has no terminal to ask for one. Its public key is `minisign.pub` at the repository root (key ID `E60F7CB18005C98F`), and the README prints it for users. Keep a copy of the secret key in your password manager. If it's ever lost, generate a replacement pair with `minisign -G -W -p ~/.minisign/minisign.pub -s ~/.minisign/minisign.key`, then commit the replacement `minisign.pub`, update the key in the README, and store the new secret key in the environment `release` with `gh secret set MINISIGN_KEY --env release --repo devops-infinity/ownpg < ~/.minisign/minisign.key`. The workflow checks its own signature against `minisign.pub` and stops when the two do not fit.
+- Secrets of the environment `release` of `devops-infinity/ownpg`, which only the publishing job of the workflow reads, after a person approved it: `MINISIGN_KEY` is the text of the minisign secret key, and `RELEASES_TOKEN` is a token that needs read and write access to the contents of `devops-infinity/ownpg-releases` and `devops-infinity/homebrew-tap`, and to nothing else. Renew the token before it expires. Set the environment up once, then delete the two secrets of the same name from the repository, because every workflow can read those:
+
+  ```bash
+  reviewer="$(gh api user --jq .id)"
+  gh api --method PUT repos/devops-infinity/ownpg/environments/release --input - <<JSON
+  {"reviewers": [{"type": "User", "id": $reviewer}], "prevent_self_review": false, "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
+  JSON
+  gh api --method POST repos/devops-infinity/ownpg/environments/release/deployment-branch-policies -f name=main
+  gh secret set MINISIGN_KEY --env release --repo devops-infinity/ownpg < ~/.minisign/minisign.key
+  gh secret set RELEASES_TOKEN --env release --repo devops-infinity/ownpg
+  gh secret delete MINISIGN_KEY --repo devops-infinity/ownpg
+  gh secret delete RELEASES_TOKEN --repo devops-infinity/ownpg
+  ```
+
+  `gh secret set` without a file asks for the value and shows nothing.
 - npm: `~/.npmrc` holds a granular access token for `@devops-infinity/ownpg`, with read and write access and "Bypass two-factor authentication" checked. `npm whoami` proves the token works. Running `npm login` replaces that token, and the next release then stops at the npm check, so put a bypass token back in `~/.npmrc` after any `npm login`. Renew it before it expires.
 - Test database: the gate runs live tests against `OWNPG_TEST_DSN`, a libpq connection string for a role that can create databases. For a local server, that is `host=127.0.0.1 port=5432 user=<role> dbname=postgres`, where the role can create databases. Export it before you push or release.
 
@@ -53,7 +68,7 @@ Without these settings, the macOS and Windows binaries ship unsigned. Installs t
 
 ## Cutting a release
 
-`prepare`, `rehearsal`, `cut`, and `resume` are refused until `scripts/verify.sh` has passed on the exact clean tree within the last 24 hours, so export `OWNPG_TEST_DSN` and run it after the last commit. `cut` and `resume` also need a whole `scripts/rehearse.sh` on that same commit, because they send only the files it built and tested. A new commit needs both again. `yank` and `unyank` wait for neither.
+`prepare`, `rehearsal`, `cut`, and `resume` are refused until `scripts/verify.sh` has passed on the exact clean tree within the last 24 hours, so export `OWNPG_TEST_DSN` and run it after the last commit, with `GATE_FRESH=1` so that no step is skipped. `cut` and `resume` also need a whole `scripts/rehearse.sh` on that same commit, because they send only the files it built and tested. A new commit needs both again. `yank` and `unyank` wait for neither.
 
 The four commands that reach public registries (`cut`, `resume`, `yank`, and `unyank`) run in two steps. `--dry-run` runs nothing, prints the exact command, and gives a plan id. The same command with `--approve ID` in place of `--dry-run` runs that plan once, within one hour. When the commit, a script, or a built file changed in between, the plan is refused and you make a new one.
 
@@ -78,11 +93,19 @@ For a hotfix cut from a release tag, make the branch from the tag, run `prepare`
 ```bash
 git switch main && git pull
 export OWNPG_TEST_DSN='host=127.0.0.1 port=5432 user=<role> dbname=postgres'
-scripts/verify.sh
+GATE_FRESH=1 scripts/verify.sh
 scripts/rehearse.sh
 ```
 
-`scripts/rehearse.sh` runs two steps. `end-to-end` installs the checkout into a temporary folder and tests it against the local PostgreSQL. `artifacts` builds every file the release sends into `target/distrib`: the eight archives with dist, the installers, the Homebrew formula, the npm package, the MCPB bundles, `ownpg.cdx.xml` from `cargo cyclonedx --format xml --spec-version 1.7`, `THIRD_PARTY_NOTICES`, `server.json` for the MCP Registry, and `sha256.sum`. It then unpacks the archive for this machine and runs the end-to-end test with that binary. Nothing is public yet, so a target that does not build costs only time.
+`scripts/rehearse.sh` runs two steps. `end-to-end` installs the checkout into a temporary folder and tests it against the local PostgreSQL. `artifacts` builds every file the release sends into `target/distrib`: the eight archives with dist, the installers, the Homebrew formula, the npm package, the MCPB bundles, `ownpg.cdx.xml` from `cargo cyclonedx --format xml --spec-version 1.7`, `THIRD_PARTY_NOTICES`, `server.json` for the MCP Registry, and `sha256.sum`, which lists every one of them. Where docker is installed, it builds the container image and starts it. It then unpacks the archive for this machine and runs the end-to-end test with that binary. Nothing is public yet, so a target that does not build costs only time.
+
+Then let GitHub build and start the programs on the systems that this machine does not have. Without a tag, the workflow publishes nothing and reads no secret:
+
+```bash
+gh workflow run release-platforms.yml --repo devops-infinity/ownpg --ref main
+```
+
+Wait for it to pass before you go on, because crates.io never takes a version back.
 
 ### 3. Run the release
 
@@ -105,13 +128,13 @@ It ends with `released X.Y.Z`.
 
 ### Release from Linux
 
-Linux cannot build every target. `dist` refuses the two macOS ones there, and the C code of `pg_query` builds for Windows ARM64 only on Windows. Set `OWNPG_ALLOW_PARTIAL=1` for `scripts/rehearse.sh`. Set it for both `cut` commands too, together with `OWNPG_SKIP_TAP=1` and `OWNPG_SKIP_NPM=1`, so that Homebrew and npm keep the earlier version until every file exists. Then let the workflow build all eight on their own systems, fill both GitHub releases, sign the new checksums, and push the Homebrew formula:
+Linux cannot build every target. `dist` refuses the two macOS ones there, and the C code of `pg_query` builds for Windows ARM64 only on Windows. Set `OWNPG_ALLOW_PARTIAL=1` for `scripts/rehearse.sh`. Set it for both `cut` commands too, together with `OWNPG_SKIP_TAP=1` and `OWNPG_SKIP_NPM=1`, so that Homebrew and npm keep the earlier version until every file exists; the release stops when one of the two is missing. Then let the workflow build all eight on their own systems, fill both GitHub releases, sign the new checksums, and push the Homebrew formula:
 
 ```bash
-gh workflow run release-platforms.yml --repo devops-infinity/ownpg -f version=X.Y.Z -f tag=vX.Y.Z
+gh workflow run release-platforms.yml --repo devops-infinity/ownpg -f tag=vX.Y.Z
 ```
 
-Start it right after `cut` ends. Until it is done, the installers offer files that the release does not have yet. It replaces the files of the release, so take the npm package and `server.json` from the release, not from `target/distrib`. `scripts/release.sh resume` leaves a release alone that holds a file under every name built here, so a resume after the workflow does not put the partial Linux set over the full one. The npm package names the oldest glibc its Linux binaries run on, and only the one from the release fits the binaries that users download. Check the package against the signed checksums, then publish it:
+Start it right after `cut` ends, and approve the job "Publish the release assets" when GitHub asks. Until it is done, the installers offer files that the release does not have yet. The `gnu` files built here run on glibc 2.35 and newer when `zig` and `cargo-zigbuild` are installed, and the rehearsal stops when one needs a newer glibc. The workflow starts each program it built, except the Apple Silicon one, and compares its version with the tag. When only the publishing failed, run it again with `-f publish_only=true -f run_id=ID`, where ID is the run that holds the built files. It replaces the files of the release, so take the npm package and `server.json` from the release, not from `target/distrib`. `scripts/release.sh resume` leaves a release alone that holds a file under every name built here, so a resume after the workflow does not put the partial Linux set over the full one. The npm package names the oldest glibc its Linux binaries run on, and only the one from the release fits the binaries that users download. Check the package against the signed checksums, then publish it:
 
 ```bash
 gh release download vX.Y.Z --repo devops-infinity/ownpg --dir target/registry
@@ -156,7 +179,26 @@ docker run --rm --platform linux/amd64 ghcr.io/devops-infinity/ownpg:X.Y.Z --ver
 
 Each one prints the released version. npm's public side can lag a few minutes behind the publish.
 
+Then check the files the way a user does, in an empty folder:
+
+```bash
+mkdir -p target/public-check && cd target/public-check
+gh release download vX.Y.Z --repo devops-infinity/ownpg-releases
+minisign -V -p ../../minisign.pub -m sha256.sum
+shasum -a 256 -c sha256.sum
+CARGO_HOME="$PWD/home" OWNPG_NO_MODIFY_PATH=1 sh ownpg-installer.sh
+home/bin/ownpg version
+```
+
 After a deployment, `scripts/smoke.sh -- [base-url]` probes the running server: `/healthz/live`, `/healthz/ready`, the MCP handshake and `tools/list`, the REST tool list and one call, the OpenAPI document, the capabilities, the agent skill, `/metrics`, the Prometheus counters, and, when the loaded groups allow them, `pg_topology`, `pg_backup_list`, and `pg_migration_status`. It reads `OWNPG_BEARER_TOKENS` when the server runs with `--auth bearer`, and it defaults to `http://127.0.0.1:8765`.
+
+## A security release
+
+1. Write the fix in the temporary private repository that GitHub makes for the security advisory, not on a public branch.
+2. When `main` holds unreleased work, cut a hotfix from the release tag, as step 1 says.
+3. Release it, and open the entry under "Security" in `CHANGELOG.md` with the CVE.
+4. Yank the affected versions from crates.io, and take them out of the other channels as the next section says.
+5. Publish the GitHub advisory with the fixed version, and send an advisory for `ownpg` or `ownpg-core` to [RustSec](https://github.com/RustSec/advisory-db/blob/main/CONTRIBUTING.md).
 
 ## When something goes wrong
 
@@ -170,6 +212,12 @@ After a deployment, `scripts/smoke.sh -- [base-url]` probes the running server: 
 - "npm is not logged in", or npm asks for a one-time password: the bypass token in `~/.npmrc` is missing, expired, or was replaced by `npm login`. Put a bypass token there and resume.
 - The MCP Registry answers 403 and names your personal namespace in the message: you logged in through the browser. Log in again with `MCP_GITHUB_TOKEN` set, as in step 4.
 - The MCP Registry answers 400: fix `target/distrib/server.json`, check it with `mcp-publisher validate`, and publish again.
-- A published version is broken: `scripts/release.sh yank --dry-run -- X.Y.Z` prints a plan, and the command in it yanks the version from both crates. `scripts/release.sh unyank --dry-run -- X.Y.Z` does the same to bring it back. Ship the fix as the next version.
+- A published version is broken: take it out of every channel, then ship the fix as the next version.
+  - npm: `npm deprecate '@devops-infinity/ownpg@X.Y.Z' 'use X.Y.W'`, and `npm dist-tag add @devops-infinity/ownpg@X.Y.W latest` for the earlier version.
+  - Homebrew: revert the commit of that version in `devops-infinity/homebrew-tap`.
+  - Container: `docker buildx imagetools create -t ghcr.io/devops-infinity/ownpg:latest ghcr.io/devops-infinity/ownpg:X.Y.W`.
+  - GitHub: `gh release edit vX.Y.W --latest --repo devops-infinity/ownpg-releases`, so that the installers and `ownpg update` name the earlier version.
+  - `CHANGELOG.md`: add `[YANKED]` behind the heading of the version, with the reason.
+- For crates.io, when a published version is broken: `scripts/release.sh yank --dry-run -- X.Y.Z` prints a plan, and the command in it yanks the version from both crates. `scripts/release.sh unyank --dry-run -- X.Y.Z` does the same to bring it back. Ship the fix as the next version.
 - To try the version bump and every release check without publishing anything: `scripts/release.sh rehearsal -- --patch`. It reverts the bump.
 - When a step fails, the script prints the compiler's error lines, then the last 40 lines, and moves the full logs to `target/release-logs/`. The last message names the folder.

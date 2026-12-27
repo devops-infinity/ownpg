@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ownpg_core::audit::Transport;
-use ownpg_core::config::{Settings, Sources, Warning, resolve};
+use ownpg_core::config::{Secret, Settings, Sources, Warning, resolve};
 use ownpg_core::connect::ssh::Hints;
 use ownpg_core::engine::Engine;
 use ownpg_core::identity::Principal;
@@ -51,7 +51,8 @@ fn read_settings(
     process: &ProcessContext,
 ) -> Result<(Settings, Vec<Warning>)> {
     let flag_layer = context::flag_layer(&args.connection, global, Some(args))?;
-    let lookup = context::keychain_lookup;
+    let limit = context::keychain_limit(global, process);
+    let lookup = |account: &str| context::keychain_lookup_within(account, limit);
     resolve(
         flag_layer,
         Sources {
@@ -90,16 +91,22 @@ fn serve_stdio(plan: StartPlan, report: impl FnOnce(&StartFault)) -> Result<Exit
         }
         let class =
             stdio::serve(Arc::clone(&front), tokio::io::stdin(), tokio::io::stdout()).await?;
-        if front.was_opened() {
+        if front.was_opened() || front.has_heard_a_stop_signal() {
             return Ok(Ok(class));
         }
-        match front.first_attempt().await {
-            Ok(server) => {
-                server.shutdown().await;
-                Ok(Ok(class))
+        let last_attempt = async {
+            match front.first_attempt().await {
+                Ok(server) => {
+                    server.shutdown().await;
+                    Ok(class)
+                }
+                Err(fault) => Err(fault),
             }
-            Err(fault) => Ok::<_, Error>(Err(fault)),
-        }
+        };
+        Ok::<_, Error>(tokio::select! {
+            ended = last_attempt => ended,
+            reason = stdio::shutdown_signal() => Ok(stdio::exit_for(reason)),
+        })
     });
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     match served? {
@@ -136,7 +143,16 @@ fn plan_that_answers(
 pub(crate) fn answer_with(error: Error) -> Result<ExitClass> {
     let plan = plan_that_answers(error.id(), error.to_string(), error.remedy(), None);
     let command = doctor_command(&ConnectionArgs::default(), &GlobalArgs::default(), None);
-    serve_stdio(plan, |_| report_failure(&error, command))
+    let mut has_failed = false;
+    let class = serve_stdio(plan, |_| {
+        has_failed = true;
+        report_failure(&error, command);
+    })?;
+    Ok(if has_failed {
+        error.exit_class()
+    } else {
+        class
+    })
 }
 
 pub(crate) fn answer_a_wrong_command_line(mistake: &Problem) {
@@ -175,7 +191,10 @@ fn serve_http(
     let settings = Arc::new(settings);
     let skill_problems = install_skill_on_start(process);
     let ssh_hints = context::ssh_hints(&process.env);
-    let environment_token_text = process.env.var("OWNPG_BEARER_TOKENS").map(str::to_owned);
+    let environment_token_text = process
+        .env
+        .var("OWNPG_BEARER_TOKENS")
+        .map(|text| Secret::new(text.to_owned()));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -212,7 +231,7 @@ fn serve_http(
                     http::Gatekeeper::build(
                         server,
                         &settings,
-                        environment_token_text.as_deref(),
+                        environment_token_text.as_ref().map(Secret::expose),
                         Principal::local(None),
                     )
                 })
@@ -226,7 +245,15 @@ fn serve_http(
             let listening = http::Listening::bind(settings.http.bind.value).await?;
             Ok::<_, Error>((listening, router, gatekeeper))
         };
-        let (listening, router, gatekeeper) = match start.await {
+        let mut signal = Box::pin(stdio::shutdown_signal());
+        let started = tokio::select! {
+            started = start => started,
+            reason = &mut signal => {
+                tracing::info!("stopped by a signal before the HTTP server was ready");
+                return Ok(stdio::exit_for(reason));
+            }
+        };
+        let (listening, router, gatekeeper) = match started {
             Ok(started) => started,
             Err(error) => {
                 board.failing(start_report(&error));
@@ -245,7 +272,7 @@ fn serve_http(
             listening,
             router,
             gatekeeper,
-            http::shutdown_signal(),
+            signal,
             settings.http.shutdown.value,
         )
         .await

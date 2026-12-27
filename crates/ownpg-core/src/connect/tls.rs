@@ -42,7 +42,7 @@ pub enum RootSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsPlan {
-    pub driver_mode: tokio_postgres::config::SslMode,
+    pub mode: SslMode,
     pub verification: Verification,
     pub roots: RootSource,
     pub has_client_certificate: bool,
@@ -104,8 +104,6 @@ pub fn build(connection: &ConnectionSettings, target: &str) -> Result<Tls> {
         .as_ref()
         .map(|resolved_path| resolved_path.value.as_path());
     let has_client_certificate = connection.sslcert.is_some();
-
-    let driver_mode = super::driver_ssl_mode(mode);
 
     let (verification, roots) = match (mode, rootcert) {
         (SslMode::Disable, _) => (Verification::None, RootSource::NotNeeded),
@@ -208,7 +206,7 @@ pub fn build(connection: &ConnectionSettings, target: &str) -> Result<Tls> {
     Ok(Tls {
         connector: MakeRustlsConnect::new(config),
         plan: TlsPlan {
-            driver_mode,
+            mode,
             verification,
             roots,
             has_client_certificate,
@@ -404,42 +402,17 @@ mod tests {
     }
 
     #[test]
-    fn every_libpq_mode_maps_onto_a_driver_mode_and_a_verification_level() {
-        let cases = [
-            (
-                SslMode::Disable,
-                tokio_postgres::config::SslMode::Disable,
-                Verification::None,
-            ),
-            (
-                SslMode::Allow,
-                tokio_postgres::config::SslMode::Prefer,
-                Verification::None,
-            ),
-            (
-                SslMode::Prefer,
-                tokio_postgres::config::SslMode::Prefer,
-                Verification::None,
-            ),
-            (
-                SslMode::Require,
-                tokio_postgres::config::SslMode::Require,
-                Verification::None,
-            ),
-            (
-                SslMode::VerifyCa,
-                tokio_postgres::config::SslMode::Require,
-                Verification::Chain,
-            ),
-            (
-                SslMode::VerifyFull,
-                tokio_postgres::config::SslMode::Require,
-                Verification::Full,
-            ),
-        ];
-        for (mode, driver, verification) in cases {
+    fn every_libpq_mode_maps_onto_a_verification_level() {
+        for (mode, verification) in [
+            (SslMode::Disable, Verification::None),
+            (SslMode::Allow, Verification::None),
+            (SslMode::Prefer, Verification::None),
+            (SslMode::Require, Verification::None),
+            (SslMode::VerifyCa, Verification::Chain),
+            (SslMode::VerifyFull, Verification::Full),
+        ] {
             let tls = build(&connection(mode, None), "db").unwrap();
-            assert_eq!(tls.plan.driver_mode, driver, "{mode}");
+            assert_eq!(tls.plan.mode, mode);
             assert_eq!(tls.plan.verification, verification, "{mode}");
             assert!(!tls.plan.has_client_certificate);
         }
@@ -482,7 +455,7 @@ mod tests {
     #[test]
     fn the_plan_description_names_the_verification_and_the_certificate() {
         let plan = TlsPlan {
-            driver_mode: tokio_postgres::config::SslMode::Require,
+            mode: SslMode::Require,
             verification: Verification::Full,
             roots: RootSource::Platform,
             has_client_certificate: true,

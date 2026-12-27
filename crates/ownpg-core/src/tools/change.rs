@@ -82,14 +82,7 @@ impl Change {
         for note in &self.notes {
             text.push_str(&format!("note: {note}\n"));
         }
-        for call in &self.next_calls {
-            text.push_str(&format!(
-                "next: {} {} ({})\n",
-                call.tool,
-                Value::Object(call.arguments.clone()),
-                call.reason
-            ));
-        }
+        push_next_calls(&mut text, &self.next_calls);
         text
     }
 }
@@ -257,6 +250,25 @@ pub fn next_call(
         arguments,
         reason: reason.into(),
     })
+}
+
+pub(super) fn as_values(calls: impl IntoIterator<Item = Option<TypedCall>>) -> Vec<Value> {
+    calls
+        .into_iter()
+        .flatten()
+        .filter_map(|typed| serde_json::to_value(typed).ok())
+        .collect()
+}
+
+pub(super) fn push_next_calls(text: &mut String, calls: &[TypedCall]) {
+    for call in calls {
+        text.push_str(&format!(
+            "next: {} {} ({})\n",
+            call.tool,
+            Value::Object(call.arguments.clone()),
+            call.reason
+        ));
+    }
 }
 
 #[must_use]

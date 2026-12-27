@@ -259,10 +259,9 @@ impl Gate {
                     self.consume(pending.nonce, tool, accepts_dry_run)?;
                     Ok(Verdict::Proceed(Decision::ConfirmedElicitation))
                 }
-                Answer::Declined => Err(ToolFailure::from(Error::StatementRefused {
-                    file: None,
-                    rule: format!("declined at the confirmation prompt: {rule}"),
-                    mode: call.settings().mode.value.to_string(),
+                Answer::Declined => Err(ToolFailure::from(Error::ConfirmationDeclined {
+                    operation: tool.to_owned(),
+                    reason: rule.to_owned(),
                 })
                 .with_facts(AuditFacts {
                     decision: Some(Decision::Refused),

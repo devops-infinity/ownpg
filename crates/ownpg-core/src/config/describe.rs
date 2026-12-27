@@ -16,9 +16,10 @@ pub struct SettingLine {
 
 impl SettingLine {
     fn new(name: &str, text: impl Into<String>, origin: Origin) -> Self {
+        let text: String = text.into();
         Self {
             name: name.to_owned(),
-            text: text.into(),
+            text: crate::secrets::text_without_secrets(&text),
             origin: origin.label().to_owned(),
         }
     }
@@ -334,7 +335,11 @@ mod tests {
                 ("OWNPG_PATRONI_TOKEN".to_owned(), "hunter2".to_owned()),
                 (
                     "OWNPG_PATRONI_URL".to_owned(),
-                    "http://127.0.0.1:8009".to_owned(),
+                    "http://admin:hunter2@127.0.0.1:8009".to_owned(),
+                ),
+                (
+                    "OTEL_EXPORTER_OTLP_ENDPOINT".to_owned(),
+                    "http://collector:hunter2@127.0.0.1:4318".to_owned(),
                 ),
             ]),
             Some(directory.path().to_path_buf()),
@@ -361,7 +366,14 @@ mod tests {
         assert_eq!(database.origin, "environment");
         let line_named = |name: &str| lines.iter().find(|line| line.name == name).unwrap();
         assert_eq!(line_named("patroni.token").text, MASKED);
-        assert_eq!(line_named("patroni.url").text, "http://127.0.0.1:8009");
+        assert_eq!(
+            line_named("patroni.url").text,
+            "http://admin:***@127.0.0.1:8009"
+        );
+        assert_eq!(
+            line_named("http.otel_endpoint").text,
+            "http://collector:***@127.0.0.1:4318"
+        );
         assert_eq!(line_named("keychain_scope").text, "file");
         assert_eq!(line_named("strict_role").text, "false, on with --http");
         assert_eq!(line_named("profile").text, "none");

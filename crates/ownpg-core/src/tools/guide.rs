@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AuditFacts, Call, Outcome, Route, ToolOutput, route};
 use crate::error::{Error, Result};
-use crate::server::prompts::Plans;
+use crate::server::prompts::{Plan, Plans};
 use crate::tool_specs;
 
 const DESCRIPTION: &str = "Read a full guide before a call that is new to you. name is a tool, for its whole description and every argument with its meaning and default; a plan of a whole job, such as restore_after_loss, for its steps with typed calls; or `skill` for the agent skill of OwnPG. It reads no database.";
@@ -28,48 +28,57 @@ pub struct Guide {
     pub arguments: Option<JsonObject>,
 }
 
-fn guide_named(call: &Call, name: &str) -> Result<Option<Guide>> {
-    if name == SKILL {
-        return Ok(Some(Guide {
-            name: name.to_owned(),
-            text: crate::skill::markdown().to_owned(),
-            arguments: None,
-        }));
-    }
-    let mut loaded = tool_specs::loaded(call.settings());
-    loaded.retain(|spec| call.context.policy.permits(&call.principal, spec.name));
-    if let Some(route) = super::all_routes()?
-        .into_iter()
-        .find(|route| route.spec.name == name && loaded.contains(&route.spec))
-    {
-        return Ok(Some(Guide {
-            name: name.to_owned(),
-            text: route.tool.description.unwrap_or_default().into_owned(),
-            arguments: Some((*route.tool.input_schema).clone()),
-        }));
-    }
-    let plans = Plans::new(&call.context, loaded.iter().map(|spec| spec.name).collect());
-    Ok(plans.with_blanks(name).map(|text| Guide {
+const NAME: &str = "name";
+
+fn guide_named(call: &Call, name: &str) -> Result<Guide> {
+    let with_text = |text: String| Guide {
         name: name.to_owned(),
         text,
         arguments: None,
-    }))
+    };
+    if name == SKILL {
+        return Ok(with_text(crate::skill::markdown().to_owned()));
+    }
+    let scopes = call.scopes.as_deref();
+    if let Some(spec) = tool_specs::spec(name) {
+        if let Some(obstacle) = call.context.obstacle(spec, &call.principal, scopes) {
+            return Err(obstacle.into_error(NAME));
+        }
+        if let Some(route) = super::all_routes()?
+            .into_iter()
+            .find(|route| route.spec.name == name)
+        {
+            return Ok(Guide {
+                arguments: Some((*route.tool.input_schema).clone()),
+                ..with_text(route.tool.description.unwrap_or_default().into_owned())
+            });
+        }
+    }
+    let plans = Plans::new(&call.context, &call.principal, scopes);
+    match plans.with_blanks(name) {
+        Plan::Ready(text) => Ok(with_text(text)),
+        Plan::Blocked(obstacle) => Err(obstacle.into_error(NAME)),
+        Plan::Unknown => Err(Error::ArgumentInvalid {
+            argument: NAME.to_owned(),
+            detail: unknown_name(name, &plans.ready_names()),
+        }),
+    }
+}
+
+fn unknown_name(name: &str, ready_plans: &[String]) -> String {
+    let plans = if ready_plans.is_empty() {
+        "no plan can be used with the tools of this caller".to_owned()
+    } else {
+        format!("the plans are {}", ready_plans.join(", "))
+    };
+    format!("no tool and no plan is named `{name}`; {plans}")
 }
 
 pub fn guide(call: Call, args: GuideArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let name = args.name.trim();
         let name = name.rsplit('/').next().unwrap_or(name);
-        let Some(guide) = guide_named(&call, name)? else {
-            return Err(Error::ArgumentInvalid {
-                argument: "name".to_owned(),
-                detail: format!(
-                    "no loaded tool and no plan is named `{name}`; the plans are {}",
-                    Plans::names().join(", ")
-                ),
-            }
-            .into());
-        };
+        let guide = guide_named(&call, name)?;
         let text = match &guide.arguments {
             Some(arguments) => format!(
                 "{}\narguments: {}\n",

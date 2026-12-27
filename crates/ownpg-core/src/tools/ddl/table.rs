@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,15 +12,16 @@ use crate::engine::Features;
 use crate::error::{Error, Result};
 use crate::render::{
     QualifiedName, expression, identifier_list, operator, optional_identifier, partition_bound,
-    quote_identifier, type_name, validate_identifier,
+    quote_identifier, type_name, validate_identifier, verify,
 };
 use crate::tool_specs;
 use crate::tools::added_reports;
 use crate::tools::change;
 use crate::tools::ddl::index::index_expression;
+use crate::tools::write::execute_within;
 use crate::tools::{Call, Outcome, Route, route};
 
-const TABLE_DESCRIPTION: &str = "Create, alter, rename, truncate, or drop a table in the schema of the call, and attach or detach partitions. create takes columns with types, defaults, identity, generated expressions, and inline constraints, plus a composite primary key, partitioning, LIKE, and inheritance. drop and truncate are destructive and need confirm: true or the confirmation prompt. dry_run returns the rendered SQL.";
+const TABLE_DESCRIPTION: &str = "Create, alter, rename, truncate, or drop a table in the schema of the call, and attach or detach partitions. detach_partition with concurrently works in two halves and waits between them for every transaction that uses the table; when it stops there, the answer says so, and finish_detach ends it. create takes columns with types, defaults, identity, generated expressions, and inline constraints, plus a composite primary key, partitioning, LIKE, and inheritance. drop and truncate are destructive and need confirm: true or the confirmation prompt. dry_run returns the rendered SQL.";
 
 const COLUMN_DESCRIPTION: &str = "Change one column of a table in the schema of the call: add, drop, rename, alter_type (with an optional USING expression), set_default, drop_default, set_not_null, drop_not_null, add_identity, drop_identity, set_statistics, set_storage, or set_compression. drop and a type change with USING are destructive and need confirm: true or the confirmation prompt.";
 
@@ -144,6 +147,7 @@ pub enum TableOperation {
     SetOwner,
     AttachPartition,
     DetachPartition,
+    FinishDetach,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
@@ -202,7 +206,9 @@ pub struct TableArgs {
     #[schemars(description = "truncate: reset identity and sequence values.")]
     pub restart_identity: bool,
     #[serde(default)]
-    #[schemars(description = "attach_partition and detach_partition: the partition table.")]
+    #[schemars(
+        description = "attach_partition, detach_partition, and finish_detach: the partition table."
+    )]
     pub partition: String,
     #[serde(default)]
     #[schemars(
@@ -212,6 +218,11 @@ pub struct TableArgs {
     #[serde(default)]
     #[schemars(description = "detach_partition: detach concurrently (PostgreSQL 14 and later).")]
     pub concurrently: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Seconds before the statement is cancelled. 0 keeps the statement limit of the server, and 600 for finish_detach and a concurrent detach, which wait for every transaction that uses the table."
+    )]
+    pub timeout_seconds: u64,
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
@@ -409,6 +420,37 @@ fn table_detach_partition(
     ))
 }
 
+fn table_finish_detach(
+    call: &Call,
+    name: &QualifiedName,
+    args: &TableArgs,
+) -> Result<(String, &'static [&'static str])> {
+    let mut missing = Missing::new();
+    missing.need("partition", !args.partition.trim().is_empty());
+    missing.finish("finish_detach")?;
+    let partition = scoped_name(call, "partition", &args.partition)?;
+    Ok((
+        format!(
+            "ALTER TABLE {} DETACH PARTITION {} FINALIZE",
+            name.sql(),
+            partition.sql()
+        ),
+        &["AlterTableStmt"],
+    ))
+}
+
+const DETACH_SECONDS: u64 = 600;
+
+fn time_limit(args: &TableArgs) -> Option<Duration> {
+    let waits_for_others = args.operation == TableOperation::FinishDetach
+        || (args.operation == TableOperation::DetachPartition && args.concurrently);
+    match (args.timeout_seconds, waits_for_others) {
+        (0, false) => None,
+        (0, true) => Some(Duration::from_secs(DETACH_SECONDS)),
+        (given, _) => Some(Duration::from_secs(given.min(86_400))),
+    }
+}
+
 pub fn table(call: Call, args: TableArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let name = scoped_name(&call, "name", &args.name)?;
@@ -422,18 +464,27 @@ pub fn table(call: Call, args: TableArgs) -> BoxFuture<'static, Outcome> {
             TableOperation::SetOwner => table_set_owner(&name, &args),
             TableOperation::AttachPartition => table_attach_partition(&call, &name, &args),
             TableOperation::DetachPartition => table_detach_partition(&call, &name, &args),
+            TableOperation::FinishDetach => table_finish_detach(&call, &name, &args),
         }?;
         let before = added_reports::table::table_before(&call, &name, &args).await;
-        let outcome = run_ddl(
+        let classification = verify(&sql, kinds)?;
+        let outcome = execute_within(
             &call,
             "pg_table",
-            sql.clone(),
-            kinds,
+            &sql,
+            &classification,
             args.dry_run,
             args.confirm,
             &args.transaction,
+            time_limit(&args),
         )
         .await;
+        if let Err(failure) = outcome {
+            return Err(added_reports::table::with_a_pending_detach(
+                &call, failure, &name, &args, &before,
+            )
+            .await);
+        }
         if !change::is_done(&outcome) {
             return outcome;
         }
@@ -1216,6 +1267,40 @@ pub fn routes() -> Result<Vec<Route>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_detach_that_waits_for_others_gets_more_time_and_can_be_finished() {
+        let limit = |fields: serde_json::Value| {
+            let mut all = serde_json::json!({"name": "days", "partition": "days_one"});
+            for (name, field_value) in fields.as_object().unwrap() {
+                all[name] = field_value.clone();
+            }
+            time_limit(&serde_json::from_value::<TableArgs>(all).unwrap())
+                .map(|limit| limit.as_secs())
+        };
+        for (fields, seconds) in [
+            (serde_json::json!({"operation": "detach_partition"}), None),
+            (
+                serde_json::json!({"operation": "detach_partition", "concurrently": true}),
+                Some(600),
+            ),
+            (serde_json::json!({"operation": "finish_detach"}), Some(600)),
+            (
+                serde_json::json!({"operation": "finish_detach", "timeout_seconds": 3600}),
+                Some(3_600),
+            ),
+            (
+                serde_json::json!({"operation": "truncate", "timeout_seconds": 90}),
+                Some(90),
+            ),
+            (serde_json::json!({"operation": "truncate"}), None),
+        ] {
+            assert_eq!(limit(fields.clone()), seconds, "{fields}");
+        }
+        let sql = "ALTER TABLE \"app\".\"days\" DETACH PARTITION \"app\".\"days_one\" FINALIZE";
+        let classification = verify(sql, &["AlterTableStmt"]).unwrap();
+        assert!(!classification.returns_rows);
+    }
 
     #[test]
     fn the_exclude_access_method_is_quoted_like_every_other_identifier() {

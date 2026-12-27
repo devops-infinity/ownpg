@@ -3,7 +3,7 @@
 bats_require_minimum_version 1.5.0
 
 setup() {
-	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX DEVKIT_ROOT DEVKIT_TMP DEVKIT_VERB DEVKIT_YES DEVKIT_STRICT DEVKIT_APPROVED DEVKIT_APPROVAL_ID NO_COLOR CLICOLOR_FORCE COLUMNS
+	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX DEVKIT_ROOT DEVKIT_TMP DEVKIT_VERB DEVKIT_YES DEVKIT_STRICT DEVKIT_APPROVED DEVKIT_APPROVAL_ID GATE_FRESH VERIFY_FRESH NO_COLOR CLICOLOR_FORCE COLUMNS
 	unset OWNPG_ALLOW_PARTIAL OWNPG_SKIP_TAP OWNPG_SKIP_NPM OWNPG_SKIP_CONTAINER OWNPG_HOMEBREW_TAP OWNPG_CODESIGN_IDENTITY OWNPG_NOTARY_PROFILE OWNPG_MINISIGN_KEY OWNPG_MINISIGN_PUB OWNPG_WINDOWS_SIGN_CERT OWNPG_WINDOWS_SIGN_PASS OWNPG_REHEARSE_DATABASE OWNPG_REHEARSE_USER OWNPG_INSTALL_DIR OWNPG_STALE_DAYS
 	export TERM=dumb
 	REPO_ROOT="$(cd -- "$BATS_TEST_DIRNAME/../.." && pwd)"
@@ -163,7 +163,7 @@ setup() {
 }
 
 @test "a gate that fails removes the raw coverage files and keeps the builds" {
-	cp "$REPO_ROOT/scripts/tasks/verify.sh" "$REPO_ROOT/scripts/tasks/clean-build-data.py" scripts/tasks/
+	cp "$REPO_ROOT"/scripts/tasks/{verify,release-build-env}.sh "$REPO_ROOT/scripts/tasks/clean-build-data.py" scripts/tasks/
 	touch Cargo.toml
 	mkdir -p target/llvm-cov-target target/abandoned
 	touch target/llvm-cov-target/ownpg-1.profraw
@@ -176,6 +176,30 @@ setup() {
 	run bash scripts/tasks/verify.sh --nope
 	[ "$status" -eq 1 ]
 	[[ "$output" == *"unknown option: --nope"* ]]
+}
+
+@test "the gate skips a step only after a pass on the same files, and GATE_FRESH=1 runs it again" {
+	local runs="$BATS_TEST_TMPDIR/runs"
+	cp "$REPO_ROOT/scripts/tasks/gate_cache.py" scripts/tasks/
+	printf 'one\n' >input.txt
+	printf 'one\n' >notes.md
+	step=(python3 scripts/tasks/gate_cache.py --name demo --exclude '^[^/]+\.md$' -- sh -c 'echo ran >>"$0"; [ ! -e broken ]' "$runs")
+	"${step[@]}"
+	"${step[@]}"
+	printf 'two\n' >notes.md
+	"${step[@]}"
+	[ "$(grep -c ran "$runs")" -eq 1 ]
+	printf 'two\n' >input.txt
+	"${step[@]}"
+	[ "$(grep -c ran "$runs")" -eq 2 ]
+	GATE_FRESH=1 "${step[@]}"
+	[ "$(grep -c ran "$runs")" -eq 3 ]
+	touch broken
+	run "${step[@]}"
+	[ "$status" -eq 1 ]
+	run "${step[@]}"
+	[ "$status" -eq 1 ]
+	[ "$(grep -c ran "$runs")" -eq 5 ]
 }
 
 install_sandbox() {
@@ -262,6 +286,28 @@ install_run() {
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"in place of the same version"* ]]
 	[[ "$output" == *"is already at $HOME/.local/bin/ownpg, so that file was left as it is"* ]]
+}
+
+@test "install.sh lists the other copies it removes, removes them, and names the new path for client entries" {
+	install_sandbox
+	local other="$CARGO_HOME/bin/ownpg"
+	program 4.0.0 "$other"
+	install_run --check
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"other_copies_removed: "*"$other"* ]]
+	[ -e "$other" ]
+	install_run --skip-setup --dir "$HOME/chosen"
+	[ "$status" -eq 0 ]
+	[ -e "$other" ]
+	stub cargo 'case "$1" in
+metadata) printf "{\"target_directory\":\"%s\"}\n" "$PWD/target" ;;
+build) mkdir -p target/release && cp "$PROGRAM" target/release/ownpg ;;
+uninstall) exit 101 ;;
+esac'
+	install_run --skip-setup
+	[ "$status" -eq 0 ]
+	[ ! -e "$other" ]
+	[[ "$output" == *"an AI client whose entry names ownpg in ${other%/*} has to name $HOME/.local/bin/ownpg now"* ]]
 }
 
 @test "install.sh leaves a running server alone and names it with the way to load the new program" {
@@ -524,6 +570,19 @@ STUB
 	[ "$output" = "sample.rs:1:// a leading comment" ]
 }
 
+@test "the text checks of verify.sh see a new file before git tracks it, and no ignored one" {
+	git init -q .
+	printf 'ignored.rs\n' >.gitignore
+	printf 'let x = 1;\n' >tracked.rs
+	git add tracked.rs
+	printf '// a comment\n' | tee new.rs >ignored.rs
+	run bash -c "source scripts/tasks/lib.sh; project_files '*.rs' | tr '\\0' '\\n' | sort"
+	[ "$status" -eq 0 ]
+	[ "$output" = "$(printf 'new.rs\ntracked.rs')" ]
+	run bash -c "source scripts/tasks/lib.sh; project_files '*.rs' | rust_comment_lines"
+	[ "$output" = "new.rs:1:// a comment" ]
+}
+
 @test "verify.sh's Rust comment detector catches a trailing comment" {
 	printf 'let x = 5; // trailing comment\n' >sample.rs
 	run bash -c 'source scripts/tasks/lib.sh; printf "sample.rs\0" | rust_comment_lines'
@@ -595,6 +654,114 @@ release_without_terminal() {
 	chmod +x "$TEST_REPO/stubs/cargo"
 	CARGO_REGISTRY_TOKEN=unused PATH="$TEST_REPO/stubs:$PATH" python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_session=True).returncode)' \
 		"scripts/tasks/$task" "$@"
+}
+
+@test "the checksum list names every file a release sends, once, and fails on a changed one" {
+	mkdir files
+	printf 'archive' >files/a.tar.gz
+	printf 'bundle' >files/b.mcpb
+	printf 'x' >files/a.tar.gz.sha256
+	printf '{}' >files/target-dist-manifest.json
+	(cd files && shasum -a 256 -b a.tar.gz >sha256.sum)
+	run bash "$REPO_ROOT/scripts/tasks/complete-checksums.sh" files
+	[ "$status" -eq 0 ]
+	run bash "$REPO_ROOT/scripts/tasks/complete-checksums.sh" files
+	[ "$status" -eq 0 ]
+	[ "$(sed 's/.*[ *]//' files/sha256.sum | tr '\n' ' ')" = "a.tar.gz b.mcpb " ]
+	printf 'changed' >files/b.mcpb
+	run bash "$REPO_ROOT/scripts/tasks/complete-checksums.sh" files
+	[ "$status" -ne 0 ]
+}
+
+@test "the gate reads the minimum Rust version and the accepted advisories from the project files" {
+	printf '[package]\nrust-version = "1.0"\n\n[workspace.package]\nrust-version = "1.89"\n' >Cargo.toml
+	printf '[advisories]\nignore = [\n  { id = "RUSTSEC-2026-0001", reason = "RUSTSEC-2020-9999" },\n]\n[licenses]\nallow = []\n' >deny.toml
+	mkdir stubs
+	printf '#!/bin/sh\necho "stable-x (default)"\necho "1.890.0-x"\necho "1.89.0-x"\n' >stubs/rustup
+	chmod +x stubs/rustup
+	PATH="$PWD/stubs:$PATH" run bash -c 'source scripts/tasks/lib.sh; declared_rust_version Cargo.toml; installed_toolchain 1.89; installed_toolchain 1.90; advisory_ignores'
+	[ "$status" -eq 0 ]
+	[ "${lines[*]}" = "1.89 1.89.0-x --ignore RUSTSEC-2026-0001" ]
+}
+
+@test "an empty list of accepted advisories gives the audit no exception and no error" {
+	printf '[advisories]\nignore = []\n[licenses]\nallow = [\n  "MIT",\n]\n' >deny.toml
+	run bash -c 'set -Eeuo pipefail; trap "echo trapped" ERR; source '"$REPO_ROOT"'/scripts/tasks/lib.sh; mapfile -t found < <(advisory_ignores); echo "${#found[@]}"'
+	[ "$status" -eq 0 ]
+	[ "$output" = "0" ]
+}
+
+@test "a dependency that may be older than the tested one is named" {
+	mkdir stubs
+	cat >stubs/cargo <<'STUB'
+#!/bin/sh
+cat <<JSON
+{"packages": [
+  {"id": "app", "name": "app", "version": "1.0.0", "dependencies": [{"name": "serde", "req": "$WANTED"}]},
+  {"id": "serde", "name": "serde", "version": "1.0.230", "dependencies": []}],
+ "workspace_members": ["app"],
+ "resolve": {"nodes": [{"id": "app", "deps": [{"pkg": "serde"}]}, {"id": "serde", "deps": []}]}}
+JSON
+STUB
+	chmod +x stubs/cargo
+	for wanted in '^1.0.0' '^1' '*'; do
+		WANTED="$wanted" PATH="$PWD/stubs:$PATH" run python3 "$REPO_ROOT/scripts/tasks/check-minimum-versions.py"
+		[ "$status" -eq 1 ]
+		[[ "$output" == *"serde $wanted is locked at 1.0.230"* ]]
+	done
+	WANTED='^1.0.230' PATH="$PWD/stubs:$PATH" run python3 "$REPO_ROOT/scripts/tasks/check-minimum-versions.py"
+	[ "$status" -eq 0 ]
+}
+
+@test "the help files hold every completion script and a page for each nested command" {
+	cat >program <<'STUB'
+#!/bin/sh
+case "$*" in
+"man") printf 'ownpg\\-config(1)\nownpg\\-serve(1)\n' ;;
+"man config") printf 'ownpg\\-config\\-set\\-password(1)\n' ;;
+*) echo "$*" ;;
+esac
+STUB
+	chmod +x program
+	mkdir man
+	touch man/ownpg-gone.1
+	run python3 "$REPO_ROOT/scripts/tasks/shell-help.py" "$PWD/program" "$PWD"
+	[ "$status" -eq 0 ]
+	[ "$(ls man | tr '\n' ' ')" = "ownpg-config-set-password.1 ownpg-config.1 ownpg-serve.1 ownpg.1 " ]
+	[ "$(cat man/ownpg-config-set-password.1)" = "man config set-password" ]
+	[ "$(ls completions | wc -l | tr -d ' ')" = "5" ]
+	printf '#!/bin/sh\n' >program
+	run python3 "$REPO_ROOT/scripts/tasks/shell-help.py" "$PWD/program" "$PWD"
+	[ "$status" -ne 0 ]
+	[[ "$output" == *"wrote nothing"* ]]
+}
+
+@test "the Homebrew formula gets its help files once, and a formula of another shape is refused" {
+	printf '%s\n' '  def install' '    bin.install "ownpg"' '' "    # Homebrew will automatically install these, so we don't need to do that" '  end' >ownpg.rb
+	python3 "$REPO_ROOT/scripts/tasks/complete-formula.py" ownpg.rb
+	python3 "$REPO_ROOT/scripts/tasks/complete-formula.py" ownpg.rb
+	[ "$(grep -c 'man1.install' ownpg.rb)" = "1" ]
+	[ "$(grep -c 'completion.install' ownpg.rb)" = "3" ]
+	echo 'class Other; end' >other.rb
+	run python3 "$REPO_ROOT/scripts/tasks/complete-formula.py" other.rb
+	[ "$status" -ne 0 ]
+}
+
+@test "the newest glibc that a program asks for is read from its bytes" {
+	eval "$(sed -n '/^newest_glibc_in() {$/,/^}$/p' "$REPO_ROOT/scripts/tasks/rehearse-artifacts.sh")"
+	printf 'x\0GLIBC_2.9\0GLIBC_2.34\0GLIBC_2.4\0' >program
+	run newest_glibc_in program
+	[ "$output" = "2.34" ]
+}
+
+@test "the gate names a snapshot file that belongs to no test" {
+	mkdir -p src/snapshots
+	touch src/snapshots/{demo__kept.snap,demo__sized-40.snap,demo__gone.snap}
+	printf 'assert_snapshot!("kept", x); assert_snapshot!(format!("sized-{width}"), x);\n' >src/lib.rs
+	git add -A
+	run bash -c 'source scripts/tasks/lib.sh; orphaned_snapshots'
+	[ "$status" -eq 0 ]
+	[ "$output" = "src/snapshots/demo__gone.snap" ]
 }
 
 @test "every release step that reaches a registry is manual and remote" {
@@ -790,6 +957,9 @@ STUB
 	run --separate-stderr scripts/tasks/release.sh --version 1.2.3
 	[ "$status" -eq 1 ]
 	[[ "$stderr" == *"no files for: target-two"*"OWNPG_ALLOW_PARTIAL=1"* ]]
+	OWNPG_ALLOW_PARTIAL=1 run --separate-stderr scripts/tasks/release.sh --version 1.2.3
+	[ "$status" -eq 1 ]
+	[[ "$stderr" == *"set OWNPG_SKIP_TAP=1 and OWNPG_SKIP_NPM=1"* ]]
 	git tag -a v1.2.3 -m "an older commit"
 	printf 'more\n' >more.txt
 	git add more.txt
@@ -824,7 +994,7 @@ STUB
 }
 
 @test "the x86_64 Windows build gives pg_query a VA_ARGS_NARGS that clang can expand" {
-	eval "$(sed -n '/^c_flags_for() {$/,/^}$/p' "$REPO_ROOT/scripts/tasks/rehearse-artifacts.sh")"
+	source "$REPO_ROOT/scripts/tasks/release-build-env.sh"
 	REPO="$REPO_ROOT" run c_flags_for x86_64-pc-windows-msvc
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"'/clang:-iquote$REPO_ROOT/scripts/tasks/windows-include'"* ]]

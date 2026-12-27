@@ -4,10 +4,11 @@ How to build, test, and run OwnPG from a checkout. [README.md](README.md) covers
 
 ## Requirements
 
-- Rust through rustup. `rust-toolchain.toml` names the toolchain the workspace uses, and `Cargo.toml` declares 1.89 as the minimum supported version.
+- Rust through rustup. `rust-toolchain.toml` names the toolchain the workspace uses, and `Cargo.toml` declares the minimum supported version in `rust-version`. The gate builds with that one too, so install it once: `rustup toolchain install 1.89 --profile minimal`. The minimum is raised only when a dependency or a fix needs it, and `CHANGELOG.md` names it.
 - Git, bash 4.4 or newer, python3 3.11 or newer, and jq.
 - A PostgreSQL server, version 14 through 19, for the live database tests. The role in `OWNPG_TEST_DSN` needs permission to create databases.
 - The PostgreSQL client programs (`pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, `pg_upgrade`) for the host tools.
+- For the lint of the Windows and macOS code on another system: `cargo install --locked cargo-xwin cargo-zigbuild`, `brew install zig`, and `rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin`. Without them the gate says that it did not check that system.
 - The gate uses shellcheck, shfmt, bats, gitleaks, cargo-machete, cargo-audit, and cargo-deny. cargo-nextest and cargo-llvm-cov are optional, and releases also need cargo-about. `scripts/setup.sh -- --check` reports which are missing, and `scripts/setup.sh -- --install-tools` installs the missing tools with Homebrew or cargo.
 
 ## First setup
@@ -56,6 +57,15 @@ Four more variables serve single tests:
 - `OWNPG_TEST_KEYCHAIN`: set it to `1` to let the ignored keychain test store and remove a password in the keychain of this machine.
 - `OWNPG_TEST_PG_BINDIR`: the folder with the PostgreSQL programs for the tests of the host tools, when the ones on `PATH` do not fit the server.
 
+On Linux, a keychain of its own keeps the test away from yours:
+
+```bash
+folder=$(mktemp -d)
+env -u DBUS_SESSION_BUS_ADDRESS CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$folder" XDG_RUNTIME_DIR="$folder" XDG_DATA_HOME="$folder/data" OWNPG_TEST_KEYCHAIN=1 \
+  dbus-run-session -- bash -c 'printf x | gnome-keyring-daemon --unlock --components=secrets >/dev/null && cargo nextest run -p ownpg --all-features --locked --run-ignored only -E "test(keychain)"'
+```
+
 ## Build and install
 
 ```bash
@@ -88,9 +98,11 @@ ownpg serve --database app --user app_owner
 - Formatting: `cargo fmt --all -- --check`.
 - Lint: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`.
 - Documentation: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`.
-- Dependencies: `cargo machete`, `cargo audit --deny warnings --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372`, and `cargo deny check`.
+- Dependencies: `cargo machete`, `cargo audit --deny warnings`, and `cargo deny check`.
 - Shell checks: `shellcheck -x -P . scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push`, `shfmt -d scripts/tasks/*.sh .githooks/pre-commit .githooks/pre-push`, and `bats scripts/tests`.
+- Dependency updates: once a month, and before a release, run `cargo update` and `cargo outdated --workspace --root-deps-only`, then the gate. Look at each entry of `ignore` in `deny.toml` at the same time. Before a new crate goes in, look at its publisher and its repository on crates.io.
 - Full gate: `scripts/verify.sh`. It runs every check above, the secret scans, and the coverage floor. When `cargo-llvm-cov` is installed and `OWNPG_TEST_DSN` is set, it fails under 80 percent line coverage.
+- A second gate run is shorter: the doc tests and the coverage run are skipped when they already passed on the same files, tools, and settings. The gate says so in a line for each step. The live database tests and the dependency checks always run. `GATE_FRESH=1 scripts/verify.sh` runs everything; do that before a release, or when a skip looks wrong. After a failure, run only the failed command until it passes, then the gate.
 
 ## Source layout
 

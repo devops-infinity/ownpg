@@ -1,12 +1,14 @@
 use std::fmt::Write as _;
 
 use rmcp::model::{
-    CacheScope, ErrorData, ListResourceTemplatesResult, ListResourcesResult, ReadResourceResult,
-    Resource, ResourceContents, ResourceTemplate,
+    CacheScope, ErrorCode, ErrorData, ListResourceTemplatesResult, ListResourcesResult,
+    ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
 };
 
-use super::{LIST_TTL_MS, Server};
+use super::prompts::{Plan, unknown_plan};
+use super::{LIST_TTL_MS, Server, error_data, obstacle_data, protocol_code};
 use crate::error::Error;
+use crate::tool_specs::Obstacle;
 use crate::tools::objects::{DescribeArgs, DescribeTarget, DetailLevel, ListObjectsArgs, describe};
 use crate::tools::{Call, Reply, ToolFailure};
 
@@ -109,12 +111,12 @@ pub fn parse_uri(uri: &str, database: &str, schema: &str) -> Result<ResourceTarg
     let mut decoded = decoded.into_iter();
     if decoded.next().as_deref() != Some(database) {
         return Err(not_found(&format!(
-            "this server is connected to database {database}"
+            "resources cover the default database {database} only, and most tools take `database` for another one"
         )));
     }
     if decoded.next().as_deref() != Some(schema) {
         return Err(not_found(&format!(
-            "this server serves schema {schema} only"
+            "resources cover the default schema {schema} only; pg_list_objects and pg_describe take `schema` for another one, unless the operator limited this server to one"
         )));
     }
     match decoded.next() {
@@ -134,6 +136,23 @@ pub fn guided_tool(uri: &str) -> Option<&str> {
 pub fn named_prompt(uri: &str) -> Option<&str> {
     uri.strip_prefix(PROMPT_PREFIX)
         .filter(|name| !name.is_empty())
+}
+
+#[must_use]
+pub fn holds_no_data(uri: &str) -> bool {
+    uri == crate::skill::SKILL_URI || uri.starts_with(TOOL_PREFIX) || uri.starts_with(PROMPT_PREFIX)
+}
+
+fn not_found(uri: &str, obstacle: Obstacle) -> ErrorData {
+    let mut answer = obstacle_data(obstacle, ErrorCode::RESOURCE_NOT_FOUND);
+    if let Some(fields) = answer
+        .data
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        fields.insert("uri".to_owned(), serde_json::json!(uri));
+    }
+    answer
 }
 
 #[must_use]
@@ -228,7 +247,9 @@ impl Server {
     pub async fn list_resource_items(
         &self,
         cursor: Option<&str>,
+        principal: &super::Principal,
     ) -> Result<ListResourcesResult, ErrorData> {
+        let resource_error = |error: Error| self.protocol_error(&error, LISTING_TOOL, principal);
         let settings = self.context.settings();
         let schema = settings.schema.value.clone();
         let after = match cursor {
@@ -296,22 +317,26 @@ impl Server {
     }
 
     fn tool_guide(&self, uri: &str, name: &str) -> Result<ReadResourceResult, ErrorData> {
-        let route = self.route(name).ok_or_else(|| {
-            ErrorData::resource_not_found(
-                format!("no tool of this server is named {name}"),
-                Some(serde_json::json!({"uri": uri})),
-            )
-        })?;
+        let route = self
+            .route(name)
+            .ok_or_else(|| not_found(uri, self.why_absent(name)))?;
         guide_of(route, uri)
     }
 
-    fn plan_of(&self, uri: &str, name: &str) -> Result<ReadResourceResult, ErrorData> {
-        let text = self.prompt_with_blanks(name).ok_or_else(|| {
-            ErrorData::resource_not_found(
-                format!("no prompt of this server is named {name}"),
-                Some(serde_json::json!({"uri": uri})),
-            )
-        })?;
+    fn plan_of(
+        &self,
+        uri: &str,
+        name: &str,
+        principal: &super::Principal,
+    ) -> Result<ReadResourceResult, ErrorData> {
+        let plans = self.plans_for(principal);
+        let text = match plans.with_blanks(name) {
+            Plan::Ready(text) => text,
+            Plan::Blocked(obstacle) => return Err(not_found(uri, obstacle)),
+            Plan::Unknown => {
+                return Err(not_found(uri, unknown_plan(name, &plans.ready_names())));
+            }
+        };
         Ok(ReadResourceResult::new(vec![
             ResourceContents::text(text, uri.to_owned()).with_mime_type(PLAN_MIME_TYPE),
         ])
@@ -332,7 +357,7 @@ impl Server {
             return self.tool_guide(uri, name);
         }
         if let Some(name) = named_prompt(uri) {
-            return self.plan_of(uri, name);
+            return self.plan_of(uri, name, principal);
         }
         let target = parse_uri(uri, &settings.database.value, &settings.schema.value)?;
         let call = self.resource_call(principal);
@@ -402,16 +427,12 @@ pub(super) fn guide_of(
     .with_cache_scope(CacheScope::Private))
 }
 
-fn resource_error(error: Error) -> ErrorData {
-    ErrorData::internal_error(error.to_string(), None)
-}
-
 fn failure_error(uri: &str, failure: &ToolFailure) -> ErrorData {
     match failure.error() {
         Error::ArgumentInvalid { detail, .. } => {
             ErrorData::resource_not_found(format!("{uri}: {detail}"), None)
         }
-        error => ErrorData::internal_error(error.to_string(), None),
+        error => error_data(protocol_code(error), error, failure.next_calls().to_vec()),
     }
 }
 
@@ -496,6 +517,30 @@ mod tests {
                 rmcp::model::ErrorCode::RESOURCE_NOT_FOUND,
                 "{uri}"
             );
+        }
+    }
+
+    #[test]
+    fn another_schema_is_sent_to_the_tools_and_never_called_closed() {
+        let told = parse_uri("postgres://app/sales", "app", "public")
+            .unwrap_err()
+            .message;
+        assert!(told.contains("the default schema public"), "{told}");
+        assert!(told.contains("pg_describe"), "{told}");
+        assert!(!told.contains("serves schema"), "{told}");
+    }
+
+    #[test]
+    fn only_guides_plans_and_the_skill_hold_no_data() {
+        for uri in [
+            crate::skill::SKILL_URI,
+            "ownpg://tools/pg_table",
+            "ownpg://prompts/retire_database",
+        ] {
+            assert!(holds_no_data(uri), "{uri}");
+        }
+        for uri in ["postgres://app/public", "postgres://app/public/t", "", "x"] {
+            assert!(!holds_no_data(uri), "{uri}");
         }
     }
 

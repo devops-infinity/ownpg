@@ -365,11 +365,20 @@ fn make_room(others: &mut BTreeMap<String, OtherDatabase>) -> Result<OtherDataba
     if let Some(other_database) = oldest_free.and_then(|name| others.remove(&name)) {
         return Ok(other_database);
     }
-    let names: Vec<&str> = others.keys().map(String::as_str).collect();
+    let names: Vec<String> = others
+        .iter()
+        .map(|(name, other_database)| {
+            let work = other_database
+                .engine
+                .get()
+                .map_or("a call", |engine| engine.work_in_progress());
+            format!("{name}: {work}")
+        })
+        .collect();
     Err(Error::HandleState {
         handle: "databases".to_owned(),
         state: format!(
-            "at the limit of {OTHER_DATABASE_CAP} databases open beside the served one, and each has a call, a transaction, or a cursor in progress ({}); finish one of them first",
+            "at the limit of {OTHER_DATABASE_CAP} databases open beside the served one, and each is in use ({}); finish one of them first",
             names.join(", ")
         ),
         trouble: HandleTrouble::InUse,

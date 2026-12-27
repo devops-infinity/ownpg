@@ -215,6 +215,11 @@ pub struct ResultSet {
     pub truncated_by: Option<Truncation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again."
+    )]
+    pub first_row: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimate: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -230,6 +235,14 @@ pub struct ResultSet {
 
 impl ResultSet {
     #[must_use]
+    pub fn starting_after(self, rows_before: u64) -> Self {
+        Self {
+            first_row: Some(rows_before.saturating_add(1)),
+            ..self
+        }
+    }
+
+    #[must_use]
     pub fn empty() -> Self {
         Self {
             columns: Vec::new(),
@@ -238,6 +251,7 @@ impl ResultSet {
             truncated: false,
             truncated_by: None,
             cursor: None,
+            first_row: None,
             estimate: None,
             rows_affected: None,
             cells_cut: 0,
@@ -287,6 +301,9 @@ impl ResultSet {
         let mut footer = format!("rows: {}", self.row_count);
         if let Some(estimate) = self.estimate {
             footer.push_str(&format!(" of about {estimate}"));
+        }
+        if let Some(first_row) = self.first_row.filter(|_| self.row_count > 0) {
+            footer.push_str(&format!(", from row {first_row}"));
         }
         if let Some(affected) = self.rows_affected {
             footer.push_str(&format!(", rows affected: {affected}"));
@@ -429,6 +446,7 @@ impl Collector {
             truncated: is_truncated,
             truncated_by,
             cursor,
+            first_row: None,
             estimate,
             rows_affected: None,
             cells_cut: self.cells_cut,

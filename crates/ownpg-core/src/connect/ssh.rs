@@ -11,7 +11,9 @@ use russh::keys::{
     HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key,
 };
 
-use crate::config::{SshSettings, SshTransport, parse_ssh_target};
+#[cfg(unix)]
+use crate::config::programs::find_on_path;
+use crate::config::{Secret, SshSettings, SshTransport, parse_ssh_target};
 use crate::error::{Error, Result};
 use crate::local_network::{is_local_name, reaches_a_local_address};
 use crate::notices::{HOST_KEY, failing_outside, recovered_outside};
@@ -146,7 +148,9 @@ enum HostKeyVerdict {
     Known,
     Learned(String),
     Unknown(String),
-    Changed(usize),
+    NoFile(String),
+    Unreadable(String),
+    Changed { line: usize, fingerprint: String },
     Certificate,
 }
 
@@ -182,10 +186,13 @@ impl Handler for HostKeyHandler {
         };
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let Some(path) = &self.known_hosts else {
-            return Ok(self.record(HostKeyVerdict::Unknown(fingerprint)));
+            return Ok(self.record(HostKeyVerdict::NoFile(fingerprint)));
         };
         match check_known_hosts_path(&self.host, self.port, key, path) {
-            Ok(true) => Ok(self.record(HostKeyVerdict::Known)),
+            Ok(true) => {
+                recovered_outside(&HOST_KEY, "the key of the bastion is recorded now");
+                Ok(self.record(HostKeyVerdict::Known))
+            }
             Ok(false) => {
                 if self.trust_new_host || self.is_local {
                     match learn_known_hosts_path(&self.host, self.port, key, path) {
@@ -214,11 +221,14 @@ impl Handler for HostKeyHandler {
                 }
             }
             Err(russh::keys::Error::KeyChanged { line }) => {
-                Ok(self.record(HostKeyVerdict::Changed(line)))
+                Ok(self.record(HostKeyVerdict::Changed { line, fingerprint }))
             }
             Err(error) => {
                 tracing::warn!(%error, "the known hosts file could not be read");
-                Ok(self.record(HostKeyVerdict::Unknown(fingerprint)))
+                Ok(self.record(HostKeyVerdict::Unreadable(format!(
+                    "{}: {error}",
+                    path.display()
+                ))))
             }
         }
     }
@@ -387,7 +397,9 @@ impl From<Error> for InProcessFailure {
 
 struct RsaKey {
     file: PathBuf,
+    #[cfg(unix)]
     key: Arc<PrivateKey>,
+    #[cfg(unix)]
     is_locked: bool,
 }
 
@@ -396,7 +408,9 @@ fn rsa_key_of(hop: &Hop, keys: &LoadedKeys) -> Option<RsaKey> {
         let loaded = keys.get(file)?.as_ref().ok()?;
         (!loaded.signs_here()).then(|| RsaKey {
             file: file.clone(),
+            #[cfg(unix)]
             key: Arc::clone(&loaded.key),
+            #[cfg(unix)]
             is_locked: loaded.has_passphrase,
         })
     })
@@ -554,10 +568,22 @@ fn host_key_error(
             host: format!("{host}:{port}"),
             fingerprint,
         },
-        Some(HostKeyVerdict::Changed(line)) => ssh_error(
+        Some(HostKeyVerdict::NoFile(fingerprint)) => ssh_error(
             host,
             format!(
-                "the host key does not match the one recorded at line {line} of the known hosts file; this can be a changed server or an attack, so nothing was sent"
+                "no known hosts file is there to check the host key (fingerprint {fingerprint}); set `known_hosts` in the `ssh` table of the profile, or HOME"
+            ),
+        ),
+        Some(HostKeyVerdict::Unreadable(cause)) => ssh_error(
+            host,
+            format!(
+                "the known hosts file could not be read, so the host key was not checked ({cause}); correct or remove the line of this host"
+            ),
+        ),
+        Some(HostKeyVerdict::Changed { line, fingerprint }) => ssh_error(
+            host,
+            format!(
+                "the host key does not match the one recorded at line {line} of the known hosts file; this can be a changed server or an attack, so nothing was sent. Compare the fingerprint {fingerprint} with the owner of the host; when the change was planned, remove that line, and the next connection records the key anew"
             ),
         ),
         Some(HostKeyVerdict::Certificate) => ssh_error(
@@ -578,14 +604,18 @@ fn host_key_error(
 struct LoadedKey {
     key: Arc<PrivateKey>,
     rsa_signer: Option<RsaSigner>,
+    #[cfg(unix)]
     has_passphrase: bool,
 }
 
 impl LoadedKey {
     fn new(key: PrivateKey, has_passphrase: bool) -> Self {
+        #[cfg(not(unix))]
+        let _ = has_passphrase;
         Self {
             rsa_signer: RsaSigner::of(&key),
             key: Arc::new(key),
+            #[cfg(unix)]
             has_passphrase,
         }
     }
@@ -620,6 +650,10 @@ fn decode_private_key(
         "the key is encrypted in an older form; `ssh-keygen -p -f FILE` writes the file in the form of today, with the same key".to_owned()
     } else if passphrase.is_some() {
         format!("{first}, and the stored passphrase does not open it")
+    } else if text.contains("ENCRYPTED") || first.contains("encrypted") {
+        format!(
+            "{first}; store its passphrase with `ownpg config set-ssh-passphrase PROFILE`, or load the key into the SSH agent"
+        )
     } else {
         first
     })
@@ -635,20 +669,31 @@ async fn load_keys(hops: &[Hop], settings: &SshSettings) -> Result<LoadedKeys> {
     let passphrase = settings
         .password
         .as_ref()
-        .map(|resolved_secret| resolved_secret.value.expose().to_owned());
+        .map(|resolved_secret| resolved_secret.value.clone());
     let host = settings.host.value.clone();
     tokio::task::spawn_blocking(move || {
         files
             .into_iter()
             .map(|file| {
-                let loaded = read_private_key(&file)
-                    .and_then(|text| decode_private_key(&text, passphrase.as_deref()));
+                let loaded = read_private_key(&file).and_then(|text| {
+                    decode_private_key(&text, passphrase.as_ref().map(Secret::expose))
+                });
                 (file, loaded)
             })
             .collect()
     })
     .await
     .map_err(|error| ssh_error(&host, format!("the key loading task failed: {error}")))
+}
+
+async fn within<T>(
+    limit: Duration,
+    step: impl Future<Output = std::result::Result<T, russh::keys::Error>>,
+) -> std::result::Result<T, String> {
+    match tokio::time::timeout(limit, step).await {
+        Ok(ended) => ended.map_err(|error| error.to_string()),
+        Err(_) => Err(format!("no answer within {} seconds", limit.as_secs())),
+    }
 }
 
 async fn connect_agent(
@@ -688,8 +733,8 @@ async fn authenticate(
     if settings.agent.value
         && let Some(socket) = &hints.agent_socket
     {
-        match connect_agent(socket).await {
-            Ok(mut agent) => match agent.request_identities().await {
+        match within(timeout, connect_agent(socket)).await {
+            Ok(mut agent) => match within(timeout, agent.request_identities()).await {
                 Ok(identities) => {
                     for identity in identities {
                         let AgentIdentity::PublicKey { key, comment } = identity else {
@@ -848,7 +893,7 @@ const AGENT_CHECK: Duration = Duration::from_millis(20);
 
 #[cfg(unix)]
 impl KeyAgent {
-    async fn holding(rsa_key: &RsaKey, folder: &Path, host: &str) -> Result<Self> {
+    async fn holding(rsa_key: &RsaKey, folder: &Path, host: &str, limit: Duration) -> Result<Self> {
         use tokio::io::AsyncWriteExt as _;
         let failed = |detail: String| {
             ssh_error(
@@ -865,7 +910,19 @@ impl KeyAgent {
             .to_openssh(russh::keys::ssh_key::LineEnding::LF)
             .map_err(|error| failed(error.to_string()))?;
         let socket = folder.join("agent.sock");
-        let process = tokio::process::Command::new("ssh-agent")
+        let program = |name: &str| {
+            let path = find_on_path(name)
+                .ok_or_else(|| failed(format!("`{name}` is not on the PATH of this server")))?;
+            let mut command = tokio::process::Command::new(path);
+            command.env_clear();
+            for kept in ["PATH", "HOME", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(kept) {
+                    command.env(kept, value);
+                }
+            }
+            Ok::<_, Error>(command)
+        };
+        let process = program("ssh-agent")?
             .arg("-D")
             .arg("-a")
             .arg(&socket)
@@ -881,7 +938,7 @@ impl KeyAgent {
             }
             tokio::time::sleep(AGENT_CHECK).await;
         }
-        let mut adding = tokio::process::Command::new("ssh-add")
+        let mut adding = program("ssh-add")?
             .arg("-q")
             .arg("-")
             .env("SSH_AUTH_SOCK", &socket)
@@ -891,15 +948,20 @@ impl KeyAgent {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| failed(format!("ssh-add did not start: {error}")))?;
-        if let Some(mut stdin) = adding.stdin.take() {
-            stdin
-                .write_all(key_text.as_bytes())
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-        }
-        let ended = adding
-            .wait()
+        let handing_over = async {
+            if let Some(mut stdin) = adding.stdin.take() {
+                stdin.write_all(key_text.as_bytes()).await?;
+            }
+            adding.wait().await
+        };
+        let ended = tokio::time::timeout(limit, handing_over)
             .await
+            .map_err(|_| {
+                failed(format!(
+                    "ssh-add gave no answer within {} seconds",
+                    limit.as_secs()
+                ))
+            })?
             .map_err(|error| failed(error.to_string()))?;
         if !ended.success() {
             return Err(failed(format!("ssh-add ended with {ended}")));
@@ -1014,9 +1076,15 @@ async fn open_system(
     })?;
     builder.control_directory(socket_directory.path());
     let agent = match rsa_key.as_ref().filter(|rsa_key| rsa_key.is_locked) {
-        Some(rsa_key) => {
-            Some(KeyAgent::holding(rsa_key, socket_directory.path(), &bastion.host).await?)
-        }
+        Some(rsa_key) => Some(
+            KeyAgent::holding(
+                rsa_key,
+                socket_directory.path(),
+                &bastion.host,
+                settings.connect_timeout.value,
+            )
+            .await?,
+        ),
         None => None,
     };
     if let Some(agent) = &agent {
@@ -1153,6 +1221,38 @@ pub fn agent_socket_from(socket_text: Option<&str>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_agent_ends_at_the_time_limit() {
+        let silent = std::future::pending::<std::result::Result<(), russh::keys::Error>>();
+        let ended = within(Duration::from_secs(10), silent).await;
+        assert_eq!(ended.unwrap_err(), "no answer within 10 seconds");
+    }
+
+    #[test]
+    fn a_changed_host_key_names_the_way_on() {
+        let changed = host_key_error(
+            "bastion",
+            22,
+            Some(HostKeyVerdict::Changed {
+                line: 4,
+                fingerprint: "SHA256:new".to_owned(),
+            }),
+            russh::Error::UnknownKey,
+        );
+        let text = changed.to_string();
+        assert!(
+            text.contains("SHA256:new") && text.contains("remove that line"),
+            "{text}"
+        );
+        let unreadable = host_key_error(
+            "bastion",
+            22,
+            Some(HostKeyVerdict::Unreadable("line 3".to_owned())),
+            russh::Error::UnknownKey,
+        );
+        assert!(unreadable.to_string().contains("line 3"), "{unreadable}");
+    }
 
     #[tokio::test]
     async fn an_unknown_key_is_refused_on_a_public_host_and_recorded_on_a_local_one() {
@@ -1432,7 +1532,10 @@ mod tests {
         let changed = host_key_error(
             "bastion",
             22,
-            Some(HostKeyVerdict::Changed(4)),
+            Some(HostKeyVerdict::Changed {
+                line: 4,
+                fingerprint: "SHA256:new".to_owned(),
+            }),
             russh::Error::Disconnect,
         );
         assert!(changed.to_string().contains("line 4"));

@@ -98,6 +98,8 @@ Options:
       --timeout-seconds <SECONDS>
           Give up after this long, 1 to
           60 (default: 5)
+      --format <FORMAT>
+          text or json (default: text)
 
 Global options:
   -v, --verbose...

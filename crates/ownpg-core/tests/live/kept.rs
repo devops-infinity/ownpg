@@ -102,15 +102,12 @@ async fn a_run_once_key_counts_after_a_restart_and_a_dry_run_leaves_it_free() {
         .await;
     assert_eq!(rows["row_count"], 1, "{rows}");
     second.finish().await;
-    let folder = scratch.paths.data_dir.join("run-once");
-    for directory_entry in std::fs::read_dir(folder).unwrap() {
+    #[cfg(unix)]
+    for directory_entry in std::fs::read_dir(scratch.paths.data_dir.join("run-once")).unwrap() {
+        use std::os::unix::fs::PermissionsExt as _;
         let path = directory_entry.unwrap().path();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{}", path.display());
-        }
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
     }
 }
 
@@ -433,8 +430,8 @@ async fn an_approval_waits_for_no_reader_and_can_be_taken_back_until_it_is_used(
             decide(&asked["id"], "approved"),
         )
         .await;
-    assert_eq!(
-        approved["nextCalls"][0]["tool"], "pg_migration_undo",
+    assert!(
+        approved["notes"].to_string().contains("pg_migration_undo"),
         "{approved}"
     );
     rig.finish().await;

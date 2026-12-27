@@ -121,6 +121,9 @@ expression: tools
         },
         "sql": {
           "type": "string"
+        },
+        "transaction": {
+          "type": "string"
         }
       },
       "type": "object"
@@ -785,6 +788,9 @@ expression: tools
         "timeout_seconds": {
           "default": 3600,
           "type": "integer"
+        },
+        "user": {
+          "type": "string"
         }
       },
       "required": [
@@ -856,7 +862,7 @@ expression: tools
   },
   {
     "name": "pg_migration_status",
-    "description": "Compare a folder of migration files with the applied history: applied, pending, changed, or missing.",
+    "description": "Compare a folder of migration files with the applied history: applied, pending, unfinished, changed, or missing.",
     "inputSchema": {
       "properties": {
         "database": {
@@ -1163,6 +1169,9 @@ expression: tools
         },
         "dry_run": {
           "type": "boolean"
+        },
+        "expected_version": {
+          "type": "string"
         },
         "jobs": {
           "type": "string"

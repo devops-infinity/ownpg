@@ -327,11 +327,27 @@ fn restore_steps(context: &JobContext, target_time: &str) -> Vec<Step> {
             ],
         ),
         step(
-            "Bring lost rows over from that second server through a foreign table.",
+            "With a dump only: restore it beside the original under a new name. Nothing touches the original.",
+            vec![(
+                "pg_restore",
+                json!({"file": "FILE", "new_database": restored}),
+            )],
+        ),
+        step(
+            "When a whole table is gone, copy it back from the restored database. While the table is still there, leave this step out: the copy stops at it, and `clean: true` would drop every row written since the dump.",
+            vec![(
+                "pg_copy_objects",
+                json!({"database": restored, "to_database": database, "tables": ["TABLE"]}),
+            )],
+        ),
+        step(
+            format!(
+                "Bring lost rows of a table that is still there over through a foreign table, so that the rows written since stay. For the second server of a base backup, PORT is its port and SOURCE_DATABASE is `{database}`. After a dump, HOST and PORT are those of this server and SOURCE_DATABASE is `{restored}`."
+            ),
             vec![
                 (
                     "pg_foreign_server",
-                    json!({"operation": "create", "name": "recovered", "options": {"host": "127.0.0.1", "port": "PORT", "dbname": database}}),
+                    json!({"operation": "create", "name": "recovered", "options": {"host": "HOST", "port": "PORT", "dbname": "SOURCE_DATABASE"}}),
                 ),
                 (
                     "pg_user_mapping",
@@ -345,36 +361,30 @@ fn restore_steps(context: &JobContext, target_time: &str) -> Vec<Step> {
                     "pg_foreign_table",
                     json!({"operation": "import", "server": "recovered", "remote_schema": context.schema, "tables": ["TABLE"], "schema": "recovered"}),
                 ),
-                (
-                    "pg_run_write",
-                    json!({"sql": "INSERT INTO TABLE OVERRIDING SYSTEM VALUE SELECT * FROM recovered.TABLE ON CONFLICT DO NOTHING"}),
-                ),
             ],
         ),
         step(
-            "With a dump only: restore it beside the original under a new name, then copy what is missing.",
-            vec![
-                (
-                    "pg_restore",
-                    json!({"file": "FILE", "new_database": restored}),
-                ),
-                (
-                    "pg_copy_objects",
-                    json!({"database": restored, "to_database": database, "tables": ["TABLE"]}),
-                ),
-            ],
+            "Insert the rows that are missing. ON CONFLICT DO NOTHING skips a row that is still there only when the table has a primary key or a unique constraint; without one, add a WHERE that picks the lost rows alone, or every row comes twice.",
+            vec![(
+                "pg_run_write",
+                json!({"sql": "INSERT INTO TABLE OVERRIDING SYSTEM VALUE SELECT * FROM recovered.TABLE ON CONFLICT DO NOTHING"}),
+            )],
         ),
         step(
-            "Count the rows on both sides, then remove what was made for the restore.",
+            "Count the rows on both sides, then remove what was made for the restore: the foreign server with its tables and logins, the schema `recovered`, and the restored database. A second server is the user's to stop.",
             vec![
                 ("pg_count", json!({"table": "TABLE", "exact": true})),
                 (
-                    "pg_database",
-                    json!({"operation": "drop", "name": restored, "confirm": true}),
-                ),
-                (
                     "pg_foreign_server",
                     json!({"operation": "drop", "name": "recovered", "cascade": true, "confirm": true}),
+                ),
+                (
+                    "pg_schema",
+                    json!({"operation": "drop", "name": "recovered", "if_exists": true, "confirm": true}),
+                ),
+                (
+                    "pg_database",
+                    json!({"operation": "drop", "name": restored, "if_exists": true, "confirm": true}),
                 ),
             ],
         ),
@@ -502,6 +512,32 @@ fn upgrade_steps(context: &JobContext, new_bindir: &str) -> Vec<Step> {
     steps
 }
 
+fn drop_step(context: &JobContext, name: &str) -> Step {
+    let drop_it = (
+        "pg_database",
+        json!({"operation": "drop", "name": name, "confirm": true}),
+    );
+    if !context.is_limited {
+        return step(
+            "Tell the user that nothing brings a dropped database back, then drop it.",
+            vec![drop_it],
+        );
+    }
+    step(
+        format!(
+            "Tell the user that nothing brings a dropped database back. The operator limited this server to the schema `{}`, so the drop looks once more at what the database holds: open it for connections, and drop it right after.",
+            context.schema
+        ),
+        vec![
+            (
+                "pg_database",
+                json!({"operation": "alter", "name": name, "allow_connections": "on"}),
+            ),
+            drop_it,
+        ],
+    )
+}
+
 fn retire_steps(context: &JobContext, name: &str) -> Vec<Step> {
     let mut steps = vec![step(
         format!(
@@ -548,25 +584,20 @@ fn retire_steps(context: &JobContext, name: &str) -> Vec<Step> {
             ],
         ),
         step(
+            "Look at the drop while the database still answers, because the check of what it holds has to connect to it. When this is refused, settle that first, and do not close the database.",
+            vec![(
+                "pg_database",
+                json!({"operation": "drop", "name": name, "dry_run": true}),
+            )],
+        ),
+        step(
             "Close it for new connections and wait a day or as long as the user wants. An application that still needs it shows itself now, and one call opens it again.",
             vec![(
                 "pg_database",
                 json!({"operation": "alter", "name": name, "allow_connections": "off"}),
             )],
         ),
-        step(
-            "Tell the user that nothing brings a dropped database back. Look first, then drop it.",
-            vec![
-                (
-                    "pg_database",
-                    json!({"operation": "drop", "name": name, "dry_run": true}),
-                ),
-                (
-                    "pg_database",
-                    json!({"operation": "drop", "name": name, "confirm": true}),
-                ),
-            ],
-        ),
+        drop_step(context, name),
         step(
             "Drop the roles that only this database used.",
             vec![
@@ -749,6 +780,68 @@ mod tests {
                 .unwrap()
         };
         assert!(place_of("pg_subscription") < place_of("pg_database"));
+    }
+
+    #[test]
+    fn a_database_is_looked_at_before_it_is_closed_and_can_be_dropped_after() {
+        for is_limited in [false, true] {
+            let context = JobContext {
+                is_limited,
+                ..context(false)
+            };
+            let calls: Vec<Value> =
+                steps(RETIRE_DATABASE, &context, |argument| argument.to_owned())
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|step| step.calls)
+                    .filter(|(tool, _)| *tool == "pg_database")
+                    .map(|(_, arguments)| arguments)
+                    .collect();
+            let place = |field: &str, wanted: Value| {
+                calls
+                    .iter()
+                    .position(|arguments| arguments[field] == wanted)
+            };
+            let looked = place("dry_run", json!(true)).unwrap();
+            let closed = place("allow_connections", json!("off")).unwrap();
+            let dropped = place("confirm", json!(true)).unwrap();
+            assert!(looked < closed && closed < dropped, "{calls:?}");
+            let opened = place("allow_connections", json!("on"));
+            assert_eq!(opened, is_limited.then_some(dropped - 1), "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn a_restore_keeps_the_rows_written_since_and_leaves_nothing_behind() {
+        let steps = steps(RESTORE_AFTER_LOSS, &context(false), |argument| {
+            argument.to_owned()
+        })
+        .unwrap();
+        let calls: Vec<&(&str, Value)> = steps.iter().flat_map(|step| &step.calls).collect();
+        let place = |tool: &str, operation: &str| {
+            calls
+                .iter()
+                .position(|(name, arguments)| *name == tool && arguments["operation"] == operation)
+                .unwrap()
+        };
+        let made = place("pg_schema", "create");
+        let server_gone = place("pg_foreign_server", "drop");
+        let schema_gone = place("pg_schema", "drop");
+        let database_gone = place("pg_database", "drop");
+        assert!(made < server_gone && server_gone < schema_gone, "{calls:?}");
+        assert!(schema_gone < database_gone, "{calls:?}");
+        let copied = steps
+            .iter()
+            .find(|step| {
+                step.calls
+                    .iter()
+                    .any(|(tool, _)| *tool == "pg_copy_objects")
+            })
+            .unwrap();
+        assert!(copied.what.contains("whole table is gone"), "{copied:?}");
+        assert!(steps.iter().any(|step| {
+            step.what.contains("`shop_restored`") && step.what.contains("foreign table")
+        }));
     }
 
     #[test]

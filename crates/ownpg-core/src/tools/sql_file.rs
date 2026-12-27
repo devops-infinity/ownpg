@@ -631,6 +631,7 @@ pub(super) fn read(file: &str, text: &str) -> Result<SqlFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     const DUMP: &str = "--\n-- PostgreSQL database dump\n--\n\n\\restrict aBc\n\nSET statement_timeout = 0;\nSET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nSELECT pg_catalog.set_config('search_path', '', false);\nSET row_security = off;\n\nCREATE TABLE app.t (\n    id integer NOT NULL,\n    note text\n);\n\nCOPY app.t (id, note) FROM stdin;\n1\ta;b 'c\n2\t\\N\n\\.\n\n\nALTER TABLE ONLY app.t ADD CONSTRAINT t_pkey PRIMARY KEY (id);\n\n\\unrestrict aBc\n";
 
@@ -784,6 +785,48 @@ mod tests {
             "SELECT a, set_config('x.y', '1', false) FROM app.t",
         ] {
             assert_eq!(for_this_transaction(kept), None, "{kept}");
+        }
+    }
+
+    fn harmless_sql() -> impl Strategy<Value = String> {
+        let hidden = "[a-z0-9 !;\\\\\n-]{0,12}";
+        let part = prop_oneof![
+            "[0-9]{1,3}",
+            hidden.prop_map(|text| format!("'{text}'")),
+            "[a-z !;\n]{0,12}".prop_map(|text| format!("E'{text}\\'\\\\'")),
+            hidden.prop_map(|text| format!("\"{text}\"")),
+            hidden.prop_map(|text| format!("$k${text}$k$")),
+            hidden.prop_map(|text| format!("/*{text}/*{text}*/{text}*/ 1")),
+            "[a-z0-9 !;'\\\\]{0,12}".prop_map(|text| format!("-- {text}\n1")),
+        ];
+        proptest::collection::vec(part, 0..6).prop_map(|parts| parts.join(", "))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn no_text_name_or_remark_hides_a_psql_command_or_is_taken_for_one(
+            sql in harmless_sql(),
+            command in "\\\\[a-z!]{1,8}",
+        ) {
+            let text = format!("SELECT {sql} {command}");
+            let line_of_the_command = text.lines().count();
+            let mut scanner = Scanner::default();
+            for (number, line) in text.lines().enumerate() {
+                let found = scanner.command_in(line);
+                if number + 1 == line_of_the_command {
+                    prop_assert_eq!(found, Some(line.len() - command.len()), "{}", text);
+                    prop_assert!(!is_dump_command(line, line.len() - command.len()));
+                } else {
+                    prop_assert_eq!(found, None, "{}", text);
+                }
+            }
+        }
+
+        #[test]
+        fn any_text_is_read_or_refused_without_a_panic(text in "[\\PC\n]{0,200}") {
+            let _ = read("1.sql", &text);
         }
     }
 }

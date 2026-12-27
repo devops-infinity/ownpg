@@ -287,6 +287,17 @@ async fn compare(call: &Call, plan: &Plan, args: &CopyObjectsArgs) -> Result<(Ch
     Ok((check, json!(target_rows)))
 }
 
+fn with_the_way_to_an_extension(plan: &Plan, failure: ToolFailure) -> ToolFailure {
+    let steps = format!(
+        "make the database `{target}` with pg_database when it is not there, add the extension with pg_extension and `database`: `{target}`, and send the same pg_copy_objects call again.",
+        target = plan.target
+    );
+    match new_database::missing_extension_note(&failure.error().to_string(), &steps) {
+        Some(note) => failure.with_note(note),
+        None => failure,
+    }
+}
+
 async fn move_rows(
     call: &Call,
     plan: &Plan,
@@ -317,10 +328,13 @@ async fn move_rows(
             return Err(
                 match new_database::call_in_database(call, &plan.target).await {
                     Ok(target_call) => {
-                        super::missing_privileges::with_missing_privilege(&target_call, failure)
-                            .await
+                        super::missing_privileges::with_missing_privilege(
+                            &target_call,
+                            with_the_way_to_an_extension(plan, failure),
+                        )
+                        .await
                     }
-                    Err(_) => failure,
+                    Err(_) => with_the_way_to_an_extension(plan, failure),
                 },
             );
         }
@@ -394,7 +408,9 @@ async fn execute(call: &Call, plan: &Plan, args: &CopyObjectsArgs, decision: Dec
     let is_new = !new_database::exists(call, &plan.target).await?;
     let mut statements = Vec::new();
     if is_new {
-        let sql = new_database::create_like_sql(call, &plan.source, &plan.target).await?;
+        let sql = new_database::create_like_sql(call, &plan.source, &plan.target)
+            .await?
+            .sql;
         new_database::create(call, &sql).await?;
         statements.push(sql);
     }
@@ -567,17 +583,42 @@ pub fn routes() -> Result<Vec<Route>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_programs_leave_the_approvals_out_and_land_in_one_transaction() {
-        let args: CopyObjectsArgs =
-            serde_json::from_value(json!({"to_database": "b", "clean": true})).unwrap();
-        let plan = Plan {
+    fn sample_plan() -> Plan {
+        Plan {
             source: "a".to_owned(),
             target: "b".to_owned(),
             schema: "App".to_owned(),
             tables: vec!["orders".to_owned()],
             timeout: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn a_copy_that_lacks_an_extension_names_the_way_to_it() {
+        let told = |status: &str| {
+            with_the_way_to_an_extension(
+                &sample_plan(),
+                ToolFailure::from(Error::SubprocessFailed {
+                    program: "pg_restore".to_owned(),
+                    status: status.to_owned(),
+                }),
+            )
+            .remedy()
         };
+        let told_of_a_type = told("code 1: ERROR:  type \"public.citext\" does not exist");
+        assert!(
+            told_of_a_type.contains("pg_extension and `database`: `b`"),
+            "{told_of_a_type}"
+        );
+        let told_of_a_role = told("code 1: ERROR:  role \"ann\" does not exist");
+        assert!(!told_of_a_role.contains("pg_extension"), "{told_of_a_role}");
+    }
+
+    #[test]
+    fn the_programs_leave_the_approvals_out_and_land_in_one_transaction() {
+        let args: CopyObjectsArgs =
+            serde_json::from_value(json!({"to_database": "b", "clean": true})).unwrap();
+        let plan = sample_plan();
         let file = Path::new("/x/copy.dump");
         let dump = plan.dump_arguments(&args, file);
         assert!(dump.contains(&"--exclude-table=\"App\".\"ownpg_approvals\"".to_owned()));

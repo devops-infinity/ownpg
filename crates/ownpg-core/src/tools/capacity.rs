@@ -9,7 +9,7 @@ use crate::render::quote_literal;
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const CAPACITY_DESCRIPTION: &str = "Report capacity for the connected database: its on-disk size, the ten largest tables and materialized views in the schema of the call by total relation size, client connections used against max_connections, the temporary bytes this database has written, WAL bytes on disk when the role may read them, and the age of the oldest open transaction. When the role cannot list the WAL directory, wal_bytes is null and wal_unread says why.";
+const CAPACITY_DESCRIPTION: &str = "Report capacity for the connected database: its on-disk size, the ten largest tables and materialized views in the schema of the call by total relation size, client connections used against max_connections, the temporary bytes this database has written, WAL bytes on disk when the role may read them, and the age of the oldest open transaction. When the role cannot list the WAL directory, wal_bytes is null and wal_unread says why. Without pg_read_all_stats the role sees its own sessions only, so connections_used and oldest_transaction_seconds are null and statistics_unread says why.";
 
 const SUMMARY_SQL: &str = "SELECT \
      pg_catalog.current_database()::text, \
@@ -35,22 +35,28 @@ pub struct CapacityReport {
     pub database: String,
     pub database_bytes: i64,
     pub tables: Vec<TableSize>,
-    pub connections_used: i64,
+    pub connections_used: Option<i64>,
     pub connections_max: i64,
     pub temp_bytes: i64,
     pub wal_bytes: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wal_unread: Option<String>,
-    pub oldest_transaction_seconds: i64,
+    pub oldest_transaction_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statistics_unread: Option<String>,
+}
+
+fn shown_or_unknown(count: Option<i64>, unit: &str) -> String {
+    count.map_or_else(|| "unknown".to_owned(), |count| format!("{count}{unit}"))
 }
 
 impl CapacityReport {
     fn render(&self) -> String {
         let mut text = format!(
-            "{UNTRUSTED_NOTICE}\ndatabase: {}\ndatabase bytes: {}\nconnections: {} of {}\ntemp bytes: {}\nwal bytes: {}\noldest transaction: {} s\n",
+            "{UNTRUSTED_NOTICE}\ndatabase: {}\ndatabase bytes: {}\nconnections: {} of {}\ntemp bytes: {}\nwal bytes: {}\noldest transaction: {}\n",
             self.database,
             self.database_bytes,
-            self.connections_used,
+            shown_or_unknown(self.connections_used, ""),
             self.connections_max,
             self.temp_bytes,
             match (self.wal_bytes, &self.wal_unread) {
@@ -58,8 +64,11 @@ impl CapacityReport {
                 (None, Some(reason)) => format!("not read ({reason})"),
                 (None, None) => "not read".to_owned(),
             },
-            self.oldest_transaction_seconds
+            shown_or_unknown(self.oldest_transaction_seconds, " s")
         );
+        if let Some(reason) = &self.statistics_unread {
+            text.push_str(&format!("statistics not read: {reason}\n"));
+        }
         for table in &self.tables {
             text.push_str(&format!("{}  {} bytes\n", table.name, table.total_bytes));
         }
@@ -129,6 +138,8 @@ pub fn capacity(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, 
             temp_bytes,
             oldest_transaction_seconds,
         ) = summary(&call).await?;
+        let statistics_unread = super::monitoring::hidden_statistics(call.engine()).await?;
+        let is_seen = statistics_unread.is_none();
         let tables = tables(&call).await?;
         let (wal_bytes, wal_unread) = match wal_bytes(&call).await {
             Ok(bytes) => (Some(bytes), None),
@@ -138,12 +149,13 @@ pub fn capacity(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, 
             database,
             database_bytes,
             tables,
-            connections_used,
+            connections_used: is_seen.then_some(connections_used),
             connections_max,
             temp_bytes,
             wal_bytes,
             wal_unread,
-            oldest_transaction_seconds,
+            oldest_transaction_seconds: is_seen.then_some(oldest_transaction_seconds),
+            statistics_unread,
         };
         let text = payload.render();
         Ok(ToolOutput::structured(&payload, text)?.into())
@@ -175,6 +187,26 @@ mod tests {
         }
         let wal = crate::classify::classify(WAL_SQL).unwrap();
         assert_eq!(wal.kind, "SelectStmt");
+    }
+
+    #[test]
+    fn hidden_statistics_are_unknown_and_never_a_number() {
+        let report = CapacityReport {
+            database: "app".to_owned(),
+            database_bytes: 1,
+            tables: Vec::new(),
+            connections_used: None,
+            connections_max: 100,
+            temp_bytes: 0,
+            wal_bytes: Some(1),
+            wal_unread: None,
+            oldest_transaction_seconds: None,
+            statistics_unread: Some(super::super::monitoring::note_of_hidden_statistics("app")),
+        };
+        let text = report.render();
+        assert!(text.contains("connections: unknown of 100"), "{text}");
+        assert!(text.contains("oldest transaction: unknown"), "{text}");
+        assert!(text.contains("GRANT pg_read_all_stats"), "{text}");
     }
 
     #[test]

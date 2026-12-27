@@ -354,7 +354,9 @@ async fn run_query_pages_sanitizes_and_refuses_writes_with_structured_errors() {
     );
 
     rig.finish().await;
-    let line_count = verify_chain(&audit_file_path(&scratch)).expect("the audit chain verifies");
+    let line_count = verify_chain(&audit_file_path(&scratch))
+        .expect("the audit chain verifies")
+        .entry_count;
     assert!(line_count >= 8, "{line_count} audit lines");
     let log_text = std::fs::read_to_string(audit_file_path(&scratch)).unwrap();
     assert!(log_text.contains("\"decision\":\"refused\""));
@@ -806,7 +808,9 @@ async fn health_and_doctor_report_without_secrets() {
             "database_size"
         ]
     );
-    assert!(["ok", "warning", "critical"].contains(&structured["status"].as_str().unwrap()));
+    assert!(
+        ["ok", "warning", "critical", "unknown"].contains(&structured["status"].as_str().unwrap())
+    );
 
     let doctor = rig.call("pg_doctor", json!({})).await;
     assert_ne!(doctor.is_error, Some(true), "{doctor:?}");
@@ -1301,7 +1305,10 @@ async fn a_required_approval_counts_only_for_the_file_it_was_given_for() {
     let bare = requester
         .call("pg_migration_apply", apply(String::new()))
         .await;
-    assert_eq!(bare.structured_content.unwrap()["code"], "policy.refused");
+    assert_eq!(
+        bare.structured_content.unwrap()["code"],
+        "approval.required"
+    );
     let plan = requester
         .call("pg_migration_plan", json!({ "directory": directory }))
         .await
@@ -1688,7 +1695,11 @@ async fn the_roadmap_tools_answer_on_a_read_write_server() {
     let cleared = rig
         .call(
             "pg_masking_rules_set",
-            json!({ "columns": [], "confirm": true }),
+            json!({
+                "columns": [],
+                "replaces": [{ "column": "customer", "strategy": "email" }],
+                "confirm": true
+            }),
         )
         .await;
     assert_ne!(cleared.is_error, Some(true), "{cleared:?}");
@@ -2123,7 +2134,7 @@ async fn a_replayed_call_still_spends_the_budget_of_its_caller() {
     let refused = rig.call("pg_run_write", arguments).await;
     assert_eq!(
         refused.structured_content.unwrap()["code"],
-        "policy.refused"
+        "policy.budget_spent"
     );
     rig.finish().await;
 }

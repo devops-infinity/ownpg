@@ -4,13 +4,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
-use clap::parser::ValueSource;
 use clap::{
     ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint,
 };
 use ownpg_core::error::ErrorId;
+use ownpg_core::secrets::text_without_secrets;
 
 use crate::guide::{HELP_PAGES, VARIABLES};
+use crate::output::{report_error, stdout_error, tell};
 use crate::ui::{self, ColorWhen, GLOBAL_OPTIONS, Stream};
 
 #[derive(Debug, Parser)]
@@ -72,7 +73,7 @@ pub(crate) struct GlobalArgs {
         value_name = "WHEN",
         default_value_t = ColorWhen::Auto,
         help = "auto, always, or never (default: auto)",
-        long_help = "When to color the output, also this help. auto follows NO_COLOR, then CLICOLOR_FORCE, then the terminal."
+        long_help = "When to color the output, also this help. auto follows NO_COLOR, then CLICOLOR_FORCE, then CLICOLOR, then the terminal."
     )]
     pub color: ColorWhen,
 
@@ -100,16 +101,12 @@ pub(crate) struct GlobalArgs {
     #[arg(
         long,
         global = true,
-        env = "OWNPG_CONFIG",
         value_name = "FILE",
         value_hint = ValueHint::FilePath,
         help = "Profile file to read",
         long_help = "Profile file to read instead of the one in the config directory."
     )]
     pub config: Option<PathBuf>,
-
-    #[arg(skip)]
-    pub is_config_typed: bool,
 
     #[arg(
         short = 'h',
@@ -305,6 +302,7 @@ pub(crate) struct ConnectionArgs {
     #[arg(
         long,
         value_name = "[USER@]HOST[:PORT]",
+        value_hint = ValueHint::Hostname,
         help_heading = SSH_TUNNEL,
         help = "Connect through this bastion"
     )]
@@ -345,6 +343,7 @@ pub(crate) struct ServeArgs {
         long,
         requires = "http",
         value_name = "ADDR",
+        value_hint = ValueHint::Hostname,
         help_heading = HTTP_SERVER,
         help = "Address to bind (default: 127.0.0.1:8765)",
         long_help = "Address to bind: host:port, a bare address, or :port. The default is 127.0.0.1:8765."
@@ -430,6 +429,7 @@ pub(crate) struct HealthArgs {
     #[arg(
         long,
         value_name = "ADDR",
+        value_hint = ValueHint::Hostname,
         help = "Server address (default: 127.0.0.1:8765)",
         long_help = "Address the server binds: host:port, a bare address, or :port. The default is 127.0.0.1:8765."
     )]
@@ -451,6 +451,9 @@ pub(crate) struct HealthArgs {
         long_help = "Give up after this many seconds, from 1 to 60."
     )]
     pub timeout_seconds: u64,
+
+    #[command(flatten)]
+    pub output: FormatArgs,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -487,11 +490,15 @@ pub(crate) enum ConfigCommand {
         #[arg(
             long,
             help = "Replace a profile file that exists",
-            long_help = "Replace a profile file that exists. The old one is kept beside it with the ending .bak."
+            long_help = "Replace a profile file that exists. The old one is kept beside it, with the date in its name."
         )]
         force: bool,
 
-        #[arg(long, help = "Print the file instead of writing it")]
+        #[arg(
+            long,
+            help = "Print the file instead of writing it",
+            long_help = "Print the file instead of writing it, and say on stderr what would happen to a file that exists."
+        )]
         dry_run: bool,
     },
 
@@ -544,6 +551,9 @@ pub(crate) enum AuditCommand {
     Verify {
         #[arg(value_name = "FILE", value_hint = ValueHint::FilePath, help = "Audit log to check")]
         path: PathBuf,
+
+        #[command(flatten)]
+        output: FormatArgs,
     },
 
     #[command(about = "Write the audit records of a time range")]
@@ -556,33 +566,33 @@ pub(crate) struct ExportArgs {
         long,
         value_name = "FILE",
         value_hint = ValueHint::FilePath,
-        help = "Audit log to read"
+        help = "Audit log to read, or - for stdin"
     )]
     pub file: PathBuf,
 
     #[arg(
         long,
         value_name = "TIME",
-        default_value = "",
+        value_parser = crate::audit_cmd::instant,
         help = "Keep records from this time on",
         long_help = "Keep records at or after this RFC 3339 time, such as 2026-12-01T00:00:00Z. Without it, there is no lower limit."
     )]
-    pub since: String,
+    pub since: Option<i128>,
 
     #[arg(
         long,
         value_name = "TIME",
-        default_value = "",
+        value_parser = crate::audit_cmd::instant,
         help = "Keep records up to this time",
         long_help = "Keep records at or before this RFC 3339 time, such as 2026-12-31T23:59:59Z. Without it, there is no upper limit."
     )]
-    pub until: String,
+    pub until: Option<i128>,
 
     #[arg(
         long,
         value_name = "FILE",
         value_hint = ValueHint::FilePath,
-        help = "Write the records here instead of stdout"
+        help = "Write the records here instead of stdout, which is also -"
     )]
     pub out: Option<PathBuf>,
 }
@@ -622,6 +632,7 @@ pub(crate) struct SkillInstallArgs {
     #[arg(
         long,
         value_name = "TARGET",
+        value_hint = ValueHint::DirPath,
         default_value = "auto",
         help = "claude, agents, commandcode, auto, or a folder",
         long_help = "Where to install: claude (~/.claude/skills), agents (~/.agents/skills), commandcode (~/.commandcode/skills), auto (every tool whose folder exists), or the absolute path of a skills folder."
@@ -630,6 +641,9 @@ pub(crate) struct SkillInstallArgs {
 
     #[arg(long, help = "Say what would change and write nothing")]
     pub dry_run: bool,
+
+    #[command(flatten)]
+    pub output: FormatArgs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -710,6 +724,13 @@ const fn usage_code(kind: ErrorKind) -> &'static str {
     }
 }
 
+fn shown_mistake(error: &clap::Error) -> ui::Problem {
+    let mut problem = ui::usage_problem(error, usage_code(error.kind()));
+    problem.what = text_without_secrets(&problem.what);
+    problem.fix = text_without_secrets(&problem.fix);
+    problem
+}
+
 fn stop(error: &clap::Error, arguments: &[OsString]) -> ExitCode {
     let is_help = matches!(
         error.kind(),
@@ -718,28 +739,53 @@ fn stop(error: &clap::Error, arguments: &[OsString]) -> ExitCode {
             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
     );
     if is_help {
-        let _ = ui::show_help(error);
+        if let Err(source) = ui::show_help(error) {
+            let unwritten = stdout_error(source);
+            report_error(&unwritten);
+            return ExitCode::from(unwritten.exit_class().code());
+        }
     } else {
-        let mut page = ui::Page::new(ui::width(Stream::Stderr));
-        page.error(&ui::usage_problem(error, usage_code(error.kind())));
-        ui::note(&page.finish());
+        let mistake = shown_mistake(error);
+        tell(|page| page.error(&mistake));
         if was_started_by_a_client(arguments) {
-            crate::serve::answer_a_wrong_command_line(&ui::usage_problem(
-                error,
-                usage_code(error.kind()),
-            ));
+            crate::serve::answer_a_wrong_command_line(&mistake);
         }
     }
     u8::try_from(error.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
 }
 
+const GLOBAL_OPTIONS_WITH_A_VALUE: [&str; 4] =
+    ["--color", "--log-format", "--log-file", "--config"];
+
+fn names_the_server(words: &[String]) -> bool {
+    let tree = Cli::command();
+    let mut words = words.iter();
+    let mut may_be_a_value = false;
+    while let Some(word) = words.next() {
+        if GLOBAL_OPTIONS_WITH_A_VALUE.contains(&word.as_str()) {
+            words.next();
+            may_be_a_value = false;
+        } else if word.starts_with('-') {
+            may_be_a_value = !word.contains('=');
+        } else if tree.find_subcommand(word).is_some() {
+            return word == "serve";
+        } else if may_be_a_value {
+            may_be_a_value = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 fn was_started_by_a_client(arguments: &[OsString]) -> bool {
-    let words = || arguments.iter().skip(1);
-    let is_serve = words().next().is_none_or(|first| {
-        first == "serve" || first.to_str().is_some_and(|word| word.starts_with('-'))
-    });
-    is_serve
-        && !words().any(|word| word == "--http")
+    let words: Vec<String> = arguments
+        .iter()
+        .skip(1)
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    names_the_server(&words)
+        && !words.iter().any(|word| word == "--http")
         && !std::io::stdin().is_terminal()
         && !std::io::stdout().is_terminal()
 }
@@ -751,15 +797,8 @@ impl Cli {
         ui::choose_color(requested, |name| std::env::var(name).ok()).write_global();
         command(ui::width(Stream::Stdout))
             .try_get_matches_from(&arguments)
-            .and_then(|matches| Self::from_typed(&matches))
+            .and_then(|matches| Self::from_arg_matches(&matches))
             .map_err(|error| stop(&error, &arguments))
-    }
-
-    fn from_typed(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        let mut parsed = Self::from_arg_matches(matches)?;
-        parsed.global.is_config_typed =
-            matches.value_source("config") == Some(ValueSource::CommandLine);
-        Ok(parsed)
     }
 }
 
@@ -979,6 +1018,42 @@ mod tests {
         assert_eq!(command.code, "command.unknown");
         let missing = problem(&["completions"]);
         assert!(missing.what.contains("<SHELL>"), "{}", missing.what);
+    }
+
+    #[test]
+    fn a_connection_string_in_a_mistyped_command_line_loses_its_password() {
+        for words in [
+            vec!["ownpg", "serve", "postgresql://app:hunter2@db/app"],
+            vec!["ownpg", "postgresql://app:hunter2@db/app"],
+            vec!["ownpg", "serve", "host=db password=hunter2"],
+        ] {
+            let error = command(None)
+                .try_get_matches_from(&words)
+                .expect_err("the words are refused");
+            let mistake = shown_mistake(&error);
+            let shown = format!("{mistake:?}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(mistake.what.contains("***"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn only_a_command_line_of_the_server_is_answered_as_one() {
+        for (line, is_server) in [
+            ("", true),
+            ("serve --databse app", true),
+            ("--databse app", true),
+            ("--no-input serve --bad", true),
+            ("--log-file doctor serve --bad", true),
+            ("--no-input doctor --formt json", false),
+            ("-v doctor --bad", false),
+            ("--config /srv/p.toml config shw", false),
+            ("--color=never doctor --bad", false),
+            ("srve", false),
+        ] {
+            let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(names_the_server(&words), is_server, "{line}");
+        }
     }
 
     #[test]

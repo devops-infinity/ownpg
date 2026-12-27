@@ -1,3 +1,7 @@
+mod advice;
+mod history;
+mod new_files;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -6,31 +10,43 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::approvals::APPROVALS_TABLE;
-use super::change::{
-    self, AddedReport, Change, ChangeOutput, Check, TypedCall, Undo, WithChange, next_call,
-    undo_with,
+use self::advice::{
+    CutOff, MARK_APPLIED, MARK_UNDONE, RUN_AGAIN, Rollback, after_a_rollback, cut_off_choice,
+    unfinished_text,
 };
-use super::ddl::run_ddl;
+use self::history::{
+    Direction, History, NewRecord, REGISTRY_TABLE, RecordState, RegistryRow, close_record,
+    closing_sql, ensure_registry, history_of, lock_history, newest_finished_sql, newest_first,
+    newest_version, read_registry, registry_exists, registry_table, removed_sql, standing_of,
+    start_taken_back_sql, undo_started_sql,
+};
+use super::approvals::{
+    APPROVALS_TABLE, NeededApproval, PlannedApproval, approvals_table, cannot_ask, lost_approval,
+    planned_approval, verify_approval,
+};
+use super::change::{
+    self, AddedReport, Change, ChangeOutput, Check, TypedCall, Undo, WithChange, as_values,
+    next_call, push_next_calls, undo_with,
+};
 use super::masking;
 use super::sql_file::{self, SqlFile};
-use super::{AuditFacts, Call, Outcome, Reply, Route, ToolFailure, ToolOutput, route};
+use super::{AuditFacts, Call, Outcome, Remark, Reply, Route, ToolFailure, ToolOutput, route};
 use crate::audit::Decision;
 use crate::classify::{self, Classification, SchemaScope, StatementClass};
 use crate::config::Mode;
 use crate::error::{Error, Result, StatementFile};
 use crate::hash::sha256_hex;
-use crate::render::{quote_identifier, quote_literal, verify};
+use crate::notices::{NoticeCall, SAVED_TABLES};
+use crate::render::{quote_literal, verify};
 use crate::shape::UNTRUSTED_NOTICE;
 use crate::tool_specs;
 
-const STATUS_DESCRIPTION: &str = "Compare a directory of versioned SQL migration files with the applied history recorded in the schema's ownpg_migrations table. Each row names one version and its state: applied when the recorded checksum matches the file, changed when the file was edited after it ran, pending when the file exists and was never recorded, missing when the history names a version whose file is gone. The registry is created by the apply step; until then every file is pending. It reads files and history only and changes nothing. Use it before a deploy, after a failed migration, or when the live schema may have drifted from the files.";
+const STATUS_DESCRIPTION: &str = "Compare a directory of versioned SQL migration files with the applied history recorded in the schema's ownpg_migrations table. Each row names one version and its state: applied when the recorded checksum matches the file, changed when the file was edited after it ran, pending when the file exists and was never recorded, missing when the history names a version whose file is gone, unfinished when a run outside a transaction started and was never recorded as finished. The registry is created by the apply step; until then every file is pending. It reads files and history only and changes nothing. Use it before a deploy, after a failed migration, or when the live schema may have drifted from the files.";
 
 type ToolResult<T> = std::result::Result<T, ToolFailure>;
 
 const SHOWN_VERSIONS: usize = 500;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const REGISTRY_TABLE: &str = "ownpg_migrations";
 const PLAN_SUMMARY_CHARS: usize = 200;
 
 const TIMESTAMP_DIGITS: usize = 14;
@@ -40,11 +56,11 @@ const DO_SUFFIX: &str = ".up";
 
 const PLAN_DESCRIPTION: &str = "List the migration files that are not recorded in the schema's ownpg_migrations table, in version order. For each pending file it reads the SQL, names every statement kind, shows the first non-empty line cut to 200 characters, and says whether an undo file (VERSION.down.sql) exists and whether the file runs in one transaction. The registry is created by the apply step; until then every file is pending and the text says so. It reads files and history only and changes nothing.";
 
-const APPLY_DESCRIPTION: &str = "Apply one migration file and record it in the schema's ownpg_migrations table. dry_run returns the plan for that version without changing anything. An apply asks for confirm only when the file drops or destroys something, or holds a DO block or a CALL, whose effect nobody can see before. The file may hold every statement the access mode and the token allow: DDL, INSERT, UPDATE, DELETE, DROP, GRANT, DO, SET, and the rest. A file that pg_dump wrote works as it is, with its COPY rows; SET and set_config count until the file ends, and one BEGIN and COMMIT around the whole file is fine. Every statement is classified first, and the whole file runs inside one transaction with its registry row, rolled back on any error. A statement that cannot run in a transaction, such as CREATE INDEX CONCURRENTLY or VACUUM, goes into a file of its own; that file runs outside a transaction and is recorded as such. When it stops halfway, the answer names the invalid index it left and the calls that clear it; when only the record is missing, it holds the INSERT that writes it. A version that is applied already with the same checksum runs nothing and says so. When approval_id is set, the recorded approval must be approved for this version and for the checksum the file has now, and the operator can make it a condition with require_migration_approval. The answer carries a check and the call that undoes it.";
+const APPLY_DESCRIPTION: &str = "Apply one migration file and record it in the schema's ownpg_migrations table. dry_run returns the plan for that version without changing anything. An apply asks for confirm only when the file drops or destroys something, or holds a DO block or a CALL, whose effect nobody can see before. The file may hold every statement the access mode and the token allow: DDL, INSERT, UPDATE, DELETE, DROP, GRANT, DO, SET, and the rest. A file that pg_dump wrote works as it is, with its COPY rows; SET and set_config count until the file ends, and one BEGIN and COMMIT around the whole file is fine. Every statement is classified first, and the whole file runs inside one transaction with its registry row, rolled back on any error. A statement that cannot run in a transaction, such as CREATE INDEX CONCURRENTLY or VACUUM, goes into a file of its own; that file runs outside a transaction and is recorded as such. When it stops halfway, the answer names the invalid index it left and the calls that clear it; the version then counts as unfinished, and `unfinished` runs it again or completes its record. A version that is applied already with the same checksum runs nothing and says so. When approval_id is set, the recorded approval must be approved for this version and for the checksum the file has now, and the operator can make it a condition with require_migration_approval. The answer carries a check and the call that undoes it.";
 
 const CREATE_DESCRIPTION: &str = "Start a new migration: write VERSION_NAME.sql into the directory, and VERSION_NAME.down.sql beside it when undo_sql is given or with_undo is true. The version continues the numbering of the files that are there: the next number, or a UTC timestamp when they use timestamps. The directory is made when it is missing, and no existing file is overwritten. The SQL is checked against the access mode and the token, and a problem is named in the answer. Nothing runs in the database; pg_migration_apply applies the file.";
 
-const UNDO_DESCRIPTION: &str = "Undo applied migrations with their undo files (VERSION.down.sql): the last one, or with to_version every one that was applied after that version, newest first. Each file runs in one transaction together with the removal of its row from ownpg_migrations, so a failed step changes nothing and the steps before it stay done. An undo file is held to the same rules as a migration file. dry_run lists what would run. A run asks for confirm when an undo file drops or destroys something, which most of them do. When the operator requires an approval, undo one version per call with an approval whose subject is `undo VERSION` and whose checksum is the one of the undo file.";
+const UNDO_DESCRIPTION: &str = "Undo applied migrations with their undo files (VERSION.down.sql): the last one, which `version` can name so that no other is undone, or with to_version every one that was applied after that version, newest first. Each file runs in one transaction together with the removal of its row from ownpg_migrations, so a failed step changes nothing and the steps before it stay done. An undo file is held to the same rules as a migration file. dry_run lists what would run. A run asks for confirm when an undo file drops or destroys something, which most of them do. When the operator requires an approval, undo one version per call with an approval whose subject is `undo VERSION` and whose checksum is the one of the undo file.";
 
 const DRIFT_DESCRIPTION: &str = "Compare the live schema fingerprint with the fingerprint recorded by the most recent pg_migration_apply. The fingerprint is built from the names, types, and definitions of the tables, views, columns, indexes, and constraints, so an object that was made again in the same form is no drift. A schema with no applied migration reports drifted false and says so. It reads the catalog and files only.";
 
@@ -59,6 +75,8 @@ pub struct MigrationRow {
     pub has_undo: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_in_transaction: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -70,6 +88,7 @@ pub struct MigrationStatus {
     pub pending: u64,
     pub changed: u64,
     pub missing: u64,
+    pub unfinished: u64,
     pub skipped: u64,
     pub note: String,
     #[serde(rename = "nextCalls", skip_serializing_if = "Vec::is_empty")]
@@ -79,13 +98,14 @@ pub struct MigrationStatus {
 impl MigrationStatus {
     fn render(&self) -> String {
         let mut text = format!(
-            "{UNTRUSTED_NOTICE}\n{}\nregistry: {}\napplied: {}  pending: {}  changed: {}  missing: {}\n",
+            "{UNTRUSTED_NOTICE}\n{}\nregistry: {}\napplied: {}  pending: {}  changed: {}  missing: {}  unfinished: {}\n",
             self.directory,
             self.has_registry,
             self.applied,
             self.pending,
             self.changed,
-            self.missing
+            self.missing,
+            self.unfinished
         );
         for row in &self.files {
             text.push_str(&format!("{}  {}\n", row.state, row.version));
@@ -99,23 +119,85 @@ impl MigrationStatus {
     }
 }
 
-fn push_next_calls(text: &mut String, calls: &[TypedCall]) {
-    for call in calls {
-        text.push_str(&format!(
-            "next: {} {} ({})\n",
-            call.tool,
-            serde_json::Value::Object(call.arguments.clone()),
-            call.reason
-        ));
-    }
+const MAX_NAMES_IN_NOTE: usize = 5;
+
+const UNFINISHED: &str = "unfinished";
+
+fn status_call(call: &Call, directory: &str, reason: impl Into<String>) -> Option<TypedCall> {
+    next_call(
+        call,
+        tool_specs::PG_MIGRATION_STATUS.name,
+        serde_json::json!({"directory": directory}),
+        reason,
+    )
 }
 
-const MAX_NAMES_IN_NOTE: usize = 5;
+fn unfinished_calls(
+    call: &Call,
+    directory: &str,
+    version: &str,
+    state: RecordState,
+) -> [Option<TypedCall>; 2] {
+    let (tool, mark, marks) = match state {
+        RecordState::Undoing => (
+            tool_specs::PG_MIGRATION_UNDO.name,
+            MARK_UNDONE,
+            "runs nothing and takes the version out of the history, when all of it is undone",
+        ),
+        RecordState::Applied | RecordState::Applying => (
+            tool_specs::PG_MIGRATION_APPLY.name,
+            MARK_APPLIED,
+            "runs nothing and completes the record, when all of the file is there",
+        ),
+    };
+    [
+        (
+            RUN_AGAIN,
+            "runs the file from its start, when no call works on it any more",
+        ),
+        (mark, marks),
+    ]
+    .map(|(choice, reason)| {
+        next_call(
+            call,
+            tool,
+            serde_json::json!({"directory": directory, "version": version, "unfinished": choice}),
+            reason,
+        )
+    })
+}
+
+fn unfinished_failure(
+    call: &Call,
+    directory: &str,
+    version: &str,
+    recorded: &RegistryRow,
+) -> ToolFailure {
+    let state = recorded.state();
+    ToolFailure::from(Error::ArgumentInvalid {
+        argument: UNFINISHED.to_owned(),
+        detail: format!(
+            "nothing ran, because {}",
+            unfinished_text(version, state, recorded.started_at.as_deref())
+        ),
+    })
+    .with_next_calls(as_values(unfinished_calls(call, directory, version, state)))
+}
+
+fn nothing_unfinished(version: &str, mark: &str) -> ToolFailure {
+    Error::ArgumentInvalid {
+        argument: UNFINISHED.to_owned(),
+        detail: format!(
+            "`{version}` has no unfinished run, so `{mark}` has nothing to complete; leave `unfinished` out"
+        ),
+    }
+    .into()
+}
 
 fn status_next_calls(
     call: &Call,
     rows: &[MigrationRow],
-    folder: &Folder,
+    history: &History,
     directory: &str,
     notes: &mut Vec<String>,
 ) -> Vec<TypedCall> {
@@ -127,6 +209,34 @@ fn status_next_calls(
             .collect::<Vec<_>>()
     };
     let mut calls = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.state == UNFINISHED)
+        .take(MAX_NAMES_IN_NOTE)
+    {
+        let state = history
+            .get(&row.version)
+            .map_or(RecordState::Applying, RegistryRow::state);
+        notes.push(unfinished_text(
+            &row.version,
+            state,
+            row.started_at.as_deref(),
+        ));
+        if state == RecordState::Undoing || row.file.is_some() {
+            calls.extend(unfinished_calls(call, directory, &row.version, state));
+            continue;
+        }
+        notes.push(format!(
+            "`{}.sql` is gone, so bring it back from version control before you run or record it",
+            row.version
+        ));
+        calls.push(next_call(
+            call,
+            tool_specs::PG_MIGRATION_UNDO.name,
+            serde_json::json!({"directory": directory, "version": row.version, "unfinished": MARK_UNDONE}),
+            "runs nothing and takes the version out of the history, when nothing of it is there",
+        ));
+    }
     let changed = in_state("changed");
     if !changed.is_empty() {
         notes.push(format!(
@@ -150,13 +260,11 @@ fn status_next_calls(
             .iter()
             .filter(|row| row.applied_at.is_some())
             .max_by(|left, right| left.applied_at.cmp(&right.applied_at));
-        if newest
-            .is_some_and(|row| row.state == "missing" && folder.undo_of(&row.version).is_some())
-        {
+        if let Some(row) = newest.filter(|row| row.state == "missing" && row.has_undo) {
             calls.push(next_call(
                 call,
                 tool_specs::PG_MIGRATION_UNDO.name,
-                serde_json::json!({"directory": directory, "dry_run": true}),
+                serde_json::json!({"directory": directory, "version": row.version, "dry_run": true}),
                 "shows the undo file that undoes the last version, whose own file is gone",
             ));
         }
@@ -214,13 +322,6 @@ struct UndoFile {
     name: String,
     checksum: String,
     text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RegistryRow {
-    checksum: String,
-    applied_at: Option<String>,
-    is_in_transaction: bool,
 }
 
 fn undo_stem(stem: &str) -> Option<&str> {
@@ -390,48 +491,51 @@ async fn read_folder(directory: &Path) -> Result<Folder> {
     super::off_the_runtime(move || sql_files(&directory)).await?
 }
 
-fn merge(files: Vec<MigrationFile>, registry: BTreeMap<String, RegistryRow>) -> Vec<MigrationRow> {
-    let mut rows: BTreeMap<String, MigrationRow> = BTreeMap::new();
-    for migration_file in files {
-        let file = format!("{}.sql", migration_file.version);
-        rows.insert(
-            migration_file.version.clone(),
-            MigrationRow {
-                version: migration_file.version,
-                state: "pending".to_owned(),
-                file: Some(file),
-                checksum: Some(migration_file.checksum),
-                recorded_checksum: None,
-                applied_at: None,
-                has_undo: migration_file.undo.is_some(),
-                is_in_transaction: None,
-            },
-        );
+fn state_of(row: &MigrationRow, recorded: &RegistryRow) -> &'static str {
+    if !recorded.state().is_finished() {
+        UNFINISHED
+    } else if row.file.is_none() {
+        "missing"
+    } else if row.checksum.as_deref() == Some(recorded.checksum.as_str()) {
+        "applied"
+    } else {
+        "changed"
     }
-    for (version, recorded) in registry {
-        if rows.contains_key(&version) {
-            if let Some(row) = rows.get_mut(&version) {
-                let is_same = row.checksum.as_deref() == Some(recorded.checksum.as_str());
-                row.state = if is_same { "applied" } else { "changed" }.to_owned();
-                row.recorded_checksum = Some(recorded.checksum);
-                row.applied_at = recorded.applied_at;
-                row.is_in_transaction = Some(recorded.is_in_transaction);
-            }
-        } else {
-            rows.insert(
-                version.clone(),
-                MigrationRow {
-                    version,
-                    state: "missing".to_owned(),
-                    file: None,
-                    checksum: None,
-                    recorded_checksum: Some(recorded.checksum),
-                    applied_at: recorded.applied_at,
-                    has_undo: false,
-                    is_in_transaction: Some(recorded.is_in_transaction),
-                },
-            );
-        }
+}
+
+fn merge(folder: &Folder, history: &History) -> Vec<MigrationRow> {
+    let unread = |version: &str| MigrationRow {
+        version: version.to_owned(),
+        state: "pending".to_owned(),
+        file: None,
+        checksum: None,
+        recorded_checksum: None,
+        applied_at: None,
+        has_undo: folder.undo_of(version).is_some(),
+        is_in_transaction: None,
+        started_at: None,
+    };
+    let mut rows: BTreeMap<String, MigrationRow> = folder
+        .files
+        .iter()
+        .map(|file| {
+            let row = MigrationRow {
+                file: Some(format!("{}.sql", file.version)),
+                checksum: Some(file.checksum.clone()),
+                ..unread(&file.version)
+            };
+            (file.version.clone(), row)
+        })
+        .collect();
+    for (version, recorded) in history {
+        let row = rows
+            .entry(version.clone())
+            .or_insert_with(|| unread(version));
+        row.state = state_of(row, recorded).to_owned();
+        row.recorded_checksum = Some(recorded.checksum.clone());
+        row.applied_at.clone_from(&recorded.applied_at);
+        row.is_in_transaction = Some(recorded.is_in_transaction);
+        row.started_at.clone_from(&recorded.started_at);
     }
     rows.into_values().collect()
 }
@@ -459,32 +563,16 @@ fn counted(rows: &[MigrationRow]) -> (u64, u64, u64, u64) {
     )
 }
 
-fn registry_table(schema: &str) -> String {
-    format!(
-        "{}.{}",
-        quote_identifier(schema),
-        quote_identifier(REGISTRY_TABLE)
-    )
-}
-
-async fn read_registry(call: &Call, schema: &str) -> Result<BTreeMap<String, RegistryRow>> {
-    let sql = format!(
-        "SELECT version::text, checksum::text, applied_at::text, \
-         coalesce((pg_catalog.to_jsonb(r)->>'is_in_transaction')::boolean, true) FROM {} r ORDER BY version",
-        registry_table(schema)
-    );
-    let mut registry = BTreeMap::new();
-    for row in call.engine().catalog_rows(&sql, &[]).await? {
-        registry.insert(
-            super::catalog::read_column::<String>(&row, 0)?,
-            RegistryRow {
-                checksum: super::catalog::read_column::<String>(&row, 1)?,
-                applied_at: super::catalog::read_column::<Option<String>>(&row, 2)?,
-                is_in_transaction: super::catalog::read_column::<bool>(&row, 3)?,
-            },
-        );
+const fn older_form_way_on(does_write: bool, is_stuck: bool) -> &'static str {
+    match (does_write, is_stuck) {
+        (true, true) => "this server could not move it at its start, and pg_doctor says why",
+        (true, false) => {
+            "nothing has to be done: the next pg_migration_apply or pg_migration_undo gives it the new form first"
+        }
+        (false, _) => {
+            "this server only reads, and the next pg_migration_apply or pg_migration_undo of a server in a mode that writes gives it the new form"
+        }
     }
-    Ok(registry)
 }
 
 async fn older_form_note(call: &Call, schema: &str) -> Option<String> {
@@ -499,14 +587,15 @@ async fn older_form_note(call: &Call, schema: &str) -> Option<String> {
     let is_older = older
         .iter()
         .any(|(found, table)| found == schema && table == REGISTRY_TABLE);
+    let is_stuck = call
+        .context
+        .databases
+        .is_served(&call.settings().database.value)
+        && call.context.notices.is_failing(&SAVED_TABLES);
     is_older.then(|| {
         format!(
-            "{schema}.{REGISTRY_TABLE} has the form of an earlier release: every version counts as run in one transaction, and pg_migration_apply and pg_migration_undo need the new form; {}",
-            if call.settings().mode.value.allows_writes() {
-                "this server could not move it at its start, and pg_doctor says why"
-            } else {
-                "this server only reads, so start OwnPG once in a mode that writes, and it moves the table on its own"
-            }
+            "{schema}.{REGISTRY_TABLE} has the form of an earlier release, so every version counts as run in one transaction and as finished; {}",
+            older_form_way_on(call.settings().mode.value.allows_writes(), is_stuck)
         )
     })
 }
@@ -517,18 +606,19 @@ pub fn migration_status(call: Call, args: MigrationStatusArgs) -> BoxFuture<'sta
         let folder = read_folder(&directory).await?;
         let schema = call.settings().schema.value.clone();
         let registry_exists = registry_exists(&call, &schema).await?;
-        let registry = if registry_exists {
+        let history = if registry_exists {
             read_registry(&call, &schema).await?
         } else {
-            BTreeMap::new()
+            History::new()
         };
-        let mut rows = merge(folder.files.clone(), registry);
+        let mut rows = merge(&folder, &history);
         let (applied_count, pending_count, changed_count, missing_count) = counted(&rows);
+        let unfinished_count = rows.iter().filter(|row| row.state == UNFINISHED).count() as u64;
         let mut notes = Vec::new();
         let next_calls = status_next_calls(
             &call,
             &rows,
-            &folder,
+            &history,
             &directory.display().to_string(),
             &mut notes,
         );
@@ -572,6 +662,7 @@ pub fn migration_status(call: Call, args: MigrationStatusArgs) -> BoxFuture<'sta
             pending: pending_count,
             changed: changed_count,
             missing: missing_count,
+            unfinished: unfinished_count,
             skipped: folder.skipped(),
             note: notes.join("; "),
             next_calls,
@@ -600,6 +691,8 @@ pub struct MigrationPlan {
     pub pending_entries: Vec<PlanEntry>,
     pub applied: u64,
     pub changed: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<String>,
 }
 
 impl MigrationPlan {
@@ -627,6 +720,12 @@ impl MigrationPlan {
             if let Some(problem) = &pending_entry.problem {
                 text.push_str(&format!("  problem: {problem}\n"));
             }
+        }
+        if !self.unfinished.is_empty() {
+            text.push_str(&format!(
+                "unfinished: {}; pg_migration_status names the ways on\n",
+                self.unfinished.join(", ")
+            ));
         }
         text
     }
@@ -688,6 +787,7 @@ impl ApplyResult {
         for note in &self.notes {
             text.push_str(&format!("note: {note}\n"));
         }
+        push_next_calls(&mut text, &self.next_calls);
         text
     }
 }
@@ -714,6 +814,11 @@ pub struct ApplyArgs {
         description = "Needed only when the file drops or destroys something, or holds a DO block or a CALL."
     )]
     pub confirm: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Only for a version that pg_migration_status shows as unfinished: `run_again` runs its file from the start, and `mark_applied` runs nothing and completes its record, when all of the file is there."
+    )]
+    pub unfinished: String,
     #[serde(default = "default_timeout")]
     #[schemars(description = "Seconds before a statement is cancelled (default 3600).")]
     pub timeout_seconds: u64,
@@ -842,23 +947,8 @@ async fn schema_fingerprint(call: &Call, schema: &str) -> Result<String> {
     }
 }
 
-async fn registry_exists(call: &Call, schema: &str) -> Result<bool> {
-    let probe = format!(
-        "{}.{}",
-        quote_identifier(schema),
-        quote_identifier(REGISTRY_TABLE)
-    );
-    let rows = call
-        .engine()
-        .catalog_rows("SELECT to_regclass($1)::text", &[&probe])
-        .await?;
-    Ok(match rows.first() {
-        Some(row) => super::catalog::read_column::<Option<String>>(row, 0)?.is_some(),
-        None => false,
-    })
-}
-
 fn require_approval(
+    tool: &str,
     is_required: bool,
     approval_id: &str,
     version: &str,
@@ -867,104 +957,28 @@ fn require_approval(
     if !is_required || !approval_id.is_empty() {
         return Ok(());
     }
-    Err(Error::PolicyRefused {
-        reason: format!(
-            "the operator set require_migration_approval, so pg_migration_apply needs approval_id; request one with pg_approval, subject `{version}` and checksum `{checksum}`, and let another principal decide it"
-        ),
+    Err(Error::ApprovalRequired {
+        tool: tool.to_owned(),
+        subject: version.to_owned(),
+        checksum: checksum.to_owned(),
     })
 }
 
-struct RecordedApproval {
-    state: String,
-    subject: String,
-    checksum: String,
-}
-
-fn check_approval(
-    approval_id: &str,
-    recorded: &RecordedApproval,
-    version: &str,
-    checksum: &str,
-) -> Result<()> {
-    let refused = |detail: String| {
-        Err(Error::ArgumentInvalid {
-            argument: "approval_id".to_owned(),
-            detail,
-        })
-    };
-    if recorded.state != "approved" || recorded.subject != version {
-        return refused(format!(
-            "approval `{approval_id}` is {} for `{}`, and this apply needs an approved approval for `{version}`",
-            recorded.state, recorded.subject
-        ));
-    }
-    if recorded.checksum.is_empty() {
-        return refused(format!(
-            "approval `{approval_id}` names no checksum, so it does not say which content was approved; request a new one for `{version}` with checksum `{checksum}`"
-        ));
-    }
-    if recorded.checksum != checksum {
-        return refused(format!(
-            "approval `{approval_id}` is for the content with checksum `{}`, and the file `{version}.sql` now has checksum `{checksum}`; request a new approval for the file as it is",
-            recorded.checksum
-        ));
-    }
-    Ok(())
-}
-
-fn approvals_table(schema: &str) -> String {
-    format!(
-        "{}.{}",
-        quote_identifier(schema),
-        quote_identifier(APPROVALS_TABLE)
-    )
-}
-
-async fn verify_approval(
-    call: &Call,
-    schema: &str,
-    approval_id: &str,
-    version: &str,
-    checksum: &str,
-) -> ToolResult<()> {
-    let qualified = approvals_table(schema);
-    let probe_rows = call
-        .engine()
-        .catalog_rows("SELECT to_regclass($1)::text", &[&qualified])
-        .await?;
-    let exists = match probe_rows.first() {
-        Some(row) => super::catalog::read_column::<Option<String>>(row, 0)?.is_some(),
-        None => false,
-    };
-    if !exists {
-        return Err(Error::ArgumentInvalid {
-            argument: "approval_id".to_owned(),
-            detail: format!(
-                "no {APPROVALS_TABLE} table exists in the {schema} schema; request an approval with pg_approval first"
-            ),
-        }
-        .into());
-    }
-    super::approvals::upgrade_table(call, &qualified).await?;
-    let sql = format!(
-        "SELECT state::text, subject::text, checksum::text FROM {qualified} WHERE id = {}",
-        quote_literal(approval_id)
+fn ask_for_the_approval(call: &Call, tool: &str, needed: &NeededApproval<'_>) -> ToolResult<()> {
+    let asked = require_approval(
+        tool,
+        call.settings().require_migration_approval.value,
+        needed.id,
+        needed.subject,
+        needed.checksum,
     );
-    let rows = call.engine().catalog_rows(&sql, &[]).await?;
-    let Some(row) = rows.first() else {
-        return Err(Error::ArgumentInvalid {
-            argument: "approval_id".to_owned(),
-            detail: format!("no approval `{approval_id}` exists"),
+    asked.map_err(|error| {
+        let failure = ToolFailure::from(error);
+        match cannot_ask(call) {
+            Some(note) => failure.with_note(note),
+            None => failure,
         }
-        .into());
-    };
-    let recorded = RecordedApproval {
-        state: super::catalog::read_column::<String>(row, 0)?,
-        subject: super::catalog::read_column::<String>(row, 1)?,
-        checksum: super::catalog::read_column::<String>(row, 2)?,
-    };
-    check_approval(approval_id, &recorded, version, checksum)?;
-    Ok(())
+    })
 }
 
 fn claim_sql(schema: &str, approval_id: &str, version: &str, checksum: &str) -> String {
@@ -975,18 +989,6 @@ fn claim_sql(schema: &str, approval_id: &str, version: &str, checksum: &str) -> 
         quote_literal(version),
         quote_literal(checksum)
     )
-}
-
-fn check_claimed(rows_affected: Option<u64>, approval_id: &str, version: &str) -> Result<()> {
-    if rows_affected == Some(1) {
-        return Ok(());
-    }
-    Err(Error::ArgumentInvalid {
-        argument: "approval_id".to_owned(),
-        detail: format!(
-            "approval `{approval_id}` was used by an earlier apply, and one approval authorizes one apply; request a new approval for `{version}`"
-        ),
-    })
 }
 
 fn read_migration(file: &str, text: &str) -> Result<(SqlFile, Vec<Classification>)> {
@@ -1043,6 +1045,11 @@ fn read_migration(file: &str, text: &str) -> Result<(SqlFile, Vec<Classification
         });
     }
     Ok((read, checked))
+}
+
+async fn read_off_the_runtime(file: &str, text: &str) -> Result<(SqlFile, Vec<Classification>)> {
+    let (file, text) = (file.to_owned(), text.to_owned());
+    super::off_the_runtime(move || read_migration(&file, &text)).await?
 }
 
 fn check_migration_statements(file: &str, text: &str) -> Result<Vec<Classification>> {
@@ -1175,33 +1182,46 @@ pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome>
     Box::pin(async move {
         let directory = migration_directory(&args.directory)?;
         let folder = read_folder(&directory).await?;
-        let texts: BTreeMap<String, String> = folder
-            .files
-            .iter()
-            .map(|file| (file.version.clone(), file.text.clone()))
-            .collect();
         let schema = call.settings().schema.value.clone();
         let registry = registry_exists(&call, &schema).await?;
-        let registry_records = if registry {
+        let history = if registry {
             read_registry(&call, &schema).await?
         } else {
-            BTreeMap::new()
+            History::new()
         };
-        let recorded_versions: Vec<String> = registry_records.keys().cloned().collect();
-        let rows = merge(folder.files, registry_records);
+        let rows = merge(&folder, &history);
         let (applied_count, _, changed_count, _) = counted(&rows);
-        let mut pending_entries: Vec<PlanEntry> = rows
+        let unfinished: Vec<String> = rows
             .iter()
-            .filter(|row| row.state == "pending")
-            .filter_map(|row| Some((row, texts.get(&row.version)?)))
-            .map(|(row, text)| plan_entry(row, text))
+            .filter(|row| row.state == UNFINISHED)
+            .map(|row| row.version.clone())
             .collect();
+        let mut texts: BTreeMap<String, String> = folder
+            .files
+            .into_iter()
+            .map(|file| (file.version, file.text))
+            .collect();
+        let pending: Vec<(MigrationRow, String)> = rows
+            .into_iter()
+            .filter(|row| row.state == "pending")
+            .filter_map(|row| {
+                let text = texts.remove(&row.version)?;
+                Some((row, text))
+            })
+            .collect();
+        let mut pending_entries: Vec<PlanEntry> = super::off_the_runtime(move || {
+            pending
+                .iter()
+                .map(|(row, text)| plan_entry(row, text))
+                .collect()
+        })
+        .await?;
         pending_entries.extend(
             folder
                 .left_out
                 .iter()
                 .filter(|(version, _)| {
-                    undo_stem(version).is_none() && !recorded_versions.contains(version)
+                    undo_stem(version).is_none() && !history.contains_key(*version)
                 })
                 .map(|(version, left_out_file)| PlanEntry {
                     version: version.clone(),
@@ -1220,27 +1240,11 @@ pub fn migration_plan(call: Call, args: PlanArgs) -> BoxFuture<'static, Outcome>
             pending_entries,
             applied: applied_count,
             changed: changed_count,
+            unfinished,
         };
         let text = plan.render();
         Ok(ToolOutput::structured(&plan, text)?.into())
     })
-}
-
-fn registry_insert(
-    qualified: &str,
-    version: &str,
-    checksum: &str,
-    fingerprint: &str,
-    approval_id: &str,
-    is_in_transaction: bool,
-) -> String {
-    format!(
-        "INSERT INTO {qualified} (version, checksum, fingerprint, approval_id, is_in_transaction) VALUES ({}, {}, {}, {}, {is_in_transaction})",
-        quote_literal(version),
-        quote_literal(checksum),
-        quote_literal(fingerprint),
-        quote_literal(approval_id)
-    )
 }
 
 fn apply_facts(applied: &ApplyResult) -> AuditFacts {
@@ -1284,61 +1288,106 @@ async fn refuse_cascades_beyond_the_limit(
     Ok(())
 }
 
-async fn ensure_registry(call: &Call, tool: &str, schema: &str) -> ToolResult<()> {
-    let qualified = registry_table(schema);
-    let create = format!(
-        "CREATE TABLE IF NOT EXISTS {qualified} (version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), fingerprint text NOT NULL, approval_id text NOT NULL DEFAULT '', is_in_transaction boolean NOT NULL DEFAULT true)"
-    );
-    run_ddl(call, tool, create, &["CreateStmt"], false, true, "").await?;
-    let sql = format!(
-        "SELECT count(*)::text FROM pg_catalog.pg_attribute WHERE attrelid = {}::regclass AND attname = 'is_in_transaction' AND NOT attisdropped",
-        quote_literal(&qualified)
-    );
-    if change::fetch_text(call, &sql, "").await?.as_deref() == Some("0") {
-        let add = format!(
-            "ALTER TABLE {qualified} ADD COLUMN IF NOT EXISTS is_in_transaction boolean NOT NULL DEFAULT true"
-        );
-        run_ddl(call, tool, add, &["AlterTableStmt"], false, true, "").await?;
-    }
-    Ok(())
-}
-
 struct MigrationStep<'a> {
+    direction: Direction<'a>,
+    version: &'a str,
+    subject: &'a str,
     file: &'a str,
+    checksum: &'a str,
     content: &'a SqlFile,
     is_in_transaction: bool,
     timeout: Option<Duration>,
-    approval: Option<Claim<'a>>,
-    retry: Option<TypedCall>,
+    approval_id: &'a str,
+    seen: Option<&'a str>,
+    directory: &'a str,
 }
 
-#[derive(Clone, Copy)]
-struct Claim<'a> {
-    id: &'a str,
-    subject: &'a str,
-    checksum: &'a str,
+impl<'a> MigrationStep<'a> {
+    const fn is_undo(&self) -> bool {
+        matches!(self.direction, Direction::Undo { .. })
+    }
+
+    const fn mark(&self) -> &'static str {
+        if self.is_undo() {
+            MARK_UNDONE
+        } else {
+            MARK_APPLIED
+        }
+    }
+
+    const fn needed_approval(&self) -> NeededApproval<'a> {
+        NeededApproval {
+            id: self.approval_id,
+            subject: self.subject,
+            file: self.file,
+            checksum: self.checksum,
+        }
+    }
+
+    const fn record(&self) -> NewRecord<'a> {
+        NewRecord {
+            version: self.version,
+            checksum: self.checksum,
+            approval_id: self.approval_id,
+        }
+    }
+
+    fn goes_on_from_an_unfinished_run(&self) -> bool {
+        self.seen
+            .is_some_and(|standing| !RecordState::of_standing(standing).is_finished())
+    }
+
+    fn same_call(&self, call: &Call, unfinished: &str, reason: &str) -> Option<TypedCall> {
+        let tool = if self.is_undo() {
+            tool_specs::PG_MIGRATION_UNDO.name
+        } else {
+            tool_specs::PG_MIGRATION_APPLY.name
+        };
+        let mut arguments =
+            serde_json::json!({"directory": self.directory, "version": self.version});
+        if !unfinished.is_empty()
+            && let Some(fields) = arguments.as_object_mut()
+        {
+            fields.insert(UNFINISHED.to_owned(), serde_json::json!(unfinished));
+        }
+        next_call(call, tool, arguments, reason)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepEnd {
+    Done(String),
+    Overtaken,
+}
+
+fn is_claimed(rows_affected: Option<u64>) -> bool {
+    rows_affected == Some(1)
 }
 
 async fn claim_approval(
     call: &Call,
     schema: &str,
-    approval: Claim<'_>,
-    handle: Option<&str>,
-) -> Result<()> {
-    let sql = claim_sql(schema, approval.id, approval.subject, approval.checksum);
+    needed: &NeededApproval<'_>,
+    handle: &str,
+) -> ToolResult<()> {
+    let sql = claim_sql(schema, needed.id, needed.subject, needed.checksum);
     verify(&sql, &["UpdateStmt"])?;
     let claimed = call
         .engine()
-        .run_write(&sql, call.caps(0), &call.principal, handle, false)
+        .run_write(&sql, call.caps(0), &call.principal, Some(handle), false)
         .await?;
-    check_claimed(claimed.rows_affected, approval.id, approval.subject)
+    if is_claimed(claimed.rows_affected) {
+        Ok(())
+    } else {
+        Err(lost_approval(call, needed))
+    }
 }
 
-async fn return_approval(call: &Call, schema: &str, approval: Claim<'_>) -> Option<String> {
+async fn return_approval(call: &Call, schema: &str, approval_id: &str) -> Option<String> {
     let sql = format!(
         "UPDATE {} SET state = 'approved' WHERE id = {} AND state = 'consumed'",
         approvals_table(schema),
-        quote_literal(approval.id)
+        quote_literal(approval_id)
     );
     let returned = call
         .engine()
@@ -1346,8 +1395,7 @@ async fn return_approval(call: &Call, schema: &str, approval: Claim<'_>) -> Opti
         .await;
     returned.err().map(|error| {
         format!(
-            "The approval `{}` counts as used although nothing ran, because it could not be given back ({error}); ask for a new one with pg_approval.",
-            approval.id
+            "The approval `{approval_id}` counts as used although nothing ran, because it could not be given back ({error}); ask for a new one with pg_approval."
         )
     })
 }
@@ -1357,10 +1405,10 @@ fn after_earlier_statements(error: Error, file: &str, done_count: usize) -> Erro
         Error::SqlFailed { sqlstate, message } => Error::SqlFailed {
             sqlstate,
             message: if done_count == 0 {
-                format!("`{file}` ran outside a transaction and is not recorded: {message}")
+                format!("`{file}` ran outside a transaction and did not finish: {message}")
             } else {
                 format!(
-                    "statement {} of `{file}` failed, the {done_count} before it took effect, and the file is not recorded: {message}",
+                    "statement {} of `{file}` failed, the {done_count} before it took effect, and the file did not finish: {message}",
                     done_count.saturating_add(1)
                 )
             },
@@ -1401,23 +1449,26 @@ async fn indexes_left_by(
         .collect())
 }
 
-fn as_values(calls: impl IntoIterator<Item = Option<TypedCall>>) -> Vec<serde_json::Value> {
-    calls
-        .into_iter()
-        .flatten()
-        .filter_map(|typed| serde_json::to_value(typed).ok())
-        .collect()
+struct Stop<'a> {
+    done_count: usize,
+    invalid_indexes: &'a [String],
+    is_unfinished: bool,
 }
 
 fn partial_run_failure(
     call: &Call,
     step: &MigrationStep<'_>,
     error: Error,
-    done_count: usize,
-    unfinished_names: &[String],
+    stop: &Stop<'_>,
 ) -> ToolFailure {
+    let Stop {
+        done_count,
+        invalid_indexes,
+        is_unfinished,
+    } = *stop;
     let mut failure = ToolFailure::from(after_earlier_statements(error, step.file, done_count));
-    if failure.error().leaves_outcome_unknown() {
+    let is_unknown = failure.error().leaves_outcome_unknown();
+    if is_unknown {
         failure = failure.with_note(format!(
             "It was statement {} of `{}`; look whether it took effect before the file runs again.",
             done_count.saturating_add(1),
@@ -1430,10 +1481,23 @@ fn partial_run_failure(
             step.file
         ));
     }
-    if unfinished_names.is_empty() {
+    if is_unfinished {
+        failure = failure.with_note(format!(
+            "`{}` counts as unfinished now, and pg_migration_status shows it. Send the call again with `unfinished: {RUN_AGAIN}` when the file can run from its start, or with `unfinished: {}` when all of its work is done.",
+            step.version,
+            step.mark()
+        ));
+    }
+    if !invalid_indexes.is_empty() {
+        failure = failure.with_changes_left().with_note(format!(
+            "PostgreSQL left the unfinished, invalid index(es) {} behind. Drop them, then run the file again.",
+            invalid_indexes.join(", ")
+        ));
+    }
+    if invalid_indexes.is_empty() && !is_unfinished {
         return failure;
     }
-    let drops = unfinished_names.iter().map(|name| {
+    let drops = invalid_indexes.iter().map(|name| {
         next_call(
             call,
             tool_specs::PG_INDEX.name,
@@ -1441,100 +1505,253 @@ fn partial_run_failure(
             "removes the unfinished index",
         )
     });
-    let calls = as_values(drops.chain([step.retry.clone()]));
-    failure
-        .with_changes_left()
-        .with_note(format!(
-            "PostgreSQL left the unfinished, invalid index(es) {} behind. Drop them, then run the file again.",
-            unfinished_names.join(", ")
-        ))
-        .with_next_calls(calls)
+    let after = if is_unknown {
+        status_call(
+            call,
+            step.directory,
+            "shows how the version stands, with both ways on",
+        )
+    } else if is_unfinished {
+        step.same_call(call, RUN_AGAIN, "runs the file again from its start")
+    } else {
+        step.same_call(call, "", "runs the file again")
+    };
+    failure.with_next_calls(as_values(drops.chain([after])))
 }
 
-fn missing_record_failure(
-    call: &Call,
-    file: &str,
-    error: Error,
-    missing_statements: &[String],
-) -> ToolFailure {
-    let writes = missing_statements.iter().map(|sql| {
-        next_call(
-            call,
-            tool_specs::PG_RUN_WRITE.name,
-            serde_json::json!({"sql": sql}),
-            "writes the record that is missing",
-        )
-    });
+fn open_record_failure(call: &Call, step: &MigrationStep<'_>, error: Error) -> ToolFailure {
     ToolFailure::from(error)
         .with_changes_left()
         .with_note(format!(
-            "Every statement of `{file}` took effect, and only its record in {REGISTRY_TABLE} is missing. Do not run the file again; run this instead: {}",
-            missing_statements.join("; ")
+            "Every statement of `{}` took effect, and only the record of `{}` in {REGISTRY_TABLE} is not closed. Do not run the file again; send the call with `unfinished: {}`, which runs no statement of the file.",
+            step.file,
+            step.version,
+            step.mark()
         ))
-        .with_next_calls(as_values(writes))
+        .with_next_calls(as_values([step.same_call(
+            call,
+            step.mark(),
+            "closes the record, and runs no statement of the file",
+        )]))
 }
 
-type RecordStatements<'a> = &'a (dyn Fn(&str) -> Vec<String> + Send + Sync);
+fn changed_meanwhile(call: &Call, directory: &str, version: &str, what_ran: &str) -> ToolFailure {
+    ToolFailure::from(Error::ArgumentInvalid {
+        argument: "version".to_owned(),
+        detail: format!(
+            "another call changed the history of `{version}` while this one worked, and {what_ran}"
+        ),
+    })
+    .with_next_calls(as_values([status_call(
+        call,
+        directory,
+        "shows how the version stands now",
+    )]))
+}
+
+async fn close_outside(
+    call: &Call,
+    schema: &str,
+    direction: Direction<'_>,
+    version: &str,
+    standing: &str,
+) -> Result<Option<String>> {
+    let fingerprint = schema_fingerprint(call, schema).await?;
+    let sql = closing_sql(
+        &registry_table(schema),
+        direction,
+        version,
+        standing,
+        &fingerprint,
+    );
+    let is_closed = close_record(call, &sql, None).await?;
+    Ok(is_closed.then_some(fingerprint))
+}
+
+async fn take_back_the_start(
+    call: &Call,
+    schema: &str,
+    step: &MigrationStep<'_>,
+    standing: &str,
+) -> (bool, Vec<String>) {
+    let mut notes = Vec::new();
+    if !step.approval_id.is_empty() {
+        notes.extend(return_approval(call, schema, step.approval_id).await);
+    }
+    if step.goes_on_from_an_unfinished_run() {
+        return (true, notes);
+    }
+    let sql = start_taken_back_sql(
+        &registry_table(schema),
+        step.version,
+        standing,
+        step.is_undo(),
+    );
+    let taken_back = call
+        .engine()
+        .run_write(&sql, call.caps(0), &call.principal, None, false)
+        .await;
+    match taken_back {
+        Ok(_) => (false, notes),
+        Err(error) => {
+            notes.push(format!(
+                "No statement of `{}` took effect, and the mark of its start could not be taken back ({error}).",
+                step.file
+            ));
+            (true, notes)
+        }
+    }
+}
+
+async fn stopped_outside(
+    call: &Call,
+    schema: &str,
+    step: &MigrationStep<'_>,
+    standing: &str,
+    earlier_unfinished: &[String],
+    done_count: usize,
+    error: Error,
+) -> ToolFailure {
+    let has_run_nothing = done_count == 0 && !error.leaves_outcome_unknown();
+    let (is_unfinished, mut notes) = if has_run_nothing {
+        crate::engine::outside_the_call(take_back_the_start(call, schema, step, standing)).await
+    } else {
+        (true, Vec::new())
+    };
+    let found = indexes_left_by(call, schema, step.content, earlier_unfinished).await;
+    let invalid_indexes = found.unwrap_or_else(|error| {
+        notes.push(format!(
+            "Whether PostgreSQL left an invalid index behind could not be read ({error}); pg_indexes_health shows it."
+        ));
+        Vec::new()
+    });
+    let stop = Stop {
+        done_count,
+        invalid_indexes: &invalid_indexes,
+        is_unfinished,
+    };
+    let failure = partial_run_failure(call, step, error, &stop);
+    notes.into_iter().fold(failure, ToolFailure::with_note)
+}
 
 async fn run_outside(
     call: &Call,
     schema: &str,
     step: &MigrationStep<'_>,
     guard: &masking::Guard,
-    record_statements: RecordStatements<'_>,
-) -> ToolResult<String> {
+    standing: &str,
+    earlier_unfinished: &[String],
+) -> ToolResult<StepEnd> {
     let engine = call.engine();
-    let principal = call.principal.as_str();
     let caps = call.caps(0);
-    let before = unfinished_indexes(call, schema).await?;
-    if let Some(approval) = step.approval {
-        claim_approval(call, schema, approval, None).await?;
-    }
     for (done_count, statement) in step.content.statements.iter().enumerate() {
         let ran = engine
-            .run_write_with(statement, caps, principal, None, true, step.timeout)
+            .run_write_with(statement, caps, &call.principal, None, true, step.timeout)
             .await;
         if let Err(error) = ran {
-            let kept_approval = match step.approval.filter(|_| done_count == 0) {
-                Some(approval) => {
-                    crate::engine::outside_the_call(return_approval(call, schema, approval)).await
-                }
-                None => None,
-            };
-            let (unfinished, unread) = match indexes_left_by(call, schema, step.content, &before)
-                .await
-            {
-                Ok(names) => (names, None),
-                Err(error) => (
-                    Vec::new(),
-                    Some(format!(
-                        "Whether PostgreSQL left an invalid index behind could not be read ({error}); pg_indexes_health shows it."
-                    )),
-                ),
-            };
-            let failure =
-                partial_run_failure(call, step, guard.shown(error), done_count, &unfinished);
-            return Err([kept_approval, unread]
-                .into_iter()
-                .flatten()
-                .fold(failure, ToolFailure::with_note));
+            let failure = stopped_outside(
+                call,
+                schema,
+                step,
+                standing,
+                earlier_unfinished,
+                done_count,
+                guard.shown(error),
+            );
+            return Err(failure.await);
         }
     }
-    crate::engine::outside_the_call(async {
-        let measured = schema_fingerprint(call, schema).await;
-        let statements = record_statements(measured.as_deref().unwrap_or_default());
-        if let Err(error) = measured {
-            return Err(missing_record_failure(call, step.file, error, &statements));
-        }
-        for (index, sql) in statements.iter().enumerate() {
-            if let Err(error) = engine.run_write(sql, caps, principal, None, false).await {
-                let missing = statements.get(index..).unwrap_or_default();
-                return Err(missing_record_failure(call, step.file, error, missing));
+    let closed = crate::engine::outside_the_call(close_outside(
+        call,
+        schema,
+        step.direction,
+        step.version,
+        standing,
+    ))
+    .await;
+    match closed {
+        Ok(Some(fingerprint)) => Ok(StepEnd::Done(fingerprint)),
+        Ok(None) => Err(changed_meanwhile(
+            call,
+            step.directory,
+            step.version,
+            &format!("every statement of `{}` took effect", step.file),
+        )
+        .with_changes_left()),
+        Err(error) => Err(open_record_failure(call, step, error)),
+    }
+}
+
+async fn take_the_version(
+    call: &Call,
+    schema: &str,
+    step: &MigrationStep<'_>,
+    handle: &str,
+) -> ToolResult<bool> {
+    lock_history(call, schema, handle).await?;
+    let must_be_newest = step.is_undo() && !step.goes_on_from_an_unfinished_run();
+    if must_be_newest
+        && newest_version(call, schema, handle).await?.as_deref() != Some(step.version)
+    {
+        return Ok(false);
+    }
+    let standing = standing_of(call, schema, step.version, handle).await?;
+    if standing.as_deref() != step.seen {
+        return Ok(false);
+    }
+    if !step.approval_id.is_empty() {
+        claim_approval(call, schema, &step.needed_approval(), handle).await?;
+    }
+    if !step.is_undo() && step.seen.is_some() {
+        let sql = removed_sql(&registry_table(schema), step.version);
+        call.engine()
+            .run_write(&sql, call.caps(0), &call.principal, Some(handle), false)
+            .await?;
+    }
+    Ok(true)
+}
+
+async fn start_outside(
+    call: &Call,
+    schema: &str,
+    step: &MigrationStep<'_>,
+    handle: &str,
+) -> ToolResult<Option<String>> {
+    if !take_the_version(call, schema, step, handle).await? {
+        return Ok(None);
+    }
+    let qualified = registry_table(schema);
+    let sql = if step.is_undo() {
+        undo_started_sql(&qualified, step.version)
+    } else {
+        step.record().started_sql(&qualified)
+    };
+    let engine = call.engine();
+    engine
+        .run_write(&sql, call.caps(0), &call.principal, Some(handle), false)
+        .await?;
+    let standing = standing_of(call, schema, step.version, handle).await?;
+    engine
+        .commit(handle, &call.principal)
+        .await
+        .map_err(|error| {
+            let is_unknown = error.leaves_outcome_unknown();
+            let failure = ToolFailure::from(error);
+            if !is_unknown {
+                return failure;
             }
-        }
-        measured.map_err(ToolFailure::from)
-    })
-    .await
+            failure
+                .with_note(format!(
+                    "It was the mark that `{}` starts, and no statement of `{}` ran.",
+                    step.version, step.file
+                ))
+                .with_next_calls(as_values([status_call(
+                    call,
+                    step.directory,
+                    "shows whether the version counts as started, with both ways on",
+                )]))
+        })?;
+    Ok(standing)
 }
 
 async fn run_inside(
@@ -1542,16 +1759,15 @@ async fn run_inside(
     schema: &str,
     step: &MigrationStep<'_>,
     guard: &masking::Guard,
-    record_statements: RecordStatements<'_>,
     handle: &str,
-) -> Result<String> {
+) -> ToolResult<StepEnd> {
+    if !take_the_version(call, schema, step, handle).await? {
+        return Ok(StepEnd::Overtaken);
+    }
     let engine = call.engine();
     let principal = call.principal.as_str();
     let caps = call.caps(0);
     let inside = Some(handle);
-    if let Some(approval) = step.approval {
-        claim_approval(call, schema, approval, inside).await?;
-    }
     for piece in &step.content.pieces {
         match &piece.rows {
             Some(rows) => engine
@@ -1574,17 +1790,29 @@ async fn run_inside(
             false,
         )
         .await?;
-    let fingerprint =
-        super::approvals::first_text(&measured).ok_or_else(|| Error::ProtocolFailed {
-            detail: "the schema fingerprint could not be read".to_owned(),
-        })?;
-    for sql in record_statements(&fingerprint) {
+    let fingerprint = change::first_cell_text(&measured).ok_or_else(|| Error::ProtocolFailed {
+        detail: "the schema fingerprint could not be read".to_owned(),
+    })?;
+    let qualified = registry_table(schema);
+    if step.is_undo() {
+        let sql = closing_sql(
+            &qualified,
+            step.direction,
+            step.version,
+            step.seen.unwrap_or_default(),
+            &fingerprint,
+        );
+        if !close_record(call, &sql, inside).await? {
+            return Ok(StepEnd::Overtaken);
+        }
+    } else {
+        let sql = step.record().finished_sql(&qualified, &fingerprint);
         engine
             .run_write(&sql, caps, principal, inside, false)
             .await?;
     }
     engine.commit(handle, principal).await?;
-    Ok(fingerprint)
+    Ok(StepEnd::Done(fingerprint))
 }
 
 fn run_step<'a>(
@@ -1592,26 +1820,58 @@ fn run_step<'a>(
     schema: &'a str,
     step: &'a MigrationStep<'a>,
     guard: &'a masking::Guard,
-    record_statements: RecordStatements<'a>,
-) -> BoxFuture<'a, ToolResult<String>> {
+) -> BoxFuture<'a, ToolResult<StepEnd>> {
     Box::pin(async move {
-        if !step.is_in_transaction {
-            return run_outside(call, schema, step, guard, record_statements).await;
+        if step.is_in_transaction {
+            let handle = call.engine().begin_change(&call.principal).await?;
+            let ended = run_inside(call, schema, step, guard, &handle.id).await;
+            if !matches!(ended, Ok(StepEnd::Done(_))) {
+                change::roll_back_change(call, &handle.id).await;
+            }
+            return ended;
         }
+        let earlier_unfinished = unfinished_indexes(call, schema).await?;
         let handle = call.engine().begin_change(&call.principal).await?;
-        let recorded = run_inside(call, schema, step, guard, record_statements, &handle.id).await;
-        if recorded.is_err() {
-            change::roll_back_change(call, &handle.id).await;
+        match start_outside(call, schema, step, &handle.id).await {
+            Ok(Some(standing)) => {
+                run_outside(call, schema, step, guard, &standing, &earlier_unfinished).await
+            }
+            stopped => {
+                change::roll_back_change(call, &handle.id).await;
+                stopped.map(|_| StepEnd::Overtaken)
+            }
         }
-        recorded.map_err(ToolFailure::from)
     })
 }
 
-async fn recorded_row(call: &Call, schema: &str, version: &str) -> Result<Option<RegistryRow>> {
-    if !registry_exists(call, schema).await? {
-        return Ok(None);
-    }
-    Ok(read_registry(call, schema).await?.remove(version))
+async fn explained(
+    call: &Call,
+    schema: &str,
+    step: &MigrationStep<'_>,
+    failure: ToolFailure,
+) -> ToolFailure {
+    let sqlstate = failure
+        .sqlstate()
+        .filter(|_| step.is_in_transaction && failure.changed_nothing());
+    let Some(sqlstate) = sqlstate else {
+        return failure;
+    };
+    let history = crate::engine::outside_the_call(history_of(call, schema)).await;
+    let is_done_by_another = history.is_ok_and(|history| {
+        let state = history.get(step.version).map(RegistryRow::state);
+        if step.is_undo() {
+            state.is_none()
+        } else {
+            state.is_some_and(RecordState::is_finished)
+        }
+    });
+    failure.with_note(after_a_rollback(&Rollback {
+        version: step.version,
+        is_undo: step.is_undo(),
+        sqlstate: &sqlstate,
+        is_done_by_another,
+        has_approval: !step.approval_id.is_empty(),
+    }))
 }
 
 fn already_applied_answer(
@@ -1736,32 +1996,277 @@ fn no_such_version(call: &Call, folder: &Folder, version: &str) -> ToolFailure {
     )]))
 }
 
+fn older_pending(folder: &Folder, history: &History, version: &str) -> Option<String> {
+    let older: Vec<&str> = folder
+        .files
+        .iter()
+        .map(|file| file.version.as_str())
+        .filter(|found| *found < version && !history.contains_key(*found))
+        .collect();
+    if older.is_empty() {
+        return None;
+    }
+    let more = older.len().saturating_sub(MAX_NAMES_IN_NOTE);
+    let named = older
+        .iter()
+        .take(MAX_NAMES_IN_NOTE)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "older versions are still pending: {named}{}; any order is allowed, so apply them first when this one builds on them",
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+async fn planned_apply(
+    call: &Call,
+    schema: &str,
+    needed: &NeededApproval<'_>,
+    destroyed: Option<String>,
+    mut answer: ApplyResult,
+) -> Outcome {
+    answer.fingerprint = schema_fingerprint(call, schema).await?;
+    answer.approval = None;
+    answer
+        .notes
+        .extend(destroyed.map(|reason| format!("this file needs `confirm: true`: {reason}")));
+    let is_required = call.settings().require_migration_approval.value;
+    if let Some(planned) = planned_approval(call, schema, needed, is_required).await? {
+        answer.approval = planned.is_usable.then(|| needed.id.to_owned());
+        answer.notes.push(planned.note);
+        answer.next_calls.extend(planned.call);
+    }
+    let rendered = answer.render();
+    Ok(ToolOutput::structured(&answer, rendered)?
+        .with_facts(apply_facts(&answer))
+        .into())
+}
+
+async fn finished_apply(
+    call: &Call,
+    schema: &str,
+    mut answer: ApplyResult,
+    changed: String,
+    directory: &str,
+    outside_content: Option<&SqlFile>,
+    facts: AuditFacts,
+) -> Outcome {
+    let version = answer.version.clone();
+    answer.is_applied = true;
+    answer.changed = Some(changed);
+    let probe = change::Probe {
+        sql: format!(
+            "SELECT checksum::text FROM {} WHERE version = {} AND state = 'applied'",
+            registry_table(schema),
+            quote_literal(&version)
+        ),
+        expected: Some(answer.checksum.clone()),
+        detail: format!("{REGISTRY_TABLE} holds the version with the checksum of the file"),
+    };
+    answer.check = Some(change::run_probe(call, &probe, "").await);
+    if let Some(content) = outside_content {
+        note_unfinished_indexes(call, schema, content, &mut answer).await;
+    }
+    answer.undo = Some(if answer.has_undo {
+        undo_with(
+            next_call(
+                call,
+                tool_specs::PG_MIGRATION_UNDO.name,
+                serde_json::json!({"directory": directory, "version": version}),
+                "runs the undo file of this migration, as long as it is the last one",
+            ),
+            "run the undo file",
+        )
+    } else {
+        undo_with(
+            None,
+            format!(
+                "this migration has no undo file; write `{version}{UNDO_SUFFIX}.sql` beside it, and pg_migration_undo runs it"
+            ),
+        )
+    });
+    answer.next_calls.extend(status_call(
+        call,
+        directory,
+        "see which versions are applied and which are pending",
+    ));
+    let rendered = answer.render();
+    Ok(ToolOutput::structured(&answer, rendered)?
+        .with_facts(facts)
+        .into())
+}
+
+async fn mark_applied(
+    call: &Call,
+    schema: &str,
+    recorded: &RegistryRow,
+    mut answer: ApplyResult,
+    content: &SqlFile,
+    directory: &str,
+) -> Outcome {
+    let version = answer.version.clone();
+    if recorded.checksum != answer.checksum {
+        return Err(Error::ArgumentInvalid {
+            argument: UNFINISHED.to_owned(),
+            detail: format!(
+                "the file of `{version}` was changed after its run began, so what is there cannot be recorded as this file; put the old text back, or send `unfinished: {RUN_AGAIN}`"
+            ),
+        }
+        .into());
+    }
+    if answer.dry_run {
+        answer.fingerprint = schema_fingerprint(call, schema).await?;
+        answer.approval = None;
+        answer.notes.push(format!(
+            "`unfinished: {MARK_APPLIED}` runs no statement of the file and completes the record of `{version}`"
+        ));
+        let rendered = answer.render();
+        return Ok(ToolOutput::structured(&answer, rendered)?
+            .with_facts(apply_facts(&answer))
+            .into());
+    }
+    let closed =
+        close_outside(call, schema, Direction::Apply, &version, &recorded.standing).await?;
+    let Some(fingerprint) = closed else {
+        return Err(changed_meanwhile(
+            call,
+            directory,
+            &version,
+            "nothing was recorded",
+        ));
+    };
+    answer.fingerprint = fingerprint;
+    answer.is_in_transaction = recorded.is_in_transaction;
+    let facts = AuditFacts {
+        operation: Some(MARK_APPLIED.to_owned()),
+        ..apply_facts(&answer)
+    };
+    let changed =
+        format!("completed the record of the migration {version}; no statement of its file ran");
+    finished_apply(
+        call,
+        schema,
+        answer,
+        changed,
+        directory,
+        Some(content),
+        facts,
+    )
+    .await
+}
+
+async fn after_another_call(
+    call: &Call,
+    schema: &str,
+    answer: ApplyResult,
+    directory: &str,
+) -> Outcome {
+    let history = history_of(call, schema).await?;
+    match history.get(&answer.version) {
+        Some(recorded) if recorded.state().is_finished() => {
+            already_applied_answer(call, answer, recorded, directory)
+        }
+        Some(recorded) => Err(unfinished_failure(
+            call,
+            directory,
+            &answer.version,
+            recorded,
+        )),
+        None => Err(changed_meanwhile(
+            call,
+            directory,
+            &answer.version,
+            "nothing ran",
+        )),
+    }
+}
+
+async fn apply_step(
+    call: &Call,
+    schema: &str,
+    step: &MigrationStep<'_>,
+    statements: &[Classification],
+    guard: &masking::Guard,
+    mut answer: ApplyResult,
+) -> Outcome {
+    refuse_cascades_beyond_the_limit(call, statements).await?;
+    ensure_registry(call, tool_specs::PG_MIGRATION_APPLY.name, schema).await?;
+    if !step.approval_id.is_empty() {
+        verify_approval(call, schema, &step.needed_approval()).await?;
+    }
+    let facts = AuditFacts {
+        relations: touched_relations(statements),
+        ..apply_facts(&answer)
+    };
+    let fingerprint = match run_step(call, schema, step, guard).await {
+        Ok(StepEnd::Done(fingerprint)) => fingerprint,
+        Ok(StepEnd::Overtaken) => {
+            return after_another_call(call, schema, answer, step.directory).await;
+        }
+        Err(failure) => {
+            let failure = explained(call, schema, step, failure).await;
+            return Err(failure.with_facts(facts));
+        }
+    };
+    answer.fingerprint = fingerprint;
+    let changed = format!(
+        "applied the migration {} with {} statement(s)",
+        step.version,
+        statements.len()
+    );
+    finished_apply(
+        call,
+        schema,
+        answer,
+        changed,
+        step.directory,
+        (!step.is_in_transaction).then_some(step.content),
+        facts,
+    )
+    .await
+}
+
+fn required_version<'a>(
+    call: &Call,
+    folder: &'a Folder,
+    version: &str,
+) -> ToolResult<&'a MigrationFile> {
+    if version.is_empty() {
+        return Err(Error::ArgumentInvalid {
+            argument: "version".to_owned(),
+            detail: "a migration version is required".to_owned(),
+        }
+        .into());
+    }
+    folder
+        .files
+        .iter()
+        .find(|file| file.version == version)
+        .ok_or_else(|| no_such_version(call, folder, version))
+}
+
 pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = migration_directory(&args.directory)?;
+        let choice = cut_off_choice(&args.unfinished, MARK_APPLIED)?;
         let folder = read_folder(&directory).await?;
         let version = args.version.trim();
-        if version.is_empty() {
-            return Err(Error::ArgumentInvalid {
-                argument: "version".to_owned(),
-                detail: "a migration version is required".to_owned(),
-            }
-            .into());
-        }
-        let Some(file) = folder.files.iter().find(|file| file.version == version) else {
-            return Err(no_such_version(&call, &folder, version));
-        };
-        let checksum = file.checksum.clone();
+        let file = required_version(&call, &folder, version)?;
         let file_name = format!("{version}.sql");
-        let (content, statements) = read_migration(&file_name, &file.text)?;
+        let (content, statements) = read_off_the_runtime(&file_name, &file.text).await?;
         authorize_statements(&call, &file_name, &statements).await?;
         let is_in_transaction = runs_in_transaction(&file_name, &statements)?;
-        let guard = masking::guard_file(&call, &content.statements).await?;
         let schema = call.settings().schema.value.clone();
         let approval_id = args.approval_id.trim();
+        let guard = masking::guard_file(&call, &content.statements).await?;
         let mut answer = ApplyResult {
             version: version.to_owned(),
-            checksum: checksum.clone(),
+            checksum: file.checksum.clone(),
             fingerprint: String::new(),
             statement_kinds: statement_kinds(&statements),
             is_applied: false,
@@ -1776,132 +2281,77 @@ pub fn migration_apply(call: Call, args: ApplyArgs) -> BoxFuture<'static, Outcom
             notes: guard.copy_notes(),
         };
         let shown_directory = directory.display().to_string();
-        if let Some(recorded) = recorded_row(&call, &schema, version).await? {
-            answer.fingerprint = schema_fingerprint(&call, &schema).await?;
-            return already_applied_answer(&call, answer, &recorded, &shown_directory);
+        let history = history_of(&call, &schema).await?;
+        let recorded = history.get(version);
+        match recorded {
+            Some(recorded) if recorded.state().is_finished() => {
+                answer.fingerprint = schema_fingerprint(&call, &schema).await?;
+                return already_applied_answer(&call, answer, recorded, &shown_directory);
+            }
+            Some(recorded) if choice == CutOff::MarkOnly => {
+                return mark_applied(&call, &schema, recorded, answer, &content, &shown_directory)
+                    .await;
+            }
+            Some(recorded) if choice == CutOff::Unsaid && !args.dry_run => {
+                return Err(unfinished_failure(
+                    &call,
+                    &shown_directory,
+                    version,
+                    recorded,
+                ));
+            }
+            Some(recorded) if choice == CutOff::Unsaid => {
+                let state = recorded.state();
+                answer.notes.push(unfinished_text(
+                    version,
+                    state,
+                    recorded.started_at.as_deref(),
+                ));
+                answer.next_calls.extend(
+                    unfinished_calls(&call, &shown_directory, version, state)
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            None if choice == CutOff::MarkOnly => {
+                return Err(nothing_unfinished(version, MARK_APPLIED));
+            }
+            Some(_) | None => {}
         }
+        answer
+            .notes
+            .extend(older_pending(&folder, &history, version));
+        let step = MigrationStep {
+            direction: Direction::Apply,
+            version,
+            subject: version,
+            file: &file_name,
+            checksum: &file.checksum,
+            content: &content,
+            is_in_transaction,
+            timeout: timeout_of(args.timeout_seconds),
+            approval_id,
+            seen: recorded.map(|row| row.standing.as_str()),
+            directory: &shown_directory,
+        };
         let destroyed = destructive_reasons(&statements);
         if args.dry_run {
-            answer.fingerprint = schema_fingerprint(&call, &schema).await?;
-            answer.approval = None;
-            answer.notes.extend(
-                destroyed
-                    .iter()
-                    .map(|reason| format!("this file needs `confirm: true`: {reason}")),
-            );
-            let rendered = answer.render();
-            return Ok(ToolOutput::structured(&answer, rendered)?
-                .with_facts(apply_facts(&answer))
-                .into());
+            return planned_apply(&call, &schema, &step.needed_approval(), destroyed, answer).await;
         }
-        require_approval(
-            call.settings().require_migration_approval.value,
-            approval_id,
-            version,
-            &checksum,
+        ask_for_the_approval(
+            &call,
+            tool_specs::PG_MIGRATION_APPLY.name,
+            &step.needed_approval(),
         )?;
         if let Some(reason) = destroyed.filter(|_| !args.confirm) {
             return Err(Error::ConfirmationRequired {
-                operation: "pg_migration_apply".to_owned(),
+                operation: tool_specs::PG_MIGRATION_APPLY.name.to_owned(),
                 reason: format!("in `{file_name}`: {reason}"),
                 accepts_dry_run: true,
             }
             .into());
         }
-        refuse_cascades_beyond_the_limit(&call, &statements).await?;
-        ensure_registry(&call, "pg_migration_apply", &schema).await?;
-        if !approval_id.is_empty() {
-            verify_approval(&call, &schema, approval_id, version, &checksum).await?;
-        }
-        let qualified = registry_table(&schema);
-        let step = MigrationStep {
-            file: &file_name,
-            content: &content,
-            is_in_transaction,
-            timeout: timeout_of(args.timeout_seconds),
-            approval: (!approval_id.is_empty()).then_some(Claim {
-                id: approval_id,
-                subject: version,
-                checksum: &checksum,
-            }),
-            retry: next_call(
-                &call,
-                tool_specs::PG_MIGRATION_APPLY.name,
-                serde_json::json!({"directory": shown_directory, "version": version}),
-                "applies the file again",
-            ),
-        };
-        let record_statements = |fingerprint: &str| {
-            vec![registry_insert(
-                &qualified,
-                version,
-                &checksum,
-                fingerprint,
-                approval_id,
-                is_in_transaction,
-            )]
-        };
-        let facts = AuditFacts {
-            relations: touched_relations(&statements),
-            ..apply_facts(&answer)
-        };
-        answer.fingerprint = run_step(&call, &schema, &step, &guard, &record_statements)
-            .await
-            .map_err(|failure| {
-                let failure = failure.with_facts(facts.clone());
-                if is_in_transaction && failure.sqlstate().is_some() && failure.changed_nothing() {
-                    failure.with_note(format!(
-                        "`{version}` ran in one transaction, so nothing of it took effect; correct the file, then apply it again."
-                    ))
-                } else {
-                    failure
-                }
-            })?;
-        answer.is_applied = true;
-        answer.changed = Some(format!(
-            "applied the migration {version} with {} statement(s)",
-            statements.len()
-        ));
-        let probe = change::Probe {
-            sql: format!(
-                "SELECT checksum::text FROM {qualified} WHERE version = {}",
-                quote_literal(version)
-            ),
-            expected: Some(checksum),
-            detail: format!("{REGISTRY_TABLE} holds the version with the checksum of the file"),
-        };
-        answer.check = Some(change::run_probe(&call, &probe, "").await);
-        if !is_in_transaction {
-            note_unfinished_indexes(&call, &schema, &content, &mut answer).await;
-        }
-        answer.undo = Some(if file.undo.is_some() {
-            undo_with(
-                next_call(
-                    &call,
-                    tool_specs::PG_MIGRATION_UNDO.name,
-                    serde_json::json!({"directory": shown_directory}),
-                    "runs the undo file of the last migration",
-                ),
-                "run the undo file",
-            )
-        } else {
-            undo_with(
-                None,
-                format!(
-                    "this migration has no undo file; write `{version}{UNDO_SUFFIX}.sql` beside it, and pg_migration_undo runs it"
-                ),
-            )
-        });
-        answer.next_calls.extend(next_call(
-            &call,
-            tool_specs::PG_MIGRATION_STATUS.name,
-            serde_json::json!({"directory": shown_directory}),
-            "see which versions are applied and which are pending",
-        ));
-        let rendered = answer.render();
-        Ok(ToolOutput::structured(&answer, rendered)?
-            .with_facts(facts)
-            .into())
+        apply_step(&call, &schema, &step, &statements, &guard, answer).await
     })
 }
 
@@ -1919,6 +2369,11 @@ pub struct UndoArgs {
     pub to_version: String,
     #[serde(default)]
     #[schemars(
+        description = "The version to undo; nothing runs when it is not the last applied one. Empty takes the last."
+    )]
+    pub version: String,
+    #[serde(default)]
+    #[schemars(
         description = "An approval id from pg_approval with the subject `undo VERSION` and the checksum of the undo file. It covers one version."
     )]
     pub approval_id: String,
@@ -1930,22 +2385,72 @@ pub struct UndoArgs {
         description = "Needed when an undo file drops or destroys something, or holds a DO block or a CALL."
     )]
     pub confirm: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Only for a version that pg_migration_status shows as unfinished: `run_again` runs its undo file from the start, and `mark_undone` runs nothing and takes it out of the history, when all of it is undone."
+    )]
+    pub unfinished: String,
     #[serde(default = "default_timeout")]
     #[schemars(description = "Seconds before a statement is cancelled (default 3600).")]
     pub timeout_seconds: u64,
 }
 
-async fn applied_newest_first(call: &Call, schema: &str) -> Result<Vec<String>> {
-    let sql = format!(
-        "SELECT version::text FROM {} ORDER BY applied_at DESC, version DESC",
-        registry_table(schema)
-    );
-    call.engine()
-        .catalog_rows(&sql, &[])
-        .await?
-        .iter()
-        .map(|row| super::catalog::read_column(row, 0))
-        .collect()
+fn check_pinned(applied_versions: &[String], version: &str) -> Result<()> {
+    if version.is_empty()
+        || applied_versions
+            .first()
+            .is_some_and(|newest| newest == version)
+    {
+        return Ok(());
+    }
+    let detail = match applied_versions.iter().position(|found| found == version) {
+        Some(place) => format!(
+            "`{version}` is not the last applied version, so nothing ran; applied after it, newest first: {}. Undo those first",
+            applied_versions
+                .iter()
+                .take(place)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => format!(
+            "`{version}` is not applied in this schema, so nothing ran; when this call is a repeat, the first one undid it"
+        ),
+    };
+    Err(Error::ArgumentInvalid {
+        argument: "version".to_owned(),
+        detail,
+    })
+}
+
+fn undo_targets(
+    history: &History,
+    applied_versions: &[String],
+    version: &str,
+    to_version: &str,
+) -> Result<Vec<String>> {
+    let is_unfinished = history
+        .get(version)
+        .is_some_and(|row| !row.state().is_finished());
+    if is_unfinished && to_version.is_empty() {
+        return Ok(vec![version.to_owned()]);
+    }
+    check_pinned(applied_versions, version)?;
+    versions_to_undo(applied_versions, to_version)
+}
+
+fn previous_of<'a>(
+    applied_versions: &'a [String],
+    version: &str,
+    already_undone: usize,
+) -> Option<&'a str> {
+    let place = applied_versions.iter().position(|found| found == version)?;
+    if place != already_undone {
+        return None;
+    }
+    applied_versions
+        .get(place.saturating_add(1))
+        .map(String::as_str)
 }
 
 fn versions_to_undo(applied_versions: &[String], to_version: &str) -> Result<Vec<String>> {
@@ -1998,7 +2503,7 @@ async fn undo_steps(
     for version in versions {
         match folder.undo_of(version).cloned() {
             Some(file) => {
-                let (content, statements) = read_migration(&file.name, &file.text)?;
+                let (content, statements) = read_off_the_runtime(&file.name, &file.text).await?;
                 authorize_statements(call, &file.name, &statements).await?;
                 refuse_cascades_beyond_the_limit(call, &statements).await?;
                 steps.push(UndoStep {
@@ -2025,55 +2530,53 @@ async fn undo_steps(
     .into())
 }
 
+struct UndoPlace<'a> {
+    previous: Option<&'a str>,
+    seen: Option<&'a str>,
+    directory: &'a str,
+}
+
 async fn undo_one(
     call: &Call,
     schema: &str,
     undo_step: &UndoStep,
-    previous: Option<&String>,
+    place: &UndoPlace<'_>,
     args: &UndoArgs,
 ) -> ToolResult<()> {
-    let subject = format!("undo {}", undo_step.version);
-    let approval_id = args.approval_id.trim();
-    if !approval_id.is_empty() {
-        verify_approval(
-            call,
-            schema,
-            approval_id,
-            &subject,
-            &undo_step.file.checksum,
-        )
-        .await?;
-    }
-    let guard = masking::guard_file(call, &undo_step.content.statements).await?;
-    let qualified = registry_table(schema);
+    let subject = undo_subject(&undo_step.version);
     let step = MigrationStep {
+        direction: Direction::Undo {
+            previous: place.previous,
+        },
+        version: &undo_step.version,
+        subject: &subject,
         file: &undo_step.file.name,
+        checksum: &undo_step.file.checksum,
         content: &undo_step.content,
         is_in_transaction: undo_step.is_in_transaction,
         timeout: timeout_of(args.timeout_seconds),
-        approval: (!approval_id.is_empty()).then_some(Claim {
-            id: approval_id,
-            subject: &subject,
-            checksum: &undo_step.file.checksum,
-        }),
-        retry: None,
+        approval_id: args.approval_id.trim(),
+        seen: place.seen,
+        directory: place.directory,
     };
-    let record_statements = |fingerprint: &str| {
-        let mut statements = vec![format!(
-            "DELETE FROM {qualified} WHERE version = {}",
-            quote_literal(&undo_step.version)
-        )];
-        if let Some(previous) = previous {
-            statements.push(format!(
-                "UPDATE {qualified} SET fingerprint = {} WHERE version = {}",
-                quote_literal(fingerprint),
-                quote_literal(previous)
-            ));
-        }
-        statements
-    };
-    run_step(call, schema, &step, &guard, &record_statements).await?;
-    Ok(())
+    if !step.approval_id.is_empty() {
+        verify_approval(call, schema, &step.needed_approval()).await?;
+    }
+    let guard = masking::guard_file(call, &undo_step.content.statements).await?;
+    match run_step(call, schema, &step, &guard).await {
+        Ok(StepEnd::Done(_)) => Ok(()),
+        Ok(StepEnd::Overtaken) => Err(changed_meanwhile(
+            call,
+            place.directory,
+            &undo_step.version,
+            &format!("nothing of `{}` took effect", undo_step.file.name),
+        )),
+        Err(failure) => Err(explained(call, schema, &step, failure).await),
+    }
+}
+
+fn undo_subject(version: &str) -> String {
+    format!("undo {version}")
 }
 
 fn undo_facts(versions: &[String], checksum: Option<&String>, decision: Decision) -> AuditFacts {
@@ -2090,17 +2593,354 @@ fn undo_facts(versions: &[String], checksum: Option<&String>, decision: Decision
     }
 }
 
+fn undone_answer(
+    call: &Call,
+    versions: &[String],
+    directory: &str,
+    changed: String,
+    statements: Vec<String>,
+    check: Check,
+) -> Change {
+    let oldest = versions.last().cloned().unwrap_or_default();
+    Change {
+        operation: "undo".to_owned(),
+        changed,
+        statements,
+        check,
+        undo: undo_with(
+            next_call(
+                call,
+                tool_specs::PG_MIGRATION_APPLY.name,
+                serde_json::json!({"directory": directory, "version": oldest}),
+                "applies the oldest undone version again",
+            ),
+            "apply the versions again, oldest first; rows that an undo file deleted stay gone",
+        ),
+        next_calls: status_call(call, directory, "see which versions are applied now")
+            .into_iter()
+            .collect(),
+        notes: Vec::new(),
+        details: rmcp::model::JsonObject::new(),
+        notice: UNTRUSTED_NOTICE,
+    }
+}
+
+async fn undone_check(call: &Call, schema: &str, versions: &[String]) -> Check {
+    let names: Vec<String> = versions
+        .iter()
+        .map(|version| quote_literal(version))
+        .collect();
+    let probe = change::Probe {
+        sql: format!(
+            "SELECT count(*)::text FROM {} WHERE version = ANY (ARRAY[{}]::text[])",
+            registry_table(schema),
+            names.join(", ")
+        ),
+        expected: Some("0".to_owned()),
+        detail: format!("{REGISTRY_TABLE} no longer holds the undone versions"),
+    };
+    change::run_probe(call, &probe, "").await
+}
+
+fn undone_outcome(done: &Change, facts: AuditFacts) -> Outcome {
+    Ok(ToolOutput::structured(done, done.render())?
+        .with_facts(facts)
+        .into())
+}
+
+async fn mark_undone(
+    call: &Call,
+    schema: &str,
+    directory: &str,
+    version: &str,
+    standing: &str,
+    previous: Option<&str>,
+) -> Outcome {
+    let closed = close_outside(
+        call,
+        schema,
+        Direction::Undo { previous },
+        version,
+        standing,
+    )
+    .await?;
+    if closed.is_none() {
+        return Err(changed_meanwhile(
+            call,
+            directory,
+            version,
+            "nothing was taken out",
+        ));
+    }
+    let versions = [version.to_owned()];
+    let check = undone_check(call, schema, &versions).await;
+    let done = undone_answer(
+        call,
+        &versions,
+        directory,
+        format!("took {version} out of the history; no statement of its undo file ran"),
+        Vec::new(),
+        check,
+    );
+    let facts = AuditFacts {
+        operation: Some(MARK_UNDONE.to_owned()),
+        ..undo_facts(&versions, None, Decision::Allowed)
+    };
+    undone_outcome(&done, facts)
+}
+
+fn planned_mark(schema: &str, version: &str) -> Outcome {
+    let sql = removed_sql(&registry_table(schema), version);
+    let shown = verify(&sql, &["DeleteStmt"])?;
+    Ok(match super::write::dry_run_reply(&sql, &shown)? {
+        Reply::Output(output) => output
+            .with_facts(undo_facts(&[version.to_owned()], None, Decision::DryRun))
+            .into(),
+        other => other,
+    })
+}
+
+fn remark_with(note: String, call: Option<TypedCall>) -> Remark {
+    let remark = Remark::new(note);
+    match call {
+        Some(call) => remark.with_next_call(NoticeCall::new(
+            &call.tool,
+            &serde_json::Value::Object(call.arguments),
+            call.reason,
+        )),
+        None => remark,
+    }
+}
+
+async fn planned_undo_remarks(
+    call: &Call,
+    schema: &str,
+    undo_steps: &[UndoStep],
+    history: &History,
+    args: &UndoArgs,
+    directory: &str,
+) -> Result<Vec<Remark>> {
+    let mut remarks = Vec::new();
+    for undo_step in undo_steps {
+        remarks.push(Remark::new(format!(
+            "`{}` has the checksum `{}`",
+            undo_step.file.name, undo_step.file.checksum
+        )));
+        let unfinished = history
+            .get(&undo_step.version)
+            .filter(|row| !row.state().is_finished() && args.unfinished.trim().is_empty());
+        if let Some(recorded) = unfinished {
+            let state = recorded.state();
+            remarks.push(Remark::new(unfinished_text(
+                &undo_step.version,
+                state,
+                recorded.started_at.as_deref(),
+            )));
+            remarks.extend(
+                unfinished_calls(call, directory, &undo_step.version, state)
+                    .into_iter()
+                    .flatten()
+                    .map(|typed| remark_with(String::new(), Some(typed))),
+            );
+        }
+    }
+    let is_required = call.settings().require_migration_approval.value;
+    if let Some(first) = undo_steps.first() {
+        let subject = undo_subject(&first.version);
+        let needed = NeededApproval {
+            id: args.approval_id.trim(),
+            subject: &subject,
+            file: &first.file.name,
+            checksum: &first.file.checksum,
+        };
+        let planned = planned_approval(call, schema, &needed, is_required).await?;
+        remarks.extend(planned.map(|PlannedApproval { note, call, .. }| remark_with(note, call)));
+    }
+    if is_required && undo_steps.len() > 1 {
+        remarks.push(Remark::new(
+            "the operator set require_migration_approval, and one approval covers one version, so the real calls undo one version each",
+        ));
+    }
+    Ok(remarks)
+}
+
+fn planned_undo(
+    undo_steps: &[UndoStep],
+    destroyed_reasons: &[String],
+    facts: AuditFacts,
+    remarks: Vec<Remark>,
+) -> Outcome {
+    let shown_files: Vec<String> = undo_steps
+        .iter()
+        .map(|undo_step| shown_file(&undo_step.statements, &undo_step.file.text))
+        .collect();
+    let first = undo_steps
+        .first()
+        .and_then(|undo_step| undo_step.statements.first())
+        .ok_or_else(|| Error::ProtocolFailed {
+            detail: "no undo file was found".to_owned(),
+        })?;
+    let shown = Classification {
+        destructive_reason: Some(destroyed_reasons.join("; ")).filter(|reason| !reason.is_empty()),
+        ..first.clone()
+    };
+    match super::write::dry_run_reply(&shown_files.join("\n"), &shown)? {
+        Reply::Output(output) => {
+            let mut output = output.with_facts(facts);
+            output.remarks.extend(remarks);
+            Ok(output.into())
+        }
+        other => Ok(other),
+    }
+}
+
+fn stopped_undo(
+    call: &Call,
+    failure: ToolFailure,
+    done_versions: &[String],
+    directory: &str,
+) -> ToolFailure {
+    if done_versions.is_empty() {
+        return failure;
+    }
+    let done = done_versions.join(", ");
+    tracing::warn!(undone = %done, "an undo stopped after its first steps");
+    let mut calls = failure.next_calls().to_vec();
+    calls.extend(as_values([status_call(
+        call,
+        directory,
+        format!("{done} are undone, and the next one failed; see where the history stands"),
+    )]));
+    failure
+        .with_changes_left()
+        .with_note(format!("Undone before that, and they stay undone: {done}."))
+        .with_next_calls(calls)
+}
+
+fn check_undo_choice(
+    call: &Call,
+    history: &History,
+    versions: &[String],
+    choice: CutOff,
+    directory: &str,
+    is_dry_run: bool,
+) -> ToolResult<()> {
+    let unfinished = versions.iter().find_map(|version| {
+        history
+            .get(version)
+            .filter(|row| !row.state().is_finished())
+            .map(|row| (version, row))
+    });
+    let newest = versions.first().map(String::as_str).unwrap_or_default();
+    match (unfinished, choice) {
+        (Some((version, recorded)), CutOff::Unsaid) if !is_dry_run => {
+            Err(unfinished_failure(call, directory, version, recorded))
+        }
+        (None, CutOff::MarkOnly) => Err(nothing_unfinished(newest, MARK_UNDONE)),
+        (Some((version, _)), CutOff::MarkOnly) if versions.len() > 1 => {
+            Err(Error::ArgumentInvalid {
+                argument: UNFINISHED.to_owned(),
+                detail: format!(
+                    "`{MARK_UNDONE}` closes one version, so name `{version}` as `version` and leave `to_version` empty"
+                ),
+            }
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_undo_approval(call: &Call, undo_steps: &[UndoStep], args: &UndoArgs) -> ToolResult<()> {
+    let Some(first) = undo_steps.first() else {
+        return Ok(());
+    };
+    if call.settings().require_migration_approval.value && undo_steps.len() > 1 {
+        return Err(Error::ArgumentInvalid {
+            argument: "to_version".to_owned(),
+            detail: format!(
+                "the operator set require_migration_approval, and one approval covers one version, so nothing ran; undo `{}` first, with it as `version` and `to_version` empty",
+                first.version
+            ),
+        }
+        .into());
+    }
+    let subject = undo_subject(&first.version);
+    ask_for_the_approval(
+        call,
+        tool_specs::PG_MIGRATION_UNDO.name,
+        &NeededApproval {
+            id: args.approval_id.trim(),
+            subject: &subject,
+            file: &first.file.name,
+            checksum: &first.file.checksum,
+        },
+    )
+}
+
+fn check_undo_confirmation(args: &UndoArgs, version: &str, reasons: &[String]) -> ToolResult<()> {
+    if args.confirm || reasons.is_empty() {
+        return Ok(());
+    }
+    let failure = ToolFailure::from(Error::ConfirmationRequired {
+        operation: tool_specs::PG_MIGRATION_UNDO.name.to_owned(),
+        reason: reasons.join("; "),
+        accepts_dry_run: true,
+    });
+    Err(if args.version.trim().is_empty() {
+        failure.with_note(format!(
+            "Send `version: {version}` with it, so that no other version is undone when the history changes before that."
+        ))
+    } else {
+        failure
+    })
+}
+
 pub fn migration_undo(call: Call, args: UndoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = migration_directory(&args.directory)?;
+        let choice = cut_off_choice(&args.unfinished, MARK_UNDONE)?;
+        let shown_directory = directory.display().to_string();
         let folder = read_folder(&directory).await?;
         let schema = call.settings().schema.value.clone();
-        let applied = if registry_exists(&call, &schema).await? {
-            applied_newest_first(&call, &schema).await?
-        } else {
-            Vec::new()
-        };
-        let versions = versions_to_undo(&applied, args.to_version.trim())?;
+        let history = history_of(&call, &schema).await?;
+        let applied = newest_first(&history);
+        let versions = undo_targets(
+            &history,
+            &applied,
+            args.version.trim(),
+            args.to_version.trim(),
+        )
+        .map_err(|error| {
+            ToolFailure::from(error).with_next_calls(as_values([status_call(
+                &call,
+                &shown_directory,
+                "see which versions are applied",
+            )]))
+        })?;
+        check_undo_choice(
+            &call,
+            &history,
+            &versions,
+            choice,
+            &shown_directory,
+            args.dry_run,
+        )?;
+        let seen = |version: &str| history.get(version).map(|row| row.standing.as_str());
+        if choice == CutOff::MarkOnly {
+            let version = versions.first().map(String::as_str).unwrap_or_default();
+            if args.dry_run {
+                return planned_mark(&schema, version);
+            }
+            return mark_undone(
+                &call,
+                &schema,
+                &shown_directory,
+                version,
+                seen(version).unwrap_or_default(),
+                previous_of(&applied, version, 0),
+            )
+            .await;
+        }
         let undo_steps = undo_steps(&call, &folder, &versions).await?;
         let checksum = undo_steps.first().map(|undo_step| &undo_step.file.checksum);
         let destroyed_reasons: Vec<String> = undo_steps
@@ -2111,139 +2951,61 @@ pub fn migration_undo(call: Call, args: UndoArgs) -> BoxFuture<'static, Outcome>
             })
             .collect();
         if args.dry_run {
-            let shown_files: Vec<String> = undo_steps
-                .iter()
-                .map(|undo_step| shown_file(&undo_step.statements, &undo_step.file.text))
-                .collect();
-            let first = undo_steps
-                .first()
-                .and_then(|undo_step| undo_step.statements.first())
-                .ok_or_else(|| Error::ProtocolFailed {
-                    detail: "no undo file was found".to_owned(),
-                })?;
-            let shown = Classification {
-                destructive_reason: Some(destroyed_reasons.join("; "))
-                    .filter(|reason| !reason.is_empty()),
-                ..first.clone()
-            };
-            return match super::write::dry_run_reply(&shown_files.join("\n"), &shown)? {
-                Reply::Output(output) => Ok(output
-                    .with_facts(undo_facts(&versions, checksum, Decision::DryRun))
-                    .into()),
-                other => Ok(other),
-            };
+            let remarks = planned_undo_remarks(
+                &call,
+                &schema,
+                &undo_steps,
+                &history,
+                &args,
+                &shown_directory,
+            )
+            .await?;
+            let facts = undo_facts(&versions, checksum, Decision::DryRun);
+            return planned_undo(&undo_steps, &destroyed_reasons, facts, remarks);
         }
-        let first = undo_steps
-            .first()
-            .map(|undo_step| undo_step.version.as_str())
-            .unwrap_or_default();
-        if call.settings().require_migration_approval.value {
-            if undo_steps.len() > 1 {
-                return Err(Error::PolicyRefused {
-                    reason: format!(
-                        "the operator set require_migration_approval, and one approval covers one version; undo `{first}` first, with to_version empty"
-                    ),
-                }
-                .into());
-            }
-            require_approval(
-                true,
-                args.approval_id.trim(),
-                &format!("undo {first}"),
-                checksum.map_or("", String::as_str),
-            )?;
-        }
-        if !args.confirm && !destroyed_reasons.is_empty() {
-            return Err(Error::ConfirmationRequired {
-                operation: tool_specs::PG_MIGRATION_UNDO.name.to_owned(),
-                reason: destroyed_reasons.join("; "),
-                accepts_dry_run: true,
-            }
-            .into());
-        }
+        check_undo_approval(&call, &undo_steps, &args)?;
+        let newest = versions.first().map(String::as_str).unwrap_or_default();
+        check_undo_confirmation(&args, newest, &destroyed_reasons)?;
         ensure_registry(&call, tool_specs::PG_MIGRATION_UNDO.name, &schema).await?;
         for (index, undo_step) in undo_steps.iter().enumerate() {
-            let previous = applied.get(index.saturating_add(1));
-            undo_one(&call, &schema, undo_step, previous, &args)
-                .await
-                .map_err(|failure| {
-                    let done_versions: Vec<String> = versions.iter().take(index).cloned().collect();
-                    let attempted_versions: Vec<String> =
-                        versions.iter().take(index.saturating_add(1)).cloned().collect();
-                    let facts = AuditFacts {
-                        relations: undo_steps
-                            .iter()
-                            .take(index.saturating_add(1))
-                            .flat_map(|undo_step| touched_relations(&undo_step.statements))
-                            .collect(),
-                        ..undo_facts(
-                            &attempted_versions,
-                            Some(&undo_step.file.checksum),
-                            Decision::ConfirmedArgument,
-                        )
-                    };
-                    if done_versions.is_empty() {
-                        return failure.with_facts(facts);
-                    }
-                    tracing::warn!(undone = %done_versions.join(", "), "an undo stopped after its first steps");
-                    failure.with_facts(facts).with_changes_left().with_next_calls(
-                        next_call(
-                            &call,
-                            tool_specs::PG_MIGRATION_STATUS.name,
-                            serde_json::json!({"directory": directory.display().to_string()}),
-                            format!("{} are undone, and the next one failed; see where the history stands", done_versions.join(", ")),
-                        )
-                        .and_then(|typed| serde_json::to_value(typed).ok())
-                        .into_iter()
+            let place = UndoPlace {
+                previous: previous_of(&applied, &undo_step.version, index),
+                seen: seen(&undo_step.version),
+                directory: &shown_directory,
+            };
+            let ended = undo_one(&call, &schema, undo_step, &place, &args).await;
+            if let Err(failure) = ended {
+                let attempted = index.saturating_add(1);
+                let facts = AuditFacts {
+                    relations: undo_steps
+                        .iter()
+                        .take(attempted)
+                        .flat_map(|undo_step| touched_relations(&undo_step.statements))
                         .collect(),
+                    ..undo_facts(
+                        versions.get(..attempted).unwrap_or(&versions),
+                        Some(&undo_step.file.checksum),
+                        Decision::ConfirmedArgument,
                     )
-                })?;
+                };
+                let done_versions = versions.get(..index).unwrap_or_default();
+                return Err(
+                    stopped_undo(&call, failure, done_versions, &shown_directory).with_facts(facts),
+                );
+            }
         }
-        let names: Vec<String> = versions
-            .iter()
-            .map(|version| quote_literal(version))
-            .collect();
-        let shown_directory = directory.display().to_string();
-        let last = versions.last().cloned().unwrap_or_default();
-        let probe = change::Probe {
-            sql: format!(
-                "SELECT count(*)::text FROM {} WHERE version = ANY (ARRAY[{}]::text[])",
-                registry_table(&schema),
-                names.join(", ")
-            ),
-            expected: Some("0".to_owned()),
-            detail: format!("{REGISTRY_TABLE} no longer holds the undone versions"),
-        };
-        let done_versions = Change {
-            operation: "undo".to_owned(),
-            changed: format!("undid {}", versions.join(", ")),
-            statements: undo_steps
+        let check = undone_check(&call, &schema, &versions).await;
+        let done = undone_answer(
+            &call,
+            &versions,
+            &shown_directory,
+            format!("undid {}", versions.join(", ")),
+            undo_steps
                 .iter()
                 .map(|undo_step| undo_step.file.name.clone())
                 .collect(),
-            check: change::run_probe(&call, &probe, "").await,
-            undo: undo_with(
-                next_call(
-                    &call,
-                    tool_specs::PG_MIGRATION_APPLY.name,
-                    serde_json::json!({"directory": shown_directory, "version": last}),
-                    "applies the oldest undone version again",
-                ),
-                "apply the versions again, oldest first; rows that an undo file deleted stay gone",
-            ),
-            next_calls: next_call(
-                &call,
-                tool_specs::PG_MIGRATION_STATUS.name,
-                serde_json::json!({"directory": shown_directory}),
-                "see which versions are applied now",
-            )
-            .into_iter()
-            .collect(),
-            notes: Vec::new(),
-            details: rmcp::model::JsonObject::new(),
-            notice: UNTRUSTED_NOTICE,
-        };
-        let text = done_versions.render();
+            check,
+        );
         let facts = AuditFacts {
             relations: undo_steps
                 .iter()
@@ -2251,9 +3013,7 @@ pub fn migration_undo(call: Call, args: UndoArgs) -> BoxFuture<'static, Outcome>
                 .collect(),
             ..undo_facts(&versions, checksum, Decision::ConfirmedArgument)
         };
-        Ok(ToolOutput::structured(&done_versions, text)?
-            .with_facts(facts)
-            .into())
+        undone_outcome(&done, facts)
     })
 }
 
@@ -2360,24 +3120,24 @@ fn make_directory(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
-fn write_new_file(path: &Path, text: &str) -> Result<()> {
-    use std::io::Write as _;
-    let failed = |source| Error::ConfigUnwritable {
-        path: path.to_path_buf(),
-        source,
-    };
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(failed)?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(failed)
+fn taken_name(error: Error, file: &str) -> Error {
+    match error {
+        Error::ConfigUnwritable { source, .. }
+            if source.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            Error::ArgumentInvalid {
+                argument: "name".to_owned(),
+                detail: format!(
+                    "another call wrote the files of `{file}` a moment ago, so nothing was written; send the call again, and it takes the next number"
+                ),
+            }
+        }
+        other => other,
+    }
 }
 
 async fn checked_text(call: &Call, file: &str, text: &str) -> Result<Vec<String>> {
-    let statements = check_migration_statements(file, text)?;
+    let (_, statements) = read_off_the_runtime(file, text).await?;
     authorize_statements(call, file, &statements).await?;
     runs_in_transaction(file, &statements)?;
     Ok(statement_kinds(&statements))
@@ -2447,10 +3207,16 @@ pub fn migration_create(call: Call, args: CreateArgs) -> BoxFuture<'static, Outc
             None => None,
         };
         if !args.dry_run {
-            write_new_file(&directory.join(&file), &text)?;
-            if let (Some(name), Some(undo_text)) = (&undo_file, &undo_text) {
-                write_new_file(&directory.join(name), undo_text)?;
-            }
+            let files: Vec<(String, String)> = undo_file
+                .iter()
+                .cloned()
+                .zip(undo_text)
+                .chain([(file.clone(), text.clone())])
+                .collect();
+            let place = directory.clone();
+            super::off_the_runtime(move || new_files::write_together(&place, &files))
+                .await?
+                .map_err(|error| taken_name(error, &file))?;
         }
         let shown_directory = directory.display().to_string();
         let created = CreatedMigration {
@@ -2507,6 +3273,16 @@ pub fn migration_create(call: Call, args: CreateArgs) -> BoxFuture<'static, Outc
     })
 }
 
+fn drift_note(note: Option<String>, unfinished: &[String]) -> Option<String> {
+    if unfinished.is_empty() {
+        return note;
+    }
+    Some(format!(
+        "{} never finished, so the schema can hold a part of it, which counts as drift; settle that first",
+        unfinished.join(", ")
+    ))
+}
+
 pub fn migration_drift(call: Call, args: DriftArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let directory = migration_directory(&args.directory)?;
@@ -2515,16 +3291,18 @@ pub fn migration_drift(call: Call, args: DriftArgs) -> BoxFuture<'static, Outcom
         let live_fingerprint = schema_fingerprint(&call, &schema).await?;
         let mut recorded_version = None;
         let mut recorded_fingerprint = None;
+        let mut unfinished = Vec::new();
         if registry_exists(&call, &schema).await? {
-            let qualified = format!(
-                "{}.{}",
-                quote_identifier(&schema),
-                quote_identifier(REGISTRY_TABLE)
-            );
-            let sql = format!(
-                "SELECT version::text, fingerprint::text FROM {qualified} ORDER BY applied_at DESC LIMIT 1"
-            );
-            let rows = call.engine().catalog_rows(&sql, &[]).await?;
+            unfinished = read_registry(&call, &schema)
+                .await?
+                .into_iter()
+                .filter(|(_, row)| !row.state().is_finished())
+                .map(|(version, _)| version)
+                .collect();
+            let rows = call
+                .engine()
+                .catalog_rows(&newest_finished_sql(&schema), &[])
+                .await?;
             if let Some(row) = rows.first() {
                 recorded_version = Some(super::catalog::read_column::<String>(row, 0)?);
                 recorded_fingerprint = Some(super::catalog::read_column::<String>(row, 1)?);
@@ -2542,8 +3320,17 @@ pub fn migration_drift(call: Call, args: DriftArgs) -> BoxFuture<'static, Outcom
         }).or_else(|| drifted.then(|| {
             "the schema was changed beside the migrations; write that change as a version of its own with IF NOT EXISTS, or take it back, and the next applied version records the schema as it is then".to_owned()
         }));
+        let note = drift_note(note, &unfinished);
         let shown_directory = directory.display().to_string();
-        let next_calls = if drifted {
+        let next_calls = if !unfinished.is_empty() {
+            status_call(
+                &call,
+                &shown_directory,
+                "names the ways on for an unfinished version",
+            )
+            .into_iter()
+            .collect()
+        } else if drifted {
             [
                 next_call(
                     &call,
@@ -2651,38 +3438,14 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_counts_only_for_the_content_it_names() {
-        let recorded = |state: &str, subject: &str, checksum: &str| RecordedApproval {
-            state: state.to_owned(),
-            subject: subject.to_owned(),
-            checksum: checksum.to_owned(),
-        };
-        let check = |approval: &RecordedApproval| check_approval("a1", approval, "0001", "new");
-        check(&recorded("approved", "0001", "new")).unwrap();
-        for (approval, words) in [
-            (
-                recorded("approved", "0001", "old"),
-                "now has checksum `new`",
-            ),
-            (recorded("approved", "0001", ""), "names no checksum"),
-            (recorded("approved", "0002", "new"), "for `0002`"),
-            (recorded("pending", "0001", "new"), "is pending"),
-            (recorded("consumed", "0001", "new"), "is consumed"),
-        ] {
-            let refused = check(&approval).unwrap_err();
-            assert_eq!(refused.id().as_str(), "argument.invalid");
-            assert!(refused.to_string().contains(words), "{refused}");
-        }
-    }
-
-    #[test]
     fn the_operator_can_make_an_approval_a_condition_for_an_apply() {
-        require_approval(false, "", "0001", "sum").unwrap();
-        require_approval(true, "a1", "0001", "sum").unwrap();
-        let refused = require_approval(true, "", "0001", "sum").unwrap_err();
-        assert_eq!(refused.id().as_str(), "policy.refused");
-        let text = refused.to_string();
-        assert!(text.contains("subject `0001` and checksum `sum`"), "{text}");
+        require_approval("pg_migration_apply", false, "", "0001", "sum").unwrap();
+        require_approval("pg_migration_apply", true, "a1", "0001", "sum").unwrap();
+        let refused = require_approval("pg_migration_apply", true, "", "0001", "sum").unwrap_err();
+        assert_eq!(refused.id().as_str(), "approval.required");
+        let text = refused.remedy();
+        assert!(text.contains("subject `0001`"), "{text}");
+        assert!(matches!(refused, Error::ApprovalRequired { checksum, .. } if checksum == "sum"));
     }
 
     #[test]
@@ -2692,13 +3455,9 @@ mod tests {
         for part in ["state = 'approved'", "subject = '0001'", "checksum = 'sum'"] {
             assert!(sql.contains(part), "{sql}");
         }
-        check_claimed(Some(1), "a1", "0001").unwrap();
+        assert!(is_claimed(Some(1)));
         for affected in [Some(0), None] {
-            let refused = check_claimed(affected, "a1", "0001").unwrap_err();
-            assert!(
-                refused.to_string().contains("an earlier apply"),
-                "{refused}"
-            );
+            assert!(!is_claimed(affected), "{affected:?}");
         }
     }
 
@@ -2707,10 +3466,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("0001_add.sql");
         std::fs::write(&path, "CREATE TABLE app.added (id int)").unwrap();
-        let files = sql_files(directory.path()).unwrap().files;
+        let folder = sql_files(directory.path()).unwrap();
         std::fs::write(&path, "CREATE VIEW app.v AS SELECT 1 AS a").unwrap();
-        let text = files[0].text.clone();
-        let rows = merge(files, BTreeMap::new());
+        let text = folder.files[0].text.clone();
+        let rows = merge(&folder, &History::new());
         let plan = plan_entry(&rows[0], &text);
         assert_eq!(plan.statement_kinds, ["CreateStmt"]);
         assert_eq!(plan.checksum, sha256_hex(text.as_bytes()));
@@ -2719,14 +3478,12 @@ mod tests {
 
     #[test]
     fn the_registry_row_carries_its_fingerprint_from_the_start() {
-        let sql = registry_insert(
-            "\"app\".\"ownpg_migrations\"",
-            "0001",
-            "sum",
-            "print",
-            "",
-            true,
-        );
+        let record = NewRecord {
+            version: "0001",
+            checksum: "sum",
+            approval_id: "",
+        };
+        let sql = record.finished_sql("\"app\".\"ownpg_migrations\"", "print");
         assert!(
             sql.ends_with("VALUES ('0001', 'sum', 'print', '', true)"),
             "{sql}"
@@ -2740,6 +3497,9 @@ mod tests {
             checksum: checksum.to_owned(),
             applied_at: Some(applied_at.to_owned()),
             is_in_transaction: true,
+            started_at: None,
+            standing: "applied ".to_owned(),
+            place: 1,
         }
     }
 
@@ -2765,12 +3525,27 @@ mod tests {
                 undo: None,
             },
         ];
-        let registry = BTreeMap::from([
+        let undo = UndoFile {
+            name: "0000_gone.down.sql".to_owned(),
+            checksum: "ffff".to_owned(),
+            text: String::new(),
+        };
+        let folder = Folder {
+            files,
+            lone_undo: BTreeMap::from([("0000_gone".to_owned(), undo)]),
+            ..Folder::default()
+        };
+        let started = |standing: &str, checksum: &str| RegistryRow {
+            started_at: Some("2026-12-03".to_owned()),
+            standing: standing.to_owned(),
+            ..registry_row(checksum, "2026-12-03")
+        };
+        let history = History::from([
             ("0001_init".to_owned(), registry_row("aaaa", "2026-12-01")),
             ("0003_edit".to_owned(), registry_row("dddd", "2026-12-02")),
             ("0000_gone".to_owned(), registry_row("eeee", "2026-11-30")),
         ]);
-        let rows = merge(files, registry);
+        let rows = merge(&folder, &history);
         let state = |version: &str| {
             rows.iter()
                 .find(|row| row.version == version)
@@ -2781,6 +3556,18 @@ mod tests {
         assert_eq!(state("0002_add"), Some("pending"));
         assert_eq!(state("0003_edit"), Some("changed"));
         assert_eq!(counted(&rows), (1, 1, 1, 1));
+        assert!(rows[0].has_undo, "the undo file counts without its version");
+        for (standing, checksum) in [("applying 1", "bbbb"), ("undoing 1", "old")] {
+            let mut history = history.clone();
+            history.insert("0002_add".to_owned(), started(standing, checksum));
+            history.insert("0009_lost".to_owned(), started(standing, checksum));
+            let rows = merge(&folder, &history);
+            for version in ["0002_add", "0009_lost"] {
+                let row = rows.iter().find(|row| row.version == version).unwrap();
+                assert_eq!(row.state, UNFINISHED, "{standing}: {version}");
+                assert!(row.started_at.is_some());
+            }
+        }
     }
 
     #[test]
@@ -2813,11 +3600,12 @@ mod tests {
             .unwrap();
         }
         let folder = sql_files(directory.path()).unwrap();
-        let skipped = folder.skipped();
-        let files = folder.files;
-        assert_eq!((files.len(), skipped), (SHOWN_VERSIONS + 1, 0));
-        assert_eq!(files.last().unwrap().version, "0500_x");
-        let mut rows = merge(files, BTreeMap::new());
+        assert_eq!(
+            (folder.files.len(), folder.skipped()),
+            (SHOWN_VERSIONS + 1, 0)
+        );
+        assert_eq!(folder.files.last().unwrap().version, "0500_x");
+        let mut rows = merge(&folder, &History::new());
         for row in rows.iter_mut().skip(1).take(400) {
             row.state = "applied".to_owned();
         }
@@ -2848,11 +3636,13 @@ mod tests {
                 applied_at: Some("2026-12-01".to_owned()),
                 has_undo: false,
                 is_in_transaction: Some(true),
+                started_at: None,
             }],
             applied: 1,
             pending: 0,
             changed: 0,
             missing: 0,
+            unfinished: 0,
             skipped: 0,
             note: String::new(),
             next_calls: Vec::new(),
@@ -3008,6 +3798,7 @@ mod tests {
             applied_at: None,
             has_undo: false,
             is_in_transaction: None,
+            started_at: None,
         };
         let bad = plan_entry(&row("0001"), "CREATE TABLE app.t (id int,");
         assert!(bad.problem.unwrap().contains("0001.sql"));
@@ -3030,6 +3821,87 @@ mod tests {
         assert!(versions_to_undo(&applied_versions, "0003").is_err());
         assert!(versions_to_undo(&applied_versions, "0009").is_err());
         assert!(versions_to_undo(&[], "").is_err());
+    }
+
+    #[test]
+    fn a_named_version_is_undone_only_while_it_is_the_last_one() {
+        let applied: Vec<String> = ["0003", "0002", "0001"].map(str::to_owned).to_vec();
+        let mut history = History::from([
+            ("0001".to_owned(), registry_row("a", "1")),
+            ("0002".to_owned(), registry_row("b", "2")),
+            ("0003".to_owned(), registry_row("c", "3")),
+        ]);
+        let target =
+            |history: &History, version: &str| undo_targets(history, &applied, version, "");
+        assert_eq!(target(&history, "").unwrap(), ["0003"]);
+        assert_eq!(target(&history, "0003").unwrap(), ["0003"]);
+        let older = target(&history, "0001").unwrap_err().to_string();
+        assert!(older.contains("newest first: 0003, 0002"), "{older}");
+        let gone = target(&history, "0004").unwrap_err().to_string();
+        assert!(gone.contains("nothing ran"), "{gone}");
+        assert_eq!(
+            undo_targets(&history, &applied, "0003", "0001").unwrap(),
+            ["0003", "0002"]
+        );
+        assert!(undo_targets(&history, &applied, "0002", "0001").is_err());
+        if let Some(row) = history.get_mut("0002") {
+            row.standing = "undoing 1".to_owned();
+        }
+        assert_eq!(target(&history, "0002").unwrap(), ["0002"]);
+        assert_eq!(previous_of(&applied, "0003", 0), Some("0002"));
+        assert_eq!(previous_of(&applied, "0002", 1), Some("0001"));
+        assert_eq!(previous_of(&applied, "0002", 0), None);
+        assert_eq!(previous_of(&applied, "0001", 2), None);
+    }
+
+    #[test]
+    fn older_pending_versions_are_named_and_applied_ones_are_not() {
+        let file = |version: String| MigrationFile {
+            version,
+            checksum: String::new(),
+            text: String::new(),
+            undo: None,
+        };
+        let folder = Folder {
+            files: (1..=8).map(|number| file(format!("000{number}"))).collect(),
+            ..Folder::default()
+        };
+        let history = History::from([("0001".to_owned(), registry_row("a", "1"))]);
+        let note = older_pending(&folder, &history, "0003").unwrap();
+        assert!(note.contains("pending: 0002;"), "{note}");
+        let many = older_pending(&folder, &history, "0008").unwrap();
+        assert!(many.contains("0006 and 1 more"), "{many}");
+        assert_eq!(older_pending(&folder, &history, "0002"), None);
+    }
+
+    #[test]
+    fn an_older_table_points_to_the_doctor_only_when_that_knows_the_reason() {
+        for does_write in [true, false] {
+            for is_stuck in [true, false] {
+                let text = older_form_way_on(does_write, is_stuck);
+                assert_eq!(text.contains("pg_doctor"), does_write && is_stuck, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_another_call_took_asks_for_the_same_call_again() {
+        let taken = taken_name(
+            Error::ConfigUnwritable {
+                path: PathBuf::from("/m/0001_a.sql"),
+                source: std::io::ErrorKind::AlreadyExists.into(),
+            },
+            "0001_a.sql",
+        );
+        assert_eq!(taken.id().as_str(), "argument.invalid");
+        assert!(taken.to_string().contains("next number"), "{taken}");
+    }
+
+    #[test]
+    fn drift_says_when_an_unfinished_version_is_in_the_way() {
+        assert_eq!(drift_note(None, &[]), None);
+        let note = drift_note(Some("x".to_owned()), &["0002".to_owned()]).unwrap();
+        assert!(note.contains("0002 never finished"), "{note}");
     }
 
     #[test]

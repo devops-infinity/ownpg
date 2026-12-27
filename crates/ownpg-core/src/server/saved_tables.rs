@@ -6,24 +6,26 @@ use crate::error::{Error, Result};
 use crate::notices::{NoticeBoard, SAVED_TABLES};
 use crate::render::quote_identifier;
 use crate::shape::Caps;
+use crate::tools::Call;
 
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const CONVERTER: &str = "ownpg";
+const HAS_THE_NEW_FORM: &str = "the tables of an earlier release have the new form";
 
 const OLDER_TABLES_SQL: &str = "SELECT n.nspname::text, c.relname::text FROM pg_catalog.pg_class c \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      WHERE c.relkind = 'r' AND (\
        (c.relname = 'ownpg_migrations' AND (SELECT count(*) FROM pg_catalog.pg_attribute a \
-          WHERE a.attrelid = c.oid AND NOT a.attisdropped AND a.attname = 'is_in_transaction') < 1 \
+          WHERE a.attrelid = c.oid AND NOT a.attisdropped AND a.attname IN ('is_in_transaction', 'state', 'started_at')) < 3 \
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'fingerprint')) \
        OR (c.relname = 'ownpg_approvals' AND (SELECT count(*) FROM pg_catalog.pg_attribute a \
           WHERE a.attrelid = c.oid AND NOT a.attisdropped AND a.attname IN ('requested_by', 'decided_by', 'checksum')) < 3 \
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'subject'))) \
      ORDER BY 1, 2";
 
-fn conversion(schema: &str, table: &str) -> String {
+pub(crate) fn conversion(schema: &str, table: &str) -> String {
     let columns = if table == "ownpg_migrations" {
-        "ADD COLUMN IF NOT EXISTS is_in_transaction boolean NOT NULL DEFAULT true"
+        "ADD COLUMN IF NOT EXISTS is_in_transaction boolean NOT NULL DEFAULT true, ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT 'applied', ADD COLUMN IF NOT EXISTS started_at timestamptz"
     } else {
         "ADD COLUMN IF NOT EXISTS requested_by text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS decided_by text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS checksum text NOT NULL DEFAULT ''"
     };
@@ -50,6 +52,20 @@ pub(crate) async fn older_tables(engine: &Engine) -> Result<Vec<(String, String)
         }
     }
     Ok(tables)
+}
+
+pub(crate) async fn note_a_conversion(call: &Call) {
+    let notices = &call.context.notices;
+    if !notices.is_failing(&SAVED_TABLES) {
+        return;
+    }
+    match older_tables(call.context.databases.served()).await {
+        Ok(tables) if tables.is_empty() => notices.recovered(&SAVED_TABLES, HAS_THE_NEW_FORM),
+        Ok(_) => {}
+        Err(error) => {
+            tracing::debug!(%error, "whether every saved table has the new form could not be read");
+        }
+    }
 }
 
 pub(super) async fn convert(engine: Arc<Engine>, notices: Arc<NoticeBoard>) -> Vec<String> {
@@ -92,10 +108,7 @@ pub(super) async fn convert(engine: Arc<Engine>, notices: Arc<NoticeBoard>) -> V
         }
     }
     if failures.is_empty() {
-        notices.recovered(
-            &SAVED_TABLES,
-            "the tables of an earlier release have the new form",
-        );
+        notices.recovered(&SAVED_TABLES, HAS_THE_NEW_FORM);
     } else {
         notices.failing(
             SAVED_TABLES
@@ -116,6 +129,8 @@ mod tests {
     fn each_older_table_gets_the_columns_it_lacks() {
         for (table, column) in [
             ("ownpg_migrations", "is_in_transaction"),
+            ("ownpg_migrations", "state text NOT NULL DEFAULT 'applied'"),
+            ("ownpg_migrations", "started_at timestamptz"),
             ("ownpg_approvals", "checksum"),
         ] {
             let sql = conversion("My Schema", table);

@@ -13,6 +13,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("cargo::rustc-env=OWNPG_BUILD_COMMIT={}", commit_hash());
     println!("cargo::rustc-env=OWNPG_BUILD_DATE={}", build_date());
+    if env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|name| name == "msvc") {
+        println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     copy_lockfile()?;
     Ok(())
 }
@@ -50,7 +53,10 @@ fn git_state_files() -> Vec<PathBuf> {
     let git_path = |name: &str| {
         git_output(&root, &["rev-parse", "--git-path", name]).map(|path| root.join(path))
     };
-    let mut files: Vec<PathBuf> = git_path("HEAD").into_iter().collect();
+    let mut files: Vec<PathBuf> = git_path("HEAD")
+        .into_iter()
+        .chain(git_path("logs/HEAD").filter(|path| path.is_file()))
+        .collect();
     if let Some(target) = git_output(&root, &["symbolic-ref", "-q", "HEAD"])
         .and_then(|reference| git_path(&reference))
         .filter(|path| path.is_file())

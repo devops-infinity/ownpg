@@ -63,16 +63,11 @@ async fn a_running_statement_can_be_cancelled_from_another_task() {
         .connect()
         .await
         .expect("the scratch database connects");
-    let cancel = session.cancel.clone();
+    let canceller = session.canceller();
     let sleeper =
         tokio::spawn(async move { session.client.batch_execute("SELECT pg_sleep(10)").await });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let tls = ownpg_core::connect::tls::build(
-        &scratch.settings(FlagLayer::default()).connection,
-        "cancel",
-    )
-    .unwrap();
-    cancel.cancel_query(tls.connector).await.unwrap();
+    canceller.cancel().await.unwrap();
     let outcome = sleeper.await.unwrap();
     let error = outcome.expect_err("the sleep was cancelled");
     assert_eq!(error.code().map(|code| code.code()), Some("57014"));

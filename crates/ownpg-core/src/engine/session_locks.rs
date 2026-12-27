@@ -4,8 +4,8 @@ use tokio_postgres::SimpleQueryMessage;
 
 use super::lanes::{HeldLane, SharedLane, empty_lane, lock};
 use super::{
-    BUSY_AFTER, CLEANUP_CALL, Connection, Engine, Lane, current_call, guarded,
-    may_change_the_session,
+    BUSY_AFTER, CLEANUP_CALL, CURSORS, Connection, Engine, Lane, current_call, finish_if_idle,
+    guarded, may_change_the_session, sweep_expired,
 };
 use crate::classify::SESSION_LOCK_FUNCTIONS;
 use crate::connect::{Session, describe_sqlstate};
@@ -360,10 +360,24 @@ impl Engine {
         if is_taken || !self.has_lock_lane(shared_lane) {
             return Ok(None);
         }
+        let lane = held.lane()?;
+        sweep_expired(lane).await?;
+        finish_if_idle(lane).await?;
+        if lane.is_in_read_transaction {
+            return Err(Error::HandleState {
+                handle: CURSORS.to_owned(),
+                state: "open on the connection that holds the locks of this caller".to_owned(),
+                trouble: HandleTrouble::CursorsOpen,
+            });
+        }
         Ok(Some(held))
     }
 
-    pub(super) fn a_free_lock_lane(&self, is_any_busy: &mut bool) -> Option<HeldLane<'_>> {
+    pub(super) fn a_free_lock_lane(
+        &self,
+        is_for_a_read: bool,
+        is_any_busy: &mut bool,
+    ) -> Option<HeldLane<'_>> {
         if self.shared.pool.is_some() {
             return None;
         }
@@ -379,6 +393,12 @@ impl Engine {
         for shared_lane in &shared_lanes {
             match self.try_hold(shared_lane) {
                 Some(held) if held.is_lost() => {}
+                Some(held)
+                    if !is_for_a_read
+                        && held.view().is_ok_and(|lane| lane.is_in_read_transaction) =>
+                {
+                    *is_any_busy = true;
+                }
                 Some(held) => return Some(held),
                 None => *is_any_busy = true,
             }

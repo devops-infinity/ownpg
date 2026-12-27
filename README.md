@@ -4,7 +4,14 @@ OwnPG serves PostgreSQL DBA tools to AI clients over the Model Context Protocol,
 
 OwnPG is an MCP server. Connect an AI assistant such as Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, or ChatGPT, and it gets 86 tools for a PostgreSQL server. It's built for developers and database administrators who want an assistant to work on a real database, and to show what it did.
 
-[Install](#install) it, then follow [Quick start](#quick-start).
+Install it and check that it reaches your database:
+
+```bash
+brew install devops-infinity/tap/ownpg
+ownpg doctor --database app --user app_owner
+```
+
+[Install](#install) lists every other way, and [Quick start](#quick-start) goes on from there.
 
 - [What it does over the life of a database](#what-it-does-over-the-life-of-a-database)
 - [Status](#status)
@@ -40,6 +47,8 @@ OwnPG is an MCP server. Connect an AI assistant such as Claude Code, Claude Desk
 
 Every change answers with a check that proves it, the call that takes it back, and the next useful calls. When nothing can take it back, the answer says that.
 
+What it leaves to others: OwnPG takes no backup by itself and reminds of one that is due, it never upgrades itself, and it does not limit how often a public client may call, which is the job of the reverse proxy.
+
 Ask in plain words, such as "start a database for my blog with a role for the app", or pick one of the [prompts](#tools) that hold a whole job.
 
 ## Status
@@ -60,7 +69,8 @@ OwnPG is actively developed. Releases use semantic versioning, and [CHANGELOG.md
 
 - An MCP client, local or remote.
 - A reachable PostgreSQL server, version 14 through 19. The live tests pass on each of these versions.
-- Rust 1.89 or newer to build and install with `cargo`. The workspace pins Rust 1.100.1 for its own build and tests.
+- One of these systems for a prebuilt program: macOS on Apple Silicon or Intel, Windows on x86-64 or ARM64, or Linux on x86-64 or ARM64. The Linux files named `gnu` need glibc 2.35 or newer; the files named `musl` run on older systems and on Alpine. The whole test suite runs on Linux; on the other systems a release is built and started, and the Apple Silicon program is only built.
+- To build with `cargo`: Rust 1.89 or newer, a C compiler, and libclang, because the SQL parser is C code. On Debian and Ubuntu that is `apt install clang libclang-dev`, on Fedora `dnf install clang clang-devel`, and on macOS `xcode-select --install`. The workspace pins Rust 1.100.1 for its own build and tests.
 - For the dump, restore, backup, and upgrade-check tools, the PostgreSQL client programs (`pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, `pg_upgrade`) on the machine running OwnPG, at the server's major version or newer. `pg_recovery` and `pg_upgrade` also need `initdb` and `postgres`, which come with the server package, and access to the folders they work on.
 
 ## Install
@@ -71,7 +81,7 @@ Install with Homebrew on macOS or Linux:
 brew install devops-infinity/tap/ownpg
 ```
 
-Or install the `ownpg` binary from crates.io:
+Or build the `ownpg` program from crates.io, with the compiler and libclang that [Prerequisites](#prerequisites) names:
 
 ```bash
 cargo install ownpg --locked
@@ -84,12 +94,29 @@ Or install it from npm, which downloads the matching prebuilt binary:
 npm install -g @devops-infinity/ownpg
 ```
 
-Prebuilt archives for macOS, Linux, and Windows are on the [releases page](https://github.com/devops-infinity/ownpg-releases/releases/latest), with a shell installer and a PowerShell installer. Each release signs its `sha256.sum` with minisign. To check a download, verify that signature against the project's public key, then check the archive against the file:
+Or run the installer of the release. It puts the program into `$CARGO_HOME/bin`, or `~/.cargo/bin` when that is not set, and adds the folder to your `PATH`. On macOS and Linux:
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/devops-infinity/ownpg-releases/releases/latest/download/ownpg-installer.sh -o ownpg-installer.sh
+sh ownpg-installer.sh
+```
+
+In PowerShell on Windows:
+
+```powershell
+irm https://github.com/devops-infinity/ownpg-releases/releases/latest/download/ownpg-installer.ps1 | iex
+```
+
+For Claude Desktop, download the `.mcpb` file for your system from the [releases page](https://github.com/devops-infinity/ownpg-releases/releases/latest) and open it.
+
+The same page has the archives for every system. Each release signs its `sha256.sum` with minisign, and that file lists every file of the release. To check a download, verify the signature against the project's public key, then check the file against the list:
 
 ```bash
 minisign -Vm sha256.sum -P RWSPyQWAsXwP5vjgAFI/PAAtbFAd5tA4BlhyFrT+MCPNmE2J+jgT26kC
 grep ownpg-aarch64-apple-darwin.tar.gz sha256.sum | shasum -a 256 --check
 ```
+
+Each archive also holds the manual pages in `man` and the shell completions in `completions`. Homebrew installs both. From an archive, copy `man/*.1` into `~/.local/share/man/man1`, `completions/ownpg.bash` to `~/.local/share/bash-completion/completions/ownpg`, `completions/_ownpg` into a folder of your zsh `fpath`, and `completions/ownpg.fish` into `~/.config/fish/completions`.
 
 Or install it from this folder, with one command on Linux and macOS:
 
@@ -99,7 +126,9 @@ cd ownpg
 scripts/install.sh
 ```
 
-The script detects the system, the CPU, and on Linux the C library. With Rust, a C compiler, and libclang on the machine, it builds this checkout. Without one of them, it downloads the released file for the machine and checks its signature and checksum. It needs Python 3.11 and Bash 4.4 or newer, and never `sudo`. The program goes into `~/.local/bin`, and the new one must start before it replaces the old one. The agent skill, the shell completions, and the manual page come with it. The script stops no running server. It names each one that still runs the old program: an open AI session loads the new one with `/mcp` or a new session, and for a system service it prints the restart command. `scripts/install.sh -v -- --check` shows what it found and what it would do, and changes nothing. On Windows, use the npm package or the PowerShell installer.
+The script detects the system, the CPU, and on Linux the C library. With Rust, a C compiler, and libclang on the machine, it builds this checkout. Without one of them, it downloads the released file for the machine and checks its signature and checksum. It needs Python 3.11 and Bash 4.4 or newer, and never `sudo`. The program goes into `~/.local/bin`, and the new one must start before it replaces the old one. The agent skill, the shell completions, and the manual page come with it. The script stops no running server. It names each one that still runs the old program: an open AI session loads the new one with `/mcp` or a new session, and for a system service it prints the restart command. `scripts/install.sh -v -- --check` shows what it found and what it would do, and changes nothing. On Windows, use the npm package or the PowerShell installer. The script removes a copy of `ownpg` in `/usr/local/bin`, `/opt/homebrew/bin`, or the bin folder of cargo, so that one program answers, and `--check` lists them first; `-- --dir PATH` keeps them all. After that, a client entry that names the old path has to name `~/.local/bin/ownpg`.
+
+To upgrade, install again in the same way. [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md) says what each version asks of you, and how to go back to an earlier one.
 
 Or build the container image, which serves Streamable HTTP on `0.0.0.0:8765`:
 
@@ -281,12 +310,12 @@ For OAuth, set `OWNPG_OAUTH_ISSUER`, `OWNPG_OAUTH_JWKS_URL`, and `OWNPG_OAUTH_AU
 Settings for the HTTP listener:
 
 - `OWNPG_PUBLIC_URL`: the address clients use when OwnPG runs behind a reverse proxy.
-- `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS`: the only `Host` and `Origin` values accepted, on every route. Without them, `/mcp` accepts its own address and any local address or name, which blocks DNS-rebinding requests, and the REST and metrics routes accept any.
+- `OWNPG_ALLOWED_HOSTS` and `OWNPG_ALLOWED_ORIGINS`: the only `Host` and `Origin` values accepted, on every route. Without them, `/mcp` accepts its own address and any local address or name, which blocks DNS-rebinding requests, and the REST and metrics routes accept any only when a token is required.
 - `OWNPG_TRUSTED_PROXIES`: proxies whose forwarded client address is trusted.
 - `OWNPG_BODY_CAP_BYTES`: the largest request body, 1 MiB by default.
 - `OWNPG_MAX_CONNECTIONS`: concurrent HTTP connections, 256 by default; `0` is refused. A connection beyond that waits for a free place.
 - `OWNPG_POOL_SIZE`: database connections shared by all callers, 4 by default.
-- `OWNPG_SHUTDOWN_SECONDS`: how long a shutdown waits for the calls that are still running, 10 by default.
+- `OWNPG_SHUTDOWN_SECONDS`: how long a shutdown waits for the calls and tasks that are still running, 10 by default.
 - `OWNPG_OLDER_CLIENT_SESSIONS=true`: keeps an `Mcp-Session-Id` session, with `GET` and `DELETE` on `/mcp`, for clients on MCP revisions before 2026-07-28.
 - `OWNPG_STATE_KEY_FILE`: a private file of at least 32 random bytes. Every instance that shares it can check a confirmation another instance issued.
 
@@ -351,7 +380,7 @@ Point the client at the `/mcp` URL and send the credential. A Claude Code `.mcp.
     "ownpg": {
       "type": "http",
       "url": "https://db.internal/mcp",
-      "headers": { "Authorization": "Bearer ${OWNPG_TOKEN}" }
+      "headers": { "Authorization": "Bearer ${DB_MCP_TOKEN}" }
     }
   }
 }
@@ -360,9 +389,9 @@ Point the client at the `/mcp` URL and send the credential. A Claude Code `.mcp.
 The same connection in the other clients:
 
 - Claude Code from the command line: `claude mcp add --transport http ownpg https://db.internal/mcp --header "Authorization: Bearer <token>"`.
-- Cursor: `url` and `headers` in `mcp.json`, with `${env:OWNPG_TOKEN}` for the token.
+- Cursor: `url` and `headers` in `mcp.json`, with `${env:DB_MCP_TOKEN}` for the token.
 - VS Code: `"type": "http"`, `url`, and `headers` in `.vscode/mcp.json`.
-- Codex: `url` and `bearer_token_env_var = "OWNPG_TOKEN"` in `[mcp_servers.ownpg]`, or `codex mcp add ownpg --url https://db.internal/mcp --bearer-token-env-var OWNPG_TOKEN`.
+- Codex: `url` and `bearer_token_env_var = "DB_MCP_TOKEN"` in `[mcp_servers.ownpg]`, or `codex mcp add ownpg --url https://db.internal/mcp --bearer-token-env-var DB_MCP_TOKEN`.
 - Gemini CLI: `url`, `"type": "http"`, and `headers` in `settings.json`.
 - ChatGPT: turn on developer mode under Settings, Security and login, then add the URL as an app at chatgpt.com/plugins. ChatGPT connects from OpenAI's servers and signs in with OAuth, so serve it with `--auth oauth` on a public address, or reach a local `ownpg serve` through OpenAI's Secure MCP Tunnel.
 - Claude custom connectors, in Claude Desktop and on claude.ai: add the URL under Settings, Connectors. Anthropic's servers make the connection, so the address must be reachable from the internet, and the connector signs in with OAuth or sends the bearer token as a request header where the account offers that option.
@@ -412,7 +441,7 @@ The server also offers the resource templates `postgres://{database}/{schema}` a
 - `ownpg completions`: print a shell completion script for bash, elvish, fish, powershell, or zsh.
 - `ownpg version`: print the version, the commit, and the build date, or a JSON document with `--format json`. `ownpg --version` prints them on one line.
 
-The text output is for people, and a script reads `--format json`. `-h` prints a summary with one line per option, and `--help` adds the defaults, the accepted values, the variables, and the exit codes. Color follows `--color`, then `NO_COLOR`, then `CLICOLOR_FORCE`, then the terminal.
+The text output is for people, and a script reads `--format json`. `-h` prints a summary with one line per option, and `--help` adds the defaults, the accepted values, the variables, and the exit codes. Color follows `--color`, then `NO_COLOR`, then `CLICOLOR_FORCE`, then `CLICOLOR`, then the terminal.
 
 Run `ownpg man` for the full reference to every command, flag, and environment variable. Exit codes: 0 success, 1 runtime failure, 2 usage or configuration error, 4 refused by policy, 5 external failure, 130 interrupted, 101 a bug in OwnPG.
 
@@ -441,13 +470,23 @@ Limits, each as an environment variable in seconds or a count:
 
 A libpq connection string can use any libpq keyword. OwnPG applies the ones it supports, warns about the ones it ignores, and refuses the ones that ask for a guarantee it can't give, such as `require_auth` or `gssencmode=require`.
 
-A connection profile is a TOML file whose path `ownpg config path` prints on the `Profile file` line, with one `[profiles.<name>]` table per named connection. It covers the mode, database, schema, connection string, TLS, timeouts, row and byte caps, the strict-role check, the extra tool groups, the audit log, and SSH. `ownpg config init` writes a starter file, and `ownpg config set-password <name>` stores the profile's password in the OS keychain. A keychain entry belongs to the profile file and to the user, host, and port it was saved for; `keychain_scope = "target"` shares one entry across profile files that point at the same server. Run `ownpg config init --dry-run` or `ownpg man` for every profile key and environment variable.
+A connection profile is a TOML file whose path `ownpg config path` prints on the `Profile file` line, with one `[profiles.<name>]` table per named connection. It covers the mode, database, schema, connection string, TLS, timeouts, row and byte caps, the strict-role check, the extra tool groups, the audit log, and SSH. `ownpg config init` writes a starter file, and `ownpg config set-password <name>` stores the profile's password in the OS keychain. A keychain entry belongs to the profile file and to the user, host, and port it was saved for; `keychain_scope = "target"` shares one entry across profile files that point at the same server. `ownpg man` lists every profile key and environment variable.
 
 Each tool result carries its data twice by default: once as `structuredContent` and once as text, as the MCP specification asks. Gemini CLI and Cursor read only the text, so they need it. On a server whose clients all read `structuredContent`, set `result_text = "summary"` (or `OWNPG_RESULT_TEXT=summary`) and the text shrinks to one line naming the row count and the next-page cursor. A text of 400 bytes or less is sent as it is either way.
 
 The audit log is on by default and lives in the data directory that `ownpg config path` prints. While it can't be written, every tool keeps working, and each answer that changed something says that the change was not recorded, and why; `audit_on_failure` set to `refuse-writes` or `refuse-all` refuses calls instead. An open file is closed once its first line is a day old, and a closed file is removed after 7 days, so no line gets much older than 8 days; the count cap `audit_keep_file_count` keeps at most 30 closed files per profile by default. `audit_keep_days` sets another number of days, and `0` turns each limit off.
 
-To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ownpg config unset-ssh-passphrase <name>` for each profile that stored a secret, then delete the binary, the `ownpg` folders under `~/.claude/skills`, `~/.agents/skills`, and `~/.commandcode/skills`, and the profile file, data directory, and log directory that `ownpg config path` prints. `scripts/install.sh` also wrote `bash-completion/completions/ownpg`, `zsh/site-functions/_ownpg`, and `man/man1/ownpg.1` under `~/.local/share`, and `~/.config/fish/completions/ownpg.fish`. The data directory holds the audit logs, so copy them elsewhere first to keep them.
+To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ownpg config unset-ssh-passphrase <name>` for each profile that stored a secret, then remove the program in the way it came:
+
+- Homebrew: `brew uninstall ownpg`.
+- npm: `npm uninstall -g @devops-infinity/ownpg`.
+- cargo: `cargo uninstall ownpg`.
+- The shell or PowerShell installer: delete `ownpg` in `~/.cargo/bin`, the receipt `ownpg-receipt.json` in the `ownpg` folder of your configuration directory, and the line for `~/.cargo/env` in your shell profile when nothing else uses that folder.
+- Claude Desktop: remove the extension in its settings.
+- The container: `docker compose down`. The volumes `ownpg-state` and `ownpg-postgres-19-data` stay until you remove them by name.
+- `scripts/install.sh`: delete `~/.local/bin/ownpg`.
+
+Then delete the `ownpg` folders and the file `.ownpg-skill-build` under `~/.claude/skills`, `~/.agents/skills`, and `~/.commandcode/skills`, and the whole folder of the profile file, the data directory, and the log directory that `ownpg config path` prints. The folder of the profile file can hold older copies of it, `profiles.DATE.toml`, and `profiles.toml.bak` from version 7 or earlier, and a copy made before a password went into the keychain still holds it. `scripts/install.sh` also wrote `bash-completion/completions/ownpg`, `zsh/site-functions/_ownpg`, and `man/man1/ownpg.1` under `~/.local/share`, and `~/.config/fish/completions/ownpg.fish`. The data directory holds the audit logs, so copy them elsewhere first to keep them.
 
 ## Documentation
 
@@ -456,6 +495,7 @@ To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ow
 - [docs/configuration.md](https://github.com/devops-infinity/ownpg/blob/main/docs/configuration.md): the layers, the profile file, secrets, and the HTTP settings.
 - [docs/operations.md](https://github.com/devops-infinity/ownpg/blob/main/docs/operations.md): the audit log, metrics, the caller policy, and the container deployment.
 - [docs/troubleshooting.md](https://github.com/devops-infinity/ownpg/blob/main/docs/troubleshooting.md): every error code and its remedy.
+- [UPGRADING.md](https://github.com/devops-infinity/ownpg/blob/main/UPGRADING.md): the steps from one version to the next, and the way back.
 - [ARCHITECTURE.md](https://github.com/devops-infinity/ownpg/blob/main/ARCHITECTURE.md): how the crates and modules fit together.
 
 ## Security
@@ -464,7 +504,7 @@ To remove OwnPG from a machine, run `ownpg config unset-password <name>` and `ow
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+The macOS and Windows programs carry no certificate yet, so the system can warn at the first start. Check a download with the signed `sha256.sum`, as [Install](#install) shows. Code signing for Windows is planned through [SignPath.io](https://about.signpath.io/) with a certificate of the [SignPath Foundation](https://signpath.org/), under these roles:
 
 - Authors and reviewers: [Md. Sazzad Hossain Sharkar](https://github.com/SHSharkar)
 - Approvers: [Owners](https://github.com/orgs/devops-infinity/people?query=role%3Aowner)

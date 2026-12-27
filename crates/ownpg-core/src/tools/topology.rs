@@ -3,7 +3,7 @@ use futures_util::future::BoxFuture;
 use super::{Call, Outcome, Route, route};
 use crate::tool_specs;
 
-const TOPOLOGY_DESCRIPTION: &str = "Report the cluster topology in one answer: whether this server is a primary or a standby, the current WAL position and the WAL file that carries it, every connected standby with its state, sync state, and replay lag in bytes, every replication slot with the WAL it still holds, and one verdict row that says whether a failover target exists and whether it is synchronous. Read it before a planned switchover, when a lag alarm fires, or when you need to know whether a failover would lose committed transactions.";
+const TOPOLOGY_DESCRIPTION: &str = "Report the cluster topology in one answer: whether this server is a primary or a standby, the current WAL position and the WAL file that carries it, every connected standby with its state, sync state, and replay lag in bytes, every replication slot with the WAL it still holds, and one verdict row that says whether a failover target exists and whether it is synchronous; a role without pg_read_all_stats cannot see that, and the row then says that the standby state is hidden. Read it before a planned switchover, when a lag alarm fires, or when you need to know whether a failover would lose committed transactions.";
 
 fn topology_sql() -> String {
     let position = "CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_last_wal_replay_lsn() ELSE pg_catalog.pg_current_wal_lsn() END";
@@ -11,11 +11,13 @@ fn topology_sql() -> String {
         "SELECT 'verdict' AS kind, 'cluster' AS name, \
          CASE WHEN pg_catalog.pg_is_in_recovery() THEN 'standby' \
               WHEN (SELECT count(*) FROM pg_catalog.pg_stat_replication) = 0 THEN 'no failover target' \
+              WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_stat_replication WHERE sync_state IS NULL) THEN 'standby state hidden' \
               WHEN (SELECT count(*) FROM pg_catalog.pg_stat_replication WHERE sync_state = 'sync') = 0 THEN 'asynchronous only' \
               ELSE 'synchronous standby' END AS state, \
          NULL::int8 AS lag_bytes, \
          (SELECT count(*) FROM pg_catalog.pg_stat_replication)::text || ' standby(s), ' || \
-         (SELECT count(*) FROM pg_catalog.pg_stat_replication WHERE sync_state = 'sync')::text || ' synchronous, ' || \
+         CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_stat_replication WHERE sync_state IS NULL) THEN 'unknown' \
+              ELSE (SELECT count(*) FROM pg_catalog.pg_stat_replication WHERE sync_state = 'sync')::text END || ' synchronous, ' || \
          (SELECT count(*) FROM pg_catalog.pg_replication_slots)::text || ' slot(s), database ' || current_database()::text AS detail \
          UNION ALL \
          SELECT 'wal', CASE WHEN pg_catalog.pg_is_in_recovery() THEN 'replay position' ELSE 'write position' END, \
@@ -42,7 +44,9 @@ fn topology_sql() -> String {
 pub fn topology(call: Call, _args: super::health::NoArgs) -> BoxFuture<'static, Outcome> {
     Box::pin(async move {
         let sql = topology_sql();
-        super::monitoring::run_catalog(&call, "topology", &sql, 1_000).await
+        let outcome = super::monitoring::run_catalog(&call, "topology", &sql, 1_000).await;
+        super::monitoring::with_statistics_note(&call, outcome, super::monitoring::names_a_standby)
+            .await
     })
 }
 
@@ -70,6 +74,7 @@ mod tests {
         assert!(classification.refusals.is_empty(), "{sql}");
         assert!(sql.contains("'no failover target'"));
         assert!(sql.contains("'asynchronous only'"));
+        assert!(sql.contains("'standby state hidden'"));
         assert!(sql.contains("pg_catalog.pg_stat_replication"));
         assert!(sql.contains("pg_catalog.pg_replication_slots"));
         assert_eq!(sql.matches("pg_catalog.pg_is_in_recovery()").count(), 6);

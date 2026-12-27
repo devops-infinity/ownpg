@@ -84,16 +84,18 @@ fn read_rules(path: &Path, notices: &NoticeBoard) -> Result<Option<Rules>> {
         line: None,
         detail: error.to_string(),
     })?;
-    for rule in file.callers.values() {
+    for (caller, rule) in &file.callers {
         for (name, cap) in [
             ("callsPerMinute", rule.calls_per_minute),
             ("callsPerDay", rule.calls_per_day),
         ] {
             if cap == Some(0) {
-                return Err(Error::ConfigInvalid {
-                    setting: format!("callers.{name}"),
-                    value: "0".to_owned(),
-                    detail: "the budget must be at least 1".to_owned(),
+                return Err(Error::ConfigMalformed {
+                    path: path.to_path_buf(),
+                    line: None,
+                    detail: format!(
+                        "`{name}` of the caller `{caller}` is 0, and a budget is at least 1; to close every tool for a caller, give it an empty `tools` list"
+                    ),
                 });
             }
         }
@@ -175,24 +177,43 @@ impl Policy {
             now,
             DAY,
         );
-        if let Some(cap) = rule.calls_per_minute
-            && usage_entry.minute_count >= cap
-        {
-            return Err(Error::PolicyRefused {
-                reason: format!("{caller} has used its {cap} calls for this minute"),
+        let spent_minute = rule
+            .calls_per_minute
+            .filter(|cap| usage_entry.minute_count >= *cap)
+            .map(|cap| {
+                let wait_seconds = seconds_left(usage_entry.minute_start, now, MINUTE);
+                (wait_seconds, cap, "this minute")
             });
-        }
-        if let Some(cap) = rule.calls_per_day
-            && usage_entry.day_count >= cap
-        {
-            return Err(Error::PolicyRefused {
-                reason: format!("{caller} has used its {cap} calls for this day"),
+        let spent_day = rule
+            .calls_per_day
+            .filter(|cap| usage_entry.day_count >= *cap)
+            .map(|cap| {
+                let wait_seconds = seconds_left(usage_entry.day_start, now, DAY);
+                (wait_seconds, cap, "24 hours")
+            });
+        let last_to_reopen = spent_minute
+            .into_iter()
+            .chain(spent_day)
+            .max_by_key(|(wait_seconds, ..)| *wait_seconds);
+        if let Some((wait_seconds, cap, period)) = last_to_reopen {
+            return Err(Error::BudgetSpent {
+                reason: format!("{caller} has used its {cap} calls for {period}"),
+                wait_seconds,
             });
         }
         usage_entry.minute_count += 1;
         usage_entry.day_count += 1;
         Ok(())
     }
+}
+
+fn seconds_left(start: Option<Instant>, now: Instant, length: Duration) -> u64 {
+    start
+        .map_or(length, |start| {
+            (start + length).saturating_duration_since(now)
+        })
+        .as_secs()
+        .saturating_add(1)
 }
 
 fn window(start: &mut Option<Instant>, call_count: &mut u32, now: Instant, length: Duration) {
@@ -298,6 +319,25 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_of_zero_names_the_file_the_caller_and_what_to_write() {
+        for name in ["callsPerMinute", "callsPerDay"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("callers.json");
+            let text = format!(r#"{{"callers": {{"reader": {{"{name}": 0}}}}}}"#);
+            std::fs::write(&path, text).unwrap();
+            let refused = load(&path).unwrap_err();
+            assert_eq!(refused.id().as_str(), "config.malformed");
+            let message = refused.to_string();
+            for part in ["callers.json", name, "`reader`"] {
+                assert!(message.contains(part), "{message}");
+            }
+            assert!(refused.remedy().contains("Correct the file"), "{refused}");
+        }
+        let closed = policy(r#"{"callers": {"reader": {"tools": []}}}"#);
+        assert!(!closed.permits("reader", "pg_health"));
+    }
+
+    #[test]
     fn the_day_budget_refuses_a_caller_past_its_cap() {
         let policy = policy(r#"{"callers": {"reader": {"callsPerDay": 1}}}"#);
         let start = Instant::now();
@@ -318,5 +358,72 @@ mod tests {
         assert!(policy.permits("reader", "pg_health"));
         assert!(!policy.permits("reader", "pg_delete"));
         assert!(!policy.permits("nobody", "pg_health"));
+    }
+
+    #[test]
+    fn every_spent_budget_names_a_wait_after_which_the_same_call_goes_through() {
+        let now = Instant::now() + DAY * 2;
+        let ago = |seconds: u64| Some(now - Duration::from_secs(seconds));
+        for (has_minute_cap, has_day_cap) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let rule = serde_json::json!({
+                "tools": ["pg_health"],
+                "callsPerMinute": has_minute_cap.then_some(2),
+                "callsPerDay": has_day_cap.then_some(2),
+            });
+            let policy = policy(&serde_json::json!({"callers": {"reader": &rule}}).to_string());
+            for (minute_count, day_count) in [(0, 0), (0, 2), (2, 0), (2, 2)] {
+                for minute_age in [0, 50, 60] {
+                    for day_age in [0, 86_390, 86_400] {
+                        let facts = format!(
+                            "{rule}: {minute_count} {day_count}, {minute_age} s {day_age} s"
+                        );
+                        let usage = Usage {
+                            minute_start: ago(minute_age),
+                            minute_count,
+                            day_start: ago(day_age),
+                            day_count,
+                        };
+                        policy
+                            .usage
+                            .lock()
+                            .unwrap()
+                            .insert("reader".to_owned(), usage);
+                        let closed = policy.check("reader", "pg_delete", now).unwrap_err();
+                        assert_eq!(closed.id().as_str(), "policy.refused", "{facts}");
+                        assert!(closed.remedy().contains("Ask the operator"), "{facts}");
+                        let minute_wait = (has_minute_cap && minute_count == 2 && minute_age < 60)
+                            .then(|| 61 - minute_age);
+                        let day_wait = (has_day_cap && day_count == 2 && day_age < 86_400)
+                            .then(|| 86_401 - day_age);
+                        let answer = policy.check("reader", "pg_health", now);
+                        let Some(wait) = minute_wait.max(day_wait) else {
+                            assert!(answer.is_ok(), "{facts}");
+                            continue;
+                        };
+                        let refused = answer.unwrap_err();
+                        assert_eq!(refused.id().as_str(), "policy.budget_spent", "{facts}");
+                        assert_eq!(
+                            refused.remedy(),
+                            format!("Wait {wait} seconds, then send the same call again."),
+                            "{facts}"
+                        );
+                        let period = if day_wait >= minute_wait {
+                            "2 calls for 24 hours"
+                        } else {
+                            "2 calls for this minute"
+                        };
+                        assert!(refused.to_string().contains(period), "{facts}: {refused}");
+                        let after = |seconds: u64| {
+                            let then = now + Duration::from_secs(seconds);
+                            policy.check("reader", "pg_health", then)
+                        };
+                        assert!(after(wait - 2).is_err(), "{facts}");
+                        assert!(after(wait).is_ok(), "{facts}");
+                    }
+                }
+            }
+        }
     }
 }

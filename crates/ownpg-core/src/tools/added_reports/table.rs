@@ -19,20 +19,104 @@ pub(crate) async fn table_before(
     name: &QualifiedName,
     args: &TableArgs,
 ) -> JsonObject {
-    let partition = partition_name(name, &args.partition);
+    let partition_oid = relation_oid_sql(&partition_name(name, &args.partition));
     read_state(
         call,
         &format!(
             "SELECT pg_catalog.jsonb_build_object('owner', pg_catalog.pg_get_userbyid(c.relowner), 'persistence', c.relpersistence, \
-             'bound', (SELECT pg_catalog.pg_get_expr(p.relpartbound, p.oid) FROM pg_catalog.pg_class p WHERE p.oid = {}))::text \
+             'bound', (SELECT pg_catalog.pg_get_expr(p.relpartbound, p.oid) FROM pg_catalog.pg_class p WHERE p.oid = {partition_oid}), \
+             'is_detach_pending', (SELECT i.inhdetachpending FROM pg_catalog.pg_inherits i WHERE i.inhrelid = {partition_oid} AND i.inhparent = c.oid))::text \
              FROM pg_catalog.pg_class c WHERE c.oid = {}",
-            relation_oid_sql(&partition),
             relation_oid_sql(name)
         ),
         &args.transaction,
         args.dry_run,
     )
     .await
+}
+
+async fn pending_partitions(call: &Call, table: &QualifiedName) -> Vec<QualifiedName> {
+    let sql = format!(
+        "SELECT n.nspname::text, c.relname::text FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE i.inhparent = {} AND i.inhdetachpending ORDER BY 1, 2",
+        relation_oid_sql(table)
+    );
+    let rows = crate::engine::outside_the_call(call.engine().catalog_rows(&sql, &[])).await;
+    rows.inspect_err(|error| tracing::warn!(%error, "a pending detach could not be looked up"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| {
+            Some(QualifiedName {
+                schema: crate::tools::catalog::read_column(row, 0).ok()?,
+                name: crate::tools::catalog::read_column(row, 1).ok()?,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn pending_detach_note(table: &str, partition: &str, is_by_this_call: bool) -> String {
+    let what = if is_by_this_call {
+        "The detach is half done"
+    } else {
+        "An earlier concurrent detach is still half done"
+    };
+    format!(
+        "{what}: queries on `{table}` do not show the rows of `{partition}` any more, and PostgreSQL refuses the next attach or detach on `{table}` until the second half ran. Send finish_detach for `{partition}`; it waits for the transactions that still use the table, which pg_activity shows."
+    )
+}
+
+pub(crate) async fn with_a_pending_detach(
+    call: &Call,
+    failure: ToolFailure,
+    name: &QualifiedName,
+    args: &TableArgs,
+    before: &JsonObject,
+) -> ToolFailure {
+    let is_about_partitions = matches!(
+        args.operation,
+        TableOperation::AttachPartition
+            | TableOperation::DetachPartition
+            | TableOperation::FinishDetach
+    );
+    if args.dry_run || !is_about_partitions {
+        return failure;
+    }
+    let pending = pending_partitions(call, name).await;
+    if pending.is_empty() {
+        return failure;
+    }
+    let named = partition_name(name, &args.partition);
+    let is_by_this_call = |partition: &QualifiedName| {
+        args.operation == TableOperation::DetachPartition
+            && args.concurrently
+            && *partition == named
+            && !is_on(before, "is_detach_pending")
+    };
+    let has_changed = pending.iter().any(is_by_this_call);
+    let calls = pending.iter().map(|partition| {
+        call_with(
+            call,
+            TABLE,
+            json!({"operation": "finish_detach", "name": quoted_name(name), "partition": quoted_name(partition), "timeout_seconds": 3600}),
+            "ends the half-done detach, with an hour to wait for older transactions",
+        )
+    });
+    let calls = super::super::change::as_values(calls);
+    let failure = if has_changed {
+        failure.with_changes_left()
+    } else {
+        failure
+    };
+    pending
+        .iter()
+        .fold(failure, |failure, partition| {
+            failure.with_note(pending_detach_note(
+                &name.display(),
+                &partition.display(),
+                is_by_this_call(partition),
+            ))
+        })
+        .with_next_calls(calls)
 }
 
 pub(crate) fn table(
@@ -174,7 +258,9 @@ pub(crate) fn table(
                 "hand it back to the old owner",
             ),
         ),
-        TableOperation::AttachPartition | TableOperation::DetachPartition => {
+        TableOperation::AttachPartition
+        | TableOperation::DetachPartition
+        | TableOperation::FinishDetach => {
             let is_attached = args.operation == TableOperation::AttachPartition;
             let partition = partition_name(name, &args.partition);
             let check = probe(

@@ -1,17 +1,21 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use secrecy::zeroize::Zeroizing;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::jwks::{Algorithm, JwksClient, JwksError, decode_base64url};
-use crate::config::{AuthSettings, Mode, OauthSettings, Settings};
+use super::jwks::{
+    Algorithm, JwksClient, JwksError, KeyLookup, REFRESH_INTERVAL, VerifyingKey, decode_base64url,
+};
+use crate::config::{AuthSettings, Mode, OauthSettings, Secret, Settings};
 use crate::error::{Error, Result};
 use crate::identity::Principal;
 use crate::identity::PrincipalKind;
 use crate::notices::{NoticeBoard, TOKEN_LINES, TOKEN_LIST, file_name_of};
+use crate::secrets::text_without_secrets;
 use crate::tool_specs::{
     SCOPE_DDL, SCOPE_HOST, SCOPE_MAINTENANCE, SCOPE_READ, SCOPE_ROLES, SCOPE_WRITE,
 };
@@ -66,6 +70,16 @@ impl Rejection {
         }
     }
 
+    fn renewable(what: &str) -> Self {
+        Self::unauthorized(format!("{what}; get a new token from the issuer"))
+    }
+
+    fn too_long() -> Self {
+        Self::unauthorized(format!(
+            "the token is longer than {MAX_TOKEN_BYTES} bytes; send the token alone, as `Bearer TOKEN`"
+        ))
+    }
+
     fn missing() -> Self {
         Self {
             status: 401,
@@ -76,13 +90,13 @@ impl Rejection {
         }
     }
 
-    fn unavailable(description: impl Into<String>) -> Self {
+    fn unavailable(description: impl Into<String>, wait: Duration) -> Self {
         Self {
             status: 503,
             error: None,
             description: description.into(),
             scope: None,
-            retry_after_seconds: Some(super::jwks::REFRESH_INTERVAL.as_secs()),
+            retry_after_seconds: Some(super::retry_after_seconds(wait)),
         }
     }
 
@@ -300,9 +314,9 @@ impl BearerTokens {
         }
     }
 
-    fn file_text(path: &Path) -> Result<String> {
+    fn file_text(path: &Path) -> Result<Zeroizing<String>> {
         let file = crate::config::profile::open_file(path)?;
-        crate::config::profile::read_capped_handle(file, path)
+        crate::config::profile::read_capped_handle(file, path).map(Zeroizing::new)
     }
 
     fn merge(&mut self, other: Self, source: &str) {
@@ -345,7 +359,8 @@ pub struct TokenList(WatchedFile<BearerTokens>);
 const ENVIRONMENT_TOKENS: &str = "OWNPG_BEARER_TOKENS";
 
 fn environment_tokens(text: &str) -> Result<BearerTokens> {
-    BearerTokens::parse_labeled(&text.replace(';', "\n"), ENVIRONMENT_TOKENS, "env")
+    let lines = Zeroizing::new(text.replace(';', "\n"));
+    BearerTokens::parse_labeled(&lines, ENVIRONMENT_TOKENS, "env")
 }
 
 impl TokenList {
@@ -360,7 +375,8 @@ impl TokenList {
         if let Some(text) = environment_token_text {
             environment_tokens(text)?;
         }
-        let environment_token_text = environment_token_text.map(str::to_owned);
+        let environment_token_text =
+            environment_token_text.map(|text| Secret::new(text.to_owned()));
         let has_file = file.is_some();
         let board = Arc::clone(notices);
         let read = move |path: &Path| {
@@ -372,7 +388,7 @@ impl TokenList {
                 tokens.merge(from_file, &file_name_of(path));
             }
             if let Some(text) = &environment_token_text {
-                tokens.merge(environment_tokens(text)?, ENVIRONMENT_TOKENS);
+                tokens.merge(environment_tokens(text.expose())?, ENVIRONMENT_TOKENS);
             }
             tokens.follow_the_notes(&board);
             Ok(Some(tokens))
@@ -399,6 +415,105 @@ struct Header {
     alg: String,
     #[serde(default)]
     kid: Option<String>,
+}
+
+fn read_header(text: &str) -> std::result::Result<Header, Rejection> {
+    let fields: serde_json::Map<String, serde_json::Value> = decode_base64url(text)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| Rejection::renewable("the token header is not valid"))?;
+    if fields.contains_key("crit") {
+        return Err(Rejection::unauthorized(
+            "the token header marks a parameter as critical, and this server knows none of those; the issuer has to leave `crit` out",
+        ));
+    }
+    serde_json::from_value(serde_json::Value::Object(fields))
+        .map_err(|_| Rejection::renewable("the token header is not valid"))
+}
+
+struct SignedToken<'a> {
+    algorithm: Algorithm,
+    kid: String,
+    header_text: &'a str,
+    payload_text: &'a str,
+    signature_text: &'a str,
+}
+
+impl<'a> SignedToken<'a> {
+    fn read(token: &'a str) -> std::result::Result<Self, Rejection> {
+        let mut parts = token.split('.');
+        let (Some(header_text), Some(payload_text), Some(signature_text), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(Rejection::renewable(
+                "the token is not a compact JWS with three parts",
+            ));
+        };
+        let header = read_header(header_text)?;
+        let Some(algorithm) = Algorithm::parse(&header.alg) else {
+            return Err(Rejection::unauthorized(format!(
+                "the token algorithm {} is not accepted; the issuer has to sign with RS256 to RS512, PS256 to PS512, ES256, ES384, or EdDSA",
+                header.alg.chars().take(16).collect::<String>()
+            )));
+        };
+        let Some(kid) = header.kid else {
+            return Err(Rejection::unauthorized(
+                "the token names no key id; the issuer has to put `kid` into its header",
+            ));
+        };
+        Ok(Self {
+            algorithm,
+            kid,
+            header_text,
+            payload_text,
+            signature_text,
+        })
+    }
+
+    fn claims(&self, key: &VerifyingKey) -> std::result::Result<Claims, Rejection> {
+        if !key.accepts(self.algorithm) {
+            return Err(Rejection::renewable(
+                "the token algorithm does not match its key",
+            ));
+        }
+        let signature = decode_base64url(self.signature_text)
+            .ok_or_else(|| Rejection::renewable("the token signature is not valid"))?;
+        let signed = format!("{}.{}", self.header_text, self.payload_text);
+        if !key.verify(self.algorithm, signed.as_bytes(), &signature) {
+            return Err(Rejection::renewable("the token signature does not verify"));
+        }
+        decode_base64url(self.payload_text)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or_else(|| Rejection::renewable("the token claims are not valid"))
+    }
+}
+
+fn key_or_refusal(
+    lookup: std::result::Result<KeyLookup, JwksError>,
+) -> std::result::Result<Arc<VerifyingKey>, Rejection> {
+    match lookup {
+        Ok(KeyLookup::Found(key)) => Ok(key),
+        Ok(KeyLookup::Unknown) => Err(Rejection::renewable(
+            "the token's key id is unknown to the issuer",
+        )),
+        Ok(KeyLookup::NotLookedYet { wait }) => Err(Rejection::unavailable(
+            "the key of this token is not among the keys that the issuer published at the last look, so the token cannot be checked before the next one; keep the token",
+            wait,
+        )),
+        Err(JwksError::Unreachable(detail)) => {
+            tracing::warn!(%detail, "the key endpoint is unreachable; the token cannot be checked");
+            Err(Rejection::unavailable(
+                "the key endpoint could not be reached, so the token cannot be checked yet",
+                REFRESH_INTERVAL,
+            ))
+        }
+        Err(JwksError::Unusable(detail)) => {
+            tracing::warn!(%detail, "the key endpoint document is unusable; the token cannot be checked");
+            Err(Rejection::unavailable(
+                "the key endpoint returned an unusable key set, so the token cannot be checked yet",
+                REFRESH_INTERVAL,
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -523,89 +638,44 @@ pub fn principal_from_claims(
     now: u64,
 ) -> std::result::Result<String, Rejection> {
     let Some(exp) = claims.exp else {
-        return Err(Rejection::unauthorized("the token carries no expiry"));
+        return Err(Rejection::unauthorized(
+            "the token carries no expiry; the issuer has to put `exp` into it",
+        ));
     };
     if now > exp.saturating_add(LEEWAY_SECONDS) {
-        return Err(Rejection::unauthorized("the token has expired"));
+        return Err(Rejection::renewable("the token has expired"));
     }
-    if let Some(nbf) = claims.nbf
-        && now.saturating_add(LEEWAY_SECONDS) < nbf
-    {
-        return Err(Rejection::unauthorized("the token is not valid yet"));
+    let seconds_to_wait = claims
+        .nbf
+        .unwrap_or_default()
+        .saturating_sub(now.saturating_add(LEEWAY_SECONDS));
+    if seconds_to_wait > 0 {
+        return Err(Rejection::unauthorized(format!(
+            "the token is not valid yet; send it again in {seconds_to_wait} seconds, or get one from the issuer that counts now"
+        )));
     }
     if claims.iss.as_deref() != Some(issuer) {
-        return Err(Rejection::unauthorized(
-            "the token was issued by another issuer",
-        ));
+        return Err(Rejection::unauthorized(format!(
+            "the token was issued by another issuer; get one from {issuer}"
+        )));
     }
     if !claims.audiences().iter().any(|held| held == audience) {
-        return Err(Rejection::unauthorized(
-            "the token was issued for another audience",
-        ));
+        return Err(Rejection::unauthorized(format!(
+            "the token was issued for another audience; ask the issuer for one for {audience}"
+        )));
     }
     claims.principal_name().ok_or_else(|| {
-        Rejection::unauthorized("the token names no subject: it carries neither sub nor client_id")
+        Rejection::unauthorized(
+            "the token names no subject: it carries neither sub nor client_id, and the issuer has to add one",
+        )
     })
 }
 
 impl Oauth {
     async fn validate(&self, token: &str) -> std::result::Result<Principal, Rejection> {
-        let mut parts = token.split('.');
-        let (Some(header_text), Some(payload_text), Some(signature_text), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(Rejection::unauthorized(
-                "the token is not a compact JWS with three parts",
-            ));
-        };
-        let header: Header = decode_base64url(header_text)
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or_else(|| Rejection::unauthorized("the token header is not valid"))?;
-        let Some(algorithm) = Algorithm::parse(&header.alg) else {
-            return Err(Rejection::unauthorized(format!(
-                "the token algorithm {} is not accepted",
-                header.alg.chars().take(16).collect::<String>()
-            )));
-        };
-        let Some(kid) = header.kid.as_deref() else {
-            return Err(Rejection::unauthorized("the token names no key id"));
-        };
-        let key = match self.jwks.key(kid).await {
-            Ok(Some(key)) => key,
-            Ok(None) => {
-                return Err(Rejection::unauthorized(
-                    "the token's key id is unknown to the issuer",
-                ));
-            }
-            Err(JwksError::Unreachable(detail)) => {
-                tracing::warn!(%detail, "the key endpoint is unreachable; the token cannot be checked");
-                return Err(Rejection::unavailable(
-                    "the key endpoint could not be reached, so the token cannot be checked yet",
-                ));
-            }
-            Err(JwksError::Unusable(detail)) => {
-                tracing::warn!(%detail, "the key endpoint document is unusable; the token cannot be checked");
-                return Err(Rejection::unavailable(
-                    "the key endpoint returned an unusable key set, so the token cannot be checked yet",
-                ));
-            }
-        };
-        if !key.accepts(algorithm) {
-            return Err(Rejection::unauthorized(
-                "the token algorithm does not match its key",
-            ));
-        }
-        let signature = decode_base64url(signature_text)
-            .ok_or_else(|| Rejection::unauthorized("the token signature is not valid"))?;
-        let signed = format!("{header_text}.{payload_text}");
-        if !key.verify(algorithm, signed.as_bytes(), &signature) {
-            return Err(Rejection::unauthorized(
-                "the token signature does not verify",
-            ));
-        }
-        let claims: Claims = decode_base64url(payload_text)
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or_else(|| Rejection::unauthorized("the token claims are not valid"))?;
+        let signed = SignedToken::read(token)?;
+        let key = key_or_refusal(self.jwks.key(&signed.kid).await)?;
+        let claims = signed.claims(&key)?;
         let name = principal_from_claims(
             &claims,
             &self.settings.issuer.value,
@@ -657,8 +727,8 @@ impl Authenticator {
                 let jwks = JwksClient::new(oauth.jwks_url.value.clone(), Arc::clone(notices))
                     .map_err(|error| Error::ConfigInvalid {
                         setting: "http.oauth_jwks_url".to_owned(),
-                        value: oauth.jwks_url.value.clone(),
-                        detail: error.to_string(),
+                        value: text_without_secrets(&oauth.jwks_url.value),
+                        detail: text_without_secrets(&error.to_string()),
                     })?;
                 Ok(Self::Oauth(Oauth {
                     settings: oauth.clone(),
@@ -694,7 +764,7 @@ impl Authenticator {
             let (scheme, rest) = header_value.trim().split_once(' ')?;
             scheme
                 .eq_ignore_ascii_case("bearer")
-                .then(|| rest.trim().to_owned())
+                .then(|| Zeroizing::new(rest.trim().to_owned()))
         });
         match self {
             Self::None => Ok(anonymous.clone()),
@@ -703,11 +773,13 @@ impl Authenticator {
                     return Err(Rejection::missing());
                 };
                 if token.len() > MAX_TOKEN_BYTES {
-                    return Err(Rejection::unauthorized("the token is too long"));
+                    return Err(Rejection::too_long());
                 }
                 let known_tokens = tokens.current();
                 let Some(found) = known_tokens.lookup(token.as_bytes()) else {
-                    return Err(Rejection::unauthorized("the token is not known"));
+                    return Err(Rejection::unauthorized(
+                        "the token is not known; ask the operator of this server for one that its token list holds",
+                    ));
                 };
                 Ok(Principal::from_token(
                     found.name.clone(),
@@ -720,7 +792,7 @@ impl Authenticator {
                     return Err(Rejection::missing());
                 };
                 if token.len() > MAX_TOKEN_BYTES {
-                    return Err(Rejection::unauthorized("the token is too long"));
+                    return Err(Rejection::too_long());
                 }
                 oauth.validate(&token).await
             }
@@ -738,6 +810,7 @@ impl Authenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Resolved;
     use crate::hash::sha256_hex;
 
     #[cfg(unix)]
@@ -889,6 +962,29 @@ mod tests {
     }
 
     #[test]
+    fn a_header_with_a_critical_parameter_is_refused() {
+        use base64::Engine as _;
+        let read = |header: serde_json::Value| {
+            read_header(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header.to_string()),
+            )
+        };
+        let plain = read(serde_json::json!({"alg": "EdDSA", "kid": "k1"})).unwrap();
+        assert_eq!(plain.kid.as_deref(), Some("k1"));
+        for crit in [
+            serde_json::json!(["exp"]),
+            serde_json::json!([]),
+            serde_json::Value::Null,
+        ] {
+            let refused =
+                read(serde_json::json!({"alg": "EdDSA", "kid": "k1", "crit": crit})).unwrap_err();
+            assert_eq!(refused.error, Some("invalid_token"));
+            assert!(refused.description.contains("critical"), "{refused:?}");
+        }
+        assert!(read(serde_json::json!(["EdDSA"])).is_err());
+    }
+
+    #[test]
     fn modes_map_onto_scope_sets() {
         assert_eq!(scopes_for_mode(Mode::ReadOnly), vec![SCOPE_READ.to_owned()]);
         assert!(!scopes_for_mode(Mode::WriteOnly).contains(&SCOPE_READ.to_owned()));
@@ -978,5 +1074,264 @@ mod tests {
         anonymous.sub = Some("  ".to_owned());
         let refusal = principal_from_claims(&anonymous, issuer, audience, 990).unwrap_err();
         assert!(refusal.description.contains("neither sub nor client_id"));
+    }
+
+    fn encoded(value: &serde_json::Value) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Sent {
+        NoHeader,
+        AnotherScheme,
+        NoToken,
+        TooLong,
+        Unknown,
+        Known,
+    }
+
+    #[tokio::test]
+    async fn every_authorization_header_signs_in_or_names_what_to_send() {
+        const KNOWN: &str = "abcdefghijklmnop0123";
+        let notices = Arc::new(NoticeBoard::in_memory());
+        let line = format!("{KNOWN} read-only ana");
+        let list = TokenList::open(None, Some(&line), &notices).unwrap();
+        let oauth = Oauth {
+            settings: OauthSettings {
+                issuer: Resolved::preset("https://auth.example.com".to_owned()),
+                jwks_url: Resolved::preset("https://127.0.0.1:9/jwks.json".to_owned()),
+                audience: Resolved::preset("https://db.example.com/mcp".to_owned()),
+            },
+            jwks: Arc::new(
+                JwksClient::new("https://127.0.0.1:9/jwks.json".to_owned(), notices).unwrap(),
+            ),
+        };
+        let anonymous = Principal::local(None);
+        for way_in in [
+            Authenticator::None,
+            Authenticator::Bearer(list),
+            Authenticator::Oauth(oauth),
+        ] {
+            for sent in [
+                Sent::NoHeader,
+                Sent::AnotherScheme,
+                Sent::NoToken,
+                Sent::TooLong,
+                Sent::Unknown,
+                Sent::Known,
+            ] {
+                let header = match sent {
+                    Sent::NoHeader => None,
+                    Sent::AnotherScheme => Some("Basic YW5hOmFuYQ==".to_owned()),
+                    Sent::NoToken => Some("Bearer ".to_owned()),
+                    Sent::TooLong => Some(format!("Bearer {}", "a".repeat(MAX_TOKEN_BYTES + 1))),
+                    Sent::Unknown => Some("Bearer zyxwvutsrqponmlk9876".to_owned()),
+                    Sent::Known => Some(format!("bearer {KNOWN}")),
+                };
+                let expected = match (&way_in, sent) {
+                    (Authenticator::None, _) | (Authenticator::Bearer(_), Sent::Known) => None,
+                    (_, Sent::NoHeader | Sent::AnotherScheme | Sent::NoToken) => {
+                        Some((None, "a bearer token is required"))
+                    }
+                    (_, Sent::TooLong) => Some((Some("invalid_token"), "send the token alone")),
+                    (Authenticator::Bearer(_), Sent::Unknown) => {
+                        Some((Some("invalid_token"), "ask the operator of this server"))
+                    }
+                    (Authenticator::Oauth(_), Sent::Unknown | Sent::Known) => {
+                        Some((Some("invalid_token"), "get a new token from the issuer"))
+                    }
+                };
+                let answer = way_in.authenticate(header.as_deref(), &anonymous).await;
+                let Some((error, step)) = expected else {
+                    assert!(answer.is_ok(), "{way_in:?} {sent:?}: {answer:?}");
+                    continue;
+                };
+                let refused = answer.unwrap_err();
+                assert_eq!((refused.status, refused.error), (401, error), "{refused:?}");
+                assert_eq!(refused.retry_after_seconds, None, "{refused:?}");
+                assert!(refused.description.contains(step), "{refused:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_token_header_is_read_or_names_what_the_issuer_has_to_change() {
+        let renew = "get a new token from the issuer";
+        for broken in ["", "a", "a.b", "a.b.c.d", "!!.b.c", "bm8.b.c"] {
+            let refused = SignedToken::read(broken).err().unwrap();
+            assert!(refused.description.contains(renew), "{broken}: {refused:?}");
+        }
+        let without_alg = format!("{}.b.c", encoded(&serde_json::json!({"kid": "k1"})));
+        let refused = SignedToken::read(&without_alg).err().unwrap();
+        assert!(refused.description.contains(renew), "{refused:?}");
+        for alg in ["RS256", "PS384", "ES256", "EdDSA", "HS256", "none"] {
+            for kid in [None, Some("k1")] {
+                for is_critical in [false, true] {
+                    let mut header = serde_json::json!({"alg": alg, "kid": kid});
+                    if is_critical {
+                        header["crit"] = serde_json::json!(["exp"]);
+                    }
+                    let step = if is_critical {
+                        Some("the issuer has to leave `crit` out")
+                    } else if matches!(alg, "HS256" | "none") {
+                        Some("the issuer has to sign with RS256")
+                    } else if kid.is_none() {
+                        Some("the issuer has to put `kid` into its header")
+                    } else {
+                        None
+                    };
+                    let token = format!("{}.b.c", encoded(&header));
+                    let refused = SignedToken::read(&token).err();
+                    assert_eq!(refused.is_some(), step.is_some(), "{header}: {refused:?}");
+                    if let (Some(refused), Some(step)) = (refused, step) {
+                        assert_eq!(refused.error, Some("invalid_token"), "{refused:?}");
+                        assert!(refused.description.contains(step), "{refused:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_answer_of_the_key_lookup_lets_the_token_on_or_names_the_wait() {
+        let key = Arc::new(VerifyingKey::Ed25519(vec![0; 32]));
+        let wait = Duration::from_secs(7);
+        for lookup in [
+            Ok(KeyLookup::Found(key)),
+            Ok(KeyLookup::Unknown),
+            Ok(KeyLookup::NotLookedYet { wait }),
+            Err(JwksError::Unreachable("x".to_owned())),
+            Err(JwksError::Unusable("x".to_owned())),
+        ] {
+            let expected = match &lookup {
+                Ok(KeyLookup::Found(_)) => None,
+                Ok(KeyLookup::Unknown) => Some((401, None, "get a new token from the issuer")),
+                Ok(KeyLookup::NotLookedYet { .. }) => Some((503, Some(7), "keep the token")),
+                Err(JwksError::Unreachable(_)) => Some((503, Some(60), "could not be reached")),
+                Err(JwksError::Unusable(_)) => Some((503, Some(60), "unusable key set")),
+            };
+            let answer = key_or_refusal(lookup);
+            let Some((status, seconds, step)) = expected else {
+                assert!(answer.is_ok(), "{answer:?}");
+                continue;
+            };
+            let refused = answer.unwrap_err();
+            assert_eq!(refused.status, status, "{refused:?}");
+            assert_eq!(refused.retry_after_seconds, seconds, "{refused:?}");
+            assert!(refused.description.contains(step), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn every_proof_of_a_token_gives_its_claims_or_asks_for_a_new_token() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        let base64url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let renew = "get a new token from the issuer";
+        let random = ring::rand::SystemRandom::new();
+        let secret = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(secret.as_ref()).unwrap();
+        let key = VerifyingKey::Ed25519(pair.public_key().as_ref().to_vec());
+        let good = encoded(&serde_json::json!({"sub": "alice"}));
+        let no_claims = encoded(&serde_json::json!("alice"));
+        for algorithm in [Algorithm::EdDsa, Algorithm::Rs256] {
+            for payload_text in [&good, &no_claims] {
+                let signed = pair.sign(format!("h.{payload_text}").as_bytes());
+                let forged = pair.sign(b"another text");
+                for signature_text in [
+                    base64url.encode(signed.as_ref()),
+                    base64url.encode(forged.as_ref()),
+                    "!!".to_owned(),
+                ] {
+                    let is_signed = signature_text == base64url.encode(signed.as_ref());
+                    let token = SignedToken {
+                        algorithm,
+                        kid: "k1".to_owned(),
+                        header_text: "h",
+                        payload_text,
+                        signature_text: &signature_text,
+                    };
+                    let cause = if algorithm != Algorithm::EdDsa {
+                        "does not match its key"
+                    } else if signature_text == "!!" {
+                        "the token signature is not valid"
+                    } else if !is_signed {
+                        "does not verify"
+                    } else if payload_text == &no_claims {
+                        "the token claims are not valid"
+                    } else {
+                        assert_eq!(token.claims(&key).unwrap().sub.as_deref(), Some("alice"));
+                        continue;
+                    };
+                    let refused = token.claims(&key).unwrap_err();
+                    assert_eq!(
+                        (refused.status, refused.error),
+                        (401, Some("invalid_token")),
+                        "{refused:?}"
+                    );
+                    assert!(refused.description.contains(cause), "{cause}: {refused:?}");
+                    assert!(refused.description.ends_with(renew), "{refused:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_combination_of_claims_signs_in_or_names_the_first_thing_to_change() {
+        const NOW: u64 = 1_000_000;
+        let issuer = "https://auth.example.com";
+        let audience = "https://db.example.com/mcp";
+        let other = "https://other.example.com";
+        let get_one_here = format!("get one from {issuer}");
+        let ask_for_this = format!("ask the issuer for one for {audience}");
+        for exp in [None, Some(NOW - LEEWAY_SECONDS - 1), Some(NOW + 100)] {
+            for nbf in [None, Some(NOW), Some(NOW + LEEWAY_SECONDS + 7)] {
+                for iss in [None, Some(other), Some(issuer)] {
+                    for aud in [None, Some(other), Some(audience)] {
+                        for (sub, client_id) in [
+                            (None, None),
+                            (Some(" "), Some("")),
+                            (Some("alice"), None),
+                            (None, Some("svc")),
+                        ] {
+                            let claims: Claims = serde_json::from_value(serde_json::json!({
+                                "exp": exp, "nbf": nbf, "iss": iss, "aud": aud,
+                                "sub": sub, "client_id": client_id,
+                            }))
+                            .unwrap();
+                            let is_early = nbf > Some(NOW);
+                            let has_name = sub == Some("alice") || client_id == Some("svc");
+                            let step = [
+                                (exp.is_none(), "the issuer has to put `exp` into it"),
+                                (exp < Some(NOW), "get a new token from the issuer"),
+                                (is_early, "send it again in 7 seconds"),
+                                (iss != Some(issuer), get_one_here.as_str()),
+                                (aud != Some(audience), ask_for_this.as_str()),
+                                (!has_name, "the issuer has to add one"),
+                            ]
+                            .into_iter()
+                            .find_map(|(is_wrong, step)| is_wrong.then_some(step));
+                            let answer = principal_from_claims(&claims, issuer, audience, NOW);
+                            let Some(step) = step else {
+                                assert!(answer.is_ok(), "{claims:?}: {answer:?}");
+                                continue;
+                            };
+                            let refused = answer.unwrap_err();
+                            assert_eq!(refused.error, Some("invalid_token"), "{refused:?}");
+                            assert!(
+                                refused.description.contains(step),
+                                "{claims:?}: {refused:?}"
+                            );
+                            let later = principal_from_claims(&claims, issuer, audience, NOW + 7);
+                            if let Err(refused) = later {
+                                let told = refused.description;
+                                assert!(!told.contains("not valid yet"), "{claims:?}: {told}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

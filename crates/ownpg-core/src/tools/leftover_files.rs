@@ -11,6 +11,11 @@ pub(crate) const RESTORE_PREFIX: &str = "ownpg-restore-";
 pub(crate) const INITDB_PREFIX: &str = "ownpg-initdb-";
 pub(crate) const COPY_PREFIX: &str = "ownpg-copy-";
 pub(crate) const TRANSFER_PREFIX: &str = "ownpg-transfer-";
+pub(crate) const UPGRADE_PREFIX: &str = "upgrade-to-";
+pub(crate) const UPGRADE_OUTPUT: &str = "pg_upgrade.out";
+pub(crate) const UPGRADE_ERRORS: &str = "pg_upgrade.err";
+pub(crate) const UPGRADE_SOCKETS: &str = "pg_upgrade.sockets";
+pub(crate) const SOCKET_PREFIX: &str = "ownpg-";
 pub(crate) const SWEEP_AFTER_START: Duration = Duration::from_secs(90);
 pub(crate) const SWEEP_AGAIN: Duration = Duration::from_secs(3_600);
 
@@ -111,9 +116,68 @@ pub(crate) fn is_temporary(name: &str) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
+fn ended_upgrades(directory: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(std::result::Result::ok)
+        .filter(|directory_entry| {
+            directory_entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(UPGRADE_PREFIX)
+        })
+        .map(|directory_entry| directory_entry.path())
+        .filter(|folder| has_no_owner(&folder.join(UPGRADE_OUTPUT)))
+}
+
+fn passwords_of_ended_upgrades(directory: &Path) -> Vec<PathBuf> {
+    ended_upgrades(directory)
+        .flat_map(|folder| leftovers_in(&folder, |name| name.starts_with(PASSWORD_PREFIX)))
+        .collect()
+}
+
+pub(crate) fn note_the_socket_folder(work: &Path, sockets: &Path) -> std::io::Result<()> {
+    std::fs::write(
+        work.join(UPGRADE_SOCKETS),
+        sockets.as_os_str().as_encoded_bytes(),
+    )
+}
+
+fn remove_an_empty_socket_folder(note: &Path) {
+    if !is_older_than(note, MIN_LEFTOVER_AGE) {
+        return;
+    }
+    let Ok(sockets) = std::fs::read_to_string(note).map(PathBuf::from) else {
+        return;
+    };
+    let is_ours = sockets.is_absolute()
+        && sockets
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(SOCKET_PREFIX));
+    if !is_ours {
+        return;
+    }
+    match std::fs::remove_dir(&sockets) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            tracing::debug!(%error, folder = %sockets.display(), "the socket folder of an upgrade that ended stays");
+        }
+        _ => {
+            remove(note);
+        }
+    }
+}
+
+fn sweep_socket_folders(directory: &Path) {
+    for folder in ended_upgrades(directory) {
+        remove_an_empty_socket_folder(&folder.join(UPGRADE_SOCKETS));
+    }
+}
+
 pub(crate) fn sweep_secrets(directory: &Path) -> Vec<String> {
     leftovers_in(directory, is_temporary)
         .iter()
+        .chain(&passwords_of_ended_upgrades(directory))
         .filter_map(|path| {
             tracing::info!(path = %path.display(), "removing a temporary file that an earlier run left behind");
             remove(path)
@@ -141,22 +205,73 @@ pub(crate) fn sweep_everything(settings: &Settings, identity: Option<&str>) -> V
     let own = super::backup_place::own_folder(settings, identity);
     let own = own.filter(|own| Some(own) != earlier.as_ref());
     for folder in earlier.iter().chain(&own) {
+        sweep_socket_folders(folder);
         left.extend(sweep_secrets(folder));
         left.extend(sweep_partials(folder));
     }
     left
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_password_of_an_upgrade_stays_until_the_upgrade_has_ended() {
+        let folder = tempfile::tempdir().unwrap();
+        let work = folder.path().join("upgrade-to-19-1");
+        std::fs::create_dir(&work).unwrap();
+        let password = work.join("ownpg-pgpass-x");
+        for file in [&password, &work.join(UPGRADE_OUTPUT)] {
+            std::fs::write(file, "secret").unwrap();
+            aged(file, 120);
+        }
+        let running = mark_in_use(&work.join(UPGRADE_OUTPUT));
+        sweep_secrets(folder.path());
+        assert!(password.exists());
+        drop(running);
+        sweep_secrets(folder.path());
+        assert!(!password.exists());
+        assert!(work.join(UPGRADE_OUTPUT).exists());
+    }
+
+    #[test]
+    fn the_empty_socket_folder_of_an_ended_upgrade_goes_and_no_other_does() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = tempfile::tempdir().unwrap();
+        let upgrade = |name: &str, sockets: &str| {
+            let work = folder.path().join(format!("{UPGRADE_PREFIX}{name}"));
+            std::fs::create_dir(&work).unwrap();
+            std::fs::write(work.join(UPGRADE_OUTPUT), "").unwrap();
+            let sockets = place.path().join(sockets);
+            std::fs::create_dir(&sockets).unwrap();
+            note_the_socket_folder(&work, &sockets).unwrap();
+            aged(&work.join(UPGRADE_SOCKETS), 120);
+            (work, sockets)
+        };
+        let (ended, empty) = upgrade("19-1", "ownpg-empty");
+        let (running, used) = upgrade("19-2", "ownpg-used");
+        let (_, full) = upgrade("19-3", "ownpg-full");
+        std::fs::write(full.join(".s.PGSQL.50432"), "").unwrap();
+        let (_, foreign) = upgrade("19-4", "photos");
+        let (starting, new) = upgrade("19-5", "ownpg-new");
+        note_the_socket_folder(&starting, &new).unwrap();
+        let in_use = mark_in_use(&running.join(UPGRADE_OUTPUT));
+        sweep_socket_folders(folder.path());
+        assert!(!empty.exists() && !ended.join(UPGRADE_SOCKETS).exists());
+        assert!(used.exists() && full.exists() && foreign.exists() && new.exists());
+        drop(in_use);
+        sweep_socket_folders(folder.path());
+        assert!(!used.exists());
+        assert!(full.exists() && foreign.exists());
+    }
 
     fn aged(path: &Path, seconds: u64) {
         let old_time = std::time::SystemTime::now() - Duration::from_secs(seconds);
         File::open(path).unwrap().set_modified(old_time).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn secrets_of_a_dead_run_go_at_once_and_those_in_use_stay() {
         let folder = tempfile::tempdir().unwrap();

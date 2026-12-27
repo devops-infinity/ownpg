@@ -2,12 +2,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::ValueEnum as _;
-use ownpg_core::config::{Settings, Sources, resolve};
+use ownpg_core::config::profile::{ProfileFile, StoredSecret, is_absent};
+use ownpg_core::config::rule_files::{RuleFile, rule_files};
+use ownpg_core::config::{
+    AuditFailure, AuthSettings, PasswordSource, Settings, Sources, resolve, shell_word,
+};
 use ownpg_core::connect::SessionDetails;
 use ownpg_core::engine::Engine;
 use ownpg_core::error::cause_chain;
 use ownpg_core::notices::{Problem as StoredProblem, ProblemLevel, StoredNotices, stored_notices};
 use ownpg_core::server::audit_probe;
+use ownpg_core::server::http::auth::BearerTokens;
 use ownpg_core::skill::{SkillClient, SkillClientCopy, SkillCopy, SkillSwitch, inspect_clients};
 use ownpg_core::tools::health::{
     AttemptLine, DoctorReport, doctor_report, public_schema_grants_create,
@@ -17,7 +22,7 @@ use serde::Serialize;
 
 use crate::cli::{ConnectionArgs, DoctorArgs, GlobalArgs, OutputFormatOption};
 use crate::context::{self, ProcessContext};
-use crate::output::{FORMAT_VERSION, page, problem_of, shell_word, show, show_json};
+use crate::output::{FORMAT_VERSION, page, problem_of, show, show_json, waiting_for};
 use crate::ui::{self, Problem, Report, Section, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,6 +49,8 @@ pub(crate) struct Check {
     pub status: CheckStatus,
     pub is_required: bool,
     pub detail: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub code: String,
     #[serde(skip)]
     pub value: String,
     #[serde(skip)]
@@ -59,6 +66,7 @@ impl Check {
     }
 
     fn explained(mut self, problem: Problem) -> Self {
+        problem.code.clone_into(&mut self.code);
         self.problem = problem;
         self
     }
@@ -131,7 +139,7 @@ const EXPECTED: [&str; 10] = [
 fn section_of(name: &str) -> &'static str {
     match name {
         "profile_file" | "settings" | "settings_upkeep" | "access" | "problems" | "runtime"
-        | "audit" => SETUP,
+        | "audit" | "caller_policy" | "masking_rules" | "alert_rules" | "access_tokens" => SETUP,
         "connection" | "tls" | "server_version" | "search_path" => CONNECTION,
         "role" | "public_schema" => PERMISSIONS,
         _ if name.starts_with("skill_") => AGENT_SKILL,
@@ -234,6 +242,7 @@ fn check(
             ..Problem::default()
         },
         is_folder_missing: false,
+        code: String::new(),
         detail,
     }
 }
@@ -261,9 +270,9 @@ pub(crate) fn run(
     Ok(verdict.exit_class())
 }
 
-fn profile_file_check(config_file: &Path) -> Check {
+fn profile_file_check(config_file: &Path, is_profile_chosen: bool) -> Check {
     let shown = config_file.display();
-    if !config_file.exists() {
+    if matches!(is_absent(config_file), Ok(true)) {
         return check(
             "profile_file",
             CheckStatus::Ok,
@@ -273,13 +282,20 @@ fn profile_file_check(config_file: &Path) -> Check {
         .valued("no file; flags, environment variables, and libpq settings apply");
     }
     match ownpg_core::config::profile::open_permissions(config_file) {
-        Ok(None) => check(
-            "profile_file",
-            CheckStatus::Ok,
-            false,
-            format!("{shown} is readable by its owner only"),
-        )
-        .valued(shown.to_string()),
+        Ok(None) => {
+            let unused = if is_profile_chosen {
+                String::new()
+            } else {
+                unused_profiles(config_file)
+            };
+            check(
+                "profile_file",
+                CheckStatus::Ok,
+                false,
+                format!("{shown} is readable by its owner only{unused}"),
+            )
+            .valued(format!("{shown}{unused}"))
+        }
         Ok(Some(mode)) => check(
             "profile_file",
             CheckStatus::Failed,
@@ -293,6 +309,83 @@ fn profile_file_check(config_file: &Path) -> Check {
         })),
         Err(error) => failed("profile_file", false, error.to_string(), &error),
     }
+}
+
+fn unused_profiles(config_file: &Path) -> String {
+    let names: Vec<String> = ProfileFile::load(config_file)
+        .ok()
+        .flatten()
+        .map(|file| file.profiles.into_keys().collect())
+        .unwrap_or_default();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; {} profile(s), none chosen: --profile or OWNPG_PROFILE chooses one of: {}",
+        names.len(),
+        names.join(", ")
+    )
+}
+
+fn rule_file_check(file: &RuleFile) -> Check {
+    let shown = file.path.display().to_string();
+    match &file.fault {
+        None => check(
+            file.name,
+            CheckStatus::Ok,
+            false,
+            format!("{shown} can be read"),
+        )
+        .valued("can be read"),
+        Some(fault) => check(
+            file.name,
+            if fault.stops_the_start {
+                CheckStatus::Failed
+            } else {
+                CheckStatus::Warning
+            },
+            fault.stops_the_start,
+            format!("{}. {}", fault.what, fault.remedy),
+        )
+        .valued(if fault.stops_the_start {
+            "damaged, so the server does not start"
+        } else {
+            "a part of it does not count"
+        })
+        .explained(Problem {
+            what: fault.what.clone(),
+            file: shown,
+            fix: fault.remedy.clone(),
+            code: fault.code.clone(),
+            ..Problem::default()
+        }),
+    }
+}
+
+fn token_file_check(settings: &Settings) -> Option<Check> {
+    let AuthSettings::Bearer {
+        tokens_file: Some(file),
+        ..
+    } = &settings.http.auth
+    else {
+        return None;
+    };
+    let shown = file.value.display();
+    Some(match BearerTokens::from_file(&file.value) {
+        Ok(tokens) => check(
+            "access_tokens",
+            CheckStatus::Ok,
+            false,
+            format!("{shown} holds {} token(s)", tokens.len()),
+        ),
+        Err(error) => failed(
+            "access_tokens",
+            false,
+            format!("{error}. {}", error.remedy()),
+            &error,
+        )
+        .valued("not usable, so ownpg serve --http does not start"),
+    })
 }
 
 fn access_check(settings: &Settings) -> Check {
@@ -364,6 +457,7 @@ fn problem_check(problem: &StoredProblem) -> Check {
         .causes
         .extend(problem.place.iter().map(|place| format!("Place: {place}")));
     found.problem.code.clone_from(&problem.code);
+    found.code.clone_from(&problem.code);
     found.problem.fix = match &problem.next_call {
         Some(call) => format!(
             "{}. Let the agent call {} {}: it {}.",
@@ -382,8 +476,18 @@ fn settings_warning(message: &str) -> Check {
 }
 
 fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> Verdict {
-    let mut checks = vec![profile_file_check(&process.paths.config_file)];
+    let is_profile_chosen =
+        args.connection.profile.is_some() || process.env.var("OWNPG_PROFILE").is_some();
+    let mut checks = vec![profile_file_check(
+        &process.paths.config_file,
+        is_profile_chosen,
+    )];
     push_skill_checks(process, &mut checks);
+    checks.extend(
+        rule_files(&process.paths.data_dir)
+            .iter()
+            .map(rule_file_check),
+    );
     checks.extend(
         ownpg_core::config::upkeep::changes(&process.paths.data_dir)
             .into_iter()
@@ -397,7 +501,8 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
             return finish_without_settings(process, checks);
         }
     };
-    let lookup = context::keychain_lookup;
+    let limit = context::keychain_limit(global, process);
+    let lookup = |account: &str| context::keychain_lookup_within(account, limit);
     let (settings, warnings) = match resolve(
         flag_layer,
         Sources {
@@ -424,6 +529,7 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
         ),
     ));
     checks.push(access_check(&settings));
+    checks.extend(token_file_check(&settings));
     let notices = stored_notices(&process.paths.data_dir, Some(&settings));
     let problems = notices.problems.clone();
     checks.extend(problem_checks(&problems));
@@ -448,7 +554,16 @@ fn examine(global: &GlobalArgs, args: &DoctorArgs, process: &ProcessContext) -> 
     };
     let ssh_hints = context::ssh_hints(&process.env);
     let report = runtime.block_on(async {
-        match Engine::start(Arc::clone(&settings), ssh_hints).await {
+        let waiting = waiting_for(
+            global,
+            format!(
+                "Waiting for PostgreSQL to answer, for up to {} seconds for each address.",
+                settings.connection.connect_timeout.value.as_secs()
+            ),
+        );
+        let started = Engine::start(Arc::clone(&settings), ssh_hints).await;
+        drop(waiting);
+        match started {
             Ok(engine) => run_connected_checks(&engine, &settings, notices, &mut checks).await,
             Err(error) => {
                 let usual_command = doctor_command(&args.connection, global, Some(USUAL_PORT));
@@ -482,7 +597,12 @@ fn connection_failure(error: &Error, settings: &Settings, usual_command: String)
         detail.push_str(&format!("; caused by: {}", causes.join(" <- ")));
     }
     detail.push_str(&format!(". {}", error.remedy()));
-    if matches!(error, Error::ConnectFailed { .. }) {
+    if is_about_the_sign_in(error) {
+        problem.fix = sign_in_fix(settings.password_source.as_ref());
+        problem.commands = password_command(settings).into_iter().collect();
+        detail.push_str(&format!(" {} {}", problem.fix, problem.commands.join("; ")));
+        detail.truncate(detail.trim_end().len());
+    } else if matches!(error, Error::ConnectFailed { .. }) {
         let is_refused = causes.iter().any(|cause| cause.contains("refused"));
         let is_usual_port = settings.connection.port.value == USUAL_PORT;
         problem.commands.clear();
@@ -492,8 +612,7 @@ fn connection_failure(error: &Error, settings: &Settings, usual_command: String)
         } else if is_refused {
             "Start PostgreSQL there, or pass the right --host and --port.".to_owned()
         } else {
-            "Check the address, and that PostgreSQL lets this role in with this password."
-                .to_owned()
+            "Check the address, and that PostgreSQL runs there and lets this role in.".to_owned()
         };
     }
     check("connection", CheckStatus::Failed, true, detail)
@@ -502,6 +621,41 @@ fn connection_failure(error: &Error, settings: &Settings, usual_command: String)
             settings.database.value
         ))
         .explained(problem)
+}
+
+fn is_about_the_sign_in(error: &Error) -> bool {
+    matches!(
+        ownpg_core::connect::refusal_state(error),
+        Some("28P01" | "28000")
+    )
+}
+
+fn sign_in_fix(source: Option<&PasswordSource>) -> String {
+    match source {
+        Some(PasswordSource::Keychain | PasswordSource::ProfileText) => format!(
+            "The password came from {}. This stores another one:",
+            source.map(ToString::to_string).unwrap_or_default()
+        ),
+        Some(source) => format!(
+            "The password came from {source}. Correct it there, or correct the role with --user."
+        ),
+        None => "No password was sent, because no source names one. Give it in OWNPG_PASSWORD, in a .pgpass file, or in the keychain, or correct the role with --user.".to_owned(),
+    }
+}
+
+fn password_command(settings: &Settings) -> Option<String> {
+    let profile = settings.profile.as_ref()?;
+    matches!(
+        settings.password_source,
+        Some(PasswordSource::Keychain | PasswordSource::ProfileText)
+    )
+    .then(|| {
+        settings.paths.command(&format!(
+            "{} {}",
+            StoredSecret::Password.store_command(),
+            shell_word(&profile.value)
+        ))
+    })
 }
 
 const USUAL_PORT: u16 = 5432;
@@ -516,11 +670,7 @@ pub(crate) fn doctor_command(
     };
     let path_of = |path: &PathBuf| path.display().to_string();
     let public = |typed: &Option<String>| typed.clone().filter(|typed| !may_hold_a_secret(typed));
-    let config = global
-        .config
-        .as_ref()
-        .filter(|_| global.is_config_typed)
-        .map(path_of);
+    let config = global.config.as_ref().map(path_of);
     let sslmode = connection.sslmode.and_then(|mode| mode.to_possible_value());
     let transport = connection
         .ssh_transport
@@ -691,7 +841,11 @@ fn push_connection_checks(details: &SessionDetails, checks: &mut Vec<Check>) {
     ));
     checks.push(match details.tls_warning() {
         Some(warning) => check("tls", CheckStatus::Warning, false, warning)
-            .valued("not verified")
+            .valued(if details.is_tls_used {
+                "not verified"
+            } else {
+                "not encrypted"
+            })
             .fixed_by(
                 "Set --sslmode verify-full and name the root certificate with --sslrootcert.",
                 None,
@@ -702,7 +856,7 @@ fn push_connection_checks(details: &SessionDetails, checks: &mut Vec<Check>) {
             false,
             match (&details.tls, details.is_tls_used) {
                 (None, _) => "not applicable on a Unix socket".to_owned(),
-                (Some(_), Some(false)) => "not encrypted, as configured".to_owned(),
+                (Some(_), false) => "not encrypted, on a local connection".to_owned(),
                 (Some(plan), _) if plan.verification == ownpg_core::connect::Verification::None => {
                     "encrypted, not verified".to_owned()
                 }
@@ -802,7 +956,7 @@ fn push_audit_check(settings: &Settings, checks: &mut Vec<Check>) -> Option<Path
                     let directory = path
                         .parent()
                         .filter(|parent| !parent.as_os_str().is_empty())
-                        .map_or_else(|| path.as_path(), |parent| parent);
+                        .unwrap_or(path);
                     check(
                         "audit",
                         CheckStatus::Ok,
@@ -824,8 +978,10 @@ fn push_audit_check(settings: &Settings, checks: &mut Vec<Check>) -> Option<Path
             path
         }
         Err(error) => {
+            let stops_the_start = settings.audit.on_failure.value != AuditFailure::Continue;
             checks.push(
-                failed("audit", false, error.to_string(), &error).valued("cannot be written"),
+                failed("audit", stops_the_start, error.to_string(), &error)
+                    .valued("cannot be written"),
             );
             None
         }
@@ -988,9 +1144,8 @@ mod tests {
     #[test]
     fn the_doctor_command_repeats_what_was_typed_and_never_a_secret() {
         let typed = |text: &str| Some(text.to_owned());
-        let global = |is_config_typed| GlobalArgs {
-            config: Some(PathBuf::from("/tmp/my file.toml")),
-            is_config_typed,
+        let global = |is_config_typed: bool| GlobalArgs {
+            config: is_config_typed.then(|| PathBuf::from("/tmp/my file.toml")),
             ..GlobalArgs::default()
         };
         let connection = ConnectionArgs {
@@ -1073,6 +1228,135 @@ mod tests {
             .collect();
         assert!(names.contains(&"pg_dump") && names.contains(&"public schema"));
         assert_eq!(names.len(), connected.checks.len());
+    }
+
+    #[test]
+    fn a_failed_check_carries_the_code_of_its_error_in_json() {
+        let error = Error::DatabaseMissing;
+        let row = failed("settings", true, error.to_string(), &error);
+        assert_eq!(
+            serde_json::to_value(row).unwrap()["code"],
+            "database.missing"
+        );
+    }
+
+    fn settings_of(variables: &[(&str, &str)], folder: &Path) -> Settings {
+        let env = variables.iter().fold(
+            ownpg_core::Environment::default().with_var("OWNPG_DATABASE", "app"),
+            |env, (name, value)| env.with_var(name, value),
+        );
+        resolve(
+            ownpg_core::config::FlagLayer::default(),
+            Sources {
+                env: &env,
+                paths: ownpg_core::config::AppPaths::from_base(
+                    folder.join("config"),
+                    folder.join("data"),
+                ),
+                keychain: None,
+            },
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn an_unwritable_audit_log_fails_the_report_only_when_it_stops_the_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let in_the_way = folder.path().join("a-file");
+        std::fs::write(&in_the_way, "x").unwrap();
+        let place = in_the_way.join("audit.jsonl").display().to_string();
+        for (choice, class) in [
+            ("continue", ExitClass::Success),
+            ("refuse-writes", ExitClass::Runtime),
+            ("refuse-all", ExitClass::Runtime),
+        ] {
+            let settings = settings_of(
+                &[
+                    ("OWNPG_AUDIT_PATH", place.as_str()),
+                    ("OWNPG_AUDIT_ON_FAILURE", choice),
+                ],
+                folder.path(),
+            );
+            let mut checks = Vec::new();
+            assert_eq!(push_audit_check(&settings, &mut checks), None);
+            assert_eq!(finish(checks, None).exit_class(), class, "{choice}");
+        }
+    }
+
+    #[test]
+    fn a_refused_sign_in_names_the_source_of_the_password() {
+        let named = |source| sign_in_fix(Some(&source));
+        assert!(named(PasswordSource::Keychain).contains("the keychain"));
+        assert!(named(PasswordSource::OwnVariable).contains("OWNPG_PASSWORD"));
+        assert!(named(PasswordSource::PasswordFile("/x/pgpass".into())).contains("/x/pgpass"));
+        assert!(sign_in_fix(None).starts_with("No password was sent"));
+        let folder = tempfile::tempdir().unwrap();
+        let settings = settings_of(&[("OWNPG_PASSWORD", "x")], folder.path());
+        assert_eq!(settings.password_source, Some(PasswordSource::OwnVariable));
+        assert_eq!(password_command(&settings), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_file_says_when_no_profile_is_chosen_and_a_dead_link_is_not_absent() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("profiles.toml");
+        ownpg_core::config::profile::write_private(&file, b"[profiles.local]\n[profiles.prod]\n")
+            .unwrap();
+        let unused = profile_file_check(&file, false);
+        assert!(unused.value.contains("none chosen"), "{}", unused.value);
+        assert!(unused.detail.contains("local, prod"), "{}", unused.detail);
+        assert!(!profile_file_check(&file, true).value.contains("none"));
+        let link = folder.path().join("link.toml");
+        std::os::unix::fs::symlink(folder.path().join("gone.toml"), &link).unwrap();
+        assert_eq!(profile_file_check(&link, true).status, CheckStatus::Failed);
+        let absent = profile_file_check(&folder.path().join("none.toml"), false);
+        assert_eq!(absent.status, CheckStatus::Ok);
+    }
+
+    #[test]
+    fn a_damaged_callers_file_fails_the_report_and_a_damaged_mask_only_warns() {
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["callers.json", "masking.json", "alerts.json"] {
+            std::fs::write(folder.path().join(name), "{").unwrap();
+        }
+        let checks: Vec<Check> = rule_files(folder.path())
+            .iter()
+            .map(rule_file_check)
+            .collect();
+        let statuses: Vec<(&str, CheckStatus)> =
+            checks.iter().map(|row| (row.name, row.status)).collect();
+        assert_eq!(
+            statuses,
+            [
+                ("caller_policy", CheckStatus::Failed),
+                ("masking_rules", CheckStatus::Warning),
+                ("alert_rules", CheckStatus::Warning),
+            ]
+        );
+        assert!(checks.iter().all(|row| !row.code.is_empty()));
+        assert_eq!(finish(checks, None).exit_class(), ExitClass::Runtime);
+    }
+
+    #[test]
+    fn a_token_file_without_a_token_is_named_before_a_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let tokens = folder.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let place = tokens.display().to_string();
+        let settings = settings_of(
+            &[
+                ("OWNPG_AUTH", "bearer"),
+                ("OWNPG_BEARER_TOKENS_FILE", place.as_str()),
+            ],
+            folder.path(),
+        );
+        let row = token_file_check(&settings).unwrap();
+        assert_eq!(row.status, CheckStatus::Failed);
+        assert!(!row.is_required);
+        let plain = settings_of(&[], folder.path());
+        assert!(token_file_check(&plain).is_none());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod negotiation;
 pub mod role;
 mod rsa_key_file;
 mod rsa_signer;
@@ -15,10 +16,12 @@ use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{AsyncMessage, CancelToken, Client, Connection};
 
 use crate::config::presets::{self, FALLBACK_TCP_HOST, FALLBACK_TCP_USER};
-use crate::config::{ChannelBinding, Origin, Settings, SslMode, SslNegotiation};
+use crate::config::{ChannelBinding, ConnectionSettings, Origin, Settings, SslMode};
 use crate::error::{Error, Result};
 use crate::notices::{LOGIN_WARNING, happened_outside};
 
+pub(crate) use negotiation::CLEAR_TEXT_REFUSED;
+pub use negotiation::Negotiator;
 pub use tls::{Tls, TlsPlan, Verification};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,12 +81,13 @@ impl Via {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionDetails {
+    pub dialed_address: Option<String>,
     pub target: String,
     pub via: Via,
     pub endpoint: Option<Endpoint>,
     pub user: String,
     pub tls: Option<TlsPlan>,
-    pub is_tls_used: Option<bool>,
+    pub is_tls_used: bool,
     pub server_version: String,
     pub server_version_num: i32,
     pub role: String,
@@ -97,7 +101,7 @@ pub struct Session {
     pub client: Client,
     pub cancel: CancelToken,
     pub details: SessionDetails,
-    tls: Arc<Tls>,
+    negotiator: Negotiator,
     driver: tokio::task::JoinHandle<()>,
     reopen: Option<Arc<ssh::Reopen>>,
     lifetime_guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
@@ -108,7 +112,7 @@ pub struct Session {
 #[derive(Clone)]
 pub struct Canceller {
     token: CancelToken,
-    tls: Arc<Tls>,
+    negotiator: Negotiator,
     reopen: Option<Arc<ssh::Reopen>>,
     target: String,
 }
@@ -129,16 +133,16 @@ impl Canceller {
         let Some(reopen) = &self.reopen else {
             return self
                 .token
-                .cancel_query(self.tls.connector.clone())
+                .cancel_query(self.negotiator.clone())
                 .await
                 .map_err(failed);
         };
         let stream = reopen.open(LIVENESS_TIMEOUT).await?;
-        let mut make = self.tls.connector.clone();
-        let connect = match <tokio_postgres_rustls::MakeRustlsConnect as MakeTlsConnect<
-            TunnelStream,
-        >>::make_tls_connect(&mut make, reopen.target_host())
-        {
+        let mut negotiator = self.negotiator.clone();
+        let connect = match MakeTlsConnect::<TunnelStream>::make_tls_connect(
+            &mut negotiator,
+            reopen.target_host(),
+        ) {
             Ok(connect) => connect,
             Err(never) => match never {},
         };
@@ -299,7 +303,7 @@ impl Session {
     pub fn canceller(&self) -> Canceller {
         Canceller {
             token: self.cancel.clone(),
-            tls: Arc::clone(&self.tls),
+            negotiator: self.negotiator.clone(),
             reopen: self.reopen.clone(),
             target: self.details.target.clone(),
         }
@@ -554,12 +558,23 @@ impl Connector {
         candidates
     }
 
-    pub fn driver_config(
-        &self,
-        candidate: &Candidate,
-        ssl_mode: SslMode,
-    ) -> tokio_postgres::Config {
-        self.base_config(candidate, ssl_mode, true)
+    pub fn driver_config(&self, candidate: &Candidate) -> tokio_postgres::Config {
+        self.base_config(candidate, true)
+    }
+
+    #[must_use]
+    pub fn negotiator(&self, tls: &Tls, endpoint: &Endpoint) -> Negotiator {
+        self.negotiator_for(tls, endpoint, self.settings.connection.sslmode.value)
+    }
+
+    fn negotiator_for(&self, tls: &Tls, endpoint: &Endpoint, mode: SslMode) -> Negotiator {
+        let connection = &self.settings.connection;
+        Negotiator::new(
+            tls.connector.clone(),
+            mode,
+            connection.ssl_negotiation.value,
+            refuses_clear_text(connection, endpoint),
+        )
     }
 
     #[must_use]
@@ -568,7 +583,7 @@ impl Connector {
         candidate: &Candidate,
         database: &str,
     ) -> tokio_postgres::Config {
-        let mut config = self.base_config(candidate, self.settings.connection.sslmode.value, false);
+        let mut config = self.base_config(candidate, false);
         config.dbname(database);
         config
     }
@@ -576,7 +591,6 @@ impl Connector {
     fn base_config(
         &self,
         candidate: &Candidate,
-        ssl_mode: SslMode,
         include_session_options: bool,
     ) -> tokio_postgres::Config {
         let settings = &self.settings;
@@ -597,7 +611,8 @@ impl Connector {
             Endpoint::Tcp { host, port } => {
                 config.host(host);
                 config.port(*port);
-                config.ssl_mode(driver_ssl_mode(ssl_mode));
+                config.ssl_mode(tokio_postgres::config::SslMode::Require);
+                config.ssl_negotiation(tokio_postgres::config::SslNegotiation::Direct);
             }
         }
         if let Some(hostaddr) = &connection.hostaddr
@@ -620,10 +635,6 @@ impl Connector {
             ChannelBinding::Disable => tokio_postgres::config::ChannelBinding::Disable,
             ChannelBinding::Prefer => tokio_postgres::config::ChannelBinding::Prefer,
             ChannelBinding::Require => tokio_postgres::config::ChannelBinding::Require,
-        });
-        config.ssl_negotiation(match connection.ssl_negotiation.value {
-            SslNegotiation::Postgres => tokio_postgres::config::SslNegotiation::Postgres,
-            SslNegotiation::Direct => tokio_postgres::config::SslNegotiation::Direct,
         });
         config.connect_timeout(connection.connect_timeout.value);
         config.application_name(&connection.application_name.value);
@@ -731,21 +742,21 @@ impl Connector {
             )
             .into());
         }
-        let config = self.driver_config(candidate, ssl_mode);
+        let config = self.driver_config(candidate);
+        let negotiator = self.negotiator_for(tls, &candidate.endpoint, ssl_mode);
         let budget = self.settings.connection.connect_timeout.value;
-        let (client, connection) =
-            tokio::time::timeout(budget, config.connect(tls.connector.clone()))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!(
-                            "no answer from {} within {} seconds",
-                            candidate.endpoint,
-                            budget.as_secs()
-                        ),
-                    )
-                })??;
+        let (client, connection) = tokio::time::timeout(budget, config.connect(negotiator.clone()))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "no answer from {} within {} seconds",
+                        candidate.endpoint,
+                        budget.as_secs()
+                    ),
+                )
+            })??;
         let warnings = LoginWarnings::before_the_first_call();
         let driver = tokio::spawn(drive(connection, warnings.clone()));
         let via = if candidate.endpoint.is_socket() {
@@ -756,7 +767,7 @@ impl Connector {
         self.build_session(
             client,
             driver,
-            tls,
+            (tls.plan, negotiator),
             candidate.endpoint.to_string(),
             via,
             Some(candidate.endpoint.clone()),
@@ -808,19 +819,16 @@ impl Connector {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let tls = self.tls().await?;
-        let config = self.driver_config(candidate, self.settings.connection.sslmode.value);
+        let config = self.driver_config(candidate);
         let host_name = match &candidate.endpoint {
             Endpoint::Tcp { host, .. } => host.clone(),
             Endpoint::Socket { .. } => "localhost".to_owned(),
         };
-        let mut make = tls.connector.clone();
-        let connect =
-            match <tokio_postgres_rustls::MakeRustlsConnect as MakeTlsConnect<S>>::make_tls_connect(
-                &mut make, &host_name,
-            ) {
-                Ok(connect) => connect,
-                Err(never) => match never {},
-            };
+        let mut negotiator = self.negotiator(&tls, &candidate.endpoint);
+        let connect = match MakeTlsConnect::<S>::make_tls_connect(&mut negotiator, &host_name) {
+            Ok(connect) => connect,
+            Err(never) => match never {},
+        };
         let budget = self.settings.connection.connect_timeout.value;
         let (client, connection) =
             tokio::time::timeout(budget, config.connect_raw(stream, connect))
@@ -838,7 +846,7 @@ impl Connector {
         self.build_session(
             client,
             driver,
-            &tls,
+            (tls.plan, negotiator),
             target_name.to_owned(),
             via,
             None,
@@ -856,16 +864,12 @@ impl Connector {
         &self,
         client: Client,
         driver: tokio::task::JoinHandle<()>,
-        tls: &Arc<Tls>,
+        (plan, negotiator): (TlsPlan, Negotiator),
         target: String,
         via: Via,
         endpoint: Option<Endpoint>,
         candidate: &Candidate,
     ) -> std::result::Result<Session, Box<dyn std::error::Error + Send + Sync>> {
-        let used_ssl = match &candidate.endpoint {
-            Endpoint::Socket { .. } => tokio_postgres::config::SslMode::Disable,
-            Endpoint::Tcp { .. } => driver_ssl_mode(self.settings.connection.sslmode.value),
-        };
         let is_pooled = self.settings.connection.pooled.value == Some(true);
         let schema = self.settings.schema.value.clone();
         let search_path = if is_pooled {
@@ -913,18 +917,19 @@ impl Connector {
                 "the session setup query timed out".into()
             })??;
         }
-        let is_tls_used = tls_used_from(used_ssl);
         let cancel = client.cancel_token();
         Ok(Session {
             client,
             cancel,
             details: SessionDetails {
+                dialed_address: dialed_address(&self.settings.connection)
+                    .filter(|_| via == Via::Tcp),
                 target,
                 via,
                 endpoint,
                 user: candidate.user.clone(),
-                tls: (via != Via::Socket).then_some(tls.plan),
-                is_tls_used,
+                tls: (via != Via::Socket).then_some(plan),
+                is_tls_used: negotiator.is_encrypted(),
                 server_version,
                 server_version_num,
                 role,
@@ -933,7 +938,7 @@ impl Connector {
                 pooled: is_pooled,
                 attempts: Vec::new(),
             },
-            tls: Arc::clone(tls),
+            negotiator,
             driver,
             reopen: None,
             lifetime_guards: Vec::new(),
@@ -1017,6 +1022,22 @@ fn loopback_host(host: &str) -> bool {
         .is_ok_and(|address| address.is_loopback())
 }
 
+fn dialed_address(connection: &ConnectionSettings) -> Option<String> {
+    connection.host.as_ref()?;
+    let address = connection.hostaddr.as_ref()?;
+    let address: std::net::IpAddr = address.value.parse().ok()?;
+    Some(address.to_string())
+}
+
+pub(crate) fn refuses_clear_text(connection: &ConnectionSettings, endpoint: &Endpoint) -> bool {
+    let Endpoint::Tcp { host, .. } = endpoint else {
+        return false;
+    };
+    let is_on_this_machine =
+        loopback_host(host) && dialed_address(connection).is_none_or(|it| loopback_host(&it));
+    connection.sslmode.value != SslMode::Disable && !is_on_this_machine
+}
+
 fn target_host(target: &str) -> &str {
     let base = target.split(" via ").next().unwrap_or(target);
     if let Some(rest) = base.strip_prefix('[') {
@@ -1036,16 +1057,17 @@ impl SessionDetails {
             Some(Endpoint::Tcp { host, .. }) => loopback_host(host),
             None => loopback_host(target_host(&self.target)),
         };
-        if loopback {
+        let is_dialed_here = self.dialed_address.as_deref().is_none_or(loopback_host);
+        if loopback && is_dialed_here {
             return None;
         }
         let plan = self.tls?;
-        match (plan.driver_mode, plan.verification) {
-            (tokio_postgres::config::SslMode::Disable, _) => Some(format!(
-                "the connection to {} is not encrypted (sslmode=disable)",
-                self.target
+        match (self.is_tls_used, plan.verification) {
+            (false, _) => Some(format!(
+                "the connection to {} is not encrypted (sslmode={}); set sslmode=verify-full with a root certificate for a remote server",
+                self.target, plan.mode
             )),
-            (_, Verification::None) => Some(format!(
+            (true, Verification::None) => Some(format!(
                 "the connection to {} is not verified; set sslmode=verify-full with a root certificate for a remote server",
                 self.target
             )),
@@ -1058,6 +1080,8 @@ const DEPENDENT_OBJECTS_STATE: &str = "2BP01";
 const CONNECTION_CLASS: &str = "08";
 const ABSENT_DATABASE_STATE: &str = "3D000";
 
+const IN_USE_STATE: &str = "55006";
+
 fn is_absent_database(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     source
         .downcast_ref::<tokio_postgres::Error>()
@@ -1066,14 +1090,42 @@ fn is_absent_database(source: &(dyn std::error::Error + Send + Sync + 'static)) 
 }
 
 #[must_use]
+pub fn refusal_state(error: &Error) -> Option<&str> {
+    let Error::ConnectFailed { source, .. } = error else {
+        return None;
+    };
+    source
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::as_db_error)
+        .map(|refusal| refusal.code().code())
+}
+
+#[must_use]
+pub fn is_about_a_certificate(error: &Error) -> bool {
+    matches!(error, Error::ConnectFailed { .. })
+        && crate::error::cause_chain(error)
+            .iter()
+            .any(|cause| cause.contains("certificate"))
+}
+
+#[must_use]
 pub fn names_no_database(error: &Error) -> bool {
     matches!(error, Error::ConnectFailed { source, .. } if is_absent_database(source.as_ref()))
 }
 
 fn with_dependents(db: &tokio_postgres::error::DbError) -> String {
+    let message = with_detail(db);
+    let Some(hint) = db.hint().filter(|hint| !hint.trim().is_empty()) else {
+        return message;
+    };
+    crate::secrets::text_without_secrets(&format!("{message} (hint of PostgreSQL: {hint})"))
+}
+
+fn with_detail(db: &tokio_postgres::error::DbError) -> String {
     match db.detail() {
         Some(detail)
             if db.code().code() == DEPENDENT_OBJECTS_STATE
+                || db.code().code() == IN_USE_STATE
                 || db.code().code().starts_with(CONNECTION_CLASS) =>
         {
             format!(
@@ -1086,34 +1138,28 @@ fn with_dependents(db: &tokio_postgres::error::DbError) -> String {
     }
 }
 
+fn with_its_cause(error: &tokio_postgres::Error) -> String {
+    let text = error.to_string();
+    match std::error::Error::source(error).map(ToString::to_string) {
+        Some(cause) if !text.contains(&cause) => format!("{text}: {cause}"),
+        _ => text,
+    }
+}
+
 pub fn describe_sqlstate(error: &tokio_postgres::Error) -> Error {
     match error.as_db_error() {
         Some(db) => Error::SqlFailed {
             sqlstate: Some(db.code().code().to_owned()),
             message: crate::shape::sanitize(&with_dependents(db)),
         },
+        None if error.is_closed() => Error::SqlFailed {
+            sqlstate: None,
+            message: crate::error::CONNECTION_ENDED.to_owned(),
+        },
         None => Error::SqlFailed {
             sqlstate: None,
-            message: crate::shape::sanitize(&error.to_string()),
+            message: crate::shape::sanitize(&with_its_cause(error)),
         },
-    }
-}
-
-pub(crate) fn driver_ssl_mode(mode: SslMode) -> tokio_postgres::config::SslMode {
-    match mode {
-        SslMode::Disable => tokio_postgres::config::SslMode::Disable,
-        SslMode::Allow | SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
-        SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
-            tokio_postgres::config::SslMode::Require
-        }
-    }
-}
-
-fn tls_used_from(driver_mode: tokio_postgres::config::SslMode) -> Option<bool> {
-    match driver_mode {
-        tokio_postgres::config::SslMode::Disable => Some(false),
-        tokio_postgres::config::SslMode::Require => Some(true),
-        _ => None,
     }
 }
 
@@ -1251,7 +1297,7 @@ mod tests {
         );
         let connector = Connector::new(Arc::new(settings));
         let candidate = connector.candidates().remove(0);
-        let config = connector.driver_config(&candidate, SslMode::Prefer);
+        let config = connector.driver_config(&candidate);
         let options = config.get_options().unwrap();
         assert!(options.contains("statement_timeout=7000"), "{options}");
         assert!(
@@ -1272,12 +1318,7 @@ mod tests {
         );
         let connector = Connector::new(Arc::new(pooled));
         let candidate = connector.candidates().remove(0);
-        assert!(
-            connector
-                .driver_config(&candidate, SslMode::Prefer)
-                .get_options()
-                .is_none()
-        );
+        assert!(connector.driver_config(&candidate).get_options().is_none());
         let prefix = pooled_transaction_prefix(&connector.settings, 180_000).unwrap();
         assert!(
             prefix.starts_with("SET LOCAL search_path = ''; "),
@@ -1311,99 +1352,188 @@ mod tests {
         assert!(pooled_transaction_prefix(&plain, 180_000).is_none());
     }
 
+    async fn what_a_server_without_tls_is_sent(sslmode: &str) -> (Error, Vec<u8>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const TLS_REQUEST_CODE: u32 = 80_877_103;
+        const CLEAR_TEXT_REQUEST: [u8; 9] = [b'R', 0, 0, 0, 8, 0, 0, 0, 3];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&sent);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut length = stream.read_u32().await.unwrap();
+                let mut code = stream.read_u32().await.unwrap();
+                if code == TLS_REQUEST_CODE {
+                    stream.write_all(b"N").await.unwrap();
+                    length = stream.read_u32().await.unwrap();
+                    code = stream.read_u32().await.unwrap();
+                }
+                assert_ne!(code, TLS_REQUEST_CODE);
+                let mut startup = vec![0; usize::try_from(length - 8).unwrap()];
+                stream.read_exact(&mut startup).await.unwrap();
+                stream.write_all(&CLEAR_TEXT_REQUEST).await.unwrap();
+                let mut answer = [0; 64];
+                let count = stream.read(&mut answer).await.unwrap_or(0);
+                kept.lock().unwrap().extend_from_slice(&answer[..count]);
+            }
+        });
+        let env = Environment::default()
+            .with_var("PGPASSWORD", "s3cret")
+            .with_var("PGHOST", "db.internal")
+            .with_var("PGHOSTADDR", "127.0.0.1")
+            .with_var("PGPORT", &port.to_string())
+            .with_var("PGSSLMODE", sslmode);
+        let settings = settings_for(
+            FlagLayer {
+                database: Some("app".to_owned()),
+                ..FlagLayer::default()
+            },
+            &env,
+        );
+        let error = Connector::new(Arc::new(settings))
+            .connect()
+            .await
+            .unwrap_err();
+        server.abort();
+        let sent = sent.lock().unwrap().clone();
+        (error, sent)
+    }
+
+    #[tokio::test]
+    async fn a_password_never_goes_in_clear_text_to_a_server_that_takes_tls_away() {
+        for sslmode in ["prefer", "allow"] {
+            let (error, sent) = what_a_server_without_tls_is_sent(sslmode).await;
+            assert!(sent.is_empty(), "{sslmode}: {sent:?}");
+            let told = crate::error::cause_chain(&error).join(" ");
+            assert!(told.contains("so the password was not sent"), "{told}");
+            assert!(told.contains("sslmode=require"), "{told}");
+        }
+        let (error, sent) = what_a_server_without_tls_is_sent("require").await;
+        assert!(sent.is_empty(), "{sent:?}");
+        let told = crate::error::cause_chain(&error).join(" ");
+        assert!(told.contains("does not support TLS"), "{told}");
+        let (_, sent) = what_a_server_without_tls_is_sent("disable").await;
+        assert!(
+            sent.windows(6).any(|part| part == b"s3cret"),
+            "a person who switched TLS off chose this: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_remote_server_that_was_not_set_to_plain_is_kept_from_a_clear_text_password() {
+        let tcp = |host: &str| Endpoint::Tcp {
+            host: host.to_owned(),
+            port: 5432,
+        };
+        let socket = Endpoint::Socket {
+            directory: "/tmp".into(),
+            port: 5432,
+        };
+        let connection = |mode: SslMode, address: Option<&str>| {
+            let env = Environment::default()
+                .with_var("PGHOST", "db.internal")
+                .with_var("PGSSLMODE", mode.as_str());
+            let env = match address {
+                Some(address) => env.with_var("PGHOSTADDR", address),
+                None => env,
+            };
+            let flags = FlagLayer {
+                database: Some("app".to_owned()),
+                ..FlagLayer::default()
+            };
+            settings_for(flags, &env).connection
+        };
+        for mode in SslMode::ALL {
+            assert_eq!(
+                refuses_clear_text(&connection(mode, None), &tcp("db.internal")),
+                mode != SslMode::Disable
+            );
+            for near in [
+                tcp("127.0.0.1"),
+                tcp("localhost"),
+                tcp("::1"),
+                socket.clone(),
+            ] {
+                let refuses = |address| refuses_clear_text(&connection(mode, address), &near);
+                assert!(
+                    !refuses(None) && !refuses(Some("127.0.0.1")),
+                    "{mode} {near}"
+                );
+                assert_eq!(
+                    refuses(Some("10.0.0.5")),
+                    mode != SslMode::Disable && !near.is_socket(),
+                    "{mode} {near}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_tls_warning_fires_for_unverified_and_unencrypted_tcp_only() {
-        let plan = |via: Via, mode: tokio_postgres::config::SslMode, verification: Verification| {
-            SessionDetails {
-                target: "db:5432".to_owned(),
-                via,
-                endpoint: None,
-                user: String::new(),
-                tls: (via != Via::Socket).then_some(TlsPlan {
-                    driver_mode: mode,
-                    verification,
-                    roots: tls::RootSource::NotNeeded,
-                    has_client_certificate: false,
-                }),
-                is_tls_used: None,
-                server_version: String::new(),
-                server_version_num: 180_000,
-                role: String::new(),
-                database: String::new(),
-                search_path: String::new(),
-                pooled: false,
-                attempts: Vec::new(),
-            }
+        let plan = |via: Via, mode: SslMode, verification: Verification| SessionDetails {
+            dialed_address: None,
+            target: "db:5432".to_owned(),
+            via,
+            endpoint: None,
+            user: String::new(),
+            tls: (via != Via::Socket).then_some(TlsPlan {
+                mode,
+                verification,
+                roots: tls::RootSource::NotNeeded,
+                has_client_certificate: false,
+            }),
+            is_tls_used: mode != SslMode::Disable,
+            server_version: String::new(),
+            server_version_num: 180_000,
+            role: String::new(),
+            database: String::new(),
+            search_path: String::new(),
+            pooled: false,
+            attempts: Vec::new(),
         };
         assert!(
-            plan(
-                Via::Socket,
-                tokio_postgres::config::SslMode::Disable,
-                Verification::None
-            )
-            .tls_warning()
-            .is_none()
+            plan(Via::Socket, SslMode::Disable, Verification::None)
+                .tls_warning()
+                .is_none()
         );
         assert!(
-            plan(
-                Via::Tcp,
-                tokio_postgres::config::SslMode::Disable,
-                Verification::None
-            )
-            .tls_warning()
-            .unwrap()
-            .contains("not encrypted")
+            plan(Via::Tcp, SslMode::Disable, Verification::None)
+                .tls_warning()
+                .unwrap()
+                .contains("not encrypted")
         );
         assert!(
-            plan(
-                Via::Tcp,
-                tokio_postgres::config::SslMode::Require,
-                Verification::None
-            )
-            .tls_warning()
-            .unwrap()
-            .contains("not verified")
+            plan(Via::Tcp, SslMode::Require, Verification::None)
+                .tls_warning()
+                .unwrap()
+                .contains("not verified")
         );
         assert!(
-            plan(
-                Via::Tcp,
-                tokio_postgres::config::SslMode::Require,
-                Verification::Full
-            )
-            .tls_warning()
-            .is_none()
+            plan(Via::Tcp, SslMode::Require, Verification::Full)
+                .tls_warning()
+                .is_none()
         );
         for target in ["127.0.0.1:5432", "[::1]:5432", "localhost:5432"] {
-            let mut local = plan(
-                Via::Tcp,
-                tokio_postgres::config::SslMode::Require,
-                Verification::None,
-            );
+            let mut local = plan(Via::Tcp, SslMode::Require, Verification::None);
             local.target = target.to_owned();
             assert!(local.tls_warning().is_none(), "{target}");
             local.tls = Some(TlsPlan {
-                driver_mode: tokio_postgres::config::SslMode::Disable,
+                mode: SslMode::Disable,
                 verification: Verification::None,
                 roots: tls::RootSource::NotNeeded,
                 has_client_certificate: false,
             });
             assert!(local.tls_warning().is_none(), "{target}");
         }
-        let mut socket = plan(
-            Via::Socket,
-            tokio_postgres::config::SslMode::Disable,
-            Verification::None,
-        );
+        let mut socket = plan(Via::Socket, SslMode::Disable, Verification::None);
         socket.endpoint = Some(Endpoint::Socket {
             directory: "/tmp".into(),
             port: 5432,
         });
         assert!(socket.tls_warning().is_none());
-        let mut ssh_loopback = plan(
-            Via::Ssh,
-            tokio_postgres::config::SslMode::Require,
-            Verification::None,
-        );
+        let mut ssh_loopback = plan(Via::Ssh, SslMode::Require, Verification::None);
         ssh_loopback.target = "127.0.0.1:5432 via bastion".to_owned();
         assert!(ssh_loopback.tls_warning().is_none());
     }

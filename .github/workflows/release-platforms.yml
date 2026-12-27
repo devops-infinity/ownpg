@@ -3,12 +3,10 @@ name: Release platform binaries
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Release version without the leading v
-        required: true
       tag:
-        description: Release tag to fill
-        required: true
+        description: Release tag to fill, such as v1.2.3. Empty builds and tries the chosen branch and publishes nothing
+        required: false
+        default: ''
       publish_only:
         description: Skip the builds and publish artifacts from an earlier run
         type: boolean
@@ -25,9 +23,39 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
+  shell-help:
+    if: ${{ !inputs.publish_only }}
+    name: Write the manual pages and completions
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
+      - name: Install the build dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev llvm
+        shell: bash
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+        shell: bash
+      - name: Write the files
+        run: |
+          cargo build --locked -p ownpg
+          python3 scripts/tasks/shell-help.py target/debug/ownpg .
+        shell: bash
+      - name: Upload the files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shell-help
+          path: |
+            completions/*
+            man/*
+          if-no-files-found: error
+
   build:
     if: ${{ !inputs.publish_only }}
     name: Build ${{ matrix.target }}
+    needs: shell-help
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -52,7 +80,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev llvm musl-tools
@@ -73,8 +102,22 @@ jobs:
           fi
         shell: bash
       - name: Install the Rust toolchain
-        run: rustup show
+        run: rustup toolchain install
         shell: bash
+      - name: Name the version
+        run: |
+          tag="$GIVEN_TAG"
+          if [ -z "$tag" ]; then
+            tag="v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "ownpg") | .version' | tr -d '\r')"
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+        shell: bash
+        env:
+          GIVEN_TAG: ${{ inputs.tag }}
+      - name: Download the manual pages and completions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: shell-help
       - name: Add the Rust target
         run: rustup target add "$TARGET"
         shell: bash
@@ -98,14 +141,38 @@ jobs:
         shell: bash
       - name: Build the target
         run: |
+          source scripts/tasks/release-build-env.sh
+          export_release_build_env "$PWD"
           mkdir -p target/distrib
           manifest="$RUNNER_TEMP/$TARGET-dist-manifest.json"
           dist build --tag="$TAG" --artifacts=local --target="$TARGET" --no-local-paths --output-format=json > "$manifest"
           cp "$manifest" "target/distrib/$TARGET-dist-manifest.json"
         shell: bash
         env:
-          TAG: ${{ inputs.tag }}
           TARGET: ${{ matrix.target }}
+      - name: Start the built program
+        if: matrix.target != 'aarch64-apple-darwin'
+        run: |
+          stage="$RUNNER_TEMP/start-$TARGET"
+          mkdir -p "$stage"
+          case "$TARGET" in
+            *-windows-*) /c/Windows/System32/tar.exe -xf "target/distrib/ownpg-$TARGET.zip" -C "$stage" ;;
+            *) tar -xzf "target/distrib/ownpg-$TARGET.tar.gz" -C "$stage" --strip-components=1 ;;
+          esac
+          program="$(find "$stage" -type f \( -name ownpg -o -name ownpg.exe \) | head -n 1)"
+          printed="$("$program" version --format json | jq -r .version | tr -d '\r')"
+          test "$printed" = "${TAG#v}"
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Upload the built archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ownpg-${{ matrix.target }}
+          path: |
+            target/distrib/ownpg-${{ matrix.target }}.*
+            target/distrib/${{ matrix.target }}-dist-manifest.json
+          if-no-files-found: error
       - name: Check the signature of the Apple Silicon program
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
@@ -148,37 +215,39 @@ jobs:
               chmod 0755 "$stage/bin/$binary"
               ;;
           esac
-          jq --arg version "$VERSION" --arg platform "$platform" --arg entry "bin/$binary" \
+          version="${TAG#v}"
+          jq --arg version "$version" --arg platform "$platform" --arg entry "bin/$binary" \
             '.version = $version | .compatibility.platforms = [$platform] | .server.entry_point = $entry | .server.mcp_config.command = ("${__dirname}/" + $entry)' \
             mcpb/manifest.json > "$stage/manifest.json"
           mcpb validate "$stage/manifest.json"
-          mcpb pack "$stage" "target/distrib/ownpg-$VERSION-$platform-$arch.mcpb"
+          mcpb pack "$stage" "target/distrib/ownpg-$version-$platform-$arch.mcpb"
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          VERSION: ${{ inputs.version }}
-      - name: Upload the target artifacts
+      - name: Upload the MCPB bundle
+        if: ${{ !contains(matrix.target, 'musl') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ownpg-${{ matrix.target }}
-          path: |
-            target/distrib/ownpg-${{ matrix.target }}.*
-            target/distrib/${{ matrix.target }}-dist-manifest.json
-            target/distrib/*.mcpb
+          name: ownpg-mcpb-${{ matrix.target }}
+          path: target/distrib/*.mcpb
           if-no-files-found: error
 
   publish:
-    if: ${{ always() && (needs.build.result == 'success' || inputs.publish_only) }}
+    if: ${{ always() && inputs.tag != '' && (needs.build.result == 'success' || inputs.publish_only) }}
     name: Publish the release assets
     needs: build
     runs-on: ubuntu-22.04
+    environment: release
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
       - name: Install the Linux build dependencies
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev llvm
         shell: bash
@@ -199,7 +268,7 @@ jobs:
           fi
         shell: bash
       - name: Install the Rust toolchain
-        run: rustup show
+        run: rustup toolchain install
         shell: bash
       - name: Install cargo-dist
         run: cargo install --locked cargo-dist@0.34.0
@@ -214,6 +283,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           path: target/distrib
+          pattern: ownpg-*
           merge-multiple: true
       - name: Download the artifacts from the earlier run
         if: ${{ inputs.publish_only }}
@@ -222,6 +292,7 @@ jobs:
           run-id: ${{ inputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: target/distrib
+          pattern: ownpg-*
           merge-multiple: true
       - name: Generate the attribution file
         run: |
@@ -234,7 +305,9 @@ jobs:
           cp THIRD_PARTY_NOTICES target/distrib/THIRD_PARTY_NOTICES
         shell: bash
       - name: Build the global artifacts
-        run: dist build --tag="$TAG" --artifacts=global --no-local-paths
+        run: |
+          dist build --tag="$TAG" --artifacts=global --no-local-paths
+          python3 scripts/tasks/complete-formula.py target/distrib/ownpg.rb
         shell: bash
         env:
           TAG: ${{ inputs.tag }}
@@ -245,19 +318,9 @@ jobs:
           mv crates/ownpg/ownpg.cdx.xml target/distrib/ownpg.cdx.xml
           mv crates/ownpg-core/ownpg-core.cdx.xml "$RUNNER_TEMP/ownpg-core.cdx.xml"
         shell: bash
-      - name: Sign the checksum manifest
-        run: |
-          printf '%s' "$MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
-          chmod 600 "$RUNNER_TEMP/minisign.key"
-          minisign -S -W -m target/distrib/sha256.sum -s "$RUNNER_TEMP/minisign.key" -t "OwnPG $VERSION"
-          rm -f "$RUNNER_TEMP/minisign.key"
-        shell: bash
-        env:
-          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
-          VERSION: ${{ inputs.version }}
       - name: Write the registry manifest
         run: |
-          version="$VERSION"
+          version="${TAG#v}"
           packages="$(jq -c --arg version "$version" '.packages | map(select(.registryType == "cargo") | .version = $version)' server.json)"
           shopt -s nullglob
           for bundle in target/distrib/*.mcpb; do
@@ -269,7 +332,27 @@ jobs:
           jq --arg version "$version" --argjson packages "$packages" '.version = $version | .packages = $packages' server.json > target/distrib/server.json
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
+      - name: Complete the checksums
+        run: |
+          cp minisign.pub target/distrib/minisign.pub
+          bash scripts/tasks/complete-checksums.sh target/distrib
+        shell: bash
+      - name: Attest where the files were built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-checksums: target/distrib/sha256.sum
+      - name: Sign the checksum manifest
+        run: |
+          printf '%s' "$MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
+          chmod 600 "$RUNNER_TEMP/minisign.key"
+          minisign -S -W -m target/distrib/sha256.sum -s "$RUNNER_TEMP/minisign.key" -t "OwnPG ${TAG#v}"
+          rm -f "$RUNNER_TEMP/minisign.key"
+          minisign -V -m target/distrib/sha256.sum -p minisign.pub
+        shell: bash
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          TAG: ${{ inputs.tag }}
       - name: Upload to this release
         run: |
           mapfile -t files < <(find target/distrib -maxdepth 1 -type f)
@@ -297,9 +380,9 @@ jobs:
           if git -C "$tap" diff --cached --quiet; then
             exit 0
           fi
-          git -C "$tap" -c user.name="Md. Sazzad Hossain Sharkar" -c user.email="sazzad@devops.bd" commit -m "ownpg $VERSION"
+          git -C "$tap" -c user.name="Md. Sazzad Hossain Sharkar" -c user.email="sazzad@devops.bd" commit -m "ownpg ${TAG#v}"
           git -C "$tap" push --quiet origin HEAD
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}

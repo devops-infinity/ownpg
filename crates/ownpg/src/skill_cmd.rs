@@ -11,7 +11,9 @@ use crate::cli::{
     SkillInstallArgs,
 };
 use crate::context::{self, ProcessContext};
-use crate::output::{FORMAT_VERSION, page, problem_of, show, show_json, show_raw, tell};
+use crate::output::{
+    FORMAT_VERSION, error_json, page, problem_of, show, show_json, show_raw, tell,
+};
 use crate::ui::{Page, Row};
 
 const NEW_COPY: &str = "restart the client so that it reads the new copy.";
@@ -36,6 +38,14 @@ fn install(args: &SkillInstallArgs) -> Result<ExitClass> {
         is_dry_run: args.dry_run,
     };
     let outcomes = skill::install(&target, home.as_deref(), options)?;
+    if args.output.format == OutputFormatOption::Json {
+        show_json(&installs_json(args.dry_run, &outcomes))?;
+        return Ok(outcomes
+            .iter()
+            .rev()
+            .find_map(|outcome| outcome.as_ref().err())
+            .map_or(ExitClass::Success, ownpg_core::Error::exit_class));
+    }
     if outcomes.is_empty() {
         let mut page = page();
         nothing_found(&mut page, home.as_deref());
@@ -56,6 +66,39 @@ fn install(args: &SkillInstallArgs) -> Result<ExitClass> {
         }
     }
     Ok(class)
+}
+
+fn installs_json(is_dry_run: bool, outcomes: &[Result<SkillInstall>]) -> serde_json::Value {
+    let installs: Vec<serde_json::Value> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().ok())
+        .map(|installed| {
+            let (change, newer_build) = match &installed.change {
+                SkillChange::Created => ("created", None),
+                SkillChange::Replaced => ("replaced", None),
+                SkillChange::Unchanged => ("unchanged", None),
+                SkillChange::KeptNewer { build } => ("kept_newer", Some(build)),
+            };
+            serde_json::json!({
+                "client": installed.client.map(SkillClient::name),
+                "file": installed.file.display().to_string(),
+                "change": change,
+                "newer_build": newer_build,
+                "record_problem": installed.record_problem,
+            })
+        })
+        .collect();
+    let errors: Vec<serde_json::Value> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().err())
+        .map(error_json)
+        .collect();
+    serde_json::json!({
+        "format_version": FORMAT_VERSION,
+        "is_dry_run": is_dry_run,
+        "installs": installs,
+        "errors": errors,
+    })
 }
 
 fn nothing_found(page: &mut Page, home: Option<&Path>) {

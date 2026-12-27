@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::KeychainScope;
@@ -6,7 +6,7 @@ use super::environment::{Environment, REMOVED_REQUEST_LIMIT_VARIABLE};
 use super::keychain::{self, Target};
 use super::libpq::{self, LibpqLayer, PasswordFileOutcome};
 use super::presets;
-use super::profile::{ProfileEntry, ProfileFile};
+use super::profile::{PLATFORM_TRUST_STORE, ProfileEntry, ProfileFile, StoredSecret};
 use super::variables::{
     EMPTY_ACCESS_VARIABLE, UNKNOWN_ACCESS_VARIABLE, UNKNOWN_VARIABLE, empty_access_variables,
     unknown_variables,
@@ -16,9 +16,9 @@ use super::{
     DEFAULT_AUDIT_KEEP_DAYS, DEFAULT_AUDIT_KEEP_FILE_COUNT, DEFAULT_AUDIT_MAX_BYTES,
     DEFAULT_BYTE_CAP, DEFAULT_CONNECT_TIMEOUT, DEFAULT_CURSOR_EXPIRY, DEFAULT_HANDLE_EXPIRY,
     DEFAULT_LOCK_TIMEOUT, DEFAULT_PORT, DEFAULT_ROW_CAP, DEFAULT_SCHEMA, DEFAULT_STATEMENT_TIMEOUT,
-    DEFAULT_TRANSACTION_TIMEOUT, LimitSettings, MAX_ROW_CAP, Mode, Origin, PatroniSettings,
-    Resolved, ResultText, Secret, Settings, SshSettings, SshTransport, SslMode, SslNegotiation,
-    ToolGroup,
+    DEFAULT_TRANSACTION_TIMEOUT, LimitSettings, MAX_ROW_CAP, Mode, Origin, PasswordSource,
+    PatroniSettings, Resolved, ResultText, Secret, Settings, SshSettings, SshTransport, SslMode,
+    SslNegotiation, ToolGroup, shell_word,
 };
 use crate::error::{Error, Result};
 
@@ -59,7 +59,9 @@ impl Warning {
             self.code,
             "hostaddr_ignored"
                 | "keychain_entry_missing"
+                | "keychain_unreachable"
                 | "libpq_setting_ignored"
+                | "password_env_unset"
                 | "password_file_ignored"
                 | "removed_setting_ignored"
                 | "variable_unreadable"
@@ -135,7 +137,7 @@ impl<T> Pick<T> {
 pub(crate) fn invalid(setting: &str, setting_value: &str, detail: &str) -> Error {
     Error::ConfigInvalid {
         setting: setting.to_owned(),
-        value: setting_value.to_owned(),
+        value: crate::secrets::text_without_secrets(setting_value),
         detail: detail.to_owned(),
     }
 }
@@ -312,6 +314,14 @@ fn selected_profile(
         }
         (None, _) => ProfileEntry::default(),
     };
+    let mut profile = profile;
+    if let Some(folder) = std::path::absolute(&sources.paths.config_file)
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        profile.count_paths_from(folder);
+    }
     Ok((named, profile))
 }
 
@@ -348,6 +358,469 @@ struct ConnectionValues {
     hostaddr: Option<Resolved<String>>,
     port: Resolved<u16>,
     user: Resolved<String>,
+    left_out_address: Option<Warning>,
+}
+
+struct LibpqSources {
+    connection_string: LibpqLayer,
+    is_string_from_a_variable: bool,
+    service: LibpqLayer,
+    service_variable: Option<&'static str>,
+    variables: LibpqLayer,
+}
+
+impl LibpqSources {
+    fn merged(&self) -> LibpqLayer {
+        self.connection_string
+            .clone()
+            .over(self.service.clone().over(self.variables.clone()))
+    }
+
+    fn variable_of(
+        &self,
+        holds: impl Fn(&LibpqLayer) -> bool,
+        own_variable: &'static str,
+    ) -> Option<&'static str> {
+        if holds(&self.connection_string) {
+            self.is_string_from_a_variable.then_some("OWNPG_DSN")
+        } else if holds(&self.service) {
+            self.service_variable
+        } else {
+            holds(&self.variables).then_some(own_variable)
+        }
+    }
+
+    fn password_source(&self) -> PasswordSource {
+        if self.connection_string.password.is_some() {
+            PasswordSource::ConnectionString
+        } else if self.service.password.is_some() {
+            PasswordSource::ServiceFile
+        } else {
+            PasswordSource::LibpqVariable
+        }
+    }
+}
+
+struct PasswordValues {
+    password: Option<Resolved<Secret>>,
+    source: Option<PasswordSource>,
+    fallback_password: Option<Resolved<Secret>>,
+    password_file: Option<PathBuf>,
+}
+
+struct KeychainSearch<'a> {
+    lookup: KeychainLookup<'a>,
+    profile: &'a str,
+    paths: &'a AppPaths,
+}
+
+impl KeychainSearch<'_> {
+    fn secret(
+        &self,
+        account: &str,
+        secret: StoredSecret,
+        moved_by: &[String],
+        warnings: &mut Vec<Warning>,
+    ) -> Option<Resolved<Secret>> {
+        match (self.lookup)(account) {
+            Ok(Some(value)) => return Some(Resolved::new(Secret::new(value), Origin::Profile)),
+            Ok(None) => warnings.push(self.missing_entry(account, secret, moved_by)),
+            Err(error) => warnings.push(self.unreachable(secret, &error)),
+        }
+        None
+    }
+
+    fn missing_entry(&self, account: &str, secret: StoredSecret, moved_by: &[String]) -> Warning {
+        let profile = self.profile;
+        let store = self.paths.command(&format!(
+            "{} {}",
+            secret.store_command(),
+            shell_word(profile)
+        ));
+        let advice = if moved_by.is_empty() {
+            format!(
+                "no secret was stored yet, or the target, the SSH route, or the profile file changed since. Run: {store}"
+            )
+        } else {
+            format!(
+                "a part of the target comes from {}, and a secret is stored for the target that the profile names. Put that part into the profile and run: {store}. Or {}",
+                moved_by.join(" and "),
+                other_way(secret)
+            )
+        };
+        Warning {
+            code: "keychain_entry_missing",
+            message: format!(
+                "profile `{profile}` sets {} = true, but the keychain has no entry for service `{}`, account `{account}`: {advice}",
+                secret.setting(),
+                keychain::SERVICE
+            ),
+        }
+    }
+
+    fn unreachable(&self, secret: StoredSecret, error: &Error) -> Warning {
+        let profile = self.profile;
+        let reason = match error {
+            Error::ConfigInvalid { detail, .. } => detail.clone(),
+            other => other.to_string(),
+        };
+        Warning {
+            code: "keychain_unreachable",
+            message: format!(
+                "profile `{profile}` sets {} = true, but the keychain of this machine cannot be used now ({}), so the stored secret does not count. Unlock the keychain, or {}. This takes the setting out of the profile: {}",
+                secret.setting(),
+                reason.trim_end_matches('.'),
+                other_way(secret),
+                self.paths.command(&format!(
+                    "{} {}",
+                    secret.remove_command(),
+                    shell_word(profile)
+                ))
+            ),
+        }
+    }
+}
+
+const fn other_way(secret: StoredSecret) -> &'static str {
+    match secret {
+        StoredSecret::Password => {
+            "give the password in OWNPG_PASSWORD, in the variable that `password_env` of the profile names, or in a .pgpass file"
+        }
+        StoredSecret::SshPassphrase => {
+            "name a variable that holds the passphrase in `password_env` of the ssh table"
+        }
+    }
+}
+
+struct PasswordSearch<'a> {
+    env: &'a Environment,
+    profile: &'a ProfileEntry,
+    profile_name: Option<&'a str>,
+    keychain: Option<KeychainSearch<'a>>,
+    keychain_scope: &'a Resolved<KeychainScope>,
+    libpq: &'a LibpqSources,
+    connection: &'a ConnectionValues,
+    ssh: Option<&'a SshSettings>,
+}
+
+impl PasswordSearch<'_> {
+    fn moved_by(&self, secret: StoredSecret) -> Vec<String> {
+        let connection = self.connection;
+        let mut parts = vec![(
+            self.keychain_scope.origin,
+            "",
+            "OWNPG_KEYCHAIN_SCOPE",
+            None::<&str>,
+        )];
+        if let Some(ssh) = self.ssh {
+            parts.push((ssh.host.origin, "--ssh", "OWNPG_SSH", None));
+        }
+        if secret == StoredSecret::Password {
+            parts.push((
+                connection.user.origin,
+                "--user",
+                "OWNPG_USER",
+                self.libpq
+                    .variable_of(|layer| layer.user.is_some(), "PGUSER"),
+            ));
+            if let Some(host) = &connection.host {
+                parts.push((
+                    host.origin,
+                    "--host",
+                    "OWNPG_HOST",
+                    self.libpq
+                        .variable_of(|layer| layer.host.is_some(), "PGHOST"),
+                ));
+            }
+            if let Some(address) = &connection.hostaddr {
+                parts.push((
+                    address.origin,
+                    "",
+                    "",
+                    self.libpq
+                        .variable_of(|layer| layer.hostaddr.is_some(), "PGHOSTADDR"),
+                ));
+            }
+            parts.push((
+                connection.port.origin,
+                "--port",
+                "OWNPG_PORT",
+                self.libpq
+                    .variable_of(|layer| layer.port.is_some(), "PGPORT"),
+            ));
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (origin, flag, variable, libpq_variable) in parts {
+            let name = match origin {
+                Origin::Flag => format!("the flag {flag}"),
+                Origin::Environment => format!("the variable {variable}"),
+                Origin::Libpq => match libpq_variable {
+                    Some(variable) => format!("the variable {variable}"),
+                    None => continue,
+                },
+                Origin::Profile | Origin::Preset => continue,
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    fn unset_variable(&self, setting: &str, variable: &str) -> Option<Warning> {
+        if self.env.var(variable).is_some() {
+            return None;
+        }
+        let is_a_usual_name = variable
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+        let shown = if is_a_usual_name {
+            format!("the variable {variable}")
+        } else {
+            "a variable".to_owned()
+        };
+        Some(Warning {
+            code: "password_env_unset",
+            message: format!(
+                "profile `{}` names {shown} in `{setting}`, and it is not set or is empty where OwnPG runs, so no password comes from it; set it in the `env` of the client entry, or export it before the start",
+                self.profile_name.unwrap_or_default()
+            ),
+        })
+    }
+
+    fn passphrase(&self, warnings: &mut Vec<Warning>) -> Option<Resolved<Secret>> {
+        let entry = self.profile.ssh.as_ref()?;
+        let ssh = self.ssh?;
+        if let Some(variable) = &entry.password_env {
+            warnings.extend(self.unset_variable("ssh.password_env", variable));
+        }
+        if ssh.password.is_some() || entry.passphrase_keychain != Some(true) {
+            return None;
+        }
+        let search = self.keychain.as_ref()?;
+        let account =
+            keychain::ssh_secret_account(self.keychain_scope.value, &search.paths.config_file, ssh);
+        search.secret(
+            &account,
+            StoredSecret::SshPassphrase,
+            &self.moved_by(StoredSecret::SshPassphrase),
+            warnings,
+        )
+    }
+
+    fn own_password(
+        &self,
+        warnings: &mut Vec<Warning>,
+    ) -> Option<(Resolved<Secret>, PasswordSource)> {
+        if let Some(text) = self.env.var("OWNPG_PASSWORD") {
+            return Some((
+                Resolved::new(Secret::new(text.to_owned()), Origin::Environment),
+                PasswordSource::OwnVariable,
+            ));
+        }
+        if let Some(text) = &self.profile.password {
+            return Some((
+                Resolved::new(Secret::new(text.clone()), Origin::Profile),
+                PasswordSource::ProfileText,
+            ));
+        }
+        if let Some(variable) = &self.profile.password_env {
+            if let Some(text) = self.env.var(variable) {
+                return Some((
+                    Resolved::new(Secret::new(text.to_owned()), Origin::Profile),
+                    PasswordSource::NamedVariable,
+                ));
+            }
+            warnings.extend(self.unset_variable("password_env", variable));
+        }
+        if self.profile.password_keychain != Some(true) {
+            return None;
+        }
+        let search = self.keychain.as_ref()?;
+        let connection = self.connection;
+        let account = keychain::password_account(
+            self.keychain_scope.value,
+            &search.paths.config_file,
+            Target {
+                user: &connection.user.value,
+                host: connection.host.as_ref().map(|host| host.value.as_str()),
+                hostaddr: connection
+                    .hostaddr
+                    .as_ref()
+                    .map(|address| address.value.as_str()),
+                port: connection.port.value,
+            },
+            self.ssh,
+        );
+        search
+            .secret(
+                &account,
+                StoredSecret::Password,
+                &self.moved_by(StoredSecret::Password),
+                warnings,
+            )
+            .map(|secret| (secret, PasswordSource::Keychain))
+    }
+
+    fn password(
+        &self,
+        libpq_layer: &LibpqLayer,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<PasswordValues> {
+        let connection = self.connection;
+        let mut found = self.own_password(warnings).or_else(|| {
+            libpq_layer.password.clone().map(|secret| {
+                (
+                    Resolved::new(secret, Origin::Libpq),
+                    self.libpq.password_source(),
+                )
+            })
+        });
+        let password_file = libpq::password_file_path(self.env, libpq_layer.passfile.as_deref());
+        let mut is_from_password_file = false;
+        if found.is_none()
+            && let Some(path) = &password_file
+        {
+            match libpq::password_from_file(
+                path,
+                connection.host.as_ref().map(|host| host.value.as_str()),
+                connection
+                    .hostaddr
+                    .as_ref()
+                    .map(|address| address.value.as_str()),
+                connection.port.value,
+                &connection.database.value,
+                &connection.user.value,
+            )? {
+                PasswordFileOutcome::Found(secret) => {
+                    found = Some((
+                        Resolved::new(secret, Origin::Libpq),
+                        PasswordSource::PasswordFile(path.clone()),
+                    ));
+                    is_from_password_file = true;
+                }
+                PasswordFileOutcome::IgnoredPermissions { path, mode } => warnings.push(Warning {
+                    code: "password_file_ignored",
+                    message: format!(
+                        "password file ignored: permissions ({} has mode {mode:o}; run chmod 600 on it)",
+                        path.display()
+                    ),
+                }),
+                PasswordFileOutcome::NoMatch | PasswordFileOutcome::Missing => {}
+            }
+        }
+        let (password, source) = found.unzip();
+        let can_read_password_file = password.is_none() || is_from_password_file;
+        let fallback_password = if !self.is_using_fallback() {
+            None
+        } else if can_read_password_file {
+            self.fallback_from_the_file(password_file.as_deref())?
+        } else {
+            password.clone()
+        };
+        Ok(PasswordValues {
+            password,
+            source,
+            fallback_password,
+            password_file: password_file.filter(|_| can_read_password_file),
+        })
+    }
+
+    fn is_using_fallback(&self) -> bool {
+        let connection = self.connection;
+        connection.user.origin == Origin::Preset
+            && connection.host.is_none()
+            && connection.hostaddr.is_none()
+            && self.ssh.is_none()
+            && connection.user.value != presets::FALLBACK_TCP_USER
+    }
+
+    fn fallback_from_the_file(
+        &self,
+        password_file: Option<&Path>,
+    ) -> Result<Option<Resolved<Secret>>> {
+        let Some(path) = password_file else {
+            return Ok(None);
+        };
+        let outcome = libpq::password_from_file(
+            path,
+            Some(presets::FALLBACK_TCP_HOST),
+            None,
+            self.connection.port.value,
+            &self.connection.database.value,
+            presets::FALLBACK_TCP_USER,
+        )?;
+        Ok(match outcome {
+            PasswordFileOutcome::Found(secret) => Some(Resolved::new(secret, Origin::Libpq)),
+            _ => None,
+        })
+    }
+}
+
+fn resolve_libpq(
+    env: &Environment,
+    profile: &ProfileEntry,
+    dsn_text: Option<&Resolved<String>>,
+) -> Result<(LibpqSources, Option<Resolved<String>>)> {
+    let variables = LibpqLayer::from_environment(env)?;
+    let connection_string = match dsn_text {
+        Some(dsn) => libpq::parse_dsn(&dsn.value)?,
+        None => LibpqLayer::default(),
+    };
+    let service_name = Pick::new(None, None, profile.service.clone())
+        .with_libpq(variables.service.clone())
+        .resolve();
+    let service_name = match (&connection_string.service, dsn_text) {
+        (Some(name), Some(dsn)) => Some(Resolved::new(name.clone(), dsn.origin)),
+        _ => service_name,
+    };
+    let service = match &service_name {
+        Some(name) => libpq::service_section(env, &name.value)?
+            .ok_or_else(|| libpq::unknown_service(env, &name.value))?,
+        None => LibpqLayer::default(),
+    };
+    let sources = LibpqSources {
+        connection_string,
+        is_string_from_a_variable: dsn_text.is_some_and(|dsn| dsn.origin == Origin::Environment),
+        service,
+        service_variable: service_name.as_ref().and_then(|name| match name.origin {
+            Origin::Environment => Some("OWNPG_DSN"),
+            Origin::Libpq => Some("PGSERVICE"),
+            _ => None,
+        }),
+        variables,
+    };
+    Ok((sources, service_name))
+}
+
+const PATH_VARIABLES: [&str; 9] = [
+    "OWNPG_SSLROOTCERT",
+    "OWNPG_SSLCERT",
+    "OWNPG_SSLKEY",
+    "OWNPG_BEARER_TOKENS_FILE",
+    "OWNPG_STATE_KEY_FILE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGPASSFILE",
+];
+
+fn relative_path_variables(env: &Environment) -> Vec<Warning> {
+    PATH_VARIABLES
+        .into_iter()
+        .filter(|name| {
+            env.var(name).is_some_and(|text| {
+                let path = Path::new(text);
+                text != PLATFORM_TRUST_STORE && path.is_relative() && !path.starts_with("~")
+            })
+        })
+        .map(|name| Warning {
+            code: "relative_path",
+            message: format!(
+                "the variable {name} holds a relative path, which counts from the folder that OwnPG was started in; write the whole path, so that it works from every folder"
+            ),
+        })
+        .collect()
 }
 
 struct TlsValues {
@@ -371,42 +844,28 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
 
     let (profile_name, profile) = selected_profile(flag_layer.profile.as_deref(), &sources)?;
 
-    let env_layer = LibpqLayer::from_environment(env)?;
-    let service_name = Pick::new(None, None, profile.service.clone())
-        .with_libpq(env_layer.service.clone())
-        .resolve();
-    let service_layer = match &service_name {
-        Some(service) => libpq::service_section(env, &service.value)?.unwrap_or_default(),
-        None => LibpqLayer::default(),
-    };
     let dsn_text = Pick::new(
         None,
         env.var("OWNPG_DSN").map(str::to_owned),
         profile.dsn.clone(),
     )
     .resolve();
-    let dsn_layer = match &dsn_text {
-        Some(dsn) => libpq::parse_dsn(&dsn.value)?,
-        None => LibpqLayer::default(),
-    };
-    let libpq_layer = dsn_layer.over(service_layer.over(env_layer));
+    let (libpq_sources, service_name) = resolve_libpq(env, &profile, dsn_text.as_ref())?;
+    let libpq_layer = libpq_sources.merged();
 
-    let ConnectionValues {
-        mode,
-        database,
-        schema,
-        host,
-        hostaddr,
-        port,
-        user,
-    } = resolve_connection(&flag_layer, env, &profile, &libpq_layer)?;
+    let connection = resolve_connection(&flag_layer, env, &profile, &libpq_layer)?;
+    warnings.extend(connection.left_out_address.clone());
 
     if profile.password.is_some() && env.var("OWNPG_PASSWORD").is_none() {
         warnings.push(Warning {
             code: "profile_password_plaintext",
-            message:
-                "the profile file stores this password in plain text; run `ownpg config set-password` to move it to the platform keychain instead"
-                    .to_owned(),
+            message: format!(
+                "the profile file stores this password in plain text; this command moves it to the platform keychain: {}",
+                sources.paths.command(&format!(
+                    "config set-password {}",
+                    shell_word(profile_name.as_ref().map_or("PROFILE", |name| name.value.as_str()))
+                ))
+            ),
         });
     }
     let keychain_scope = Pick::new(
@@ -432,131 +891,43 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
     )
     .or_preset(ResultText::Full);
     let mut ssh = resolve_ssh(&flag_layer, env, &profile)?;
-    if let (Some(Resolved { value: name, .. }), Some(ssh_settings)) = (&profile_name, ssh.as_mut())
-        && ssh_settings.password.is_none()
-        && profile
-            .ssh
-            .as_ref()
-            .and_then(|profile_entry| profile_entry.passphrase_keychain)
-            == Some(true)
-        && let Some(lookup) = sources.keychain
-    {
-        let account = keychain::ssh_secret_account(
-            keychain_scope.value,
-            &sources.paths.config_file,
-            ssh_settings,
-        );
-        match lookup(&account)? {
-            Some(value) => {
-                ssh_settings.password = Some(Resolved::new(Secret::new(value), Origin::Profile));
-            }
-            None => warnings.push(missing_keychain_entry(
-                name,
-                &account,
-                "ssh.passphrase_keychain",
-                "set-ssh-passphrase",
-            )),
-        }
-    }
-    let mut password = Pick::new(
-        None,
-        env.var("OWNPG_PASSWORD")
-            .map(|secret_text| Secret::new(secret_text.to_owned())),
-        profile.password.clone().map(Secret::new),
-    )
-    .resolve();
-    if password.is_none()
-        && let Some(variable) = &profile.password_env
-    {
-        password = env
-            .var(variable)
-            .map(|secret_text| Resolved::new(Secret::new(secret_text.to_owned()), Origin::Profile));
-    }
-    if password.is_none()
-        && profile.password_keychain == Some(true)
-        && let (Some(Resolved { value: name, .. }), Some(lookup)) =
-            (&profile_name, sources.keychain)
-    {
-        let account = keychain::password_account(
-            keychain_scope.value,
-            &sources.paths.config_file,
-            Target {
-                user: &user.value,
-                host: host.as_ref().map(|host| host.value.as_str()),
-                hostaddr: hostaddr.as_ref().map(|address| address.value.as_str()),
-                port: port.value,
-            },
-            ssh.as_ref(),
-        );
-        match lookup(&account)? {
-            Some(value) => password = Some(Resolved::new(Secret::new(value), Origin::Profile)),
-            None => warnings.push(missing_keychain_entry(
-                name,
-                &account,
-                "password_keychain",
-                "set-password",
-            )),
-        }
-    }
-    if password.is_none() {
-        password = libpq_layer
-            .password
-            .clone()
-            .map(|libpq_value| Resolved::new(libpq_value, Origin::Libpq));
-    }
-    let password_file = libpq::password_file_path(env, libpq_layer.passfile.as_deref());
-    let mut is_from_password_file = false;
-    if password.is_none()
-        && let Some(path) = &password_file
-    {
-        match libpq::password_from_file(
-            path,
-            host.as_ref().map(|host| host.value.as_str()),
-            hostaddr.as_ref().map(|address| address.value.as_str()),
-            port.value,
-            &database.value,
-            &user.value,
-        )? {
-            PasswordFileOutcome::Found(secret) => {
-                password = Some(Resolved::new(secret, Origin::Libpq));
-                is_from_password_file = true;
-            }
-            PasswordFileOutcome::IgnoredPermissions { path, mode } => warnings.push(Warning {
-                code: "password_file_ignored",
-                message: format!(
-                    "password file ignored: permissions ({} has mode {mode:o}; run chmod 600 on it)",
-                    path.display()
-                ),
+    let search = PasswordSearch {
+        env,
+        profile: &profile,
+        profile_name: profile_name.as_ref().map(|name| name.value.as_str()),
+        keychain: match (sources.keychain, &profile_name) {
+            (Some(lookup), Some(name)) => Some(KeychainSearch {
+                lookup,
+                profile: &name.value,
+                paths: &sources.paths,
             }),
-            PasswordFileOutcome::NoMatch | PasswordFileOutcome::Missing => {}
-        }
-    }
-    let can_read_password_file = password.is_none() || is_from_password_file;
-    let is_using_fallback = user.origin == Origin::Preset
-        && host.is_none()
-        && hostaddr.is_none()
-        && ssh.is_none()
-        && user.value != presets::FALLBACK_TCP_USER;
-    let fallback_password = if !is_using_fallback {
-        None
-    } else if password.is_some() && !is_from_password_file {
-        password.clone()
-    } else {
-        match &password_file {
-            Some(path) => match libpq::password_from_file(
-                path,
-                Some(presets::FALLBACK_TCP_HOST),
-                None,
-                port.value,
-                &database.value,
-                presets::FALLBACK_TCP_USER,
-            )? {
-                PasswordFileOutcome::Found(secret) => Some(Resolved::new(secret, Origin::Libpq)),
-                _ => None,
-            },
-            None => None,
-        }
+            _ => None,
+        },
+        keychain_scope: &keychain_scope,
+        libpq: &libpq_sources,
+        connection: &connection,
+        ssh: ssh.as_ref(),
     };
+    let passphrase = search.passphrase(&mut warnings);
+    let PasswordValues {
+        password,
+        source: password_source,
+        fallback_password,
+        password_file,
+    } = search.password(&libpq_layer, &mut warnings)?;
+    if let (Some(passphrase), Some(ssh)) = (passphrase, ssh.as_mut()) {
+        ssh.password = Some(passphrase);
+    }
+    let ConnectionValues {
+        mode,
+        database,
+        schema,
+        host,
+        hostaddr,
+        port,
+        user,
+        ..
+    } = connection;
 
     let TlsValues {
         sslmode,
@@ -575,6 +946,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
     warnings.extend(removed_request_limit(env, &profile));
     warnings.extend(unknown_variables(env));
     warnings.extend(empty_access_variables(env));
+    warnings.extend(relative_path_variables(env));
     if let (Some(address), Some(host)) = (&hostaddr, &host)
         && address.value.parse::<std::net::IpAddr>().is_err()
     {
@@ -709,7 +1081,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             user,
             password,
             fallback_password,
-            password_file: password_file.filter(|_| can_read_password_file),
+            password_file,
             sslmode,
             sslrootcert,
             sslcert,
@@ -721,6 +1093,7 @@ pub fn resolve(flag_layer: FlagLayer, sources: Sources<'_>) -> Result<(Settings,
             options,
             pooled,
         },
+        password_source,
         limits,
         strict_role,
         tools,
@@ -794,6 +1167,7 @@ fn resolve_connection(
     let hostaddr = Pick::new(None, None, profile.hostaddr.clone())
         .with_libpq(libpq_layer.hostaddr.clone())
         .resolve();
+    let (hostaddr, left_out_address) = address_of_the_host(host.as_ref(), hostaddr);
     let port = Pick::new(
         flag_layer.port,
         env_u64(env, "OWNPG_PORT")?
@@ -822,6 +1196,15 @@ fn resolve_connection(
         env.os_user()
             .map_or_else(|| libpq::DEFAULT_USER.to_owned(), str::to_owned),
     );
+    for (setting, value) in [
+        ("database", Some(&database)),
+        ("host", host.as_ref()),
+        ("user", Some(&user)),
+    ] {
+        if let Some(value) = value {
+            refuse_a_connection_string(setting, &value.value)?;
+        }
+    }
     Ok(ConnectionValues {
         mode,
         database,
@@ -830,7 +1213,39 @@ fn resolve_connection(
         hostaddr,
         port,
         user,
+        left_out_address,
     })
+}
+
+fn address_of_the_host(
+    host: Option<&Resolved<String>>,
+    hostaddr: Option<Resolved<String>>,
+) -> (Option<Resolved<String>>, Option<Warning>) {
+    let (Some(host), Some(address)) = (host, &hostaddr) else {
+        return (hostaddr, None);
+    };
+    if address.origin.is_at_least(host.origin) {
+        return (hostaddr, None);
+    }
+    let left_out = Warning {
+        code: "hostaddr_ignored",
+        message: format!(
+            "hostaddr `{}` ({}) belongs to another host and does not count, because the host `{}` comes from a source that wins ({}); the name is looked up instead",
+            address.value, address.origin, host.value, host.origin
+        ),
+    };
+    (None, Some(left_out))
+}
+
+fn refuse_a_connection_string(setting: &str, value: &str) -> Result<()> {
+    if value.contains("://") || crate::secrets::text_without_secrets(value) != value {
+        return Err(invalid(
+            setting,
+            "<withheld>",
+            "this is a connection string, and only a name belongs here; give the connection string in OWNPG_DSN or in the `dsn` key of the profile",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_tls(
@@ -1063,16 +1478,6 @@ fn resolve_paths(
         pg_bindir,
         output_dir,
     })
-}
-
-fn missing_keychain_entry(profile: &str, account: &str, setting: &str, command: &str) -> Warning {
-    Warning {
-        code: "keychain_entry_missing",
-        message: format!(
-            "profile `{profile}` sets {setting} = true, but the keychain has no entry for service `{}`, account `{account}`; the target, the SSH route, or the profile file changed since the secret was saved. Run: ownpg config {command} {profile}",
-            keychain::SERVICE
-        ),
-    }
 }
 
 fn resolve_ssh(
@@ -1482,6 +1887,330 @@ mod tests {
             assert!(
                 error.to_string().contains("absolute path"),
                 "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_path_counts_from_the_profile_folder_and_a_variable_with_one_is_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths_under(directory.path());
+        let mut file = ProfileFile::default();
+        file.profiles.insert(
+            "local".to_owned(),
+            ProfileEntry {
+                database: Some("app".to_owned()),
+                sslcert: Some("certs/own.pem".into()),
+                output_dir: Some("dumps".into()),
+                ..ProfileEntry::default()
+            },
+        );
+        write_profiles(&paths, &file);
+        let env = Environment::default()
+            .with_var("OWNPG_PROFILE", "local")
+            .with_var("OWNPG_SSLKEY", "own.key")
+            .with_var("OWNPG_SSLROOTCERT", "system")
+            .with_var("PGPASSFILE", "/etc/pgpass");
+        let (settings, warnings) = resolve_with(FlagLayer::default(), &env, paths.clone()).unwrap();
+        assert_eq!(
+            settings.connection.sslcert.unwrap().value,
+            paths.config_dir.join("certs/own.pem")
+        );
+        assert_eq!(
+            settings.output_dir.unwrap().value,
+            paths.config_dir.join("dumps")
+        );
+        assert_eq!(
+            settings.connection.sslkey.unwrap().value,
+            PathBuf::from("own.key")
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, "relative_path");
+        assert!(warnings[0].message.contains("OWNPG_SSLKEY"));
+    }
+
+    #[test]
+    fn a_host_from_a_higher_source_is_never_dialed_at_the_address_of_another() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths_under(directory.path());
+        let mut file = ProfileFile::default();
+        file.profiles.insert(
+            "prod".to_owned(),
+            ProfileEntry {
+                database: Some("app".to_owned()),
+                host: Some("prod.db".to_owned()),
+                hostaddr: Some("10.0.0.5".to_owned()),
+                ..ProfileEntry::default()
+            },
+        );
+        write_profiles(&paths, &file);
+        let plain = Environment::default();
+        let named = Environment::default().with_var("OWNPG_HOST", "staging.db");
+        let exported = Environment::default().with_var("PGHOSTADDR", "10.0.0.9");
+        for (profile, flag, env, host, address) in [
+            (Some("prod"), None, &plain, "prod.db", Some("10.0.0.5")),
+            (Some("prod"), Some("staging.db"), &plain, "staging.db", None),
+            (Some("prod"), None, &named, "staging.db", None),
+            (None, Some("staging.db"), &exported, "staging.db", None),
+        ] {
+            let flag_layer = FlagLayer {
+                profile: profile.map(str::to_owned),
+                host: flag.map(str::to_owned),
+                database: Some("app".to_owned()),
+                ..FlagLayer::default()
+            };
+            let (settings, warnings) = resolve_with(flag_layer, env, paths.clone()).unwrap();
+            let connection = settings.connection;
+            assert_eq!(connection.host.unwrap().value, host);
+            assert_eq!(
+                connection.hostaddr.map(|found| found.value).as_deref(),
+                address
+            );
+            assert_eq!(warnings.len(), usize::from(address.is_none()));
+            assert!(
+                warnings
+                    .iter()
+                    .all(|warning| warning.is_about_an_ignored_setting()
+                        && warning.message.contains("staging.db"))
+            );
+        }
+        let both = Environment::default()
+            .with_var("PGHOST", "any.db")
+            .with_var("PGHOSTADDR", "10.0.0.9")
+            .with_var("PGDATABASE", "app");
+        let (settings, _) = resolve_with(FlagLayer::default(), &both, paths).unwrap();
+        assert_eq!(settings.connection.hostaddr.unwrap().value, "10.0.0.9");
+    }
+
+    #[test]
+    fn a_service_that_does_not_exist_stops_the_start_and_names_the_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let service_file = directory.path().join("service.conf");
+        std::fs::write(&service_file, "[reporting]\nhost=r\n[staging]\nhost=s\n").unwrap();
+        let known = service_file.to_str().unwrap();
+        let missing = directory.path().join("none.conf");
+        for (env, part) in [
+            (
+                Environment::default()
+                    .with_var("PGSERVICE", "reportng")
+                    .with_var("PGSERVICEFILE", known),
+                "sections: reporting, staging",
+            ),
+            (
+                Environment::default()
+                    .with_var("OWNPG_DSN", "service=reportng dbname=app")
+                    .with_var("PGSERVICEFILE", missing.to_str().unwrap()),
+                "not there",
+            ),
+        ] {
+            let env = env.with_var("OWNPG_DATABASE", "app");
+            let error = resolve_with(FlagLayer::default(), &env, paths_under(directory.path()))
+                .unwrap_err();
+            assert_eq!(error.id(), ErrorId::ConfigInvalid);
+            let text = error.to_string();
+            assert!(text.contains("reportng") && text.contains(part), "{text}");
+            assert!(error.remedy().contains("PGSERVICE"), "{}", error.remedy());
+        }
+        let named = Environment::default()
+            .with_var("OWNPG_DSN", "service=staging dbname=app")
+            .with_var("PGSERVICEFILE", known);
+        let (settings, _) =
+            resolve_with(FlagLayer::default(), &named, paths_under(directory.path())).unwrap();
+        assert_eq!(settings.connection.host.unwrap().value, "s");
+    }
+
+    #[test]
+    fn a_connection_string_in_the_place_of_a_name_is_refused_and_never_printed() {
+        let directory = tempfile::tempdir().unwrap();
+        let string = || Some("postgresql://sam:hunter2@db/app".to_owned());
+        let pairs = || Some("host=db password=hunter2".to_owned());
+        let app = || Some("app".to_owned());
+        let by_flag = |flag_layer: FlagLayer| (flag_layer, Environment::default());
+        for (flag_layer, env) in [
+            by_flag(FlagLayer {
+                database: string(),
+                ..FlagLayer::default()
+            }),
+            by_flag(FlagLayer {
+                database: app(),
+                host: pairs(),
+                ..FlagLayer::default()
+            }),
+            by_flag(FlagLayer {
+                database: app(),
+                user: string(),
+                ..FlagLayer::default()
+            }),
+            (
+                FlagLayer::default(),
+                Environment::default().with_var("OWNPG_DATABASE", &string().unwrap()),
+            ),
+        ] {
+            let error = resolve_with(flag_layer, &env, paths_under(directory.path())).unwrap_err();
+            assert_eq!(error.id(), ErrorId::ConfigInvalid);
+            let text = format!("{error} {}", error.remedy());
+            assert!(text.contains("OWNPG_DSN"), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
+
+    fn resolve_with_the_keychain(
+        env: &Environment,
+        host: Option<&str>,
+        paths: &AppPaths,
+        lookup: KeychainLookup<'_>,
+    ) -> (Settings, Vec<Warning>) {
+        resolve(
+            FlagLayer {
+                profile: Some("prod".to_owned()),
+                host: host.map(str::to_owned),
+                ..FlagLayer::default()
+            },
+            Sources {
+                env,
+                paths: paths.clone(),
+                keychain: Some(lookup),
+            },
+        )
+        .unwrap()
+    }
+
+    fn keychain_profile(paths: &AppPaths) {
+        let mut file = ProfileFile::default();
+        file.profiles.insert(
+            "prod".to_owned(),
+            ProfileEntry {
+                database: Some("app".to_owned()),
+                host: Some("prod.db".to_owned()),
+                user: Some("app".to_owned()),
+                password_keychain: Some(true),
+                ..ProfileEntry::default()
+            },
+        );
+        write_profiles(paths, &file);
+    }
+
+    #[test]
+    fn a_missing_keychain_entry_names_what_moved_the_target_and_a_step_that_works() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths_under(directory.path());
+        keychain_profile(&paths);
+        let none = |_: &str| -> Result<Option<String>> { Ok(None) };
+        let plain = Environment::default();
+        let moved = Environment::default().with_var("OWNPG_PORT", "6543");
+        for (env, host, paths, wanted, unwanted) in [
+            (
+                &plain,
+                None,
+                paths.clone(),
+                vec!["Run: ownpg config set-password prod"],
+                "OWNPG_PASSWORD",
+            ),
+            (
+                &moved,
+                Some("other.db"),
+                paths.clone(),
+                vec![
+                    "the flag --host and the variable OWNPG_PORT",
+                    "Put that part into the profile",
+                    "OWNPG_PASSWORD",
+                ],
+                "changed since",
+            ),
+            (
+                &plain,
+                None,
+                AppPaths {
+                    config_dir: directory.path().join("elsewhere"),
+                    ..paths.clone()
+                },
+                vec!["set-password prod --config "],
+                "OWNPG_PASSWORD",
+            ),
+        ] {
+            let (settings, warnings) = resolve_with_the_keychain(env, host, &paths, &none);
+            assert!(settings.connection.password.is_none());
+            let missing: Vec<&Warning> = warnings
+                .iter()
+                .filter(|warning| warning.code == "keychain_entry_missing")
+                .collect();
+            assert_eq!(missing.len(), 1, "{warnings:?}");
+            for part in wanted {
+                assert!(missing[0].message.contains(part), "{part}: {missing:?}");
+            }
+            assert!(!missing[0].message.contains(unwanted), "{missing:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_keychain_that_cannot_be_reached_leaves_the_other_sources_in_force() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let paths = paths_under(directory.path());
+        keychain_profile(&paths);
+        let pgpass = directory.path().join("pgpass");
+        std::fs::write(&pgpass, "prod.db:*:*:app:from-file\n").unwrap();
+        std::fs::set_permissions(&pgpass, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env = Environment::default().with_var("PGPASSFILE", pgpass.to_str().unwrap());
+        let broken = |_: &str| -> Result<Option<String>> {
+            Err(invalid("keychain", "pg:x", "no secret service answers"))
+        };
+        let (settings, warnings) = resolve_with_the_keychain(&env, None, &paths, &broken);
+        assert_eq!(
+            settings.connection.password.unwrap().value.expose(),
+            "from-file"
+        );
+        assert_eq!(
+            settings.password_source,
+            Some(PasswordSource::PasswordFile(pgpass))
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, "keychain_unreachable");
+        assert!(warnings[0].is_about_an_ignored_setting());
+        for part in [
+            "no secret service answers",
+            "OWNPG_PASSWORD",
+            "ownpg config unset-password prod",
+        ] {
+            assert!(warnings[0].message.contains(part), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn a_password_variable_that_is_not_set_is_named_and_an_odd_name_is_not_shown() {
+        let directory = tempfile::tempdir().unwrap();
+        for (variable, is_shown) in [("APP_PW", true), ("hunter2", false)] {
+            let paths = paths_under(directory.path());
+            let mut file = ProfileFile::default();
+            file.profiles.insert(
+                "prod".to_owned(),
+                ProfileEntry {
+                    database: Some("app".to_owned()),
+                    password_env: Some(variable.to_owned()),
+                    ssh: Some(super::super::profile::SshEntry {
+                        host: "bastion".to_owned(),
+                        password_env: Some(variable.to_owned()),
+                        ..Default::default()
+                    }),
+                    ..ProfileEntry::default()
+                },
+            );
+            write_profiles(&paths, &file);
+            let env = Environment::default().with_var("OWNPG_PROFILE", "prod");
+            let (_, warnings) = resolve_with(FlagLayer::default(), &env, paths.clone()).unwrap();
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            for warning in &warnings {
+                assert_eq!(warning.code, "password_env_unset");
+                assert!(warning.is_about_an_ignored_setting());
+                assert_eq!(warning.message.contains(variable), is_shown, "{warning:?}");
+            }
+            let set = env.with_var(variable, "pw");
+            let (settings, warnings) = resolve_with(FlagLayer::default(), &set, paths).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(
+                settings.password_source,
+                Some(PasswordSource::NamedVariable)
             );
         }
     }

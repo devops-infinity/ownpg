@@ -1180,6 +1180,11 @@ expression: schemas
           "default": "",
           "description": "The single read statement to run. Leave empty when passing a cursor.",
           "type": "string"
+        },
+        "transaction": {
+          "default": "",
+          "description": "Handle of pg_transaction, to read inside it; such a read has no cursor.",
+          "type": "string"
         }
       },
       "type": "object"
@@ -1251,6 +1256,15 @@ expression: schemas
         },
         "estimate": {
           "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1628,6 +1642,7 @@ expression: schemas
         "Status": {
           "enum": [
             "ok",
+            "unknown",
             "warning",
             "critical"
           ],
@@ -2264,6 +2279,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -2553,6 +2577,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -2826,6 +2859,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -3134,6 +3176,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -3394,6 +3445,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -3812,12 +3872,20 @@ expression: schemas
             "expired",
             "committed",
             "rolled_back",
-            "lost"
+            "lost",
+            "outcome_unknown"
           ],
           "type": "string"
         },
         "HandleStatus": {
           "properties": {
+            "advice": {
+              "description": "What to do next with a transaction that has ended.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "expires_in_seconds": {
               "format": "uint64",
               "minimum": 0,
@@ -4028,7 +4096,8 @@ expression: schemas
             "set_unlogged",
             "set_owner",
             "attach_partition",
-            "detach_partition"
+            "detach_partition",
+            "finish_detach"
           ],
           "type": "string"
         }
@@ -4109,7 +4178,7 @@ expression: schemas
         },
         "partition": {
           "default": "",
-          "description": "attach_partition and detach_partition: the partition table.",
+          "description": "attach_partition, detach_partition, and finish_detach: the partition table.",
           "type": "string"
         },
         "partition_by": {
@@ -4149,6 +4218,13 @@ expression: schemas
         "temporary": {
           "default": false,
           "type": "boolean"
+        },
+        "timeout_seconds": {
+          "default": 0,
+          "description": "Seconds before the statement is cancelled. 0 keeps the statement limit of the server, and 600 for finish_detach and a concurrent detach, which wait for every transaction that uses the table.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "transaction": {
           "default": "",
@@ -4266,6 +4342,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -4721,6 +4806,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -5143,6 +5237,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -5510,6 +5613,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -5849,6 +5961,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -6195,6 +6316,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -6628,6 +6758,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -7035,6 +7174,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -7462,6 +7610,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -7811,6 +7968,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -8113,6 +8279,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -8452,6 +8627,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -8833,6 +9017,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -9180,6 +9373,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -9507,6 +9709,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -9906,6 +10117,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -10311,6 +10531,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -10580,6 +10809,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -10862,6 +11100,15 @@ expression: schemas
                 "null"
               ]
             },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "notes": {
               "description": "What to know about this answer: what a masking rule changed, what a write copied out of a masked column, and a lock that stays held.",
               "items": {
@@ -11126,6 +11373,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -11559,6 +11815,15 @@ expression: schemas
             },
             "estimate": {
               "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "first_row": {
+              "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+              "format": "uint64",
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -12528,6 +12793,11 @@ expression: schemas
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "user": {
+          "default": "",
+          "description": "The first superuser of both clusters; empty takes the one of the connected server.",
+          "type": "string"
         }
       },
       "required": [
@@ -12750,6 +13020,15 @@ expression: schemas
             "null"
           ]
         },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "nextCalls": {
           "items": {
             "type": "object"
@@ -12913,6 +13192,15 @@ expression: schemas
         },
         "estimate": {
           "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -13083,6 +13371,15 @@ expression: schemas
             "null"
           ]
         },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "nextCalls": {
           "items": {
             "type": "object"
@@ -13239,6 +13536,15 @@ expression: schemas
         },
         "estimate": {
           "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -13404,6 +13710,15 @@ expression: schemas
         },
         "estimate": {
           "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -13586,6 +13901,15 @@ expression: schemas
             "null"
           ]
         },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "nextCalls": {
           "items": {
             "type": "object"
@@ -13759,6 +14083,15 @@ expression: schemas
         },
         "estimate": {
           "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -13947,6 +14280,15 @@ expression: schemas
             "null"
           ]
         },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "nextCalls": {
           "items": {
             "type": "object"
@@ -14118,6 +14460,15 @@ expression: schemas
         },
         "estimate": {
           "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -14477,6 +14828,15 @@ expression: schemas
             "null"
           ]
         },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "nextCalls": {
           "items": {
             "type": "object"
@@ -14591,7 +14951,22 @@ expression: schemas
             "name": {
               "type": "string"
             },
+            "rehearsal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RehearsalResult"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "size_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "taken_seconds_ago": {
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -14602,13 +14977,40 @@ expression: schemas
             "kind",
             "is_backup",
             "size_bytes",
+            "taken_seconds_ago",
             "modified_seconds_ago"
+          ],
+          "type": "object"
+        },
+        "RehearsalResult": {
+          "properties": {
+            "file": {
+              "type": "string"
+            },
+            "is_restored": {
+              "type": "boolean"
+            },
+            "seconds_ago": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "file",
+            "is_restored",
+            "seconds_ago"
           ],
           "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "backup_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "backup_entries": {
           "items": {
             "$ref": "#/$defs/BackupEntry"
@@ -14661,6 +15063,7 @@ expression: schemas
       "required": [
         "directory",
         "backup_entries",
+        "backup_count",
         "total_bytes",
         "newest_seconds_ago",
         "truncated",
@@ -14809,7 +15212,7 @@ expression: schemas
           "type": "string"
         },
         "schedule_hours": {
-          "description": "Hours between backups; the interval pg_backup_status reports against.",
+          "description": "Hours between backups, 1 or more; the interval pg_backup_status reports against.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -14931,6 +15334,12 @@ expression: schemas
               "format": "int64",
               "type": "integer"
             },
+            "is_failing": {
+              "type": "boolean"
+            },
+            "is_on": {
+              "type": "boolean"
+            },
             "last_archived_at": {
               "type": [
                 "string",
@@ -14947,7 +15356,9 @@ expression: schemas
           "required": [
             "last_archived_at",
             "failed_count",
-            "last_failed_at"
+            "last_failed_at",
+            "is_on",
+            "is_failing"
           ],
           "type": "object"
         },
@@ -14981,6 +15392,27 @@ expression: schemas
             "schema"
           ],
           "type": "object"
+        },
+        "RehearsalResult": {
+          "properties": {
+            "file": {
+              "type": "string"
+            },
+            "is_restored": {
+              "type": "boolean"
+            },
+            "seconds_ago": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "file",
+            "is_restored",
+            "seconds_ago"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -14998,6 +15430,16 @@ expression: schemas
         },
         "is_due": {
           "type": "boolean"
+        },
+        "last_rehearsal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RehearsalResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "newest_seconds_ago": {
           "format": "uint64",
@@ -15071,7 +15513,7 @@ expression: schemas
         },
         "dry_run": {
           "default": false,
-          "description": "Check the setup and return the file that would be written without running pg_dump.",
+          "description": "Look for pg_dump, its version, and the connection, and return the file that would be written without taking the dump.",
           "type": "boolean"
         },
         "run_once_key": {
@@ -15206,7 +15648,7 @@ expression: schemas
         },
         "dry_run": {
           "default": false,
-          "description": "Show the scratch database name and the archive checks without creating anything.",
+          "description": "Read the archive, look for the programs and the rights, and return the scratch database name without creating anything.",
           "type": "boolean"
         },
         "file": {
@@ -15374,6 +15816,12 @@ expression: schemas
                 "null"
               ]
             },
+            "started_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "state": {
               "type": "string"
             },
@@ -15474,6 +15922,11 @@ expression: schemas
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "unfinished": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -15484,6 +15937,7 @@ expression: schemas
         "pending",
         "changed",
         "missing",
+        "unfinished",
         "skipped",
         "note"
       ],
@@ -15600,6 +16054,12 @@ expression: schemas
             "type": "object"
           },
           "type": "array"
+        },
+        "unfinished": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -15654,6 +16114,11 @@ expression: schemas
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "unfinished": {
+          "default": "",
+          "description": "Only for a version that pg_migration_status shows as unfinished: `run_again` runs its file from the start, and `mark_applied` runs nothing and completes its record, when all of the file is there.",
+          "type": "string"
         },
         "version": {
           "description": "The migration version to apply, the file name without .sql.",
@@ -16018,6 +16483,16 @@ expression: schemas
         "to_version": {
           "default": "",
           "description": "The version to go back to; it stays applied. Empty undoes the last migration only.",
+          "type": "string"
+        },
+        "unfinished": {
+          "default": "",
+          "description": "Only for a version that pg_migration_status shows as unfinished: `run_again` runs its undo file from the start, and `mark_undone` runs nothing and takes it out of the history, when all of it is undone.",
+          "type": "string"
+        },
+        "version": {
+          "default": "",
+          "description": "The version to undo; nothing runs when it is not the last applied one. Empty takes the last.",
           "type": "string"
         }
       },
@@ -16410,6 +16885,12 @@ expression: schemas
             },
             "subject": {
               "type": "string"
+            },
+            "waiting_for": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -16422,6 +16903,26 @@ expression: schemas
             "requested_at",
             "decided_at",
             "checksum"
+          ],
+          "type": "object"
+        },
+        "TypedCall": {
+          "properties": {
+            "arguments": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool",
+            "arguments",
+            "reason"
           ],
           "type": "object"
         }
@@ -16456,10 +16957,12 @@ expression: schemas
           "type": "string"
         },
         "nextCalls": {
+          "items": {
+            "$ref": "#/$defs/TypedCall"
+          },
           "type": "array"
         },
         "notes": {
-          "description": "What to know about this answer, or about work of this caller that failed or was cut off.",
           "items": {
             "type": "string"
           },
@@ -16601,6 +17104,12 @@ expression: schemas
             "type": "string"
           },
           "type": "array"
+        },
+        "unmeasured_rules": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -16608,6 +17117,7 @@ expression: schemas
         "firing_rules",
         "clear",
         "unknown_rules",
+        "unmeasured_rules",
         "metrics"
       ],
       "type": "object"
@@ -16675,6 +17185,12 @@ expression: schemas
             "type": "object"
           },
           "type": "array"
+        },
+        "removed": {
+          "items": {
+            "$ref": "#/$defs/MaskRule"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -16725,6 +17241,13 @@ expression: schemas
           "default": false,
           "description": "Show the rules that would be written without changing the file.",
           "type": "boolean"
+        },
+        "replaces": {
+          "description": "The rules that are stored now, as pg_masking_rules or the dry run shows them. Needed when the list leaves one out; the write is refused when others are stored.",
+          "items": {
+            "$ref": "#/$defs/MaskRule"
+          },
+          "type": "array"
         },
         "run_once_key": {
           "description": "A key of 8 to 128 characters that makes this call safe to retry: a repeated key with the same arguments returns the first answer.",
@@ -16796,6 +17319,12 @@ expression: schemas
           "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
           "items": {
             "type": "object"
+          },
+          "type": "array"
+        },
+        "removed": {
+          "items": {
+            "$ref": "#/$defs/MaskRule"
           },
           "type": "array"
         },
@@ -16924,6 +17453,15 @@ expression: schemas
             "null"
           ]
         },
+        "first_row": {
+          "description": "Position of the first row of this page in the whole read, from 1. A page that does not follow on the last one you got means that a page was lost on the way: run the query again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "nextCalls": {
           "items": {
             "type": "object"
@@ -17045,7 +17583,10 @@ expression: schemas
         },
         "connections_used": {
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "database": {
           "type": "string"
@@ -17069,7 +17610,10 @@ expression: schemas
         },
         "oldest_transaction_seconds": {
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "problems": {
           "description": "What fails, was damaged, or was lost in OwnPG itself, told once: code, level, message, effect, who_can_fix, remedy.",
@@ -17077,6 +17621,12 @@ expression: schemas
             "type": "object"
           },
           "type": "array"
+        },
+        "statistics_unread": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "tables": {
           "items": {
@@ -17509,6 +18059,18 @@ expression: schemas
               },
               "type": "array"
             },
+            "nextCalls": {
+              "items": {
+                "$ref": "#/$defs/TypedCall"
+              },
+              "type": "array"
+            },
+            "notes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "notice": {
               "type": "string"
             }
@@ -17536,6 +18098,10 @@ expression: schemas
             },
             "encoding": {
               "type": "string"
+            },
+            "is_invalid": {
+              "description": "True when a drop was cut off or runs right now: nobody can connect, and only a drop is left.",
+              "type": "boolean"
             },
             "is_served": {
               "type": "boolean"
@@ -17579,6 +18145,7 @@ expression: schemas
             "is_template",
             "allow_connections",
             "connection_limit",
+            "is_invalid",
             "tablespace",
             "session_count",
             "is_served"
@@ -21354,6 +21921,11 @@ expression: schemas
           "default": false,
           "type": "boolean"
         },
+        "expected_version": {
+          "default": "",
+          "description": "verify: the major version that the server has to be, such as 19; empty compares nothing.",
+          "type": "string"
+        },
         "jobs": {
           "default": "",
           "description": "Parallel jobs as text; empty keeps one.",
@@ -21410,7 +21982,7 @@ expression: schemas
         },
         "user": {
           "default": "",
-          "description": "The first superuser of the cluster for prepare and run, or the login on the new server for transfer; empty finds it.",
+          "description": "prepare and run: the first superuser of the old cluster; empty lets prepare find it, and run takes the role that OwnPG signs in as. transfer: the login on the new server.",
           "type": "string"
         }
       },

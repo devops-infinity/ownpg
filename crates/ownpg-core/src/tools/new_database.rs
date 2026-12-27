@@ -19,13 +19,30 @@ pub(super) async fn exists(call: &Call, name: &str) -> Result<bool> {
     Ok(change::fetch_text(call, &sql, "").await?.as_deref() == Some("true"))
 }
 
-pub(super) async fn create_like_sql(call: &Call, source: &str, name: &str) -> Result<String> {
+const EMPTY_TEMPLATE: &str = "template0";
+
+pub(super) struct LikeAnother {
+    pub(super) sql: String,
+    pub(super) is_source_gone: bool,
+}
+
+pub(super) fn missing_extension_note(status: &str, steps: &str) -> Option<String> {
+    let is_lacking = status.contains("does not exist") && !status.contains("role \"");
+    is_lacking.then(|| {
+        format!(
+            "The archive holds no extension, as every dump of one schema or of single tables. When the missing name comes from one, {steps}"
+        )
+    })
+}
+
+pub(super) async fn create_like_sql(call: &Call, source: &str, name: &str) -> Result<LikeAnother> {
     let rows = read_objects(
         call,
         "SELECT pg_catalog.pg_encoding_to_char(d.encoding)::text AS encoding, d.datcollate::text AS collation, d.datctype::text AS characters, \
-         coalesce(pg_catalog.to_jsonb(d)->>'datlocprovider', 'c') AS provider, coalesce(pg_catalog.to_jsonb(d)->>'datlocale', pg_catalog.to_jsonb(d)->>'daticulocale') AS locale \
-         FROM pg_catalog.pg_database d WHERE d.datname = $1",
-        &[&source.to_owned()],
+         coalesce(pg_catalog.to_jsonb(d)->>'datlocprovider', 'c') AS provider, coalesce(pg_catalog.to_jsonb(d)->>'datlocale', pg_catalog.to_jsonb(d)->>'daticulocale') AS locale, \
+         d.datname::text AS name \
+         FROM pg_catalog.pg_database d WHERE d.datname IN ($1, $2) ORDER BY (d.datname = $1) DESC",
+        &[&source.to_owned(), &EMPTY_TEMPLATE.to_owned()],
     )
     .await?;
     let row = rows
@@ -42,13 +59,16 @@ pub(super) async fn create_like_sql(call: &Call, source: &str, name: &str) -> Re
         ),
         _ => String::new(),
     };
-    Ok(format!(
-        "CREATE DATABASE {} TEMPLATE = template0 ENCODING = {} LC_COLLATE = {} LC_CTYPE = {}{provider}",
-        quote_identifier(name),
-        quote_literal(field(row, "encoding")),
-        quote_literal(field(row, "collation")),
-        quote_literal(field(row, "characters"))
-    ))
+    Ok(LikeAnother {
+        sql: format!(
+            "CREATE DATABASE {} TEMPLATE = {EMPTY_TEMPLATE} ENCODING = {} LC_COLLATE = {} LC_CTYPE = {}{provider}",
+            quote_identifier(name),
+            quote_literal(field(row, "encoding")),
+            quote_literal(field(row, "collation")),
+            quote_literal(field(row, "characters"))
+        ),
+        is_source_gone: field(row, "name") != source,
+    })
 }
 
 pub(super) async fn create(call: &Call, sql: &str) -> std::result::Result<(), ToolFailure> {
@@ -223,4 +243,27 @@ pub(super) async fn plain_tables(target_call: &Call, schema: &str) -> Result<Vec
         .iter()
         .map(|row| field(row, "name").to_owned())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_role_is_not_told_as_a_missing_extension() {
+        let steps = "add it.";
+        for status in [
+            "code 1: pg_restore: error: could not execute query: ERROR:  type \"public.citext\" does not exist",
+            "code 1: ERROR:  function app.uuid_generate_v4() does not exist",
+        ] {
+            let note = missing_extension_note(status, steps).unwrap();
+            assert!(note.ends_with("add it."), "{note}");
+        }
+        for status in [
+            "code 1: pg_restore: error: could not execute query: ERROR:  role \"app_owner\" does not exist",
+            "code 1: ERROR:  relation \"t\" already exists",
+        ] {
+            assert_eq!(missing_extension_note(status, steps), None, "{status}");
+        }
+    }
 }

@@ -33,6 +33,7 @@ pub(super) fn first_lane(session: Session) -> SharedLane {
 pub(super) struct OpenHandle {
     pub(super) handle: WriteHandle,
     pub(super) shared_lane: SharedLane,
+    pub(super) lane_serial: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -72,19 +73,24 @@ impl HandleRegistry {
             .map(|open| &open.handle)
     }
 
+    pub(super) fn is_held(&self, lane_serial: u64) -> bool {
+        self.open
+            .values()
+            .any(|open| open.lane_serial == Some(lane_serial))
+    }
+
     pub(super) fn open_for(&mut self, id: &str, principal: &str) -> Result<&mut OpenHandle> {
         match self.open.get_mut(id) {
             Some(open) if open.handle.principal == principal => Ok(open),
             Some(_) => Err(owned_by_another(id)),
-            None => Err(Error::HandleState {
-                handle: id.to_owned(),
-                state: self
-                    .closed
-                    .get(id)
-                    .map_or("unknown", |closed_handle| closed_handle.state.as_str())
-                    .to_owned(),
-                trouble: HandleTrouble::Ended,
-            }),
+            None => Err(self.closed.get(id).map_or_else(
+                || unknown_handle(id),
+                |closed_handle| Error::HandleState {
+                    handle: id.to_owned(),
+                    state: closed_handle.in_words(),
+                    trouble: closed_handle.trouble(),
+                },
+            )),
         }
     }
 
@@ -103,12 +109,13 @@ impl HandleRegistry {
                 savepoints: Vec::new(),
                 statement_count: 0,
                 expires_in_seconds: 0,
+                advice: Some(format!(
+                    "The transaction is {}. {}",
+                    entry.in_words(),
+                    entry.trouble().remedy()
+                )),
             }),
-            None => Err(Error::HandleState {
-                handle: id.to_owned(),
-                state: "unknown".to_owned(),
-                trouble: HandleTrouble::Ended,
-            }),
+            None => Err(unknown_handle(id)),
         }
     }
 
@@ -153,6 +160,10 @@ impl HeldLane<'_> {
         self.guard
             .as_ref()
             .is_none_or(|lane| lane.connection.client().is_closed())
+    }
+
+    pub(super) fn serial(&self) -> Option<u64> {
+        self.guard.as_ref().map(|lane| lane.serial)
     }
 
     pub(super) fn shared_lane(&self) -> SharedLane {
@@ -224,11 +235,28 @@ pub(super) fn owned_by_another(id: &str) -> Error {
     }
 }
 
-pub(super) fn lost_handle(id: &str) -> Error {
+fn unknown_handle(id: &str) -> Error {
     Error::HandleState {
         handle: id.to_owned(),
-        state: "lost".to_owned(),
-        trouble: HandleTrouble::Ended,
+        state: "unknown to this server".to_owned(),
+        trouble: HandleTrouble::UnknownHandle,
+    }
+}
+
+pub(super) fn lost_handle(id: &str, is_opened_by_tool: bool, cause: Option<&Error>) -> Error {
+    Error::HandleState {
+        handle: id.to_owned(),
+        state: cause.map_or_else(
+            || "lost: its connection to PostgreSQL ended".to_owned(),
+            |cause| {
+                format!("lost: its connection to PostgreSQL ended during this statement ({cause})")
+            },
+        ),
+        trouble: if is_opened_by_tool {
+            HandleTrouble::ChangeLost
+        } else {
+            HandleTrouble::Ended
+        },
     }
 }
 
@@ -342,6 +370,16 @@ impl Engine {
         self.hold(shared_lane, guard)
     }
 
+    pub(super) async fn wait_in_call(&self, shared_lane: SharedLane) -> Result<HeldLane<'_>> {
+        let mut locking = std::pin::pin!(Arc::clone(&shared_lane).lock_owned());
+        loop {
+            if let Ok(guard) = tokio::time::timeout(BUSY_AFTER, &mut locking).await {
+                return Ok(self.hold(shared_lane, guard));
+            }
+            self.refuse_if_cancelled()?;
+        }
+    }
+
     pub(super) fn try_hold(&self, shared_lane: &SharedLane) -> Option<HeldLane<'_>> {
         let guard = Arc::clone(shared_lane).try_lock_owned().ok()?;
         Some(self.hold(Arc::clone(shared_lane), guard))
@@ -422,7 +460,7 @@ impl Engine {
         {
             return Err(still_open(
                 open,
-                "pass it as `transaction`, or commit or roll it back first",
+                "commit or roll it back first, or pass it as `transaction` where the tool takes one",
             ));
         }
         if let Some(held) = self.lock_lane_for(owner, Some(sql)).await? {
@@ -465,7 +503,9 @@ impl Engine {
                     }
                 }
             }
-            if let Some(held) = self.a_free_lock_lane(&mut search.is_any_busy) {
+            if let Some(held) =
+                self.a_free_lock_lane(purpose == Purpose::Read, &mut search.is_any_busy)
+            {
                 return Ok(held);
             }
             let is_worth_waiting = search.is_any_busy
@@ -583,6 +623,19 @@ impl Engine {
         let Some(mut held) = self.try_hold(&shared_lane) else {
             return true;
         };
+        let holder = self
+            .handle_registry()
+            .holder_of(&shared_lane)
+            .map(|handle| handle.id.clone());
+        if let Some(id) = holder {
+            if let Ok(lane) = held.view()
+                && lane.connection.is_alive().await
+            {
+                return true;
+            }
+            self.lose_handle(&id);
+            self.lose_locks(&mut held);
+        }
         match self.make_ready(&mut held, true, Purpose::Read).await {
             Ok(_) => true,
             Err(error) => {
@@ -642,7 +695,7 @@ impl Engine {
             let Some(mut held) = self.try_hold(&shared_lane) else {
                 continue;
             };
-            let is_lost = held.is_lost();
+            let is_lost = held.is_lost() || !self.is_lane_of(&id, &held);
             let now = Instant::now();
             let (reason, owner) = {
                 let mut handle_registry = self.handle_registry();
@@ -695,17 +748,32 @@ impl Engine {
         if let Some(reason) = reason {
             self.note_ended(id, &open.handle.principal, state, reason);
         }
-        self.note_closed(&mut handle_registry.closed, id.to_owned(), state);
+        Self::note_closed(
+            &mut handle_registry.closed,
+            id.to_owned(),
+            ClosedHandle::new(state, reason, None),
+        );
+    }
+
+    fn is_lane_of(&self, id: &str, held: &HeldLane<'_>) -> bool {
+        self.handle_registry()
+            .open
+            .get(id)
+            .is_none_or(|open| open.lane_serial == held.serial())
     }
 
     pub(super) async fn handle_lane(&self, id: &str, principal: &str) -> Result<HeldLane<'_>> {
         self.settle_handles().await;
         let shared_lane = Arc::clone(&self.handle_registry().open_for(id, principal)?.shared_lane);
-        let held = self.wait_for(shared_lane).await;
-        self.handle_registry().open_for(id, principal)?;
-        if held.is_lost() {
+        let held = self.wait_in_call(shared_lane).await?;
+        let is_opened_by_tool = self
+            .handle_registry()
+            .open_for(id, principal)?
+            .handle
+            .is_opened_by_tool;
+        if held.is_lost() || !self.is_lane_of(id, &held) {
             self.lose_handle(id);
-            return Err(lost_handle(id));
+            return Err(lost_handle(id, is_opened_by_tool, None));
         }
         Ok(held)
     }
@@ -754,7 +822,7 @@ impl Engine {
             return Some(still_open(
                 open,
                 if is_opened_by_tool {
-                    "pass it as `transaction`, or commit or roll it back first"
+                    "commit or roll it back first, or pass it as `transaction` where the tool takes one"
                 } else {
                     "commit or roll it back before opening another"
                 },

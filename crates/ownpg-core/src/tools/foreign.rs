@@ -1041,6 +1041,87 @@ fn read_call(call: &Call, table: &str) -> Option<TypedCall> {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FarTrouble {
+    NoServer,
+    NoLogin,
+    LoginRefused,
+    NotReached,
+}
+
+impl FarTrouble {
+    fn of(state: &str, message: &str) -> Option<Self> {
+        let lower = message.to_ascii_lowercase();
+        let is_about_the_login = ["password", "authentication", "pg_hba", "role "]
+            .iter()
+            .any(|word| lower.contains(word));
+        match state {
+            "42704" if lower.starts_with("user mapping ") => Some(Self::NoLogin),
+            "42704" if lower.starts_with("server ") => Some(Self::NoServer),
+            "2F003" | "28P01" | "28000" => Some(Self::LoginRefused),
+            state if !state.starts_with("08") => None,
+            _ if is_about_the_login => Some(Self::LoginRefused),
+            _ => Some(Self::NotReached),
+        }
+    }
+
+    const fn note(self) -> &'static str {
+        match self {
+            Self::NoServer => {
+                "The database has no foreign server of that name. pg_foreign_server list shows the servers, and create makes one."
+            }
+            Self::NoLogin => {
+                "This role has no login for the foreign server. Make one with pg_user_mapping create, with the user and the password of the other server, then send the call again."
+            }
+            Self::LoginRefused => {
+                "The other server was reached and refused the login. Set the right user and password with pg_user_mapping alter, then send the call again."
+            }
+            Self::NotReached => {
+                "The other server did not answer. Compare host, port, and dbname in pg_foreign_server list, correct them with alter, then send the call again; the address counts from the PostgreSQL host, not from OwnPG."
+            }
+        }
+    }
+}
+
+fn with_far_trouble(call: &Call, failure: ToolFailure, server: &str) -> ToolFailure {
+    let trouble = match failure.error() {
+        Error::SqlFailed {
+            sqlstate: Some(state),
+            message,
+        } => FarTrouble::of(state, message),
+        _ => None,
+    };
+    let Some(trouble) = trouble else {
+        return failure;
+    };
+    let mapping_call = |arguments: Value, reason: &str| {
+        next_call(call, tool_specs::PG_USER_MAPPING.name, arguments, reason)
+    };
+    let calls = match trouble {
+        FarTrouble::NoServer => vec![server_call(
+            call,
+            json!({"operation": "list"}),
+            "see the foreign servers of this database",
+        )],
+        FarTrouble::NoLogin => vec![mapping_call(
+            json!({"operation": "create", "server": server, "user": "REMOTE_USER"}),
+            "stores the login of this role; put in the user of the other server, and its password as `password`",
+        )],
+        FarTrouble::LoginRefused => vec![mapping_call(
+            json!({"operation": "alter", "server": server, "user": "REMOTE_USER"}),
+            "corrects the login of this role; put in the user of the other server, and its password as `password`",
+        )],
+        FarTrouble::NotReached => vec![server_call(
+            call,
+            json!({"operation": "list", "name": server}),
+            "see the address that PostgreSQL uses",
+        )],
+    };
+    failure
+        .with_note(trouble.note())
+        .with_next_calls(change::as_values(calls))
+}
+
 fn make_table_run(args: &ForeignTableArgs) -> RunOptions<'_> {
     RunOptions {
         tool: tool_specs::PG_FOREIGN_TABLE.name,
@@ -1123,8 +1204,9 @@ async fn import(call: &Call, args: &ForeignTableArgs) -> Outcome {
         option_clause(&args.options)?
     );
     let statements = vec![Statement::new(sql, &["ImportForeignSchemaStmt"])];
-    let (reply, shown) =
-        change::apply(call, make_table_run(args), statements, &required_privilege).await?;
+    let (reply, shown) = change::apply(call, make_table_run(args), statements, &required_privilege)
+        .await
+        .map_err(|failure| with_far_trouble(call, failure, server))?;
     let mut details = JsonObject::new();
     let mut notes = Vec::new();
     let mut imported_tables = Vec::new();
@@ -1231,8 +1313,9 @@ async fn create_table(call: &Call, args: &ForeignTableArgs) -> Outcome {
         option_clause(&args.options)?
     );
     let statements = vec![Statement::new(sql, &["CreateForeignTableStmt"])];
-    let (reply, shown) =
-        change::apply(call, make_table_run(args), statements, &required_privilege).await?;
+    let (reply, shown) = change::apply(call, make_table_run(args), statements, &required_privilege)
+        .await
+        .map_err(|failure| with_far_trouble(call, failure, server))?;
     let mut details = JsonObject::new();
     let mut notes = Vec::new();
     if change::did_run(&reply) {
@@ -1335,6 +1418,62 @@ fn alter_options(
     ))
 }
 
+fn create_fields(row: &JsonObject) -> Value {
+    json!({
+        "operation": "create", "name": quote_identifier(field(row, "name")), "schema": field(row, "schema"),
+        "server": field(row, "server"), "columns": row.get("columns"), "options": options_of(row)
+    })
+}
+
+fn is_as_imported(row: &JsonObject) -> bool {
+    let has_its_name = |options: &JsonObject, option: &str, name: &str, is_needed: bool| {
+        options
+            .get(option)
+            .map_or(!is_needed, |given| given.as_str() == Some(name))
+    };
+    let columns = row.get("columns").and_then(Value::as_array);
+    has_its_name(&options_of(row), "table_name", field(row, "name"), true)
+        && columns
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .all(|column| {
+                has_its_name(
+                    &options_of(column),
+                    "column_name",
+                    field(column, "name"),
+                    false,
+                )
+            })
+}
+
+fn one_import(rows: &[JsonObject]) -> Option<JsonObject> {
+    let place = |row: &JsonObject| {
+        let remote_schema = options_of(row).get("schema_name")?.as_str()?.to_owned();
+        Some((
+            field(row, "server").to_owned(),
+            field(row, "schema").to_owned(),
+            remote_schema,
+        ))
+    };
+    let first = place(rows.first()?)?;
+    if !rows
+        .iter()
+        .all(|row| is_as_imported(row) && place(row).as_ref() == Some(&first))
+    {
+        return None;
+    }
+    let (server, schema, remote_schema) = first;
+    let tables: Vec<&str> = rows.iter().map(|row| field(row, "name")).collect();
+    Some(JsonObject::from_iter([
+        ("operation".to_owned(), json!("import")),
+        ("server".to_owned(), json!(server)),
+        ("schema".to_owned(), json!(schema)),
+        ("remote_schema".to_owned(), json!(remote_schema)),
+        ("tables".to_owned(), json!(tables)),
+    ]))
+}
+
 async fn drop_tables(call: &Call, args: &ForeignTableArgs) -> Outcome {
     let given_names: Vec<&String> = if args.tables.is_empty() {
         vec![&args.name]
@@ -1372,19 +1511,25 @@ async fn drop_tables(call: &Call, args: &ForeignTableArgs) -> Outcome {
             ),
             "make the foreign table again",
         ),
-        rows => undo_with(
-            table_call(
-                call,
-                json!({
-                    "operation": "import", "server": rows.first().map(|row| field(row, "server")),
-                    "remote_schema": rows.first().and_then(|row| options_of(row).get("schema_name").cloned()).unwrap_or_else(|| json!("public")),
-                    "tables": rows.iter().map(|row| field(row, "name")).collect::<Vec<_>>()
-                }),
-                "brings the tables in again; the other server kept its rows",
+        rows => match one_import(rows) {
+            Some(again) => undo_with(
+                table_call(
+                    call,
+                    Value::Object(again),
+                    "brings the tables in again; the other server kept its rows",
+                ),
+                "import the tables again",
             ),
-            "import the tables again",
-        ),
+            None => no_undo(
+                "one import cannot bring these tables back, because they come from more than one place or were changed here; make each one again with pg_foreign_table create, from `dropped` in the details",
+            ),
+        },
     };
+    let mut details = JsonObject::new();
+    if old_tables.len() > 1 {
+        let dropped: Vec<Value> = old_tables.iter().map(create_fields).collect();
+        details.insert("dropped".to_owned(), json!(dropped));
+    }
     let name_conditions: Vec<String> = names
         .iter()
         .map(|name| {
@@ -1416,7 +1561,7 @@ async fn drop_tables(call: &Call, args: &ForeignTableArgs) -> Outcome {
             "see the foreign tables that are left",
         )],
         notes: Vec::new(),
-        details: JsonObject::new(),
+        details,
     };
     let statements = vec![Statement::new(
         format!(
@@ -1640,6 +1785,80 @@ mod tests {
             option_changes(&old_options, &Options::new(), &[]).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_failed_import_names_the_login_or_the_address() {
+        for (state, message, found) in [
+            (
+                "42704",
+                "user mapping not found for user \"app\", server \"far\"",
+                Some(FarTrouble::NoLogin),
+            ),
+            (
+                "42704",
+                "server \"far\" does not exist",
+                Some(FarTrouble::NoServer),
+            ),
+            (
+                "08001",
+                "could not connect to server \"far\": password authentication failed for user \"x\"",
+                Some(FarTrouble::LoginRefused),
+            ),
+            (
+                "08001",
+                "could not connect to server \"far\": Connection refused",
+                Some(FarTrouble::NotReached),
+            ),
+            (
+                "2F003",
+                "password is required",
+                Some(FarTrouble::LoginRefused),
+            ),
+            ("42P07", "relation \"t\" already exists", None),
+        ] {
+            assert_eq!(FarTrouble::of(state, message), found, "{message}");
+            if let Some(trouble) = found {
+                assert!(trouble.note().contains("pg_"), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn several_dropped_tables_come_back_only_when_one_import_brings_exactly_them() {
+        let table = |name: &str, server: &str, remote_schema: &str, remote_name: &str| {
+            json!({
+                "name": name, "schema": "app", "server": server,
+                "options": {"schema_name": remote_schema, "table_name": remote_name},
+                "columns": [{"name": "id", "data_type": "int", "options": {"column_name": "id"}}]
+            })
+            .as_object()
+            .cloned()
+            .unwrap()
+        };
+        let both = [
+            table("a", "far", "shop", "a"),
+            table("b", "far", "shop", "b"),
+        ];
+        let again = one_import(&both).unwrap();
+        assert_eq!(again["remote_schema"], "shop");
+        assert_eq!(again["tables"], json!(["a", "b"]));
+        for odd in [
+            table("b", "other", "shop", "b"),
+            table("b", "far", "sales", "b"),
+            table("b", "far", "shop", "renamed"),
+        ] {
+            assert!(one_import(&[both[0].clone(), odd]).is_none());
+        }
+        let mut by_hand = both[1].clone();
+        by_hand.insert("options".to_owned(), json!({}));
+        assert!(one_import(&[both[0].clone(), by_hand]).is_none());
+        let mut other_column = both[1].clone();
+        other_column.insert(
+            "columns".to_owned(),
+            json!([{"name": "number", "data_type": "int", "options": {"column_name": "id"}}]),
+        );
+        assert!(one_import(&[both[0].clone(), other_column]).is_none());
     }
 
     #[test]

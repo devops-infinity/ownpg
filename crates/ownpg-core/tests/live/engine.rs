@@ -1012,3 +1012,179 @@ async fn open_handles_leave_one_pooled_connection_free_for_other_calls() {
     let read = engine.run_read("SELECT 1", caps).await.unwrap();
     assert_eq!(read.row_count, 1);
 }
+
+const SMALL: Caps = Caps {
+    row_cap: 10,
+    byte_cap: 100_000,
+    cell_cap: ownpg_core::shape::CELL_CAP_BYTES,
+};
+
+fn only_cell(rows: &ownpg_core::shape::ResultSet) -> Option<String> {
+    rows.rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|cell| cell.as_ref().map(Cell::text))
+}
+
+#[tokio::test]
+async fn a_commit_never_reports_success_for_a_transaction_whose_connection_was_replaced() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let engine = engine_with_rows(&scratch, 3).await;
+    let handle = engine.begin_transaction("tester").await.unwrap();
+    engine
+        .run_write(
+            "INSERT INTO app.big VALUES (10, 'ten')",
+            SMALL,
+            "tester",
+            Some(&handle.id),
+            false,
+        )
+        .await
+        .unwrap();
+    let killer = scratch.client().await;
+    killer
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND datname = $2 AND pid <> pg_backend_pid()",
+            &[&configured_application_name(&engine), &scratch.database],
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        engine.readiness().await,
+        ownpg_core::engine::Readiness::Ready
+    );
+    let refused = engine.commit(&handle.id, "tester").await.unwrap_err();
+    assert_eq!(refused.id(), ErrorId::HandleState, "{refused}");
+    assert!(
+        refused.remedy().contains("send the statements again"),
+        "{}",
+        refused.remedy()
+    );
+    let seen = engine
+        .run_read("SELECT count(*) FROM big", SMALL)
+        .await
+        .unwrap();
+    assert_eq!(only_cell(&seen).as_deref(), Some("3"));
+}
+
+#[tokio::test]
+async fn the_sweeper_leaves_the_settings_and_locks_of_an_open_transaction_alone() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let engine = engine_with_rows(&scratch, 1).await;
+    let handle = engine.begin_transaction("tester").await.unwrap();
+    for sql in [
+        "SELECT set_config('app.tenant', '7', true)",
+        "SELECT pg_advisory_lock(42)",
+    ] {
+        engine
+            .run_write(sql, SMALL, "tester", Some(&handle.id), false)
+            .await
+            .unwrap();
+    }
+    engine.sweep().await.unwrap();
+    let tenant = engine
+        .run_write(
+            "SELECT current_setting('app.tenant', true)",
+            SMALL,
+            "tester",
+            Some(&handle.id),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(only_cell(&tenant).as_deref(), Some("7"));
+    let watcher = scratch.client().await;
+    let is_free: bool = watcher
+        .query_one("SELECT pg_try_advisory_lock(42)", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!is_free, "the lock of the open transaction was released");
+    engine.rollback(&handle.id, "tester").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_second_commit_says_that_the_work_is_saved() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let engine = engine_with_rows(&scratch, 1).await;
+    let handle = engine.begin_transaction("tester").await.unwrap();
+    engine.commit(&handle.id, "tester").await.unwrap();
+    let again = engine.commit(&handle.id, "tester").await.unwrap_err();
+    assert!(again.to_string().contains("committed"), "{again}");
+    assert!(again.remedy().contains("saved"), "{}", again.remedy());
+    let status = engine
+        .transaction_status(&handle.id, "tester")
+        .await
+        .unwrap();
+    assert!(status.advice.unwrap().contains("send none of them again"));
+    let stranger = engine
+        .commit("0123456789abcdef", "tester")
+        .await
+        .unwrap_err();
+    assert!(
+        stranger.remedy().contains("Read the rows"),
+        "{}",
+        stranger.remedy()
+    );
+}
+
+#[tokio::test]
+async fn a_read_in_a_transaction_sees_its_changes_and_changes_nothing() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let engine = engine_with_rows(&scratch, 2).await;
+    let handle = engine.begin_transaction("tester").await.unwrap();
+    engine
+        .run_write(
+            "INSERT INTO app.big VALUES (10, 'ten')",
+            SMALL,
+            "tester",
+            Some(&handle.id),
+            false,
+        )
+        .await
+        .unwrap();
+    let count = "SELECT count(*) FROM big";
+    let inside = engine
+        .read_in_handle(&handle.id, "tester", count, SMALL)
+        .await
+        .unwrap();
+    assert_eq!(only_cell(&inside).as_deref(), Some("3"));
+    let outside = engine.run_read(count, SMALL).await.unwrap();
+    assert_eq!(only_cell(&outside).as_deref(), Some("2"));
+    let refused = engine
+        .read_in_handle(&handle.id, "tester", "DELETE FROM big", SMALL)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("read-only"), "{refused}");
+    engine.commit(&handle.id, "tester").await.unwrap();
+    let after = engine.run_read(count, SMALL).await.unwrap();
+    assert_eq!(only_cell(&after).as_deref(), Some("3"));
+}
+
+#[tokio::test]
+async fn each_page_of_a_read_says_which_row_it_starts_from() {
+    let Some(scratch) = support::scratch().await else {
+        return;
+    };
+    let engine = engine_with_rows(&scratch, 25).await;
+    let first = engine
+        .run_read_paged("SELECT id FROM big ORDER BY id", true, SMALL, "tester")
+        .await
+        .unwrap();
+    assert_eq!(first.first_row, Some(1));
+    let cursor = first.cursor.clone().unwrap();
+    let second = engine.fetch(&cursor, SMALL, "tester").await.unwrap();
+    assert_eq!(second.first_row, Some(11));
+    let last = engine.fetch(&cursor, SMALL, "tester").await.unwrap();
+    assert_eq!(last.first_row, Some(21));
+    assert_eq!(last.row_count, 5);
+}

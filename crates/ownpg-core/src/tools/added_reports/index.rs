@@ -83,38 +83,144 @@ fn drop_index_call(call: &Call, name: &QualifiedName) -> Option<TypedCall> {
     )
 }
 
-pub(crate) async fn invalid_indexes(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InvalidIndex {
+    name: QualifiedName,
+    is_leftover: bool,
+}
+
+#[cfg(test)]
+pub(super) const fn invalid_index(name: QualifiedName, is_leftover: bool) -> InvalidIndex {
+    InvalidIndex { name, is_leftover }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IndexPlace<'a> {
+    BesideIndex(&'a QualifiedName),
+    Table(&'a QualifiedName),
+    Schema(&'a str),
+}
+
+pub(super) fn invalid_indexes_in(place: IndexPlace<'_>) -> (String, String) {
+    let (schema, filter) = match place {
+        IndexPlace::Schema(schema) => (schema, String::new()),
+        IndexPlace::Table(table) => (
+            table.schema.as_str(),
+            format!(" AND invalid.table_name = {}", quote_literal(&table.name)),
+        ),
+        IndexPlace::BesideIndex(name) => (
+            name.schema.as_str(),
+            format!(
+                " AND invalid.table_name = (SELECT t.relname::text FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class t ON t.oid = o.indrelid WHERE o.indexrelid = {})",
+                relation_oid_sql(name)
+            ),
+        ),
+    };
+    let sql = format!(
+        "SELECT invalid.index_name, invalid.is_leftover FROM ({}) AS invalid \
+         WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace \
+             WHERE s.nspname = {} AND k.relname = invalid.index_name AND k.relkind = 'i'){filter} ORDER BY 1",
+        crate::tools::monitoring::invalid_indexes_sql(schema),
+        quote_literal(schema)
+    );
+    (schema.to_owned(), sql)
+}
+
+pub(crate) async fn invalid_indexes(call: &Call, place: IndexPlace<'_>) -> Vec<InvalidIndex> {
+    let (schema, sql) = invalid_indexes_in(place);
+    let rows = crate::engine::outside_the_call(call.engine().catalog_rows(&sql, &[])).await;
+    rows.inspect_err(|error| tracing::warn!(%error, "the invalid indexes could not be read"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| {
+            Some(InvalidIndex {
+                name: QualifiedName {
+                    schema: schema.clone(),
+                    name: crate::tools::catalog::read_column(row, 0).ok()?,
+                },
+                is_leftover: crate::tools::catalog::read_column(row, 1).ok()?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn invalid_indexes_before(
     call: &Call,
     name: Option<&QualifiedName>,
     table: Option<&QualifiedName>,
     args: &IndexArgs,
-) -> Vec<QualifiedName> {
-    if args.dry_run || !args.transaction.trim().is_empty() {
+) -> Vec<InvalidIndex> {
+    if args.dry_run || !args.concurrently || !args.transaction.trim().is_empty() {
         return Vec::new();
     }
-    let index_filter = match (table, name) {
-        (Some(table), _) => format!("i.indrelid = {}", relation_oid_sql(table)),
-        (None, Some(name)) => format!(
-            "i.indrelid = (SELECT o.indrelid FROM pg_catalog.pg_index o WHERE o.indexrelid = {})",
-            relation_oid_sql(name)
-        ),
-        (None, None) => return Vec::new(),
-    };
-    let sql = format!(
-        "SELECT n.nspname::text, c.relname::text FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT i.indisvalid AND c.relkind = 'i' AND {index_filter} \
-         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p WHERE p.index_relid = i.indexrelid AND p.pid <> pg_catalog.pg_backend_pid()) ORDER BY 1, 2"
-    );
-    let rows = crate::engine::outside_the_call(call.engine().catalog_rows(&sql, &[])).await;
-    rows.unwrap_or_default()
-        .iter()
-        .filter_map(|row| {
-            Some(QualifiedName {
-                schema: crate::tools::catalog::read_column(row, 0).ok()?,
-                name: crate::tools::catalog::read_column(row, 1).ok()?,
-            })
+    match (table, name) {
+        (Some(table), _) => invalid_indexes(call, IndexPlace::Table(table)).await,
+        (None, Some(name)) => invalid_indexes(call, IndexPlace::BesideIndex(name)).await,
+        (None, None) => Vec::new(),
+    }
+}
+
+pub(super) fn left_by_this_call(
+    found: Vec<InvalidIndex>,
+    known_indexes: &[InvalidIndex],
+    name: Option<&QualifiedName>,
+) -> Vec<InvalidIndex> {
+    found
+        .into_iter()
+        .filter(|found| {
+            name.is_some_and(|name| name.name == found.name.name)
+                || !known_indexes.iter().any(|known| known.name == found.name)
         })
         .collect()
+}
+
+pub(super) fn left_notes(left: &[InvalidIndex]) -> Vec<String> {
+    let names = |is_leftover: bool| {
+        left.iter()
+            .filter(|found| found.is_leftover == is_leftover)
+            .map(|found| quoted_name(&found.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut notes = Vec::new();
+    let copies = names(true);
+    if !copies.is_empty() {
+        notes.push(format!(
+            "The rebuild stopped and left the unfinished copies {copies} behind. The indexes they were made from still work. No query uses a copy, and every write still fills it: drop each one, because a rebuild of it makes one more copy."
+        ));
+    }
+    let unfinished = names(false);
+    if !unfinished.is_empty() {
+        notes.push(format!(
+            "The build stopped and left the invalid index(es) {unfinished} behind. No query uses them, and every write still fills them: build them again with more `timeout_seconds`, or drop them."
+        ));
+    }
+    notes
+}
+
+fn ways_on(call: &Call, found: &InvalidIndex) -> [Option<TypedCall>; 2] {
+    [
+        rebuild_index_call(call, &found.name).filter(|_| !found.is_leftover),
+        drop_index_call(call, &found.name),
+    ]
+}
+
+pub(crate) async fn with_left_indexes(
+    call: &Call,
+    failure: ToolFailure,
+    place: IndexPlace<'_>,
+    name: Option<&QualifiedName>,
+    known_indexes: &[InvalidIndex],
+) -> ToolFailure {
+    let left = left_by_this_call(invalid_indexes(call, place).await, known_indexes, name);
+    if left.is_empty() {
+        return failure;
+    }
+    let calls = super::super::change::as_values(left.iter().flat_map(|found| ways_on(call, found)));
+    left_notes(&left)
+        .into_iter()
+        .fold(failure.with_changes_left(), ToolFailure::with_note)
+        .with_next_calls(calls)
 }
 
 pub(crate) async fn with_invalid_index_calls(
@@ -123,45 +229,58 @@ pub(crate) async fn with_invalid_index_calls(
     name: Option<&QualifiedName>,
     table: Option<&QualifiedName>,
     args: &IndexArgs,
-    known_indexes: &[QualifiedName],
+    known_indexes: &[InvalidIndex],
 ) -> ToolFailure {
-    if !args.concurrently || args.operation == IndexOperation::Rename {
+    let is_plain = !args.concurrently || !args.transaction.trim().is_empty() || args.dry_run;
+    if is_plain || args.operation == IndexOperation::Rename {
         return failure;
     }
-    let left_invalid: Vec<QualifiedName> = invalid_indexes(call, name, table, args)
+    let place = match (table, name) {
+        (Some(table), _) => IndexPlace::Table(table),
+        (None, Some(name)) => IndexPlace::BesideIndex(name),
+        (None, None) => return failure,
+    };
+    with_left_indexes(call, failure, place, name, known_indexes).await
+}
+
+async fn with_the_state_of_a_known_index(
+    call: &Call,
+    name: &QualifiedName,
+    args: &IndexArgs,
+    added_report: AddedReport,
+) -> AddedReport {
+    let sql = format!(
+        "SELECT i.indisvalid::text FROM pg_catalog.pg_index i WHERE i.indexrelid = {}",
+        relation_oid_sql(name)
+    );
+    let is_valid = fetch_text(call, &sql, &args.transaction).await;
+    if !matches!(is_valid, Ok(Some(ref state)) if state == "false") {
+        return added_report;
+    }
+    let found = invalid_indexes(call, IndexPlace::BesideIndex(name))
         .await
         .into_iter()
-        .filter(|found| {
-            name.is_some_and(|name| name.name == found.name)
-                || !known_indexes
-                    .iter()
-                    .any(|known_indexes| known_indexes.name == found.name)
-        })
-        .collect();
-    if left_invalid.is_empty() {
-        return failure;
+        .find(|found| found.name == *name);
+    let shown = &name.name;
+    match found {
+        None => added_report.note(format!(
+            "`{shown}` is not valid yet, because another session builds it now; wait until that ends, and pg_activity shows it"
+        )),
+        Some(found) => {
+            let [rebuild, drop] = ways_on(call, &found);
+            added_report
+                .note(format!(
+                    "`{shown}` is invalid, left by a build that stopped, so no query uses it; {}",
+                    if found.is_leftover {
+                        "drop it, because it is the copy of a rebuild"
+                    } else {
+                        "build it again"
+                    }
+                ))
+                .next(rebuild)
+                .next(drop)
+        }
     }
-    let is_of_a_reindex = |found: &QualifiedName| {
-        args.operation == IndexOperation::Reindex && name.is_none_or(|name| name.name != found.name)
-    };
-    let calls = left_invalid
-        .iter()
-        .flat_map(|found| {
-            [
-                rebuild_index_call(call, found).filter(|_| !is_of_a_reindex(found)),
-                drop_index_call(call, found),
-            ]
-        })
-        .flatten()
-        .filter_map(|typed| serde_json::to_value(typed).ok())
-        .collect();
-    failure
-        .with_changes_left()
-        .with_note(format!(
-            "The build stopped and left the invalid index(es) {} behind. No query uses them, and every write still fills them: build them again with more `timeout_seconds`, or drop them.",
-            left_invalid.iter().map(quoted_name).collect::<Vec<_>>().join(", ")
-        ))
-        .with_next_calls(calls)
 }
 
 pub(crate) async fn index(
@@ -194,15 +313,7 @@ pub(crate) async fn index(
         (IndexOperation::Create, Some(name)) if !before.is_empty() => {
             let added_report =
                 unchanged_report(&format!("the index `{shown}` was there already"), valid(name));
-            if invalid_indexes(call, Some(name), None, args).await.is_empty() {
-                added_report
-            } else {
-                added_report.note(format!(
-                    "`{shown}` is invalid, left by a build that stopped, so no query uses it; build it again"
-                ))
-                .next(rebuild_index_call(call, name))
-                .next(drop_index_call(call, name))
-            }
+            with_the_state_of_a_known_index(call, name, args, added_report).await
         }
         (IndexOperation::Create, Some(name)) => AddedReport::new(
             format!("built the index `{shown}`"),
@@ -308,6 +419,18 @@ pub(super) fn view_recreate_fields(
     })
 }
 
+pub(crate) const NOT_FILLED: &str =
+    "holds no rows, and every query on it fails until the next refresh with data";
+
+pub(crate) fn fill_call(call: &Call, name: &QualifiedName, transaction: &str) -> Option<TypedCall> {
+    call_with(
+        call,
+        VIEW,
+        json!({"operation": "refresh", "name": quoted_name(name), "materialized": true, "transaction": transaction.trim()}),
+        "fills it with the rows its query gives now",
+    )
+}
+
 pub(crate) fn view(
     call: &Call,
     name: &QualifiedName,
@@ -330,30 +453,48 @@ pub(crate) fn view(
             format!("replaced the {word} `{shown}`"),
             relation_probe(name, true),
             undo_with(
-                tool_call(view_recreate_fields(name, before, true), "puts the old query back"),
+                tool_call(
+                    view_recreate_fields(name, before, true),
+                    "puts the old query back",
+                ),
                 "put the old query back; when the new view has more columns, drop it first",
             ),
         )
         .next(describe_call(call, name)),
-        ViewOperation::Create => AddedReport::new(
-            format!("made the {word} `{shown}`"),
-            relation_probe(name, true),
-            drop_undo(
-                call,
-                VIEW,
-                json!({"operation": "drop", "name": quoted_name(name), "materialized": args.materialized}),
-                word,
-            ),
-        )
-        .next(describe_call(call, name)),
-        ViewOperation::Drop if before.is_empty() => {
-            unchanged_report(&format!("there was no {word} `{shown}`"), relation_probe(name, false))
+        ViewOperation::Create => {
+            let made = AddedReport::new(
+                format!("made the {word} `{shown}`"),
+                relation_probe(name, true),
+                drop_undo(
+                    call,
+                    VIEW,
+                    json!({"operation": "drop", "name": quoted_name(name), "materialized": args.materialized}),
+                    word,
+                ),
+            );
+            let made = if args.materialized && !args.with_data {
+                made.note(format!("`{shown}` {NOT_FILLED}")).next(fill_call(
+                    call,
+                    name,
+                    &args.transaction,
+                ))
+            } else {
+                made
+            };
+            made.next(describe_call(call, name))
         }
+        ViewOperation::Drop if before.is_empty() => unchanged_report(
+            &format!("there was no {word} `{shown}`"),
+            relation_probe(name, false),
+        ),
         ViewOperation::Drop => AddedReport::new(
             format!("dropped the {word} `{shown}`"),
             relation_probe(name, false),
             undo_with(
-                tool_call(view_recreate_fields(name, before, false), "makes the same view again"),
+                tool_call(
+                    view_recreate_fields(name, before, false),
+                    "makes the same view again",
+                ),
                 format!(
                     "make it again; its grants, comments, and indexes do not come back{}",
                     if args.cascade { GONE_WITH_CASCADE } else { "" }
@@ -372,11 +513,31 @@ pub(crate) fn view(
                 relation_probe(&new, true),
             )
         }
+        ViewOperation::Refresh if !args.with_data => AddedReport::new(
+            format!("emptied the {word} `{shown}`, because `with_data` was false"),
+            probe(
+                format!(
+                    "SELECT c.relispopulated::text FROM pg_catalog.pg_class c WHERE c.oid = {}",
+                    relation_oid_sql(name)
+                ),
+                Some("false"),
+                "pg_class shows that it holds no rows",
+            ),
+            undo_with(
+                fill_call(call, name, &args.transaction),
+                "fill it again; it gets the rows its query gives now, not the old ones",
+            ),
+        )
+        .note(format!("`{shown}` {NOT_FILLED}"))
+        .next(fill_call(call, name, &args.transaction)),
         ViewOperation::Refresh => AddedReport::new(
             format!("filled the {word} `{shown}` with the rows of now"),
             probe(
-                format!("SELECT c.relispopulated::text FROM pg_catalog.pg_class c WHERE c.oid = {}", relation_oid_sql(name)),
-                Some(if args.with_data { "true" } else { "false" }),
+                format!(
+                    "SELECT c.relispopulated::text FROM pg_catalog.pg_class c WHERE c.oid = {}",
+                    relation_oid_sql(name)
+                ),
+                Some("true"),
                 "pg_class shows the state of its rows",
             ),
             no_undo("the rows of the last refresh are gone; the view shows what its query gives"),

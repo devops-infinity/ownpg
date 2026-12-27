@@ -6,6 +6,96 @@ The format follows [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/
 
 ## [Unreleased]
 
+Check two things first. A `commit` could answer that it saved every change after the connection behind the transaction was lost and replaced, and then nothing was saved. And `pg_upgrade` with `transfer` could take a copy that was cut off for a finished one. When you moved a server with `transfer` and a run was interrupted, compare the tables and indexes of each database before you delete the old server.
+
+### Security
+
+- **Breaking:** without authentication, the REST routes and `/metrics` accept only a local `Host` and `Origin`, as `/mcp` does. A web page that points its own name at this machine, or a proxy without a sign-in, could reach the database through them. A public name needs `--auth bearer` or `--auth oauth`.
+- The HTTP server speaks HTTP/1 only. Idle HTTP/2 connections could use up every connection without a token.
+- A connection string given as `--database`, `--host`, or `--user` is refused, and its password is no longer printed. The same holds for a password in a mistyped command line, in the Patroni address, in the address of the metrics collector, and in a panic report.
+- A request body has a deadline as a whole, not only between two parts of it.
+- With a token required, `/healthz/ready` no longer names the codes of open problems.
+- **Breaking:** a remote server that offers no TLS no longer gets the password in clear text while `sslmode` is `prefer`, the default, or `allow`. Somebody on the way could take TLS away and ask for it. The PostgreSQL programs that OwnPG starts follow the same rule. SCRAM works as before, and `sslmode=disable` still sends what the server asks for.
+- An OAuth token whose header marks a parameter as critical is refused.
+- `zvariant`, `zvariant_derive`, and `zbus_names`, which nobody maintains any more, are gone from the dependencies. OwnPG uses the keychain stores directly, and stored passwords stay where they are.
+- The release workflow takes the signing keys from the protected environment `release`, and attests on GitHub which files it published.
+- Failed sign-ins over IPv6 are counted per /64 network, and a trusted proxy is recognized on an address that serves IPv4 and IPv6.
+- `ssh-agent` and `ssh-add` are taken from absolute folders of `PATH` only and get no variable of OwnPG.
+
+### Changed
+
+- **Breaking:** the message and the remedy of `handle.state` say what happened to the work of a transaction that ended: saved, rolled back, or unknown. `pg_transaction` with `status` has the new state `outcome_unknown` and the field `advice`.
+- **Breaking:** a spent call budget is `policy.budget_spent` with the seconds to wait, a missing approval is `approval.required` with the request to send, and a "no" of the person at the client is `confirmation.declined`. The first two were `policy.refused` and the last one `statement.refused`. Over REST, a spent budget answers 429 with `Retry-After`.
+- **Breaking:** the undo call that `pg_migration_apply` returns names its version, and `pg_migration_undo` refuses it when another version was applied since.
+- **Breaking:** a migration outside a transaction that was cut off or stopped halfway is `unfinished`. `pg_migration_apply` and `pg_migration_undo` refuse it until `unfinished` says `run_again`, `mark_applied`, or `mark_undone`. The table `ownpg_migrations` gets the columns `state` and `started_at` by itself.
+- **Breaking:** undoing several migrations in one call while approvals are required returns `argument.invalid`.
+- **Breaking:** `pg_dump` refuses `compress` with plain SQL, because no tool could bring that file back. `pg_basebackup` refuses `wal_method: none` on a server that does not archive its WAL. `pg_restore` without `new_database` refuses an archive that holds nothing of the schema of the call.
+- **Breaking:** `pg_backup_policy_set` refuses `schedule_hours: 0` and a schema that the database does not have. `alerts.json` with an unknown key or without `rules` counts as damaged.
+- **Breaking:** `pg_health` has the status `unknown`, `pg_triage` answers `unknown` when nothing is wrong and a check could not run, and `pg_capacity` returns null for what the role may not see. They answered `ok` and zero.
+- **Breaking:** a bearer caller sees in the tool list only the tools its token allows. A tool or a plan that this server does not load answers `tool.not_loaded` or `prompt.not_loaded`, with the cause and who can change it. `pg_guide` gives the guide of a tool only to a caller that may use that tool.
+- **Breaking:** `pg_role alter` asks for `confirm: true` when the change would lock OwnPG out of the role it signs in with. `pg_pool_status` answers `config.invalid` when the settings do not lead to PgBouncer.
+- **Breaking:** a port that is taken is `config.invalid` for `bind`, with exit code 2.
+- **Breaking:** a service name without a section in the service file stops the start. A `hostaddr` no longer counts when the host comes from a source that ranks higher. A relative path in a profile counts from the folder of the profile file. A profile, service, or password file that cannot be reached is an error and no longer counts as absent.
+- **Breaking:** `ownpg audit export` refuses a wrong `--since` or `--until` before it opens a file, and a damaged line in a time range is `audit.tampered`. `ownpg audit verify` answers `config.format` for a log of a newer format.
+- **Breaking:** in `ownpg-core`, `ResultSet` has `first_row`, `HandleStatus` has `advice`, `RunQueryArgs` has `transaction`, `HandleState` and `HandleTrouble` have new values, and `verify_chain` returns a report.
+- `pg_run_query` takes `transaction` and then sees the changes of that open transaction. Each page of a read says which row it starts from.
+- The message of a failed statement carries the hint of PostgreSQL, and the message of a failed connection its cause. The remedy fits the cause: the sign-in, no free connection, a server that is starting, a certificate, or a standby.
+- `pg_backup_run`, `pg_restore_rehearsal`, and `pg_migration_apply` run as MCP tasks.
+- **Breaking:** `pg_masking_rules_set` refuses a list that leaves out a stored rule until `replaces` holds the rules that are stored now. The dry run names each such rule and offers the call.
+- **Breaking:** the JSON of `ownpg update` says `is_update_available` in place of `updateAvailable`.
+- **Breaking:** in `ownpg-core`, `SessionDetails::is_tls_used` is a `bool`, `TlsPlan` holds `mode` in place of `driver_mode`, and `Connector::driver_config` takes only the candidate and needs the `Negotiator` of `Connector::negotiator`.
+- `ownpg health`, `ownpg audit verify`, and `ownpg skill install` take `--format json`.
+- A release archive holds the manual pages in `man` and the shell completions in `completions`, and Homebrew installs them.
+- `pg_approval` with `list` shows how long each request waits, and `pg_health` names waiting requests. A dry run of a migration says which approval the real call needs.
+- `pg_restore_rehearsal` restores without owners and rights, compares the tables by name, and no longer needs `createdb`. `pg_backup_list` and `pg_backup_status` show the last rehearsal.
+- `pg_backup_check` says for a plain SQL dump and a roles dump whether the file was written to its end.
+- `pg_table` takes `timeout_seconds`, and `finish_detach` ends a concurrent detach that stopped halfway.
+- `pg_database list` marks a database that a cut-off drop left invalid, and `pg_tablespace list` shows in `home_of` which databases live in a tablespace.
+- `pg_triage` checks subscriptions and the WAL archive, and `pg_upgrade_check` takes `user`. `pg_upgrade verify` takes `expected_version` and fails on a server of another major version.
+- `ownpg doctor` checks the callers, masking, alert, and token files, and exits 1 when an audit log that cannot be written would stop the server. Its JSON gives a failed check its `code`.
+- `ownpg man` lists each profile key with its meaning, type, default, flag, and variable. `ownpg update` names the upgrade command for the way OwnPG was installed.
+- `RUST_LOG` adds to the default log filter. `CLICOLOR=0` and an unset `TERM` turn color off.
+- `sha256.sum` of a release lists every file of it, and released programs no longer hold folder names of the machine that built them.
+- OwnPG is built with Rust 1.101.0. The minimum to build it stays 1.89, and a musl build needs `make`.
+- The dependencies moved to their newest releases, among them zbus 6.9.0, rpassword 8.0.0, thiserror 2.0.24, and curve25519-dalek 5.1.1.
+
+### Fixed
+
+- A `commit` no longer reports success for a transaction whose connection was replaced.
+- When both call budgets are spent, the answer names the longer wait. It named the wait for the minute, and the same call was then refused for the day.
+- A subscription that is switched off after an error is told to remove the cause, enable, and refresh, in that order. It was told to disable it again and to refresh, which PostgreSQL refuses.
+- An answer 401 says what to do, such as how long to wait until the token counts or which audience it needs, and approving an approved request says who sends which call next.
+- The Linux files named `musl` keep their memory flat. A server under load could grow past 1 GiB, because the C library held on to freed memory. They use jemalloc now, for the SQL parser too.
+- A `commit` that loses its connection no longer reports success when the transaction sent a `NOTIFY` and wrote no row, because the message can be lost.
+- `ownpg doctor`, `pg_doctor`, and the TLS warning know whether the connection is encrypted. With `sslmode=prefer` they could say the wrong one.
+- The empty socket folder of a `pg_upgrade run` that outlived OwnPG is removed.
+- The cleaning between calls no longer resets the settings of an open transaction or releases its advisory locks.
+- `pg_upgrade` with `transfer` copies a database again that was cut off, and names the template, closed, and invalid databases that it leaves out. After a failed `pg_upgrade run`, the answer says step by step how the old server comes back.
+- A stop of OwnPG no longer ends a running `pg_upgrade run`. A cancelled program is asked to end before it is killed, so parallel workers stop too.
+- `pg_restore` names the schemas that stay in the archive, brings back a database that was dropped, and keeps the reason when an archive cannot be read.
+- A database that a prepared transaction holds is named with the calls that end the transaction.
+- `pg_database list` and the plan of `pg_upgrade` no longer fail when another session drops a database at that moment.
+- `pg_tablespace move` moves the objects of every role that the connected role may act for, counts what really moved, and names the owners whose objects stay. A refused drop offers calls that empty the tablespace, also when it is the default of a whole database.
+- The undo of a publication change on a subscription no longer copies the rows again. The undo of a dropped subscription keeps its options, and the undo of a dropped slot keeps its database. A publication with row filters, column lists, or schemas gets the exact statement in place of an undo call that would publish more.
+- `pg_subscription` says what is wrong with a subscription that stands still, and offers `keep_slot` when the publisher does not answer.
+- `pg_reindex` names the unfinished copies that a stopped concurrent run left. `pg_vacuum` and `pg_analyze` name the tables that `skip_locked` left out. Emptying a materialized view is no longer reported as filling it.
+- A failed import of foreign tables names the missing login or the address.
+- Two servers can no longer run the same undo file, or the same file outside a transaction, twice. A migration asks to correct the file only when the file is the cause.
+- A repeated `run_once_key` says that the first call still runs in another server. It said that the outcome was unknown, so a write could be sent twice.
+- A task is no longer stopped one hour after its start. Its result is kept for one hour after its end, and a shutdown over HTTP waits for running tasks.
+- `pg_backup_check` no longer calls a tar base backup, a roles dump, or an archive of a newer `pg_dump` damaged. A backup that cannot run on this machine is told to the operator with the step that ends it.
+- `pg_health`, `pg_triage`, `pg_alerts`, and `pg_activity` no longer answer that all is well when the role may not see the sessions of others, and name the right that is missing.
+- A removed `masking.json` or `callers.json` is told as gone after a restart, and a removed `alerts.json` no longer switches every alert off in silence.
+- An audit log that is emptied while the server writes is told as lost data, `ownpg audit verify` accepts a log that goes on after its checkpoint, and calls that an ended server could not record are counted.
+- A repeated loss or internal error is told each time, and an open problem stays until it is solved.
+- `ownpg audit export --out` never replaces an audit log. The rotation of `--log-file` removes only its own dated files; it could delete other logs in the same folder.
+- `ownpg config init --force` no longer destroys its own backup, and the secret commands keep the comments, the order, and a link of the profile file.
+- A profile with a keychain password works on a machine without a keychain, and a locked keychain no longer blocks a command.
+- Host programs use the same address as OwnPG when `hostaddr` is set.
+- After a key rotation, a valid OAuth token gets 503 with a wait time and no longer 401. An advisory lock that ends with an idle MCP session is told as `lock.lost`.
+- A closed terminal stops the server with its normal cleanup, and a stop signal works while the server still connects. A silent SSH agent no longer blocks the start.
+- A read-only standby, a lost connection, a changed SSH host key, and an unreadable known hosts file each name the way on.
+
 ## [7.0.1] - 2026-12-24
 
 Check your masking rules first when one of them names a table, such as `app.people.email`, or stands in quotes. Until now such a rule masked nothing, while `pg_masking_rules_set` said that it counts, so the real values were shown to every caller. It masks from the start of this version. Call `pg_masking_rules`: it names each rule that fits no column of the database.

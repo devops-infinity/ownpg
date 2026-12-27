@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AuditFailure, ChannelBinding, FILE_CAP_BYTES, KeychainScope, Mode, PROFILE_FORMAT, ResultText,
-    SshTransport, SslMode, SslNegotiation, ToolGroup,
+    SshTransport, SslMode, SslNegotiation, ToolGroup, upkeep,
 };
 use crate::error::{Error, Result};
 
@@ -147,15 +147,51 @@ pub struct SshEntry {
     pub connect_timeout_seconds: Option<u64>,
 }
 
+fn count_from(folder: &Path, path: &mut Option<PathBuf>) {
+    if let Some(path) = path
+        && !path.as_os_str().is_empty()
+        && path.is_relative()
+        && !path.starts_with("~")
+    {
+        *path = folder.join(&*path);
+    }
+}
+
+impl ProfileEntry {
+    pub(super) fn count_paths_from(&mut self, folder: &Path) {
+        if self.sslrootcert.as_deref() != Some(Path::new(PLATFORM_TRUST_STORE)) {
+            count_from(folder, &mut self.sslrootcert);
+        }
+        for path in [
+            &mut self.sslcert,
+            &mut self.sslkey,
+            &mut self.audit_path,
+            &mut self.pg_bindir,
+            &mut self.output_dir,
+        ] {
+            count_from(folder, path);
+        }
+        if let Some(ssh) = &mut self.ssh {
+            count_from(folder, &mut ssh.key_file);
+            count_from(folder, &mut ssh.known_hosts);
+            count_from(folder, &mut ssh.config_file);
+        }
+        if let Some(http) = &mut self.http {
+            count_from(folder, &mut http.tokens_file);
+            count_from(folder, &mut http.state_key_file);
+        }
+    }
+}
+
 impl ProfileFile {
     pub fn load(path: &Path) -> Result<Option<Self>> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let text = read_capped_handle(open_private(path)?, path)?;
-        let parsed: Self = toml::from_str(&text).map_err(|error| Error::ConfigMalformed {
+        Ok(ProfileText::load(path)?.map(|profiles| profiles.file))
+    }
+
+    fn parse(text: &str, path: &Path) -> Result<Self> {
+        let parsed: Self = toml::from_str(text).map_err(|error| Error::ConfigMalformed {
             path: path.to_path_buf(),
-            line: error.span().map(|span| line_of(&text, span.start)),
+            line: error.span().map(|span| line_of(text, span.start)),
             detail: error.message().to_owned(),
         })?;
         let format = parsed.format.unwrap_or(PROFILE_FORMAT);
@@ -166,7 +202,7 @@ impl ProfileFile {
                 supported: PROFILE_FORMAT,
             });
         }
-        Ok(Some(parsed))
+        Ok(parsed)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -189,6 +225,251 @@ impl ProfileFile {
             })
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredSecret {
+    Password,
+    SshPassphrase,
+}
+
+impl StoredSecret {
+    #[must_use]
+    pub const fn setting(self) -> &'static str {
+        match self {
+            Self::Password => "password_keychain",
+            Self::SshPassphrase => "ssh.passphrase_keychain",
+        }
+    }
+
+    #[must_use]
+    pub const fn store_command(self) -> &'static str {
+        match self {
+            Self::Password => "config set-password",
+            Self::SshPassphrase => "config set-ssh-passphrase",
+        }
+    }
+
+    #[must_use]
+    pub const fn remove_command(self) -> &'static str {
+        match self {
+            Self::Password => "config unset-password",
+            Self::SshPassphrase => "config unset-ssh-passphrase",
+        }
+    }
+}
+
+pub struct ProfileText {
+    path: PathBuf,
+    text: String,
+    file: ProfileFile,
+}
+
+impl std::fmt::Debug for ProfileText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileText")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProfileText {
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        if is_absent(path)? {
+            return Ok(None);
+        }
+        let text = read_capped_handle(open_private(path)?, path)?;
+        let file = ProfileFile::parse(&text, path)?;
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            text,
+            file,
+        }))
+    }
+
+    #[must_use]
+    pub const fn file(&self) -> &ProfileFile {
+        &self.file
+    }
+
+    pub fn with_secret(
+        &self,
+        profile: &str,
+        secret: StoredSecret,
+        is_in_keychain: bool,
+    ) -> Result<String> {
+        let wanted = is_in_keychain.then_some(true);
+        let changed = match secret {
+            StoredSecret::Password if is_in_keychain => upkeep::set_keys(
+                &self.text,
+                &["profiles", profile],
+                &[("password_keychain", wanted), ("password", None)],
+            ),
+            StoredSecret::Password => upkeep::set_keys(
+                &self.text,
+                &["profiles", profile],
+                &[("password_keychain", wanted)],
+            ),
+            StoredSecret::SshPassphrase => upkeep::set_keys(
+                &self.text,
+                &["profiles", profile, "ssh"],
+                &[("passphrase_keychain", wanted)],
+            ),
+        };
+        changed.ok_or_else(|| Error::ConfigUnwritable {
+            path: self.path.clone(),
+            source: std::io::Error::other(format!(
+                "`{}` of profile `{profile}` cannot be changed in this file without a change of other lines; {} it by hand",
+                secret.setting(),
+                if is_in_keychain { "set" } else { "remove" }
+            )),
+        })
+    }
+
+    pub fn save(&self, text: &str) -> Result<()> {
+        if text == self.text {
+            return Ok(());
+        }
+        let unwritable = |source: std::io::Error| Error::ConfigUnwritable {
+            path: self.path.clone(),
+            source,
+        };
+        let real = real_file(&self.path).map_err(unwritable)?;
+        let like = fs::metadata(&real).map_err(unwritable)?;
+        upkeep::replace(&real, text, &like, &self.text).map_err(|error| {
+            unwritable(if error.kind() == std::io::ErrorKind::ResourceBusy {
+                std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    "the file was changed while this command worked, so it stays as it is",
+                )
+            } else {
+                error
+            })
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Starter {
+    pub has_replaced: bool,
+    pub backup: Option<PathBuf>,
+}
+
+pub fn write_starter(path: &Path, should_replace: bool) -> Result<Starter> {
+    let is_first = is_absent(path)?;
+    if is_first || !should_replace {
+        create_private(path, PROFILE_TEMPLATE.as_bytes())?;
+        return Ok(Starter {
+            has_replaced: false,
+            backup: None,
+        });
+    }
+    let unwritable = |source: std::io::Error| Error::ConfigUnwritable {
+        path: path.to_path_buf(),
+        source,
+    };
+    let real = real_file(path).map_err(unwritable)?;
+    let previous = fs::read(&real).map_err(|source| Error::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let backup = if previous == PROFILE_TEMPLATE.as_bytes() {
+        None
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let name = upkeep::keep_old_file(&real, &previous, now).ok_or_else(|| {
+            unwritable(std::io::Error::other(
+                "no copy of the old file could be written beside it, so nothing was replaced",
+            ))
+        })?;
+        Some(real.with_file_name(name))
+    };
+    write_private(&real, PROFILE_TEMPLATE.as_bytes())?;
+    Ok(Starter {
+        has_replaced: true,
+        backup,
+    })
+}
+
+#[must_use]
+pub fn copies_with_a_password(path: &Path) -> Vec<PathBuf> {
+    let real = real_file(path).unwrap_or_else(|_| path.to_path_buf());
+    let (Some(folder), Some(name), Some(stem)) = (
+        real.parent(),
+        real.file_name().map(|name| name.to_string_lossy()),
+        real.file_stem().map(|stem| stem.to_string_lossy()),
+    ) else {
+        return Vec::new();
+    };
+    let is_a_copy = |found: &str| {
+        found != name
+            && (found == format!("{name}.bak")
+                || found
+                    .strip_prefix(&*stem)
+                    .and_then(|rest| rest.strip_prefix(".2"))
+                    .is_some_and(|rest| rest.starts_with(|digit: char| digit.is_ascii_digit())))
+    };
+    let mut copies: Vec<PathBuf> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(std::result::Result::ok)
+        .filter(|found| is_a_copy(&found.file_name().to_string_lossy()))
+        .map(|found| found.path())
+        .filter(|copy| {
+            read_capped(copy)
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+                .is_some_and(|table| names_a_password(&table))
+        })
+        .collect();
+    copies.sort();
+    copies
+}
+
+fn names_a_password(table: &toml::Table) -> bool {
+    table
+        .get("profiles")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|profiles| {
+            profiles.values().any(|profile| {
+                profile
+                    .as_table()
+                    .is_some_and(|profile| profile.contains_key("password"))
+            })
+        })
+}
+
+pub fn is_absent(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(source) => Err(Error::ConfigUnreadable {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn real_file(path: &Path) -> std::io::Result<PathBuf> {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink());
+    if !is_link {
+        return Ok(path.to_path_buf());
+    }
+    fs::canonicalize(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "this is a link to a file that is not there; correct the link or remove it",
+            )
+        } else {
+            error
+        }
+    })
+}
+
+pub(crate) const PLATFORM_TRUST_STORE: &str = "system";
 
 pub const PROFILE_TEMPLATE: &str = r#"format = 1
 
@@ -328,7 +609,12 @@ fn write_private_file(path: &Path, bytes: &[u8], should_replace: bool) -> Result
         path: path.to_path_buf(),
         source,
     };
-    let directory = path
+    let target = if should_replace {
+        real_file(path).map_err(unwritable)?
+    } else {
+        path.to_path_buf()
+    };
+    let directory = target
         .parent()
         .ok_or_else(|| unwritable(std::io::Error::other("the path has no parent directory")))?;
     create_private_directory(directory).map_err(unwritable)?;
@@ -343,10 +629,10 @@ fn write_private_file(path: &Path, bytes: &[u8], should_replace: bool) -> Result
     restrict_to_owner(temporary.path()).map_err(unwritable)?;
     if should_replace {
         temporary
-            .persist(path)
+            .persist(&target)
             .map_err(|error| unwritable(error.error))?;
     } else {
-        temporary.persist_noclobber(path).map_err(|error| {
+        temporary.persist_noclobber(&target).map_err(|error| {
             if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                 unwritable(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
@@ -421,7 +707,7 @@ pub fn lock_profiles(path: &Path) -> Result<fs::File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => Err(unwritable(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::ResourceBusy,
             "another ownpg config command is changing the profile file; try again when it finishes",
         ))),
         Err(fs::TryLockError::Error(source)) => Err(unwritable(source)),
@@ -566,6 +852,171 @@ mod tests {
         fs::write(&path, text).unwrap();
         restrict_to_owner(&path).unwrap();
         (directory, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_file_that_is_not_there_counts_as_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("profiles.toml");
+        std::os::unix::fs::symlink(directory.path().join("gone.toml"), &link).unwrap();
+        let error = ProfileFile::load(&link).unwrap_err();
+        assert_eq!(error.id(), ErrorId::ConfigUnreadable);
+        let error = write_starter(&link, true).unwrap_err();
+        assert_eq!(error.id(), ErrorId::ConfigUnwritable);
+        assert!(link.is_symlink());
+        let closed = directory.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let is_open_to_this_user = fs::read_dir(&closed).is_ok();
+        let outcome = ProfileFile::load(&closed.join("profiles.toml"));
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        if !is_open_to_this_user {
+            assert_eq!(outcome.unwrap_err().id(), ErrorId::ConfigUnreadable);
+        }
+    }
+
+    #[test]
+    fn two_forced_starters_keep_the_real_file_and_an_unreadable_one_stops_the_command() {
+        let (directory, path) = temporary_file("profiles.toml", "[profiles.real]\nport = 1\n");
+        let first = write_starter(&path, true).unwrap();
+        assert!(first.has_replaced);
+        let kept = first.backup.unwrap();
+        let second = write_starter(&path, true).unwrap();
+        assert_eq!(second.backup, None);
+        assert_eq!(
+            fs::read_to_string(&kept).unwrap(),
+            "[profiles.real]\nport = 1\n"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), PROFILE_TEMPLATE);
+        fs::write(&path, "[profiles.other]\n").unwrap();
+        let third = write_starter(&path, true).unwrap().backup.unwrap();
+        assert_ne!(third, kept);
+        assert!(write_starter(&path, false).is_err());
+        let folder = directory.path().join("a-folder.toml");
+        fs::create_dir(&folder).unwrap();
+        let error = write_starter(&folder, true).unwrap_err();
+        assert_eq!(error.id(), ErrorId::ConfigUnreadable);
+        assert!(folder.is_dir());
+    }
+
+    const COMMENTED: &str = "# mine\nformat = 1\n\n[profiles.zoo] # first\ndatabase = \"zoo\"\n# the old one\npassword = \"plain\"\n\n[profiles.app]\ndatabase = \"app\"\n\n[profiles.app.ssh]\nhost = \"bastion\" # near\n";
+
+    #[test]
+    fn a_stored_secret_changes_its_own_lines_and_nothing_else() {
+        let (_dir, path) = temporary_file("profiles.toml", COMMENTED);
+        let profiles = ProfileText::load(&path).unwrap().unwrap();
+        let stored = profiles
+            .with_secret("zoo", StoredSecret::Password, true)
+            .unwrap();
+        assert_eq!(
+            stored,
+            COMMENTED.replace("password = \"plain\"", "password_keychain = true")
+        );
+        profiles.save(&stored).unwrap();
+        let profiles = ProfileText::load(&path).unwrap().unwrap();
+        let entry = profiles.file().profile("zoo", &path).unwrap();
+        assert_eq!(entry.password_keychain, Some(true));
+        assert_eq!(entry.password, None);
+        let cleared = profiles
+            .with_secret("zoo", StoredSecret::Password, false)
+            .unwrap();
+        assert_eq!(cleared, COMMENTED.replace("password = \"plain\"\n", ""));
+        let ssh = profiles
+            .with_secret("app", StoredSecret::SshPassphrase, true)
+            .unwrap();
+        assert_eq!(
+            ssh,
+            format!("{stored}passphrase_keychain = true\n"),
+            "the last line of the ssh table"
+        );
+        assert!(!format!("{profiles:?}").contains("zoo"));
+    }
+
+    #[test]
+    fn a_file_that_changed_meanwhile_is_never_overwritten() {
+        let (_dir, path) = temporary_file("profiles.toml", COMMENTED);
+        let profiles = ProfileText::load(&path).unwrap().unwrap();
+        let edited = COMMENTED.replace("\"app\"", "\"shop\"");
+        fs::write(&path, &edited).unwrap();
+        let stored = profiles
+            .with_secret("zoo", StoredSecret::Password, true)
+            .unwrap();
+        let error = profiles.save(&stored).unwrap_err();
+        assert!(error.remedy().contains("Try again"), "{}", error.remedy());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_profile_file_stays_a_link_whoever_writes_it() {
+        let (directory, real) = temporary_file("real.toml", COMMENTED);
+        let link = directory.path().join("profiles.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let profiles = ProfileText::load(&link).unwrap().unwrap();
+        let stored = profiles
+            .with_secret("zoo", StoredSecret::Password, true)
+            .unwrap();
+        profiles.save(&stored).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), stored);
+        let backup = write_starter(&link, true).unwrap().backup.unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), PROFILE_TEMPLATE);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), stored);
+        starter().save(&link).unwrap();
+        assert!(link.is_symlink());
+    }
+
+    #[test]
+    fn a_second_command_is_told_to_try_again_and_not_to_check_the_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.toml");
+        let _held = lock_profiles(&path).unwrap();
+        let error = lock_profiles(&path).unwrap_err();
+        assert!(error.remedy().contains("Try again"), "{}", error.remedy());
+        assert!(!error.remedy().contains("disk"), "{}", error.remedy());
+    }
+
+    #[test]
+    fn every_copy_that_still_holds_a_password_is_named() {
+        let (directory, path) = temporary_file("profiles.toml", COMMENTED);
+        for (name, text) in [
+            ("profiles.toml.bak", COMMENTED),
+            ("profiles.2026-12-01.toml", COMMENTED),
+            ("profiles.2026-12-02.toml", PROFILE_TEMPLATE),
+            ("profiles.mine.toml", COMMENTED),
+            ("other.toml", COMMENTED),
+        ] {
+            fs::write(directory.path().join(name), text).unwrap();
+        }
+        let names: Vec<String> = copies_with_a_password(&path)
+            .iter()
+            .map(|copy| crate::notices::file_name_of(copy))
+            .collect();
+        assert_eq!(names, ["profiles.2026-12-01.toml", "profiles.toml.bak"]);
+    }
+
+    #[test]
+    fn a_relative_path_counts_from_the_folder_of_the_profile_file() {
+        let mut entry: ProfileEntry = toml::from_str(
+            "sslrootcert = \"certs/root.pem\"\nsslkey = \"~/key.pem\"\naudit_path = \"/var/a.jsonl\"\n[ssh]\nhost = \"b\"\nkey_file = \"keys/id\"\n[http]\ntokens_file = \"tokens\"\n",
+        )
+        .unwrap();
+        let folder = Path::new("/home/sam/ownpg");
+        entry.count_paths_from(folder);
+        assert_eq!(entry.sslrootcert, Some(folder.join("certs/root.pem")));
+        assert_eq!(entry.sslkey, Some(PathBuf::from("~/key.pem")));
+        assert_eq!(entry.audit_path, Some(PathBuf::from("/var/a.jsonl")));
+        assert_eq!(entry.ssh.unwrap().key_file, Some(folder.join("keys/id")));
+        assert_eq!(entry.http.unwrap().tokens_file, Some(folder.join("tokens")));
+        let mut store = ProfileEntry {
+            sslrootcert: Some("system".into()),
+            ..ProfileEntry::default()
+        };
+        store.count_paths_from(folder);
+        assert_eq!(store.sslrootcert, Some(PathBuf::from("system")));
     }
 
     #[test]

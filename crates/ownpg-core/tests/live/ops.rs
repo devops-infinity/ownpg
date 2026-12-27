@@ -360,6 +360,7 @@ async fn triage_returns_a_bounded_verdict_and_a_next_step() {
             "settings_fit",
             "extension_versions",
             "idle_slots",
+            "wal_archive",
             "left_rehearsals"
         ],
         "a backup is a point only with a stored policy"

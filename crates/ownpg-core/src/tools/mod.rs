@@ -70,7 +70,7 @@ use crate::engine::Engine;
 use crate::error::Error;
 use crate::notices::{NoticeBoard, NoticeCall, Problem};
 use crate::shape::{Caps, ResultSet};
-use crate::tool_specs::{TargetLevel, ToolSpec};
+use crate::tool_specs::{Obstacle, Standing, TargetLevel, ToolSpec};
 use crate::watched_file::WatchedFile;
 
 pub const LIST_CAP: usize = 200;
@@ -163,13 +163,36 @@ impl Call {
 
     #[must_use]
     pub fn may_call(&self, spec: &ToolSpec) -> bool {
-        self.allows(spec.scope)
-            && spec.loads_for(self.settings())
-            && self.context.policy.permits(&self.principal, spec.name)
+        self.context
+            .standing(spec, &self.principal, self.scopes.as_deref())
+            == Standing::Open
     }
 }
 
 impl Context {
+    #[must_use]
+    pub fn standing(&self, spec: &ToolSpec, caller: &str, scopes: Option<&[String]>) -> Standing {
+        Standing::of(
+            spec.absence(self.settings()),
+            self.policy.permits(caller, spec.name),
+            spec.needed_scope()
+                .filter(|scope| !crate::identity::scope_allowed(scopes, scope)),
+        )
+    }
+
+    #[must_use]
+    pub fn obstacle(
+        &self,
+        spec: &ToolSpec,
+        caller: &str,
+        scopes: Option<&[String]>,
+    ) -> Option<Obstacle> {
+        spec.obstacle(
+            self.standing(spec, caller, scopes),
+            self.settings().mode.value,
+        )
+    }
+
     #[must_use]
     pub fn settings(&self) -> &Arc<Settings> {
         self.engine.settings()
@@ -484,7 +507,7 @@ pub struct FailureParts {
 
 impl ToolFailure {
     #[must_use]
-    pub fn with_guide(mut self, route: &Route) -> Self {
+    pub fn with_guide(mut self, route: &Route, where_it_is: &str) -> Self {
         let Error::ArgumentInvalid { argument, .. } = self.error() else {
             return self;
         };
@@ -498,9 +521,8 @@ impl ToolFailure {
             .and_then(|properties| properties.get(argument))
             .and_then(|property| property.get("description"))
             .and_then(serde_json::Value::as_str);
-        let name = route.spec.name;
         self.0.guide = Some(format!(
-            "{}pg_guide with the name {name} gives the full guide, and so does GET /v1/tools/{name}.",
+            "{}{where_it_is}",
             text.map(|text| format!("`{argument}` is: {text} "))
                 .unwrap_or_default()
         ));
@@ -591,6 +613,9 @@ impl ToolFailure {
             | Error::ConfirmationRequired { .. }
             | Error::ScopeInsufficient { .. }
             | Error::PolicyRefused { .. }
+            | Error::BudgetSpent { .. }
+            | Error::ApprovalRequired { .. }
+            | Error::ConfirmationDeclined { .. }
             | Error::RunOnceFull { .. }
             | Error::AuditDegraded { .. } => Decision::Refused,
             _ => Decision::Allowed,
@@ -609,7 +634,12 @@ impl ToolFailure {
             Error::ConfirmationRequired { reason, .. } => Some(reason.clone()),
             Error::ArgumentInvalid { argument, .. } => Some(format!("argument `{argument}`")),
             Error::ScopeInsufficient { scope } => Some(format!("token lacks scope {scope}")),
-            Error::PolicyRefused { reason } => Some(reason.clone()),
+            Error::PolicyRefused { reason }
+            | Error::BudgetSpent { reason, .. }
+            | Error::ConfirmationDeclined { reason, .. } => Some(reason.clone()),
+            Error::ApprovalRequired { subject, .. } => {
+                Some(format!("require_migration_approval covers `{subject}`"))
+            }
             Error::AuditDegraded { policy, .. } => Some(format!(
                 "the audit log cannot be written (audit_on_failure = {policy})"
             )),
@@ -635,10 +665,7 @@ impl ToolFailure {
     #[must_use]
     pub fn into_call_result(self) -> CallToolResult {
         let code = self.0.error.id().as_str();
-        let message = crate::shape::sanitize(&match &self.0.error {
-            Error::ConfigUnwritable { source, .. } => format!("{}: {source}", self.0.error),
-            error => error.to_string(),
-        });
+        let message = shown_message(&self.0.error);
         let remedy = self.remedy();
         let mut structured = serde_json::Map::new();
         structured.insert(
@@ -693,6 +720,17 @@ impl From<Error> for ToolFailure {
             remarks: Vec::new(),
         }))
     }
+}
+
+pub(crate) fn shown_message(error: &Error) -> String {
+    crate::shape::sanitize(&match error {
+        Error::ConfigUnwritable { source, .. } => format!("{error}: {source}"),
+        Error::ConnectFailed { .. } => crate::secrets::text_without_secrets(&format!(
+            "{error}: {}",
+            crate::error::cause_chain(error).join(": ")
+        )),
+        error => error.to_string(),
+    })
 }
 
 pub(crate) async fn off_the_runtime<T: Send + 'static>(
@@ -1065,6 +1103,24 @@ mod tests {
         assert!(structured["rule"].as_str().unwrap().contains("InsertStmt"));
         assert!(structured["remedy"].as_str().unwrap().contains("mode"));
         assert!(structured.get("sqlstate").is_none());
+    }
+
+    #[test]
+    fn a_wrong_argument_names_the_guide_that_its_caller_can_reach() {
+        let routes = all_routes().unwrap();
+        let route = routes
+            .iter()
+            .find(|route| route.spec.name == "pg_subscription")
+            .unwrap();
+        let failure = ToolFailure::from(Error::ArgumentInvalid {
+            argument: "slot_name".to_owned(),
+            detail: "x".to_owned(),
+        })
+        .with_guide(route, "GET /v1/tools/pg_subscription gives the full guide.");
+        let remedy = failure.remedy();
+        assert!(remedy.starts_with("`slot_name` is: "), "{remedy}");
+        assert!(remedy.ends_with("gives the full guide."), "{remedy}");
+        assert!(!remedy.contains("pg_guide"), "{remedy}");
     }
 
     #[test]

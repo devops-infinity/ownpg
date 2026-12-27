@@ -20,7 +20,7 @@ use crate::render::{identifier_list, quote_identifier, quote_literal, validate_i
 use crate::secrets::quoted_connection_value;
 use crate::tool_specs;
 
-const DESCRIPTION: &str = "Manage the subscriptions of a database, the receiving side of logical replication. list shows each one with its tables, their sync state, its worker, and its errors. create connects to the publisher with host, port, dbname, user, password, and sslmode, with connection, or with server, a foreign server of PostgreSQL 19 and later, makes the slot there, copies the rows, and follows the changes; the tables must exist here first (pg_copy_objects with schema_only makes them). A publisher in this same server gets its slot first, because PostgreSQL hangs otherwise. enable, disable, refresh (after the publication got new tables), refresh_sequences (PostgreSQL 19 and later: take the sequence values of the publisher again), set_publications, add_publications, drop_publications, set_connection, alter (options), skip (one failed transaction by lsn), rename, and set_owner change one. drop also removes the slot on the publisher; keep_slot: true drops it when the publisher is gone. A password is used and never shown. pg_publication is the sending side.";
+const DESCRIPTION: &str = "Manage the subscriptions of a database, the receiving side of logical replication. list shows each one with its tables, their sync state, its worker, and its errors. create connects to the publisher with host, port, dbname, user, password, and sslmode, with connection, or with server, a foreign server of PostgreSQL 19 and later, makes the slot there, copies the rows, and follows the changes; the tables must exist here first (pg_copy_objects with schema_only makes them). A publisher in this same server gets its slot first, because PostgreSQL hangs otherwise. enable, disable, refresh (after the publication got new tables, and after a create with connect off or a restored dump), refresh_sequences (PostgreSQL 19 and later: take the sequence values of the publisher again), set_publications, add_publications, drop_publications, set_connection, alter (options), skip (one failed transaction by lsn), rename, and set_owner change one. drop also removes the slot on the publisher; keep_slot: true drops it when the publisher is gone. A password is used and never shown. pg_publication is the sending side.";
 
 const SYNC_CHECKS: usize = 25;
 const SYNC_WAIT: Duration = Duration::from_millis(200);
@@ -630,7 +630,92 @@ async fn wait_for_sync(call: &Call, name: &str) -> Option<JsonObject> {
     last
 }
 
-fn sync_details(row: Option<JsonObject>, details: &mut JsonObject, notes: &mut Vec<String>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableList {
+    JustRead,
+    AsItWas,
+}
+
+impl TableList {
+    const fn after(operation: SubscriptionOperation) -> Self {
+        match operation {
+            SubscriptionOperation::Enable | SubscriptionOperation::RefreshSequences => {
+                Self::AsItWas
+            }
+            _ => Self::JustRead,
+        }
+    }
+
+    const fn empty_note(self) -> &'static str {
+        match self {
+            Self::JustRead => {
+                "the publication holds no table yet; add tables there with pg_publication, then send refresh here"
+            }
+            Self::AsItWas => {
+                "the subscription has no table list yet, as after a create with `connect: off` and after a dump that was restored; refresh reads the list. Send it with `copy_data: off` when the rows are here already, because a copy would bring each one a second time"
+            }
+        }
+    }
+}
+
+fn error_count(row: &JsonObject, name: &str) -> i64 {
+    row.get(name).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn trouble_notes(row: &JsonObject, is_settled: bool) -> Vec<String> {
+    let name = field(row, "name");
+    let is_enabled = is_on(row, "enabled");
+    let has_slot = !field(row, "slot_name").is_empty();
+    let is_copied = sync_states(row).into_iter().all(|state| state == "ready");
+    let copy_errors = error_count(row, "sync_error_count")
+        .saturating_add(error_count(row, "sync_sequence_error_count"));
+    let apply_errors = error_count(row, "apply_error_count");
+    let mut notes = Vec::new();
+    if copy_errors > 0 && !is_copied && !is_enabled {
+        notes.push(format!(
+            "the first copy of `{name}` failed {copy_errors} time(s), and an enable starts it again, so remove the cause first. The PostgreSQL log of this server names it. When a table here held rows before, empty it with pg_table truncate; or take the table out of the publication, and send refresh after the enable"
+        ));
+    }
+    if copy_errors > 0 && !is_copied && is_enabled {
+        notes.push(format!(
+            "the first copy of `{name}` failed {copy_errors} time(s), and PostgreSQL starts it again without end while the slot keeps WAL on the publisher. The PostgreSQL log of this server names the cause. When a table here held rows before, empty it with pg_table truncate, and the next try fills it; or take the table out of the publication and send refresh; or send disable to stop the tries"
+        ));
+    }
+    if apply_errors > 0 && !is_enabled {
+        notes.push(format!(
+            "a change from the publisher failed {apply_errors} time(s) in `{name}` since its counters started, and an enable sends it again. When it still fails, the PostgreSQL log of this server names the row and the finish LSN: take away what is in its way here, or send skip with that LSN, before the enable"
+        ));
+    }
+    if apply_errors > 0 && is_enabled {
+        notes.push(format!(
+            "a change from the publisher failed {apply_errors} time(s) in `{name}` since its counters started. When the number still grows, nothing new arrives: the PostgreSQL log of this server names the row and the finish LSN. Take away what is in its way here, or send skip with that LSN, or send disable"
+        ));
+    }
+    if !is_enabled && has_slot {
+        notes.push(format!(
+            "`{name}` is disabled, so no change arrives, and its slot keeps WAL on the publisher until its disk is full; send enable to go on, or drop to end it"
+        ));
+    }
+    if !has_slot {
+        notes.push(format!(
+            "`{name}` names no slot on the publisher, so it cannot be enabled; send alter with `slot_name` to give it one, or drop to end it"
+        ));
+    }
+    let has_no_worker = row.get("is_worker_running") == Some(&Value::Bool(false));
+    if is_settled && is_enabled && has_slot && has_no_worker {
+        notes.push(format!(
+            "`{name}` is enabled, and no worker runs for it now. When a second list shows the same, the PostgreSQL log of this server says why: often a wrong password, a publisher that does not answer, or no free worker under max_logical_replication_workers"
+        ));
+    }
+    notes
+}
+
+fn sync_details(
+    row: Option<JsonObject>,
+    table_list: TableList,
+    details: &mut JsonObject,
+    notes: &mut Vec<String>,
+) {
     let Some(row) = row else {
         return;
     };
@@ -647,11 +732,18 @@ fn sync_details(row: Option<JsonObject>, details: &mut JsonObject, notes: &mut V
         }
     }
     let states = sync_states(&row);
+    let has_copy_errors = error_count(&row, "sync_error_count") > 0;
+    let is_waiting = states.iter().any(|state| *state != "ready");
     if states.is_empty() {
-        notes.push("the publication holds no table yet; add tables there with pg_publication, then send refresh here".to_owned());
-    } else if states.into_iter().any(|state| state != "ready") {
+        notes.push(table_list.empty_note().to_owned());
+    } else if is_waiting && !has_copy_errors {
         notes.push("some tables are still being copied; list shows their state".to_owned());
     }
+    notes.extend(trouble_notes(&row, is_waiting));
+}
+
+fn has_no_table_list(details: &JsonObject) -> bool {
+    details.contains_key("tables") && sync_states(details).is_empty()
 }
 
 fn state_call(call: &Call, name: &str) -> Option<change::TypedCall> {
@@ -673,6 +765,51 @@ async fn create_publisher_slot(
     target_call.context.engine = call.context.databases.open(database).await?;
     super::replication_slot::create_logical_slot(&target_call, slot, args.two_phase, args.failover)
         .await
+}
+
+fn names_no_slot(slot: &str) -> bool {
+    slot.eq_ignore_ascii_case("none")
+}
+
+fn steps_without_a_connection(slot: &str, is_publisher_here: bool) -> String {
+    if names_no_slot(slot) {
+        return "connect was off and no slot is named, so the subscription cannot start yet: make a logical slot on the publisher with pg_replication_slot, name it here with alter and `slot_name`, then send enable, then refresh".to_owned();
+    }
+    let place = if is_publisher_here {
+        "in the publishing database"
+    } else {
+        "on the publisher, with an OwnPG server that is connected there or with SQL,"
+    };
+    format!(
+        "connect was off, so three steps are left, in this order: make the logical slot `{slot}` {place} with the plugin pgoutput, unless it stands already; send enable here; send refresh here, with `copy_data: off` when the rows are here already"
+    )
+}
+
+fn calls_without_a_connection(
+    call: &Call,
+    args: &SubscriptionArgs,
+    slot: &str,
+    publisher_database: Option<&str>,
+) -> Vec<Option<change::TypedCall>> {
+    if names_no_slot(slot) {
+        return Vec::new();
+    }
+    let name = args.name.trim();
+    let word = |toggle: Toggle| {
+        if toggle == Toggle::On { "on" } else { "" }
+    };
+    vec![
+        publisher_database.and_then(|database| {
+            super::added_reports::call_with(
+                call,
+                tool_specs::PG_REPLICATION_SLOT.name,
+                json!({"operation": "create", "name": slot, "two_phase": word(args.two_phase), "failover": word(args.failover), "database": database}),
+                "makes the slot in the publishing database, unless it stands already",
+            )
+        }),
+        enable_call(call, name, "starts it, once the slot stands on the publisher"),
+        refresh_call(call, name, args.copy_data),
+    ]
 }
 
 async fn create(call: &Call, args: &SubscriptionArgs) -> Outcome {
@@ -741,13 +878,20 @@ async fn create(call: &Call, args: &SubscriptionArgs) -> Outcome {
     details.insert("connection".to_owned(), json!(publisher.shown));
     let is_started = does_connect && args.enabled.as_bool().unwrap_or(true);
     if is_started && change::did_run(&reply) {
-        sync_details(wait_for_sync(call, name).await, &mut details, &mut notes);
-    }
-    if !does_connect {
-        notes.push(
-            "connect was off, so the slot, enable, and refresh are your next steps".to_owned(),
+        sync_details(
+            wait_for_sync(call, name).await,
+            TableList::JustRead,
+            &mut details,
+            &mut notes,
         );
     }
+    let first_steps = if does_connect {
+        Vec::new()
+    } else {
+        let database = database_in_this_server(call, &publisher).await;
+        notes.push(steps_without_a_connection(&slot, database.is_some()));
+        calls_without_a_connection(call, args, &slot, database.as_deref())
+    };
     let report = Report {
         operation: "create",
         changed: format!("created the subscription `{name}`"),
@@ -761,19 +905,13 @@ async fn create(call: &Call, args: &SubscriptionArgs) -> Outcome {
             ),
             "drop the subscription; the copied rows stay",
         ),
-        next_calls: vec![
-            state_call(call, name),
-            (!is_started)
-                .then(|| {
-                    next_call(
-                        call,
-                        tool_specs::PG_SUBSCRIPTION.name,
-                        json!({"operation": "enable", "name": name}),
-                        "start it",
-                    )
-                })
-                .flatten(),
-        ],
+        next_calls: first_steps
+            .into_iter()
+            .chain([
+                state_call(call, name),
+                enable_call(call, name, "start it").filter(|_| does_connect && !is_started),
+            ])
+            .collect(),
         notes,
         details,
     };
@@ -828,10 +966,36 @@ fn change_call(call: &Call, arguments: Value, reason: &str) -> Undo {
     )
 }
 
-fn refresh_options(args: &SubscriptionArgs) -> String {
-    args.copy_data
+fn refresh_options(copy_data: Toggle, is_enabled: bool) -> String {
+    if !is_enabled {
+        return " WITH (refresh = false)".to_owned();
+    }
+    copy_data
         .as_bool()
         .map_or_else(String::new, |is_on| format!(" WITH (copy_data = {is_on})"))
+}
+
+fn refresh_call(call: &Call, name: &str, copy_data: Toggle) -> Option<change::TypedCall> {
+    let copies = copy_data == Toggle::On;
+    next_call(
+        call,
+        tool_specs::PG_SUBSCRIPTION.name,
+        json!({"operation": "refresh", "name": name, "copy_data": if copies { "on" } else { "off" }}),
+        if copies {
+            "reads the table list of the publisher and copies the rows of each table that is new here"
+        } else {
+            "reads the table list of the publisher and copies no rows; leave copy_data out only when the tables here are still empty"
+        },
+    )
+}
+
+fn enable_call(call: &Call, name: &str, reason: &str) -> Option<change::TypedCall> {
+    next_call(
+        call,
+        tool_specs::PG_SUBSCRIPTION.name,
+        json!({"operation": "enable", "name": name}),
+        reason,
+    )
 }
 
 struct PlannedChange {
@@ -868,6 +1032,55 @@ fn publications_probe(name: &str, publications: &[String]) -> Probe {
     )
 }
 
+fn option_argument(row: &JsonObject, option: &str) -> Option<String> {
+    let word = |is_on: bool| if is_on { "on" } else { "off" };
+    match row.get(option)? {
+        Value::Bool(is_on) => Some(word(*is_on).to_owned()),
+        Value::String(text) if option == "streaming" => Some(
+            match text.as_str() {
+                "t" | "true" => "on",
+                "p" => "parallel",
+                _ => "off",
+            }
+            .to_owned(),
+        ),
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+const DEFAULT_OPTIONS: [(&str, &str); 10] = [
+    ("binary", "off"),
+    ("two_phase", "off"),
+    ("disable_on_error", "off"),
+    ("password_required", "on"),
+    ("run_as_owner", "off"),
+    ("failover", "off"),
+    ("retain_dead_tuples", "off"),
+    ("synchronous_commit", "off"),
+    ("origin", "any"),
+    ("max_retention_duration", "0"),
+];
+
+fn options_to_repeat(row: &JsonObject) -> JsonObject {
+    let mut options: JsonObject = DEFAULT_OPTIONS
+        .iter()
+        .filter_map(|(option, default)| {
+            let given = option_argument(row, option).filter(|given| given != default)?;
+            Some(((*option).to_owned(), json!(given)))
+        })
+        .collect();
+    for option in ["streaming", "wal_receiver_timeout"] {
+        if let Some(given) = option_argument(row, option) {
+            options.insert(option.to_owned(), json!(given));
+        }
+    }
+    if !is_on(row, "enabled") {
+        options.insert("enabled".to_owned(), json!("off"));
+    }
+    options
+}
+
 fn altered_options(
     call: &Call,
     args: &SubscriptionArgs,
@@ -885,23 +1098,8 @@ fn altered_options(
     undo_fields.insert("operation".to_owned(), json!("alter"));
     undo_fields.insert("name".to_owned(), json!(name));
     for (option, _) in &options {
-        let old_value = match row.get(*option) {
-            Some(Value::Bool(is_on)) => json!(if *option == "streaming" {
-                is_on.to_string()
-            } else if *is_on {
-                "on".to_owned()
-            } else {
-                "off".to_owned()
-            }),
-            Some(Value::String(text)) if *option == "streaming" => json!(match text.as_str() {
-                "t" | "true" => "on",
-                "p" => "parallel",
-                _ => "off",
-            }),
-            Some(Value::String(text)) => json!(text),
-            _ => json!("NONE"),
-        };
-        undo_fields.insert((*option).to_owned(), old_value);
+        let old_value = option_argument(row, option).unwrap_or_else(|| "NONE".to_owned());
+        undo_fields.insert((*option).to_owned(), json!(old_value));
     }
     let first = options.first().map_or("", |(option, _)| *option);
     let column = match first {
@@ -1004,7 +1202,7 @@ async fn plan(call: &Call, args: &SubscriptionArgs, row: &JsonObject) -> Result<
         Operation::Refresh => PlannedChange {
             sql: format!(
                 "ALTER SUBSCRIPTION {quoted} REFRESH PUBLICATION{}",
-                refresh_options(args)
+                refresh_options(args.copy_data, true)
             ),
             kinds: alter_kinds,
             changed: format!("read the table list of the publisher again for `{name}`"),
@@ -1049,17 +1247,23 @@ async fn plan(call: &Call, args: &SubscriptionArgs, row: &JsonObject) -> Result<
             PlannedChange {
                 sql: format!(
                     "ALTER SUBSCRIPTION {quoted} {word} PUBLICATION {publication_sql}{}",
-                    refresh_options(args)
+                    refresh_options(args.copy_data, is_on(row, "enabled"))
                 ),
                 kinds: alter_kinds,
                 changed: format!("the subscription `{name}` now follows {}", new.join(", ")),
                 check: publications_probe(name, &new),
                 undo: change_call(
                     call,
-                    json!({"operation": "set_publications", "name": name, "publications": old_publications}),
-                    "follows the old publications again",
+                    json!({"operation": "set_publications", "name": name, "publications": old_publications, "copy_data": "off"}),
+                    "follows the old publications again and copies no rows; what changed on the publisher in between is missing here",
                 ),
-                notes: Vec::new(),
+                notes: if is_on(row, "enabled") {
+                    Vec::new()
+                } else {
+                    vec![format!(
+                        "the subscription `{name}` is disabled, so PostgreSQL stored the names and read no table list; send enable, then refresh"
+                    )]
+                },
             }
         }
         Operation::SetConnection => {
@@ -1184,9 +1388,42 @@ async fn plan(call: &Call, args: &SubscriptionArgs, row: &JsonObject) -> Result<
     })
 }
 
+fn refuse_a_refresh_while_disabled(
+    call: &Call,
+    args: &SubscriptionArgs,
+    is_enabled: bool,
+) -> std::result::Result<(), ToolFailure> {
+    let is_refresh = matches!(
+        args.operation,
+        SubscriptionOperation::Refresh | SubscriptionOperation::RefreshSequences
+    );
+    if is_enabled || !is_refresh {
+        return Ok(());
+    }
+    let name = args.name.trim();
+    let calls = change::as_values([
+        enable_call(call, name, "starts the subscription"),
+        next_call(
+            call,
+            tool_specs::PG_SUBSCRIPTION.name,
+            Value::Object(call.arguments.clone()),
+            "the same call, once the subscription is enabled",
+        ),
+    ]);
+    Err(ToolFailure::from(Error::ArgumentInvalid {
+        argument: "operation".to_owned(),
+        detail: format!(
+            "PostgreSQL refreshes only an enabled subscription, and `{name}` is disabled; send enable first, then the same call"
+        ),
+    })
+    .with_next_calls(calls))
+}
+
 async fn alter(call: &Call, args: &SubscriptionArgs) -> Outcome {
     let name = args.name.trim();
     let row = require_subscription(call, name).await?;
+    let is_enabled = is_on(&row, "enabled");
+    refuse_a_refresh_while_disabled(call, args, is_enabled)?;
     let required_privilege = change_privilege(call, &row).await;
     let planned = plan(call, args, &row).await?;
     let statements = vec![Statement::new(planned.sql, planned.kinds)];
@@ -1202,48 +1439,99 @@ async fn alter(call: &Call, args: &SubscriptionArgs) -> Outcome {
             | SubscriptionOperation::SetPublications
             | SubscriptionOperation::AddPublications
     );
-    if follows_tables && !args.dry_run {
-        sync_details(wait_for_sync(call, name).await, &mut details, &mut notes);
+    let changes_publications = matches!(
+        args.operation,
+        SubscriptionOperation::SetPublications
+            | SubscriptionOperation::AddPublications
+            | SubscriptionOperation::DropPublications
+    );
+    let waits_for_enable = changes_publications && !is_enabled;
+    if follows_tables && !waits_for_enable && !args.dry_run {
+        sync_details(
+            wait_for_sync(call, name).await,
+            TableList::after(args.operation),
+            &mut details,
+            &mut notes,
+        );
+    }
+    let mut next_calls = Vec::new();
+    if waits_for_enable {
+        next_calls.push(enable_call(
+            call,
+            name,
+            "starts it again; PostgreSQL reads a table list only for an enabled subscription",
+        ));
+        next_calls.push(refresh_call(call, name, args.copy_data));
+    } else if TableList::after(args.operation) == TableList::AsItWas && has_no_table_list(&details)
+    {
+        next_calls.push(refresh_call(call, name, Toggle::Off));
     }
     let name = if args.operation == SubscriptionOperation::Rename {
         args.new_name.trim()
     } else {
         name
     };
+    next_calls.push(state_call(call, name));
     let report = Report {
         operation: args.operation.name(),
         changed: planned.changed,
         check: planned.check,
         undo: planned.undo,
-        next_calls: vec![state_call(call, name)],
+        next_calls,
         notes,
         details,
     };
     change::report_change(call, Ok(reply), "", shown, report).await
 }
 
-fn undo_for_drop(call: &Call, name: &str, row: &JsonObject, does_slot_stay: bool) -> Undo {
-    let mut again = json!({
-        "operation": "create", "name": name, "publications": text_list(row, "publications"),
-        "connection": field(row, "connection"), "copy_data": "off"
-    });
+fn recreate_fields(name: &str, row: &JsonObject, does_slot_stay: bool) -> JsonObject {
+    let mut fields = options_to_repeat(row);
+    let slot = field(row, "slot_name");
+    fields.insert("operation".to_owned(), json!("create"));
+    fields.insert("name".to_owned(), json!(name));
+    fields.insert(
+        "publications".to_owned(),
+        json!(text_list(row, "publications")),
+    );
+    fields.insert("copy_data".to_owned(), json!("off"));
     let server = field(row, "server");
-    if !server.is_empty()
-        && let Some(fields) = again.as_object_mut()
-    {
-        fields.remove("connection");
+    if server.is_empty() {
+        fields.insert("connection".to_owned(), json!(field(row, "connection")));
+    } else {
         fields.insert("server".to_owned(), json!(server));
     }
-    if does_slot_stay && let Some(fields) = again.as_object_mut() {
+    if slot.is_empty() {
+        fields.insert("slot_name".to_owned(), json!("NONE"));
+        fields.insert("enabled".to_owned(), json!("off"));
+    } else if does_slot_stay || slot != name {
+        fields.insert("slot_name".to_owned(), json!(slot));
+    }
+    if slot.is_empty() || does_slot_stay {
         fields.insert("create_slot".to_owned(), json!("off"));
-        fields.insert("slot_name".to_owned(), json!(field(row, "slot_name")));
+    }
+    fields
+}
+
+fn undo_for_drop(call: &Call, name: &str, row: &JsonObject, does_slot_stay: bool) -> Undo {
+    let mut again = recreate_fields(name, row, does_slot_stay);
+    let connection = field(row, "connection").to_owned();
+    if connection.is_empty() && field(row, "server").is_empty() {
+        again.remove("connection");
+        return no_undo(format!(
+            "this role cannot read the connection of a subscription, so no call can be offered; pg_subscription create with the connection and these arguments makes it again: {}",
+            Value::Object(again)
+        ));
     }
     undo_with(
         next_call(
             call,
             tool_specs::PG_SUBSCRIPTION.name,
-            again,
-            "makes it again; put the password in, because it is left out here",
+            Value::Object(again),
+            if connection.contains(crate::secrets::HIDDEN) {
+                "makes it again with the same options; put the password in, because it is left out here"
+            } else {
+                "makes it again with the same options"
+            },
         ),
         if does_slot_stay {
             "create it again on the slot that still stands on the publisher; it goes on where it stopped, as long as nobody drops that slot"
@@ -1251,6 +1539,14 @@ fn undo_for_drop(call: &Call, name: &str, row: &JsonObject, does_slot_stay: bool
             "create it again with its connection; rows that changed on the publisher in between are missing, so copy the tables again when they did"
         },
     )
+}
+
+fn is_publisher_out_of_reach(state: &str, message: &str) -> bool {
+    match state {
+        "XX000" => true,
+        "57014" => !message.contains("user request"),
+        other => other.starts_with("08"),
+    }
 }
 
 async fn drop_subscription(call: &Call, args: &SubscriptionArgs) -> Outcome {
@@ -1326,9 +1622,9 @@ async fn drop_subscription(call: &Call, args: &SubscriptionArgs) -> Outcome {
         Err(failure)
             if !args.keep_slot
                 && has_slot
-                && failure
-                    .sqlstate()
-                    .is_some_and(|state| state.starts_with("08") || state == "XX000") =>
+                && failure.sqlstate().is_some_and(|state| {
+                    is_publisher_out_of_reach(&state, &failure.error().to_string())
+                }) =>
         {
             let forced = next_call(
                 call,
@@ -1351,7 +1647,11 @@ pub fn subscription(call: Call, args: SubscriptionArgs) -> BoxFuture<'static, Ou
     Box::pin(async move {
         if args.operation == SubscriptionOperation::List {
             let rows = read_subscriptions(&call, args.name.trim()).await?;
-            return list_answer("subscriptions", rows, Vec::new());
+            let notes = rows
+                .iter()
+                .flat_map(|row| trouble_notes(row, true))
+                .collect();
+            return list_answer("subscriptions", rows, notes);
         }
         let mut missing = Missing::new();
         missing.need("name", !args.name.trim().is_empty());
@@ -1402,6 +1702,119 @@ mod tests {
         assert!(connection_string(&args(json!({"operation": "create", "name": "s"}))).is_err());
     }
 
+    fn row_of(fields: Value) -> JsonObject {
+        fields.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn a_disabled_subscription_changes_its_publications_without_a_refresh() {
+        assert_eq!(refresh_options(Toggle::Unset, true), "");
+        assert_eq!(
+            refresh_options(Toggle::Off, true),
+            " WITH (copy_data = false)"
+        );
+        for copy_data in [Toggle::Unset, Toggle::On, Toggle::Off] {
+            assert_eq!(refresh_options(copy_data, false), " WITH (refresh = false)");
+        }
+    }
+
+    #[test]
+    fn a_missing_table_list_is_not_taken_for_an_empty_publication() {
+        use SubscriptionOperation as Operation;
+        assert_eq!(TableList::after(Operation::Enable), TableList::AsItWas);
+        assert_eq!(TableList::after(Operation::Refresh), TableList::JustRead);
+        assert!(TableList::AsItWas.empty_note().contains("copy_data: off"));
+        let row = row_of(json!({"name": "s", "enabled": true, "slot_name": "s", "tables": {}}));
+        let (mut details, mut notes) = (JsonObject::new(), Vec::new());
+        sync_details(Some(row), TableList::AsItWas, &mut details, &mut notes);
+        assert!(has_no_table_list(&details), "{details:?}");
+        assert_eq!(notes, [TableList::AsItWas.empty_note()]);
+    }
+
+    #[test]
+    fn each_state_of_a_subscription_that_stands_still_names_a_way_on() {
+        for is_enabled in [false, true] {
+            for slot in ["", "s"] {
+                for has_worker in [false, true] {
+                    for errors in [0, 3] {
+                        for state in ["copying", "ready"] {
+                            let row = row_of(json!({
+                                "name": "s", "enabled": is_enabled, "slot_name": slot,
+                                "is_worker_running": has_worker, "sync_error_count": errors,
+                                "apply_error_count": errors, "tables": {"t": state}
+                            }));
+                            let notes = trouble_notes(&row, true).join(" ");
+                            let works = is_enabled && !slot.is_empty() && has_worker && errors == 0;
+                            assert_eq!(notes.is_empty(), works, "{row:?}: {notes}");
+                            let is_failing_copy = errors > 0 && state == "copying";
+                            assert_eq!(
+                                notes.contains("the first copy"),
+                                is_failing_copy,
+                                "{row:?}: {notes}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_subscription_is_made_again_with_every_option_it_had() {
+        let row = row_of(json!({
+            "name": "s", "enabled": false, "publications": ["p"], "slot_name": "kept", "binary": true,
+            "streaming": "p", "two_phase": true, "disable_on_error": true, "password_required": true,
+            "run_as_owner": true, "origin": "none", "failover": true, "synchronous_commit": "off",
+            "connection": "host=db password=***"
+        }));
+        let again = recreate_fields("s", &row, false);
+        assert_eq!(
+            Value::Object(again.clone()),
+            json!({
+                "operation": "create", "name": "s", "publications": ["p"], "copy_data": "off",
+                "connection": "host=db password=***", "slot_name": "kept", "enabled": "off",
+                "binary": "on", "streaming": "parallel", "two_phase": "on", "disable_on_error": "on",
+                "run_as_owner": "on", "origin": "none", "failover": "on"
+            })
+        );
+        args(Value::Object(again));
+        let without_a_slot = row_of(json!({"name": "s", "enabled": false, "publications": ["p"]}));
+        let again = recreate_fields("s", &without_a_slot, false);
+        assert_eq!(again["slot_name"], "NONE");
+        assert_eq!(again["create_slot"], "off");
+        let on_the_slot = recreate_fields("s", &row, true);
+        assert_eq!(on_the_slot["create_slot"], "off");
+    }
+
+    #[test]
+    fn a_silent_publisher_counts_as_out_of_reach_and_a_cancel_does_not() {
+        for (state, message, is_out) in [
+            ("08006", "could not connect to the publisher", true),
+            ("XX000", "could not connect", true),
+            (
+                "57014",
+                "canceling statement due to statement timeout",
+                true,
+            ),
+            ("57014", "canceling statement due to user request", false),
+            ("42501", "must be owner", false),
+        ] {
+            assert_eq!(
+                is_publisher_out_of_reach(state, message),
+                is_out,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_without_a_connection_names_the_slot_first() {
+        let steps = steps_without_a_connection("s", false);
+        assert!(steps.find("slot `s`") < steps.find("send enable"));
+        assert!(steps.find("send enable") < steps.find("send refresh"));
+        assert!(steps_without_a_connection("none", true).contains("`slot_name`"));
+    }
+
     #[test]
     fn the_list_asks_only_for_the_columns_a_version_has() {
         let sql_for_14 = list_sql(14);
@@ -1420,6 +1833,72 @@ mod tests {
                 "SelectStmt",
                 "{major}"
             );
+        }
+    }
+
+    #[test]
+    fn every_trouble_of_a_subscription_names_the_step_that_fits_its_state() {
+        let copy_errors = [
+            None,
+            Some("sync_error_count"),
+            Some("sync_sequence_error_count"),
+        ];
+        for (is_enabled, has_slot) in [(false, false), (false, true), (true, false), (true, true)] {
+            for is_worker_running in [None, Some(false), Some(true)] {
+                for copy_error in copy_errors {
+                    for apply_errors in [0, 2] {
+                        for table_state in [None, Some("copying"), Some("ready")] {
+                            for is_settled in [false, true] {
+                                let tables: JsonObject = table_state
+                                    .map(|state| ("t".to_owned(), json!(state)))
+                                    .into_iter()
+                                    .collect();
+                                let mut row = row_of(json!({
+                                    "name": "s",
+                                    "enabled": is_enabled,
+                                    "slot_name": if has_slot { "s" } else { "" },
+                                    "apply_error_count": apply_errors,
+                                    "tables": tables,
+                                }));
+                                row.extend(copy_error.map(|name| (name.to_owned(), json!(3))));
+                                row.extend(is_worker_running.map(|is_running| {
+                                    ("is_worker_running".to_owned(), json!(is_running))
+                                }));
+                                let is_copy_failing =
+                                    copy_error.is_some() && table_state == Some("copying");
+                                let is_without_a_worker = is_settled
+                                    && is_enabled
+                                    && has_slot
+                                    && is_worker_running == Some(false);
+                                let steps: Vec<&str> = [
+                                    (is_copy_failing && is_enabled)
+                                        .then_some("or send disable to stop the tries"),
+                                    (is_copy_failing && !is_enabled)
+                                        .then_some("send refresh after the enable"),
+                                    (apply_errors > 0 && is_enabled)
+                                        .then_some("send skip with that LSN, or send disable"),
+                                    (apply_errors > 0 && !is_enabled)
+                                        .then_some("send skip with that LSN, before the enable"),
+                                    (!is_enabled && has_slot)
+                                        .then_some("send enable to go on, or drop to end it"),
+                                    (!has_slot).then_some("send alter with `slot_name`"),
+                                    is_without_a_worker
+                                        .then_some("the PostgreSQL log of this server says why"),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                                let notes = trouble_notes(&row, is_settled);
+                                assert_eq!(notes.len(), steps.len(), "{row:?}: {notes:?}");
+                                for (note, step) in notes.iter().zip(steps) {
+                                    assert!(note.contains(step), "{row:?}: {note}");
+                                    assert!(is_enabled || !note.contains("send disable"), "{note}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

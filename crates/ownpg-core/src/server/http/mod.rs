@@ -18,17 +18,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use secrecy::zeroize::Zeroizing;
 use tokio_util::sync::CancellationToken;
 
+use self::allowlist::WithoutAList;
 use self::auth::{Authenticator, Rejection};
-use self::limit::Limiter;
-use super::Server;
+use self::limit::{Limiter, place_of};
 use super::stdio::StopReason;
+use super::{Server, resources};
 use crate::config::{AuthMode, MCP_PATH, Settings};
 use crate::engine::Readiness;
 use crate::error::{Error, ExitClass, Result};
 use crate::identity::Principal;
-use crate::notices::HTTP_ACCEPT;
+use crate::notices::{HTTP_ACCEPT, NoticeBoard};
 
 pub const LIVE_PATH: &str = "/healthz/live";
 pub const METRICS_PATH: &str = "/metrics";
@@ -36,6 +38,20 @@ pub const HISTORY_PATH: &str = "/metrics/history";
 pub const PROMETHEUS_PATH: &str = "/metrics/prometheus";
 pub const READY_PATH: &str = "/healthz/ready";
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[must_use]
+pub fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if parts.last() != Some(&text) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
+}
 
 #[must_use]
 pub fn probe_url(bind: SocketAddr, path: &str) -> String {
@@ -59,17 +75,24 @@ pub async fn probe(bind: SocketAddr, path: &str, timeout: Duration) -> Result<St
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|error| not_ready(format!("the probe client could not be built: {error}")))?;
+        .map_err(|error| {
+            not_ready(format!(
+                "the probe client could not be built: {}",
+                with_causes(&error)
+            ))
+        })?;
     let probe_response = client
         .get(&url)
         .send()
         .await
-        .map_err(|error| not_ready(format!("no answer: {error}")))?;
+        .map_err(|error| not_ready(format!("no answer: {}", with_causes(&error))))?;
     let status = probe_response.status();
-    let body = probe_response
-        .text()
-        .await
-        .map_err(|error| not_ready(format!("{status} with an unreadable body: {error}")))?;
+    let body = probe_response.text().await.map_err(|error| {
+        not_ready(format!(
+            "{status} with an unreadable body: {}",
+            with_causes(&error)
+        ))
+    })?;
     let body = body.trim().to_owned();
     if status.is_success() {
         Ok(body)
@@ -81,6 +104,8 @@ pub const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 pub const HEADER_MCP_METHOD: &str = "mcp-method";
 pub const HEADER_MCP_NAME: &str = "mcp-name";
 pub const HEADER_MCP_SESSION: &str = "mcp-session-id";
+const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
+const HEADER_LAST_EVENT: &str = "last-event-id";
 const READINESS_CALLS_PER_MINUTE: NonZeroU32 = NonZeroU32::MIN.saturating_add(599);
 pub const FAILED_SIGN_INS_PER_MINUTE: NonZeroU32 = NonZeroU32::MIN.saturating_add(299);
 
@@ -103,6 +128,7 @@ pub struct Gatekeeper {
     pub body_timeout: Duration,
     pub sessions: Arc<LocalSessionManager>,
     session_owners: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    closed_sessions: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Debug for Gatekeeper {
@@ -194,10 +220,23 @@ impl Gatekeeper {
 
     async fn release_locks_of_ended_sessions(&self) {
         let live_sessions = self.live_sessions().await;
+        let closed_sessions = self
+            .closed_sessions
+            .lock()
+            .map(|mut closed| std::mem::take(&mut *closed))
+            .unwrap_or_default();
         self.server
             .release_locks_of_ended_sessions(&|owner| match &owner.session {
-                Some(session) => !live_sessions.contains(session),
+                Some(session) => closed_sessions.contains(session),
                 None => !self.authenticator.still_knows(&owner.principal),
+            })
+            .await;
+        self.server
+            .lose_locks_of_idle_sessions(&|owner| {
+                owner
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !live_sessions.contains(session))
             })
             .await;
     }
@@ -216,6 +255,40 @@ impl Gatekeeper {
         if let Ok(mut owners) = self.session_owners.lock() {
             owners.remove(session);
         }
+        if let Ok(mut closed) = self.closed_sessions.lock() {
+            closed.insert(session.to_owned());
+        }
+    }
+
+    fn refused_source(
+        &self,
+        request: &Request<Body>,
+        client: IpAddr,
+        is_rest: bool,
+    ) -> Option<Response> {
+        let requires_token = self.authenticator.requires_token();
+        let without_a_list = if is_rest && requires_token {
+            WithoutAList::Anyone
+        } else {
+            WithoutAList::LocalOnly
+        };
+        let reason = allowlist::refusal(
+            request.uri(),
+            request.headers(),
+            &self.allowed_hosts,
+            &self.allowed_origins,
+            without_a_list,
+        )?;
+        let has_host_list = self.allowed_hosts.origin != crate::config::Origin::Preset;
+        let way_in = allowlist::way_in(reason, has_host_list, requires_token);
+        tracing::warn!(%client, reason, "a request named a host or an origin that this server does not accept. {way_in}");
+        self.server.note_http_rejection(reason);
+        Some(if is_rest {
+            rest::source_refused(reason, way_in)
+        } else {
+            let sentence = rest::refused_header(reason);
+            (StatusCode::FORBIDDEN, format!("{sentence}. {way_in}")).into_response()
+        })
     }
 
     fn metadata(&self) -> serde_json::Value {
@@ -280,11 +353,50 @@ impl Gatekeeper {
             body_timeout: crate::config::http::DEFAULT_BODY_TIMEOUT,
             sessions: Arc::new(LocalSessionManager::default()),
             session_owners: std::sync::Mutex::new(std::collections::HashMap::new()),
+            closed_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 }
 
 pub const RATE_LIMITED_CODE: i32 = -32000;
+
+fn missing_scope(
+    server: &Server,
+    request: &Request<Body>,
+    principal: &Principal,
+    is_rest: bool,
+) -> Option<&'static str> {
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|header| header.to_str().ok())
+            .unwrap_or_default()
+    };
+    let of_tool = |name: &str| {
+        server
+            .route(name)
+            .and_then(|route| route.spec.needed_scope())
+    };
+    let needed = if is_rest {
+        rest::tool_name(request.uri().path())
+            .filter(|_| *request.method() == Method::POST)
+            .and_then(of_tool)
+    } else {
+        match header(HEADER_MCP_METHOD) {
+            "tools/call" => of_tool(header(HEADER_MCP_NAME)),
+            "resources/read" if resources::holds_no_data(header(HEADER_MCP_NAME)) => None,
+            "resources/list"
+            | "resources/read"
+            | "resources/subscribe"
+            | "resources/unsubscribe"
+            | "subscriptions/listen"
+            | "completion/complete" => Some(crate::tool_specs::SCOPE_READ),
+            _ => None,
+        }
+    };
+    needed.filter(|scope| !principal.allows(scope))
+}
 
 pub fn announce_proxy(purpose: &str) {
     for name in [
@@ -398,8 +510,14 @@ pub fn client_address(
     headers: &axum::http::HeaderMap,
     trusted_proxies: &[IpAddr],
 ) -> IpAddr {
-    if !trusted_proxies.contains(&peer.ip()) {
-        return peer.ip();
+    let is_trusted = |address: &IpAddr| {
+        trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical() == *address)
+    };
+    let peer = peer.ip().to_canonical();
+    if !is_trusted(&peer) {
+        return peer;
     }
     headers
         .get_all("x-forwarded-for")
@@ -413,9 +531,10 @@ pub fn client_address(
                 .ok()
                 .or_else(|| part.parse::<SocketAddr>().ok().map(|address| address.ip()))
         })
+        .map(|address| address.to_canonical())
         .rev()
-        .find(|address| !trusted_proxies.contains(address))
-        .unwrap_or_else(|| peer.ip())
+        .find(|address| !is_trusted(address))
+        .unwrap_or(peer)
 }
 
 pub async fn guard(
@@ -444,17 +563,8 @@ pub async fn guard(
         return method_not_allowed(gatekeeper.allow_older_client_sessions);
     }
     let client = client_address(peer, request.headers(), &gatekeeper.trusted_proxies);
-    if is_rest
-        && let Some(reason) = allowlist::refusal(
-            request.uri(),
-            request.headers(),
-            &gatekeeper.allowed_hosts,
-            &gatekeeper.allowed_origins,
-        )
-    {
-        tracing::warn!(%client, reason, "a REST request named a host or an origin outside the allowed list");
-        gatekeeper.server.note_http_rejection(reason);
-        return rest::source_refused(reason);
+    if let Some(refused) = gatekeeper.refused_source(&request, client, is_rest) {
+        return refused;
     }
     if !is_rest {
         let uri = request.uri().clone();
@@ -469,66 +579,25 @@ pub async fn guard(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
-        .map(str::to_owned);
+        .map(|header| Zeroizing::new(header.to_owned()));
     let principal = match gatekeeper
         .authenticator
-        .authenticate(authorization.as_deref(), &gatekeeper.anonymous)
+        .authenticate(
+            authorization.as_ref().map(|header| header.as_str()),
+            &gatekeeper.anonymous,
+        )
         .await
     {
         Ok(found) => found,
         Err(rejection) => {
-            if let Err(wait) = gatekeeper.failed_sign_ins.check(&client.to_string()) {
+            if let Err(wait) = gatekeeper.failed_sign_ins.check(&place_of(client)) {
                 return gatekeeper.rate_limited(wait, client, is_rest);
             }
             return gatekeeper.challenge(&rejection, client, is_rest);
         }
     };
-    if is_rest {
-        if *request.method() == Method::POST
-            && let Some(name) = rest::tool_name(request.uri().path())
-            && let Some(route) = gatekeeper.server.route(name)
-            && !principal.allows(route.spec.scope)
-        {
-            return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client, true);
-        }
-    } else {
-        let method_header = request
-            .headers()
-            .get(HEADER_MCP_METHOD)
-            .and_then(|header| header.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        if method_header == "tools/call"
-            && let Some(name) = request
-                .headers()
-                .get(HEADER_MCP_NAME)
-                .and_then(|header| header.to_str().ok())
-            && let Some(route) = gatekeeper.server.route(name)
-            && !principal.allows(route.spec.scope)
-        {
-            return gatekeeper.challenge(&Rejection::insufficient(route.spec.scope), client, false);
-        }
-        if matches!(
-            method_header.as_str(),
-            "resources/list"
-                | "resources/read"
-                | "resources/templates/list"
-                | "resources/subscribe"
-                | "resources/unsubscribe"
-                | "subscriptions/listen"
-                | "prompts/list"
-                | "prompts/get"
-                | "completion/complete"
-                | "skills/list"
-                | "skills/get"
-        ) && !principal.allows(crate::tool_specs::SCOPE_READ)
-        {
-            return gatekeeper.challenge(
-                &Rejection::insufficient(crate::tool_specs::SCOPE_READ),
-                client,
-                false,
-            );
-        }
+    if let Some(scope) = missing_scope(&gatekeeper.server, &request, &principal, is_rest) {
+        return gatekeeper.challenge(&Rejection::insufficient(scope), client, is_rest);
     }
     let owner = principal_key(&principal);
     let session = request
@@ -615,7 +684,7 @@ async fn ready(
     headers: axum::http::HeaderMap,
 ) -> Response {
     let client = client_address(peer, &headers, &gatekeeper.trusted_proxies);
-    if let Err(wait) = gatekeeper.readiness_limiter.check(&client.to_string()) {
+    if let Err(wait) = gatekeeper.readiness_limiter.check(&place_of(client)) {
         return gatekeeper.rate_limited(wait, client, true);
     }
     let readiness_text = match gatekeeper.server.engine().readiness().await {
@@ -654,15 +723,25 @@ async fn ready(
     let open_codes = crate::tools::off_the_runtime(move || notices.open_codes())
         .await
         .unwrap_or_default();
-    let text = if open_codes.is_empty() {
-        readiness_text.to_owned()
+    let text = readiness_line(
+        readiness_text,
+        &open_codes,
+        gatekeeper.authenticator.requires_token(),
+    );
+    (StatusCode::OK, text).into_response()
+}
+
+fn readiness_line(state: &str, open_codes: &[String], requires_token: bool) -> String {
+    if open_codes.is_empty() {
+        state.to_owned()
+    } else if requires_token {
+        format!("{state}; there are open problems, and pg_doctor lists them")
     } else {
         format!(
-            "{readiness_text}; open problems: {}; pg_doctor says more",
+            "{state}; open problems: {}; pg_doctor says more",
             open_codes.join(", ")
         )
-    };
-    (StatusCode::OK, text).into_response()
+    }
 }
 
 async fn metadata(State(gatekeeper): State<Arc<Gatekeeper>>) -> Response {
@@ -689,7 +768,7 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
         Arc::clone(&gatekeeper.sessions),
         config,
     );
-    let body_timeout = gatekeeper.body_timeout;
+    let (body_cap, body_timeout) = (http.body_cap.value, gatekeeper.body_timeout);
     let mut app = Router::new()
         .route_service(MCP_PATH, mcp)
         .route(rest::TOOLS_PATH, get(rest::list_tools))
@@ -705,19 +784,45 @@ pub fn router(gatekeeper: Arc<Gatekeeper>, settings: &Settings) -> Router {
             Arc::clone(&gatekeeper),
             guard,
         ));
-    app = app.layer(cors_layer(&http.allowed_origins));
-    app.route(LIVE_PATH, get(live))
+    app = app.layer(cors_layer(
+        &http.allowed_origins,
+        http.allow_older_client_sessions.value,
+    ));
+    let app = app
+        .route(LIVE_PATH, get(live))
         .route(READY_PATH, get(ready))
         .route(METADATA_PATH, get(metadata))
-        .route(&format!("{METADATA_PATH}{MCP_PATH}"), get(metadata))
-        .layer(axum::extract::DefaultBodyLimit::max(http.body_cap.value))
-        .layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
-            body_timeout,
-        ))
-        .with_state(gatekeeper)
+        .route(&format!("{METADATA_PATH}{MCP_PATH}"), get(metadata));
+    with_body_limits(app, body_cap, body_timeout).with_state(gatekeeper)
 }
 
-fn cors_layer(origins: &crate::config::Resolved<Vec<String>>) -> tower_http::cors::CorsLayer {
+const SLOWEST_BODY_BYTES_PER_SECOND: usize = 64 * 1024;
+
+fn body_deadline(cap_bytes: usize, longest_pause: Duration) -> Duration {
+    let seconds = cap_bytes.div_euclid(SLOWEST_BODY_BYTES_PER_SECOND);
+    longest_pause.saturating_add(Duration::from_secs(
+        u64::try_from(seconds).unwrap_or(u64::MAX),
+    ))
+}
+
+fn with_body_limits<S: Clone + Send + Sync + 'static>(
+    app: Router<S>,
+    cap_bytes: usize,
+    longest_pause: Duration,
+) -> Router<S> {
+    app.layer(axum::extract::DefaultBodyLimit::max(cap_bytes))
+        .layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+            longest_pause,
+        ))
+        .layer(tower_http::timeout::RequestBodyDeadlineLayer::new(
+            body_deadline(cap_bytes, longest_pause),
+        ))
+}
+
+fn cors_layer(
+    origins: &crate::config::Resolved<Vec<String>>,
+    allows_sessions: bool,
+) -> tower_http::cors::CorsLayer {
     let listed_origins: Vec<HeaderValue> = origins
         .value
         .iter()
@@ -727,38 +832,26 @@ fn cors_layer(origins: &crate::config::Resolved<Vec<String>>) -> tower_http::cor
     let is_allowed = move |origin: &HeaderValue, _: &axum::http::request::Parts| {
         listed_origins.contains(origin) || (does_admit_local && allowlist::is_local_origin(origin))
     };
+    let mut methods = vec![Method::GET, Method::POST];
+    if allows_sessions {
+        methods.push(Method::DELETE);
+    }
+    let session = header::HeaderName::from_static(HEADER_MCP_SESSION);
     tower_http::cors::CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::ACCEPT, header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_methods(methods)
+        .allow_headers([
+            header::ACCEPT,
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static(HEADER_MCP_PROTOCOL_VERSION),
+            header::HeaderName::from_static(HEADER_MCP_METHOD),
+            header::HeaderName::from_static(HEADER_MCP_NAME),
+            header::HeaderName::from_static(HEADER_LAST_EVENT),
+            session.clone(),
+        ])
+        .expose_headers([session, header::WWW_AUTHENTICATE, header::RETRY_AFTER])
         .allow_origin(tower_http::cors::AllowOrigin::predicate(is_allowed))
         .max_age(Duration::from_secs(600))
-}
-
-pub async fn shutdown_signal() -> StopReason {
-    let ctrl_c = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::warn!(%error, "the interrupt signal could not be watched");
-            std::future::pending::<()>().await;
-        }
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the terminate signal could not be watched");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => StopReason::Interrupt,
-        () = terminate => StopReason::Terminate,
-    }
 }
 
 #[derive(Debug)]
@@ -771,8 +864,10 @@ impl Listening {
     pub async fn bind(address: SocketAddr) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind(address)
             .await
-            .map_err(|error| Error::ProtocolFailed {
-                detail: format!("{address} could not be bound: {error}"),
+            .map_err(|error| Error::ConfigInvalid {
+                setting: "bind".to_owned(),
+                value: address.to_string(),
+                detail: why_not_bound(&error),
             })?;
         let local_addr = listener
             .local_addr()
@@ -786,6 +881,58 @@ impl Listening {
     }
 }
 
+fn why_not_bound(error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::AddrInUse => {
+            "another program listens there already, perhaps a second OwnPG; stop that program, or choose another address".to_owned()
+        }
+        ErrorKind::AddrNotAvailable => {
+            "this machine has no such address; choose one of its own, such as 127.0.0.1".to_owned()
+        }
+        ErrorKind::PermissionDenied => {
+            "this user may not listen there; choose a port from 1024 up".to_owned()
+        }
+        _ => format!("this machine cannot listen there: {error}"),
+    }
+}
+
+type ConnectionBuilder = hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>;
+
+fn http1_connections(header_timeout: Duration) -> ConnectionBuilder {
+    let mut builder = ConnectionBuilder::new(hyper_util::rt::TokioExecutor::new()).http1_only();
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .keep_alive(true);
+    builder
+}
+
+const FULL_AFTER: Duration = Duration::from_secs(2);
+
+async fn free_place(
+    places: &Arc<tokio::sync::Semaphore>,
+    max_connections: usize,
+    notices: &NoticeBoard,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let mut waiting = std::pin::pin!(Arc::clone(places).acquire_owned());
+    if let Ok(place) = tokio::time::timeout(FULL_AFTER, &mut waiting).await {
+        return place.ok();
+    }
+    notices.failing(
+        HTTP_ACCEPT
+            .report(&format!(
+                "all {max_connections} connections that this server keeps at once are in use"
+            ))
+            .with_effect("a new client and `ownpg health` wait until another connection ends")
+            .with_remedy("raise OWNPG_MAX_CONNECTIONS, or end clients that keep a connection open"),
+    );
+    let place = waiting.await.ok();
+    notices.recovered(&HTTP_ACCEPT, "a new connection finds a free place again");
+    place
+}
+
 pub async fn serve(
     listening: Listening,
     router: Router,
@@ -796,14 +943,8 @@ pub async fn serve(
     let stop = CancellationToken::new();
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(gatekeeper.max_connections));
-    let mut builder =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-    builder
-        .http1()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(gatekeeper.header_timeout)
-        .keep_alive(true);
-    let builder = Arc::new(builder);
+    let builder = Arc::new(http1_connections(gatekeeper.header_timeout));
+    let notices = Arc::clone(gatekeeper.server.notices());
     let limiter_sweeper = {
         let gatekeeper = Arc::clone(&gatekeeper);
         let stop = stop.clone();
@@ -830,9 +971,9 @@ pub async fn serve(
     let mut has_failed_to_accept = false;
     let reason = loop {
         let permit = tokio::select! {
-            permit = permits.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => break StopReason::Terminate,
+            permit = free_place(&permits, gatekeeper.max_connections, &notices) => match permit {
+                Some(permit) => permit,
+                None => break StopReason::Terminate,
             },
             reason = &mut shutdown => break reason,
         };
@@ -843,16 +984,13 @@ pub async fn serve(
         let (socket, peer) = match accepted {
             Ok(accepted) => {
                 if std::mem::take(&mut has_failed_to_accept) {
-                    gatekeeper
-                        .server
-                        .notices()
-                        .recovered(&HTTP_ACCEPT, "new connections are accepted again");
+                    notices.recovered(&HTTP_ACCEPT, "new connections are accepted again");
                 }
                 accepted
             }
             Err(error) => {
                 has_failed_to_accept = true;
-                gatekeeper.server.notices().failing(
+                notices.failing(
                     HTTP_ACCEPT
                         .report("a new connection could not be accepted")
                         .because(&error.to_string()),
@@ -871,7 +1009,7 @@ pub async fn serve(
         );
         let hyper_service = hyper_util::service::TowerToHyperService::new(service);
         let io = hyper_util::rt::TokioIo::new(socket);
-        let connection = builder.serve_connection_with_upgrades(io, hyper_service);
+        let connection = builder.serve_connection(io, hyper_service);
         let watched = graceful.watch(connection.into_owned());
         tokio::spawn(async move {
             let _permit = permit;
@@ -881,30 +1019,46 @@ pub async fn serve(
         });
     };
     tracing::info!(
-        "stopping; waiting for the calls that are still running (a second signal exits at once)"
+        "stopping; waiting up to {} seconds for the calls and tasks that still run (a second signal stops the wait and ends within 2 seconds, a third exits at once)",
+        deadline.as_secs()
     );
     stop.cancel();
     limiter_sweeper.abort();
     drop(listener);
-    let has_second_signal = wait_for_running_calls(graceful, deadline).await;
+    notices.recovered(&HTTP_ACCEPT, "the server stopped, so no connection waits");
+    let running = {
+        let server = Arc::clone(&gatekeeper.server);
+        async move {
+            graceful.shutdown().await;
+            server.wait_until_idle().await;
+        }
+    };
+    let has_second_signal =
+        wait_for_running_calls(running, deadline, super::stdio::shutdown_signal()).await;
     gatekeeper.cancel.cancel();
     let teardown = if has_second_signal {
         Duration::from_secs(2)
     } else {
         Duration::from_secs(10)
     };
-    super::stdio::tear_down(gatekeeper.server.shutdown(), teardown, shutdown_signal()).await;
+    super::stdio::tear_down(
+        gatekeeper.server.shutdown(),
+        teardown,
+        super::stdio::shutdown_signal(),
+    )
+    .await;
     Ok(super::stdio::exit_for(reason))
 }
 
 async fn wait_for_running_calls(
-    graceful: hyper_util::server::graceful::GracefulShutdown,
+    running: impl Future<Output = ()>,
     deadline: Duration,
+    second_signal: impl Future<Output = StopReason>,
 ) -> bool {
     let mut has_second_signal = false;
     let drained = tokio::select! {
-        drained = tokio::time::timeout(deadline, graceful.shutdown()) => drained.is_ok(),
-        _ = shutdown_signal() => {
+        drained = tokio::time::timeout(deadline, running) => drained.is_ok(),
+        _ = second_signal => {
             has_second_signal = true;
             false
         }
@@ -980,6 +1134,194 @@ mod tests {
         let error = probe(address, READY_PATH, PROBE_TIMEOUT).await.unwrap_err();
         assert_eq!(error.id(), crate::error::ErrorId::ServerNotReady);
         assert!(error.to_string().contains("no answer"), "{error}");
+        assert!(
+            error.to_string().contains("refused"),
+            "a refused connection is told apart from a timeout: {error}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_speaks_http_2_is_closed_at_once() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut client, socket) = tokio::io::duplex(1024);
+        let app = tower::util::ServiceExt::map_request(
+            Router::new().route(LIVE_PATH, get(live)),
+            |request: axum::http::Request<hyper::body::Incoming>| request.map(Body::new),
+        );
+        let served = tokio::spawn(async move {
+            http1_connections(Duration::from_secs(15))
+                .serve_connection(
+                    hyper_util::rt::TokioIo::new(socket),
+                    hyper_util::service::TowerToHyperService::new(app),
+                )
+                .into_owned()
+                .await
+        });
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut answer))
+            .await
+            .expect("the connection is closed and holds no place")
+            .unwrap();
+        assert!(served.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_taken_address_is_told_as_the_setting_of_the_operator() {
+        let first = Listening::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let error = Listening::bind(first.local_addr).await.unwrap_err();
+        assert_eq!(error.id(), crate::error::ErrorId::ConfigInvalid);
+        assert_eq!(error.exit_class(), ExitClass::Usage);
+        assert!(
+            error.to_string().contains("another program listens there"),
+            "{error}"
+        );
+        let remedy = error.remedy();
+        assert!(
+            remedy.contains("--bind") && remedy.contains("OWNPG_BIND"),
+            "{remedy}"
+        );
+    }
+
+    #[test]
+    fn each_reason_an_address_cannot_be_used_has_its_own_words() {
+        use std::io::{Error as IoError, ErrorKind};
+        let told = |kind: ErrorKind| why_not_bound(&IoError::from(kind));
+        assert!(told(ErrorKind::AddrInUse).contains("another program"));
+        assert!(told(ErrorKind::AddrNotAvailable).contains("no such address"));
+        assert!(told(ErrorKind::PermissionDenied).contains("1024"));
+        assert!(told(ErrorKind::OutOfMemory).contains("cannot listen there: "));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_listener_is_a_problem_until_a_place_is_free() {
+        let notices = NoticeBoard::in_memory();
+        let places = Arc::new(tokio::sync::Semaphore::new(1));
+        let taken = free_place(&places, 1, &notices).await.unwrap();
+        assert!(!notices.is_failing(&HTTP_ACCEPT));
+        let mut waiting = std::pin::pin!(free_place(&places, 1, &notices));
+        let still = tokio::time::timeout(FULL_AFTER * 2, &mut waiting).await;
+        assert!(still.is_err());
+        let told = notices.problems_for("ana").remove(0);
+        assert!(told.remedy.contains("OWNPG_MAX_CONNECTIONS"), "{told:?}");
+        assert!(told.is_open, "{told:?}");
+        drop(taken);
+        assert!(waiting.await.is_some());
+        assert!(!notices.is_failing(&HTTP_ACCEPT));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_stop_waits_for_running_work_until_the_deadline_or_a_second_signal() {
+        let deadline = Duration::from_secs(300);
+        let never = std::future::pending::<StopReason>;
+        let started = tokio::time::Instant::now();
+        let work = tokio::time::sleep(Duration::from_secs(20));
+        assert!(!wait_for_running_calls(work, deadline, never()).await);
+        assert_eq!(started.elapsed().as_secs(), 20, "the work ended first");
+        assert!(!wait_for_running_calls(std::future::pending(), deadline, never()).await);
+        assert_eq!(started.elapsed().as_secs(), 320);
+        let second = async { StopReason::Interrupt };
+        assert!(wait_for_running_calls(std::future::pending(), deadline, second).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_trickles_ends_at_the_deadline_of_the_whole_body() {
+        use tower::util::ServiceExt as _;
+        let idle = Duration::from_secs(30);
+        assert_eq!(body_deadline(1024 * 1024, idle), Duration::from_secs(46));
+        assert!(body_deadline(1024 * 1024 * 1024, idle) > Duration::from_secs(10_000));
+        let app = || {
+            let routes = Router::new().route(
+                "/",
+                axum::routing::post(
+                    |body: axum::body::Bytes| async move { body.len().to_string() },
+                ),
+            );
+            with_body_limits(routes, 1024 * 1024, idle)
+        };
+        let slow_body = |chunks: u32, pause: Duration| {
+            let sent = futures_util::stream::unfold(0, move |sent| async move {
+                if sent == chunks {
+                    return None;
+                }
+                tokio::time::sleep(pause).await;
+                Some((Ok::<_, std::io::Error>("x"), sent + 1))
+            });
+            axum::http::Request::post("/")
+                .body(Body::from_stream(sent))
+                .unwrap()
+        };
+        let quick = slow_body(3, Duration::from_secs(1));
+        assert_eq!(app().oneshot(quick).await.unwrap().status(), 200);
+        let started = tokio::time::Instant::now();
+        let trickled = slow_body(1_000, Duration::from_secs(29));
+        assert!(!app().oneshot(trickled).await.unwrap().status().is_success());
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn an_admitted_page_may_send_the_headers_that_mcp_needs() {
+        use tower::util::ServiceExt as _;
+        let origins = crate::config::Resolved::preset(Vec::new());
+        let ask = |allows_sessions: bool, origin: &'static str| {
+            let app = Router::new()
+                .route(MCP_PATH, axum::routing::post(|| async { "ok" }))
+                .layer(cors_layer(&origins, allows_sessions));
+            let preflight = axum::http::Request::options(MCP_PATH)
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "POST")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "mcp-protocol-version,mcp-method,mcp-name",
+                )
+                .body(Body::empty())
+                .unwrap();
+            async move { app.oneshot(preflight).await.unwrap() }
+        };
+        let text = |answer: &Response, name: &str| {
+            answer
+                .headers()
+                .get(name)
+                .and_then(|header| header.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let admitted = ask(false, "http://localhost:5173").await;
+        assert_eq!(
+            text(&admitted, "access-control-allow-origin"),
+            "http://localhost:5173"
+        );
+        for name in [
+            HEADER_MCP_PROTOCOL_VERSION,
+            HEADER_MCP_METHOD,
+            HEADER_MCP_NAME,
+            HEADER_MCP_SESSION,
+        ] {
+            assert!(
+                text(&admitted, "access-control-allow-headers").contains(name),
+                "{name}"
+            );
+        }
+        assert!(!text(&admitted, "access-control-allow-methods").contains("delete"));
+        let with_sessions = ask(true, "http://localhost:5173").await;
+        assert!(text(&with_sessions, "access-control-allow-methods").contains("delete"));
+        let stranger = ask(true, "https://evil.example").await;
+        assert_eq!(text(&stranger, "access-control-allow-origin"), "");
+    }
+
+    #[test]
+    fn a_server_with_tokens_names_no_problem_codes_to_a_stranger() {
+        let codes = ["caller_policy.unreadable (damaged)".to_owned()];
+        assert_eq!(readiness_line("ready", &[], true), "ready");
+        let closed = readiness_line("ready", &codes, true);
+        assert!(closed.contains("open problems"), "{closed}");
+        assert!(!closed.contains("caller_policy"), "{closed}");
+        assert!(readiness_line("ready", &codes, false).contains("caller_policy.unreadable"));
     }
 
     #[tokio::test]
@@ -1049,5 +1391,12 @@ mod tests {
             "the rightmost non-proxy entry is the client"
         );
         assert_eq!(client_address(via_proxy, &forwarded, &[]), via_proxy.ip());
+        let on_both_families: SocketAddr = "[::ffff:10.0.0.1]:4000".parse().unwrap();
+        assert_eq!(
+            client_address(on_both_families, &forwarded, &[proxy]),
+            "203.0.113.9".parse::<IpAddr>().unwrap(),
+            "a proxy is known by its IPv4 address on a bind for both families"
+        );
+        assert_eq!(client_address(on_both_families, &forwarded, &[]), proxy);
     }
 }

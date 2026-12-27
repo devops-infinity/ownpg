@@ -21,6 +21,7 @@ HAS_BREW_FORMULA=0
 INSTALL_STAGE=""
 RELEASE_FOLDER=""
 ORIGINAL_ARGUMENTS=("$@")
+REMOVED_FOLDERS=()
 FULL_CLEAN=0
 KEEP_BUILD=0
 PRUNE_ONLY=0
@@ -36,7 +37,9 @@ installed. Without one of them, the released file for this machine is
 downloaded, checked against its signature and checksum, and installed. Linux
 and macOS are supported; on Windows, Git Bash builds this checkout with Rust.
 The new program must start before it replaces the old one, and the old one
-comes back when it does not. No running server is stopped: the last lines name
+comes back when it does not. A copy of ownpg in /usr/local/bin,
+/opt/homebrew/bin, or the bin folder of cargo is removed, so that one program
+answers; --dir keeps them all, and --check lists them. No running server is stopped: the last lines name
 each one that still runs the old program, and how to load the new one. No step
 uses sudo.
 
@@ -187,7 +190,7 @@ brew_plan() {
 }
 
 report_plan() {
-	local action="build and install" gate="skipped" setup="agent skill, shell completions, manual page"
+	local action="build and install" gate="skipped" setup="agent skill, shell completions, manual page" removed=""
 	if [[ $PRUNE_ONLY -eq 1 ]]; then
 		action="prune stale build data only"
 	elif [[ "$INSTALL_WAY" == release ]]; then
@@ -196,9 +199,10 @@ report_plan() {
 		gate="scripts/verify.sh"
 	fi
 	[[ $RUN_SETUP -eq 1 && $PRUNE_ONLY -eq 0 ]] || setup="skipped"
-	printf 'platform: %s\narchitecture: %s\nlibc: %s\ntoolchain: %s\nprofile: %s\ninstalled: %s\ninstall_dir: %s\naction: %s\ngate: %s\nsetup: %s\nbrew: %s\nstale_days: %s\n' \
+	[[ $PRUNE_ONLY -eq 1 || $INSTALL_DIR_EXPLICIT -eq 1 ]] || removed="$(other_copies | tr '\n' ' ')"
+	printf 'platform: %s\narchitecture: %s\nlibc: %s\ntoolchain: %s\nprofile: %s\ninstalled: %s\ninstall_dir: %s\naction: %s\ngate: %s\nsetup: %s\nbrew: %s\nother_copies_removed: %s\nstale_days: %s\n' \
 		"$MACHINE_SYSTEM" "$MACHINE_ARCH" "${MACHINE_LIBC:-none}${MACHINE_LIBC_VERSION:+ $MACHINE_LIBC_VERSION}" "${BUILD_RUST:-missing}" "$PROFILE" \
-		"${INSTALLED_VERSION:-none}" "$INSTALL_DIR" "$action" "$gate" "$setup" "$(brew_plan)" "$STALE_DAYS"
+		"${INSTALLED_VERSION:-none}" "$INSTALL_DIR" "$action" "$gate" "$setup" "$(brew_plan)" "${removed:-none}" "$STALE_DAYS"
 }
 
 target_directory() {
@@ -251,6 +255,7 @@ remove_other_copies() {
 	keep) say INFO "keeping the Homebrew ownpg formula" ;;
 	remove)
 		say INFO "removing the Homebrew ownpg formula"
+		REMOVED_FOLDERS+=("$(brew --prefix)/bin")
 		with_timeout 300 brew uninstall ownpg || say WARNING "Homebrew could not remove its ownpg formula; run: brew uninstall ownpg"
 		hash -r
 		;;
@@ -259,16 +264,36 @@ remove_other_copies() {
 		[[ -n "$copy" ]] || continue
 		if [[ $INSTALL_DIR_EXPLICIT -eq 1 ]]; then
 			say INFO "left $copy alone, because this install went into a chosen directory"
+		elif [[ -L "$copy" && "$(readlink "$copy")" == *node_modules* ]]; then
+			say WARNING "left $copy alone, because npm owns it; remove it with: npm uninstall -g @devops-infinity/ownpg"
 		elif [[ "$copy" == "$cargo_bin/"* ]] && command -v cargo >/dev/null 2>&1 && cargo uninstall ownpg >/dev/null 2>&1; then
+			REMOVED_FOLDERS+=("${copy%/*}")
 			say INFO "removed the cargo-installed copy $copy"
 		elif [[ $HAS_BREW_FORMULA -eq 1 && "$copy" != "$cargo_bin/"* ]]; then
 			say INFO "left $copy alone, because Homebrew owns it"
 		elif rm -f -- "$copy" 2>/dev/null; then
+			REMOVED_FOLDERS+=("${copy%/*}")
 			say INFO "removed $copy"
 		else
 			say WARNING "could not remove $copy"
 		fi
 	done <<<"$(other_copies)"
+}
+
+list_servers_of_every_copy() {
+	local folder none="no running server uses an old" elsewhere=""
+	for folder in "${REMOVED_FOLDERS[@]}"; do
+		elsewhere+="$(list_old_servers "$folder" 2>&1 | grep -vF "$none" || true)"
+	done
+	if [[ ${#REMOVED_FOLDERS[@]} -gt 0 ]]; then
+		say HINT "an AI client whose entry names ownpg in ${REMOVED_FOLDERS[*]} has to name $INSTALL_DIR/$INSTALL_PROGRAM now"
+	fi
+	if [[ -z "$elsewhere" ]]; then
+		list_old_servers "$INSTALL_DIR"
+		return 0
+	fi
+	printf '%s\n' "$elsewhere" >&2
+	list_old_servers "$INSTALL_DIR" 2>&1 | grep -vF "$none" >&2 || true
 }
 
 install_agent_skill() {
@@ -285,7 +310,7 @@ install_agent_skill() {
 install_shell_help() {
 	local old_folder
 	write_shell_help "$INSTALL_DIR/$INSTALL_PROGRAM" || {
-		say WARNING "ownpg is installed, but its shell completions and manual page are not complete; run: scripts/setup.sh"
+		say WARNING "ownpg is installed, but its shell completions and manual page are not complete; run: scripts/setup.sh -- --binary $(printf '%q' "$INSTALL_DIR/$INSTALL_PROGRAM")"
 		return 0
 	}
 	old_folder="$(data_home)/ownpg"
@@ -331,7 +356,7 @@ main() {
 	fi
 	INSTALL_STAGE=""
 	warn_unless_first_on_path "$INSTALL_DIR"
-	list_old_servers "$INSTALL_DIR"
+	list_servers_of_every_copy
 	say SUCCESS "the install finished"
 }
 

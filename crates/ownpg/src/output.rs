@@ -1,9 +1,14 @@
-use std::io;
+use std::io::{self, IsTerminal as _};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use ownpg_core::error::cause_chain;
+use ownpg_core::config::shell_word;
+use ownpg_core::error::{CALLERS_FILE, cause_chain};
 use ownpg_core::{Error, Result};
 use serde::Serialize;
 
+use crate::cli::GlobalArgs;
+use crate::context::command_for;
 use crate::ui::{self, Page, Problem, Stream};
 
 pub(crate) const FORMAT_VERSION: u32 = 1;
@@ -42,6 +47,32 @@ pub(crate) fn tell(render: impl FnOnce(&mut Page)) {
     ui::note(&page.finish());
 }
 
+const LATE: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub(crate) struct Waiting {
+    _until: Option<mpsc::Sender<()>>,
+}
+
+pub(crate) fn waiting_for(global: &GlobalArgs, words: String) -> Waiting {
+    if global.quiet || !io::stderr().is_terminal() {
+        return Waiting { _until: None };
+    }
+    let (until, is_done) = mpsc::channel();
+    std::thread::spawn(move || {
+        say_when_late(&is_done, LATE, || tell(|page| page.sentence(&words)))
+    });
+    Waiting {
+        _until: Some(until),
+    }
+}
+
+fn say_when_late(is_done: &mpsc::Receiver<()>, limit: Duration, say: impl FnOnce()) {
+    if is_done.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+        say();
+    }
+}
+
 pub(crate) fn report_error(error: &Error) {
     tell(|page| page.error(&problem_of(error)));
 }
@@ -53,6 +84,17 @@ pub(crate) fn report_failure(error: &Error, doctor_command: String) {
         problem.commands.push(doctor_command);
     }
     tell(|page| page.error(&problem));
+}
+
+pub(crate) fn error_json(error: &Error) -> serde_json::Value {
+    let problem = problem_of(error);
+    serde_json::json!({
+        "code": problem.code,
+        "message": problem.what,
+        "causes": problem.causes,
+        "fix": problem.fix,
+        "commands": problem.commands,
+    })
 }
 
 pub(crate) fn problem_of(error: &Error) -> Problem {
@@ -91,33 +133,24 @@ fn advice(error: &Error) -> (String, Option<String>) {
             "Let only your own user read the file:",
             format!("chmod 600 {}", shell_word(&path.display().to_string())),
         ),
-        Error::ConfigMalformed { .. } => with(
-            "Fix the line named above. A fresh example:",
-            "ownpg config init --dry-run".to_owned(),
-        ),
-        Error::ProfileUnknown { known_names, .. } if known_names.is_empty() => {
-            with("Write a first profile:", "ownpg config init".to_owned())
+        Error::ConfigMalformed { path, .. }
+            if path.file_name().is_none_or(|name| name != CALLERS_FILE) =>
+        {
+            with(
+                "Fix the line named above. A fresh example:",
+                "ownpg config init --dry-run".to_owned(),
+            )
         }
-        Error::UpdateCheckFailed { .. } => with(
-            "Check the network and the release page, then ask again:",
-            "ownpg update".to_owned(),
-        ),
+        Error::ProfileUnknown {
+            known_names, path, ..
+        } if known_names.is_empty() => {
+            with("Write a first profile:", command_for(path, "config init"))
+        }
         Error::ArgumentInvalid { argument, .. } => (
             format!("Run the command with --help to see what `{argument}` accepts."),
             None,
         ),
         _ => (error.remedy(), None),
-    }
-}
-
-pub(crate) fn shell_word(text: &str) -> String {
-    let is_plain = |character: char| {
-        character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '_' | '-' | ':' | '@')
-    };
-    if !text.is_empty() && text.chars().all(is_plain) {
-        text.to_owned()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
     }
 }
 
@@ -132,11 +165,40 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_word_is_quoted_only_when_it_has_to_be() {
-        assert_eq!(shell_word("/home/sam/a-b.toml"), "/home/sam/a-b.toml");
-        assert_eq!(shell_word("/home/sam o'neil/a"), r"'/home/sam o'\''neil/a'");
-        assert_eq!(shell_word("$(id)"), "'$(id)'");
-        assert_eq!(shell_word(""), "''");
+    fn a_damaged_callers_file_is_not_answered_with_a_profile_example() {
+        let malformed = |name: &str| {
+            problem_of(&Error::ConfigMalformed {
+                path: name.into(),
+                line: None,
+                detail: "a comma is missing".to_owned(),
+            })
+        };
+        let callers = malformed("/data/callers.json");
+        assert!(callers.fix.contains("callers"), "{}", callers.fix);
+        assert_eq!(callers.commands, Vec::<String>::new());
+        let profiles = malformed("/config/profiles.toml");
+        assert_eq!(profiles.commands, ["ownpg config init --dry-run"]);
+    }
+
+    #[test]
+    fn a_first_profile_goes_into_the_file_that_was_asked_for() {
+        let problem = problem_of(&Error::ProfileUnknown {
+            name: "local".to_owned(),
+            path: "/srv/p.toml".into(),
+            known_names: Vec::new(),
+        });
+        assert_eq!(problem.commands, ["ownpg config init --config /srv/p.toml"]);
+    }
+
+    #[test]
+    fn a_wait_is_named_only_when_it_takes_long() {
+        let mut said = 0;
+        let (until, is_done) = mpsc::channel();
+        say_when_late(&is_done, Duration::from_millis(5), || said += 1);
+        assert_eq!(said, 1);
+        drop(until);
+        say_when_late(&is_done, Duration::from_secs(60), || said += 1);
+        assert_eq!(said, 1);
     }
 
     #[test]

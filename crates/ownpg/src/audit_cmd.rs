@@ -1,223 +1,253 @@
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, BufWriter};
 use std::path::Path;
 
-use ownpg_core::audit::rfc3339_instant;
+use ownpg_core::audit::{
+    TimeRange, Verified, export_records, export_to_file, rfc3339_instant, verify_chain,
+};
 use ownpg_core::{Error, ExitClass, Result};
 
-use crate::cli::ExportArgs;
-use crate::output::{page, show, show_raw, tell};
+use serde_json::{Value, json};
+
+use crate::cli::{ExportArgs, OutputFormatOption};
+use crate::output::{FORMAT_VERSION, error_json, page, show, show_json, stdout_error, tell};
 use crate::ui::{Check, Page, Report, Row, Section, Status};
 
-const TIMESTAMP_FIELD: &str = "timestamp";
+const STANDARD_STREAM: &str = "-";
+const STANDARD_INPUT: &str = "standard input";
 
-fn open(path: &Path) -> Result<std::fs::File> {
-    std::fs::File::open(path).map_err(|source| Error::ConfigUnreadable {
-        path: path.to_path_buf(),
-        source,
+fn is_a_stream(path: &Path) -> bool {
+    path.as_os_str() == STANDARD_STREAM
+}
+
+pub(crate) fn instant(text: &str) -> std::result::Result<i128, String> {
+    rfc3339_instant(text)
+        .ok_or_else(|| "expected an RFC 3339 time, such as 2026-12-01T00:00:00Z".to_owned())
+}
+
+pub(crate) fn verify(path: &Path, format: OutputFormatOption) -> Result<ExitClass> {
+    if is_a_stream(path) {
+        return Err(Error::ArgumentInvalid {
+            argument: "FILE".to_owned(),
+            detail: "the check also reads the checkpoint beside the log, so it needs the file and not standard input".to_owned(),
+        });
+    }
+    let verified = verify_chain(path);
+    if format == OutputFormatOption::Json {
+        show_json(&as_json(path, &verified))?;
+        return Ok(verified.map_or_else(|error| error.exit_class(), |_| ExitClass::Success));
+    }
+    let verified = verified?;
+    let mut page = page();
+    page.report(&report_of(path, verified));
+    show(page)?;
+    Ok(ExitClass::Success)
+}
+
+fn as_json(path: &Path, verified: &Result<Verified>) -> Value {
+    let is_intact = match verified {
+        Ok(_) => Some(true),
+        Err(Error::AuditTampered { .. }) => Some(false),
+        Err(_) => None,
+    };
+    let found = verified.as_ref().ok();
+    json!({
+        "format_version": FORMAT_VERSION,
+        "file": path.display().to_string(),
+        "is_intact": is_intact,
+        "entry_count": found.map(|found| found.entry_count),
+        "lines_after_checkpoint": found.map(|found| found.lines_after_checkpoint),
+        "cut_off_count": found.map(|found| found.cut_off_count),
+        "is_end_cut_off": found.map(|found| found.is_end_cut_off),
+        "error": verified.as_ref().err().map(error_json),
     })
 }
 
-pub(crate) fn verify(path: &Path) -> Result<ExitClass> {
-    drop(open(path)?);
-    match ownpg_core::audit::verify_chain(path) {
-        Ok(line_count) => {
-            let mut page = page();
-            page.report(&verified(path, line_count));
-            show(page)?;
-            Ok(ExitClass::Success)
-        }
-        Err(problem) => Err(Error::AuditTampered {
-            path: path.to_path_buf(),
-            detail: problem,
-        }),
-    }
+fn counted(count: usize, noun: &str) -> String {
+    let ending = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{ending}")
 }
 
-fn verified(path: &Path, line_count: impl std::fmt::Display) -> Report {
-    let passed = |name: &str, value: String| Check {
-        status: Status::Ok,
+fn report_of(path: &Path, verified: Verified) -> Report {
+    let check = |status: Status, name: &str, value: String| Check {
+        status,
         name: name.to_owned(),
         value,
     };
+    let mut checks = vec![
+        check(Status::Ok, "file", path.display().to_string()),
+        check(
+            Status::Ok,
+            "chain",
+            format!("{} chained lines verified", verified.entry_count),
+        ),
+    ];
+    if verified.lines_after_checkpoint > 0 {
+        checks.push(check(
+            Status::Ok,
+            "checkpoint",
+            format!(
+                "the log goes on for {} after its checkpoint",
+                counted(verified.lines_after_checkpoint, "line")
+            ),
+        ));
+    }
+    if verified.cut_off_count > 0 {
+        checks.push(check(
+            Status::Warning,
+            "cut off",
+            format!(
+                "{} cut off by a crash, as the next start of the server recorded",
+                counted(verified.cut_off_count, "line")
+            ),
+        ));
+    }
+    if verified.is_end_cut_off {
+        checks.push(check(
+            Status::Warning,
+            "end",
+            "the last line has no end: a server writes it right now, or a crash cut it off"
+                .to_owned(),
+        ));
+    }
+    let has_warning = checks.iter().any(|check| check.status == Status::Warning);
     Report {
         title: format!("ownpg {} audit verify", ownpg_core::VERSION),
         sections: vec![Section {
             heading: "Audit log",
-            checks: vec![
-                passed("file", path.display().to_string()),
-                passed("chain", format!("{line_count} chained lines verified")),
-            ],
+            checks,
             note: String::new(),
         }],
         not_run: Vec::new(),
         not_run_reason: String::new(),
         problems: Vec::new(),
-        result: Status::Ok,
+        result: if has_warning {
+            Status::Warning
+        } else {
+            Status::Ok
+        },
     }
 }
 
+fn records_of(log: Option<&Path>) -> Result<Box<dyn BufRead>> {
+    let Some(path) = log else {
+        return Ok(Box::new(io::stdin().lock()));
+    };
+    let file = std::fs::File::open(path).map_err(|source| Error::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(Box::new(BufReader::new(file)))
+}
+
 pub(crate) fn export(args: &ExportArgs) -> Result<ExitClass> {
-    let kept = filter_file(&args.file, &args.since, &args.until)?;
-    let record_count = kept.lines().count();
-    match &args.out {
-        Some(path) => {
-            std::fs::write(path, kept.as_bytes()).map_err(|source| Error::ConfigUnwritable {
-                path: path.clone(),
-                source,
-            })?;
-            tell(|page| exported(page, record_count, path));
+    let range = TimeRange {
+        since: args.since,
+        until: args.until,
+    };
+    let log = Some(args.file.as_path()).filter(|path| !is_a_stream(path));
+    let log_name = log.unwrap_or(Path::new(STANDARD_INPUT));
+    let records = records_of(log)?;
+    let target = args.out.as_deref().filter(|path| !is_a_stream(path));
+    let exported = match target {
+        Some(target) => {
+            let exported = export_to_file(records, log, log_name, range, target)?;
+            tell(|page| wrote(page, exported.record_count, target));
+            exported
         }
         None => {
-            show_raw(kept.as_bytes())?;
-            if record_count == 0 {
-                tell(|page| nothing_kept(page, &args.file));
+            let mut out = BufWriter::new(io::stdout().lock());
+            let exported = export_records(records, log_name, range, &mut out, stdout_error)?;
+            drop(out);
+            if exported.record_count == 0 {
+                tell(|page| nothing_kept(page, log_name));
             }
+            exported
         }
+    };
+    if exported.is_end_cut_off {
+        tell(|page| end_left_out(page, log_name));
     }
     Ok(ExitClass::Success)
 }
 
-fn exported(page: &mut Page, record_count: usize, path: &Path) {
-    let noun = if record_count == 1 {
-        "record"
-    } else {
-        "records"
-    };
+fn wrote(page: &mut Page, record_count: usize, path: &Path) {
     page.change(
-        &format!("Wrote {record_count} audit {noun}."),
+        &format!("Wrote {}.", counted(record_count, "audit record")),
         vec![Row::path("File", path)],
     );
 }
 
-fn nothing_kept(page: &mut Page, file: &Path) {
+fn nothing_kept(page: &mut Page, log_name: &Path) {
     page.change(
         "No audit record lies in that time range, so nothing was written.",
         vec![
-            Row::path("File", file),
+            Row::path("File", log_name),
             Row::new("Next", "widen the range with --since and --until."),
         ],
     );
 }
 
-fn filter_file(file: &Path, since: &str, until: &str) -> Result<String> {
-    let opened = open(file)?;
-    let since = bound(since, "since")?;
-    let until = bound(until, "until")?;
-    let is_bounded = since.is_some() || until.is_some();
-    let mut kept = String::new();
-    for (position, line) in BufReader::new(opened).lines().enumerate() {
-        let line = line.map_err(|source| Error::ConfigUnreadable {
-            path: file.to_path_buf(),
-            source,
-        })?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let keep = match timestamp_of(&line) {
-            Some(timestamp) => match is_within(&timestamp, since, until) {
-                Some(keep) => keep,
-                None if is_bounded => {
-                    return Err(Error::ConfigInvalid {
-                        setting: "audit.export".to_owned(),
-                        value: format!("{}:{}", file.display(), position + 1),
-                        detail: format!(
-                            "line {} has a timestamp that is not RFC 3339",
-                            position + 1
-                        ),
-                    });
-                }
-                None => true,
-            },
-            None if is_bounded => {
-                return Err(Error::ConfigInvalid {
-                    setting: "audit.export".to_owned(),
-                    value: format!("{}:{}", file.display(), position + 1),
-                    detail: format!(
-                        "line {} is not a JSON audit record with a string timestamp",
-                        position + 1
-                    ),
-                });
-            }
-            None => true,
-        };
-        if keep {
-            kept.push_str(&line);
-            kept.push('\n');
-        }
-    }
-    Ok(kept)
-}
-
-fn timestamp_of(line: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|audit_record| {
-            audit_record
-                .get(TIMESTAMP_FIELD)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-}
-
-fn bound(text: &str, name: &str) -> Result<Option<i128>> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    rfc3339_instant(text)
-        .map(Some)
-        .ok_or_else(|| Error::ConfigInvalid {
-            setting: "audit.export".to_owned(),
-            value: text.to_owned(),
-            detail: format!("{name} must be an RFC 3339 timestamp"),
-        })
-}
-
-fn is_within(timestamp: &str, since: Option<i128>, until: Option<i128>) -> Option<bool> {
-    let moment = rfc3339_instant(timestamp)?;
-    Some(since.is_none_or(|since| moment >= since) && until.is_none_or(|until| moment <= until))
+fn end_left_out(page: &mut Page, log_name: &Path) {
+    page.change(
+        "The last line of the log has no end yet, so it was left out.",
+        vec![
+            Row::path("File", log_name),
+            Row::new(
+                "Next",
+                "run the export again when the server has written the line.",
+            ),
+        ],
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
-    fn log(lines: &[&str]) -> tempfile::NamedTempFile {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        for line in lines {
-            writeln!(file, "{line}").unwrap();
+    #[test]
+    fn a_time_is_checked_before_a_file_is_opened() {
+        assert_eq!(instant("1970-01-01T00:00:01Z"), Ok(1_000_000_000));
+        for wrong in ["", "yesterday", "2026-12-01"] {
+            assert!(instant(wrong).unwrap_err().contains("RFC 3339"), "{wrong}");
         }
-        file.flush().unwrap();
-        file
     }
 
     #[test]
-    fn the_filter_keeps_the_records_inside_the_bounds_and_their_original_lines() {
-        let file = log(&[
-            r#"{"v":1,"timestamp":"2026-01-01T00:00:00Z","tool":"one"}"#,
-            r#"{"v":1,"timestamp":"2026-02-01T00:00:00Z","tool":"two"}"#,
-            r#"{"v":1,"timestamp":"2026-03-01T00:00:00Z","tool":"three"}"#,
-        ]);
-        let kept = filter_file(file.path(), "2026-01-15T00:00:00Z", "2026-02-15T00:00:00Z");
-        assert_eq!(
-            kept.unwrap(),
-            "{\"v\":1,\"timestamp\":\"2026-02-01T00:00:00Z\",\"tool\":\"two\"}\n"
+    fn the_check_of_a_log_needs_its_file() {
+        let refused = verify(Path::new("-"), OutputFormatOption::Text).unwrap_err();
+        assert_eq!(refused.id().as_str(), "argument.invalid");
+        assert!(refused.to_string().contains("checkpoint"), "{refused}");
+    }
+
+    #[test]
+    fn a_whole_log_reads_ok_and_a_cut_line_is_a_warning() {
+        let of = |verified: Verified| {
+            let report = report_of(Path::new("audit.jsonl"), verified);
+            let values: Vec<String> = report
+                .sections
+                .iter()
+                .flat_map(|section| section.checks.iter())
+                .map(|check| check.value.clone())
+                .collect();
+            (report.result, values.join("\n"))
+        };
+        let (result, values) = of(Verified {
+            entry_count: 2,
+            lines_after_checkpoint: 1,
+            ..Verified::default()
+        });
+        assert_eq!(result, Status::Ok);
+        assert!(
+            values.contains("goes on for 1 line after its checkpoint"),
+            "{values}"
         );
-        let all = filter_file(file.path(), "", "").unwrap();
-        assert_eq!(all.lines().count(), 3);
-        let late = filter_file(file.path(), "2026-03-01T00:00:00Z", "").unwrap();
-        assert_eq!(late.lines().count(), 1);
-        let early = filter_file(file.path(), "", "2026-01-01T00:00:00Z").unwrap();
-        assert_eq!(early.lines().count(), 1);
-    }
-
-    #[test]
-    fn a_malformed_line_is_kept_only_without_a_bound() {
-        let file = log(&[r#"{"v":1,"timestamp":"2026-01-01T00:00:00Z"}"#, "not json"]);
-        let error = filter_file(file.path(), "2026-01-01T00:00:00Z", "").unwrap_err();
-        assert_eq!(error.id().as_str(), "config.invalid");
-        assert!(error.to_string().contains("line 2"), "{error}");
-        let kept = filter_file(file.path(), "", "").unwrap();
-        assert!(kept.contains("not json"), "{kept}");
+        let (result, values) = of(Verified {
+            cut_off_count: 2,
+            is_end_cut_off: true,
+            ..Verified::default()
+        });
+        assert_eq!(result, Status::Warning);
+        assert!(values.contains("2 lines cut off by a crash"), "{values}");
+        assert!(values.contains("has no end"), "{values}");
     }
 }

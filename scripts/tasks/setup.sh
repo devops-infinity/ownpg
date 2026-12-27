@@ -90,7 +90,7 @@ OPTIONAL_TOOLS=(cargo-nextest cargo-llvm-cov)
 RELEASE_TOOLS=(cargo-about)
 
 report_tools() {
-	local tool
+	local tool msrv
 	MISSING=0
 	for tool in "${TOOLS[@]}"; do
 		if tool_present "$tool"; then
@@ -100,6 +100,13 @@ report_tools() {
 			MISSING=$((MISSING + 1))
 		fi
 	done
+	msrv="$(declared_rust_version "$REPO/Cargo.toml")"
+	if [[ -n "$(installed_toolchain "$msrv")" ]]; then
+		say SUCCESS "Rust $msrv, the declared minimum"
+	else
+		say WARNING "Rust $msrv, the declared minimum, is missing; rustup toolchain install $msrv --profile minimal"
+		MISSING=$((MISSING + 1))
+	fi
 	for tool in "${OPTIONAL_TOOLS[@]}"; do
 		if tool_present "$tool"; then
 			say SUCCESS "$tool (optional)"
@@ -172,4 +179,8 @@ shell_help
 if [[ -n "$BINARY" && -x "$BINARY" ]]; then
 	warn_unless_first_on_path "$(dirname -- "$BINARY")"
 fi
-say SUCCESS "machine ready"
+if [[ "$MISSING" -gt 0 ]]; then
+	say WARNING "$MISSING tool(s) of the gate are missing, so a push stops at the gate; run: scripts/setup.sh -- --install-tools"
+else
+	say SUCCESS "machine ready"
+fi

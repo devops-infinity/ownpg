@@ -2,6 +2,7 @@
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use serde_json::json;
 
 fn program() -> std::process::Command {
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ownpg"));
@@ -759,6 +760,22 @@ fn skill_install_reports_one_bad_folder_and_still_writes_the_others() {
         .stderr(predicate::str::contains("error: "));
     assert!(skill_file(&home, ".claude").is_file());
     assert!(skill_file(&home, ".commandcode").is_file());
+    let told = at_home(&home, &["skill", "install", "--format", "json"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::is_empty());
+    let told: serde_json::Value = serde_json::from_slice(&told.get_output().stdout).unwrap();
+    assert_eq!(told["is_dry_run"], false, "{told}");
+    assert_eq!(told["errors"].as_array().unwrap().len(), 1, "{told}");
+    let installs = told["installs"].as_array().unwrap();
+    assert_eq!(installs.len(), 2, "{told}");
+    for install in installs {
+        assert_eq!(install["change"], "unchanged", "{told}");
+        assert!(
+            install["file"].as_str().unwrap().ends_with("SKILL.md"),
+            "{told}"
+        );
+    }
 }
 
 #[test]
@@ -975,7 +992,7 @@ fn a_pipe_is_never_wrapped_also_when_the_shell_exports_a_width() {
         let answer = command.output().expect("the command runs");
         String::from_utf8_lossy(&[answer.stdout, answer.stderr].concat()).into_owned()
     };
-    let fix = "     fix: Pass `--database <name>`, set OWNPG_DATABASE or PGDATABASE, or name it in the profile.\n";
+    let fix = "     fix: Pass `--database <name>`, or set OWNPG_DATABASE or PGDATABASE. A database that stands in a profile counts only when `--profile <name>` or OWNPG_PROFILE chooses that profile.\n";
     assert!(run(&["doctor"], Some("50")).contains(fix));
     for words in [
         &["doctor"][..],
@@ -1174,17 +1191,163 @@ fn a_secret_dry_run_names_the_change_and_the_file() {
         .stderr(predicate::str::is_empty());
 }
 
+fn write_profiles(home: &Home, text: &str) -> std::path::PathBuf {
+    let path = home.directory.path().join("own profiles.toml");
+    std::fs::write(&path, text).expect("the profile file is writable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("the mode is set");
+    }
+    path
+}
+
 #[test]
-fn a_replaced_profile_file_names_its_backup() {
+fn a_replaced_profile_file_names_its_backup_and_a_second_run_destroys_none() {
+    const REAL: &str = "[profiles.real]\ndatabase = \"app\"\n";
     let home = Home::new();
-    at_home(&home, &["config", "init"]).assert().success();
-    at_home(&home, &["config", "init", "--force"])
+    let profiles = write_profiles(&home, REAL);
+    let config = format!("--config={}", profiles.display());
+    let init = |words: &[&str]| at_home(&home, &[&[config.as_str()], words].concat());
+    init(&["config", "init", "--force", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Would replace the profile file"));
+    let answer = init(&["config", "init", "--force"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
             "Replaced the profile file with the starter one.",
         ))
-        .stdout(predicate::str::contains("profiles.toml.bak\n"));
+        .stdout(predicate::str::contains(
+            "run ownpg doctor -p local --config '",
+        ))
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    let backup = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Backup: "))
+        .expect("a backup")
+        .to_owned();
+    init(&["config", "init", "--force"]).assert().success();
+    assert_eq!(std::fs::read_to_string(backup).expect("the backup"), REAL);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_profile_that_wants_a_keychain_works_and_can_be_changed_without_one() {
+    let home = Home::new();
+    let profiles = write_profiles(
+        &home,
+        "# mine\n[profiles.prod]\ndatabase = \"app\"\npassword_keychain = true\n",
+    );
+    let config = format!("--config={}", profiles.display());
+    let without_a_keychain = |words: &[&str]| {
+        let mut command = at_home(&home, &[&[config.as_str(), "--no-input"], words].concat());
+        command.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus");
+        command
+    };
+    without_a_keychain(&["config", "show", "-p", "prod"])
+        .assert()
+        .success()
+        .stdout(setting("password", "not set", "built-in default"));
+    without_a_keychain(&["config", "unset-password", "prod"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Removed").not())
+        .stderr(predicate::str::contains("the service `ownpg`"));
+    assert_eq!(
+        std::fs::read_to_string(&profiles).expect("the profile file"),
+        "# mine\n[profiles.prod]\ndatabase = \"app\"\n"
+    );
+}
+
+#[test]
+fn an_empty_config_variable_counts_as_not_set() {
+    let home = Home::new();
+    for words in [&["version"][..], &["config", "path"]] {
+        at_home(&home, words)
+            .env("OWNPG_CONFIG", "")
+            .assert()
+            .success();
+    }
+    let profiles = write_profiles(&home, "[profiles.a]\ndatabase = \"from-the-file\"\n");
+    at_home(&home, &["config", "show", "-p", "a"])
+        .env("OWNPG_CONFIG", &profiles)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("from-the-file"));
+}
+
+#[test]
+fn a_connection_string_as_a_database_name_is_refused_and_its_password_is_never_shown() {
+    let home = Home::new();
+    let string = "postgresql://sam:hunter2@db/app";
+    for (words, code) in [
+        (vec!["config", "show", "-d", string], 2),
+        (vec!["doctor", "-d", string, "--format", "json"], 1),
+        (vec!["serve", "-d", string], 2),
+        (vec!["serve", string], 2),
+    ] {
+        let answer = at_home(&home, &words)
+            .assert()
+            .code(code)
+            .get_output()
+            .clone();
+        let text = [answer.stdout, answer.stderr].concat();
+        let text = String::from_utf8_lossy(&text);
+        assert!(!text.contains("hunter2"), "{words:?}: {text}");
+    }
+}
+
+#[test]
+fn a_mistake_in_another_command_ends_at_once_also_with_an_open_stdin() {
+    let home = Home::new();
+    let mut command = program();
+    home.apply_std(&mut command);
+    let mut child = command
+        .args(["--no-input", "doctor", "--formt", "json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the command starts");
+    let held_open = child.stdin.take();
+    let mut ended = None;
+    for _ in 0..400 {
+        ended = child.try_wait().expect("the state of the command");
+        if ended.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if ended.is_none() {
+        child.kill().expect("a hard end");
+    }
+    drop(held_open);
+    assert_eq!(ended.and_then(|status| status.code()), Some(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn help_that_cannot_be_written_is_a_failure() {
+    for word in ["--help", "--version"] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("the full device");
+        let answer = program()
+            .arg(word)
+            .stdout(full)
+            .output()
+            .expect("the command runs");
+        assert_eq!(answer.status.code(), Some(1), "{word}");
+        let text = String::from_utf8_lossy(&answer.stderr);
+        assert!(text.contains("output.unwritable"), "{word}: {text}");
+    }
 }
 
 #[test]
@@ -1248,6 +1411,23 @@ fn health_exits_one_when_no_server_answers() {
         .code(1)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("code: server.not_ready"));
+    let mut command = ownpg();
+    home.apply(&mut command);
+    let told = command
+        .args([
+            "health",
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::is_empty());
+    let told: serde_json::Value = serde_json::from_slice(&told.get_output().stdout).unwrap();
+    assert_eq!(told["has_passed"], false, "{told}");
+    assert_eq!(told["checked"], "ready", "{told}");
+    assert_eq!(told["error"]["code"], "server.not_ready", "{told}");
 }
 
 #[test]
@@ -1294,6 +1474,7 @@ fn health_reports_a_running_http_server_as_ready() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let live_only = probe(&["--live"]);
+    let as_json = probe(&["--live", "--format", "json"]);
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(
@@ -1301,6 +1482,11 @@ fn health_reports_a_running_http_server_as_ready() {
         Some(format!("Result: ok. The server at {bind} is ready."))
     );
     assert!(live_only.status.success());
+    let as_json: serde_json::Value = serde_json::from_slice(&as_json.stdout).unwrap();
+    assert_eq!(as_json["server"], bind.as_str(), "{as_json}");
+    assert_eq!(as_json["checked"], "live", "{as_json}");
+    assert_eq!(as_json["has_passed"], true, "{as_json}");
+    assert!(as_json["error"].is_null(), "{as_json}");
     assert_eq!(
         String::from_utf8_lossy(&live_only.stdout).trim(),
         format!("Result: ok. The server at {bind} is live.")
@@ -1480,6 +1666,37 @@ fn doctor_speaks_of_flags_and_addresses_and_not_of_internal_names() {
     assert!(text.contains("     tried: 127.0.0.1:1 as "), "{text}");
     for internal in ["flag_layer", "tried_addresses"] {
         assert!(!text.contains(internal), "{internal}: {text}");
+    }
+}
+
+#[test]
+fn audit_verify_tells_a_program_whether_the_log_is_intact_broken_or_unread() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = "{\"v\":1,\"marker\":\"chain-start\",\"prev\":\"\"}\n";
+    let intact = directory.path().join("intact.jsonl");
+    std::fs::write(&intact, start).unwrap();
+    let broken = directory.path().join("broken.jsonl");
+    std::fs::write(
+        &broken,
+        format!("{start}{{\"tool\":\"x\",\"prev\":\"nope\"}}\n"),
+    )
+    .unwrap();
+    let missing = directory.path().join("missing.jsonl");
+    for (file, exit_code, is_intact, code) in [
+        (&intact, 0, json!(true), json!(null)),
+        (&broken, 1, json!(false), json!("audit.tampered")),
+        (&missing, 2, json!(null), json!("config.unreadable")),
+    ] {
+        let told = ownpg()
+            .args(["audit", "verify", "--format", "json"])
+            .arg(file)
+            .assert()
+            .code(exit_code)
+            .stderr(predicate::str::is_empty());
+        let told: serde_json::Value = serde_json::from_slice(&told.get_output().stdout).unwrap();
+        assert_eq!(told["is_intact"], is_intact, "{told}");
+        assert_eq!(told["error"]["code"], code, "{told}");
+        assert_eq!(told["entry_count"].is_null(), is_intact != true, "{told}");
     }
 }
 
@@ -1820,4 +2037,75 @@ fn starts_at_the_same_time_bring_old_settings_up_to_date_once() {
         .assert()
         .success()
         .stdout(setting("mode", "read-only", "profile"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_ends_serve_at_once_while_the_database_does_not_answer() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port().to_string();
+    for (signal, words) in [
+        ("-TERM", &["serve"][..]),
+        ("-HUP", &["serve"][..]),
+        ("-TERM", &["serve", "--http", "--bind", "127.0.0.1:0"][..]),
+    ] {
+        let home = Home::new();
+        let mut command = clean_program();
+        home.apply_std(&mut command);
+        command.args(words).args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--user",
+            "app",
+            "--database",
+            "app",
+        ]);
+        command.stdin(std::process::Stdio::piped());
+        command.stdout(std::process::Stdio::null());
+        command.stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("the server starts");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let sent = std::process::Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success());
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("the child state is readable") {
+                break status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(4) {
+                child.kill().ok();
+                panic!("{words:?} did not stop within 4s of {signal}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.success(), "{words:?} {signal}: {status:?}");
+    }
+}
+
+#[test]
+fn audit_export_reads_stdin_and_refuses_a_wrong_time_before_it_opens_a_file() {
+    let record = "{\"v\":1,\"timestamp\":\"2026-02-01T00:00:00Z\"}\n";
+    ownpg()
+        .args(["audit", "export", "--file", "-", "--out", "-"])
+        .write_stdin(record)
+        .assert()
+        .success()
+        .stdout(record);
+    ownpg()
+        .args([
+            "audit",
+            "export",
+            "--file",
+            "missing.jsonl",
+            "--since",
+            "yesterday",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("RFC 3339"));
 }

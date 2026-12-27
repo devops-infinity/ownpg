@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
@@ -11,6 +12,8 @@ const TIED_PROGRAMS: [&str; 5] = [
     "pg_basebackup",
     "psql",
 ];
+
+const TIME_TO_END: Duration = Duration::from_secs(5);
 
 static CAN_START_TIED: AtomicBool = AtomicBool::new(false);
 
@@ -70,6 +73,51 @@ fn start_mark(pid: u32) -> Option<String> {
 #[cfg(not(unix))]
 fn start_mark(_pid: u32) -> Option<String> {
     None
+}
+
+pub(crate) fn may_be_running(pid: u32) -> bool {
+    cfg!(not(unix)) || start_mark(pid).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Program,
+    ItsGroup,
+}
+
+#[cfg(unix)]
+fn ask_to_end(child: &Child, reach: Reach) -> bool {
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    let Some(pid) = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(Pid::from_raw)
+    else {
+        return false;
+    };
+    match reach {
+        Reach::Program => kill_process(pid, Signal::TERM),
+        Reach::ItsGroup => kill_process_group(pid, Signal::TERM),
+    }
+    .is_ok()
+}
+
+#[cfg(not(unix))]
+fn ask_to_end(_child: &Child, _reach: Reach) -> bool {
+    false
+}
+
+pub(crate) async fn stop(child: &mut Child, reach: Reach) {
+    if ask_to_end(child, reach)
+        && tokio::time::timeout(TIME_TO_END, child.wait())
+            .await
+            .is_ok()
+    {
+        return;
+    }
+    if let Err(error) = child.kill().await {
+        tracing::debug!(%error, "a program could not be ended");
+    }
 }
 
 pub(crate) async fn start(name: &str, command: Command) -> std::io::Result<Child> {
@@ -214,6 +262,48 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!started.is_running());
+    }
+
+    async fn started(script: &str) -> std::io::Result<Child> {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        let mut child = command.spawn()?;
+        if let Some(stdout) = child.stdout.as_mut() {
+            tokio::io::AsyncReadExt::read_exact(stdout, &mut [0_u8; 1]).await?;
+        }
+        Ok(child)
+    }
+
+    #[tokio::test]
+    async fn a_program_is_asked_to_end_before_it_is_killed() {
+        let folder = tempfile::tempdir().unwrap();
+        let told = folder.path().join("told");
+        for reach in [Reach::Program, Reach::ItsGroup] {
+            let script = format!(
+                "trap 'echo ended > {}; exit 0' TERM; echo r; while :; do sleep 0.1; done",
+                told.display()
+            );
+            let mut child = started(&script).await.unwrap();
+            let pid = child.id().unwrap();
+            assert!(may_be_running(pid));
+            stop(&mut child, reach).await;
+            assert!(!may_be_running(pid));
+            assert_eq!(std::fs::read_to_string(&told).unwrap(), "ended\n");
+            std::fs::remove_file(&told).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_does_not_listen_is_killed() {
+        let mut child = started("trap '' TERM; echo r; while :; do sleep 0.1; done")
+            .await
+            .unwrap();
+        let pid = child.id().unwrap();
+        stop(&mut child, Reach::Program).await;
+        assert!(!may_be_running(pid));
     }
 
     #[test]

@@ -18,11 +18,18 @@ mod update;
 
 use std::process::ExitCode;
 
+use ownpg_core::ExitClass;
+use ownpg_core::secrets::text_without_secrets;
+
 use crate::cli::Cli;
 use crate::ui::Problem;
 
 #[cfg(target_os = "linux")]
 const PROGRAM_NOT_STARTED: u8 = 127;
+
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
@@ -41,11 +48,17 @@ fn main() -> ExitCode {
         Ok(args) => args,
         Err(exit_code) => return exit_code,
     };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app::run(args))) {
-        Ok(class) => ExitCode::from(class.code()),
-        Err(panic) => {
+    ExitCode::from(exit_code_of(|| app::run(args)))
+}
+
+const STOPPED_BY_A_BUG: u8 = 101;
+
+fn exit_code_of(run: impl FnOnce() -> ExitClass) -> u8 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(class) => class.code(),
+        Err(_) => {
             ownpg_core::notices::save_what_waits();
-            std::panic::resume_unwind(panic)
+            STOPPED_BY_A_BUG
         }
     }
 }
@@ -58,7 +71,7 @@ fn install_panic_hook() {
         });
         ownpg_core::notices::note_internal_error(&place);
         let has_backtrace = backtrace_requested();
-        tracing::error!(panic = %panic_details, "ownpg stopped unexpectedly; this is a bug");
+        tracing::error!(%place, "ownpg stopped unexpectedly; this is a bug");
         output::tell(|page| page.error(&panic_problem(panic_details, has_backtrace)));
         if has_backtrace {
             previous(panic_details);
@@ -75,7 +88,7 @@ fn panic_problem(panic_details: &std::panic::PanicHookInfo<'_>, has_backtrace: b
         causes: if has_backtrace {
             Vec::new()
         } else {
-            vec![panic_details.to_string()]
+            vec![text_without_secrets(&panic_details.to_string())]
         },
         fix: "Report it with these lines at:".to_owned(),
         commands: vec![build_info::ISSUES_URL.to_owned()],
@@ -114,6 +127,15 @@ mod tests {
     }
 
     #[test]
+    fn a_bug_ends_with_its_own_exit_code_and_a_normal_end_with_its_class() {
+        assert_eq!(exit_code_of(|| ExitClass::Refused), 4);
+        assert_eq!(exit_code_of(|| ExitClass::Success), 0);
+        let stopped = exit_code_of(|| panic!("a deliberate test panic for the exit code"));
+        assert_eq!(stopped, 101);
+        assert!(man::EXIT_STATUS.iter().any(|(code, _)| *code == stopped));
+    }
+
+    #[test]
     fn the_panic_report_carries_the_raw_line_only_without_a_backtrace() {
         let plain = report_of(false, "a deliberate test panic");
         assert!(plain.contains("stopped unexpectedly"), "{plain}");
@@ -123,5 +145,8 @@ mod tests {
         let traced = report_of(true, "a second deliberate test panic");
         assert!(traced.contains("stopped unexpectedly"), "{traced}");
         assert!(!traced.contains("panicked at"), "{traced}");
+        let secret = report_of(false, "no answer from postgresql://app:hunter2@db/app");
+        assert!(secret.contains("no answer from"), "{secret}");
+        assert!(!secret.contains("hunter2"), "{secret}");
     }
 }

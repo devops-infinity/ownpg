@@ -76,6 +76,7 @@ impl Sweeper {
                 );
             }
             self.notices.take_in_the_process_news();
+            self.save_the_unsaved_news().await;
             self.locks.catch_up(&self.databases).await;
             self.locks.look_for_gone_callers();
             self.writer
@@ -105,8 +106,19 @@ impl Sweeper {
 }
 
 impl Sweeper {
+    async fn save_the_unsaved_news(&self) {
+        if !self.notices.has_unsaved_news() {
+            return;
+        }
+        let notices = Arc::clone(&self.notices);
+        if let Err(error) = tokio::task::spawn_blocking(move || notices.save_again()).await {
+            tracing::debug!(%error, "the problem record could not be saved again");
+        }
+    }
+
     fn sweep_files(&self, identity: Option<&str>) {
-        let left = sweep_everything(&self.settings, identity);
+        let mut left = sweep_everything(&self.settings, identity);
+        left.extend(self.notices.forget_what_nobody_serves());
         if left.is_empty() {
             self.notices
                 .recovered(&FILE_SWEEP, "the files of earlier runs are removed again");
