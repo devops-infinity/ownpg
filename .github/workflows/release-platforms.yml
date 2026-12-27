@@ -11,6 +11,10 @@ on:
         description: Skip the builds and publish artifacts from an earlier run
         type: boolean
         default: false
+      registry_only:
+        description: Only list the release of this tag in the MCP Registry
+        type: boolean
+        default: false
       run_id:
         description: Run ID that holds the build artifacts
         required: false
@@ -24,7 +28,7 @@ env:
 
 jobs:
   shell-help:
-    if: ${{ !inputs.publish_only }}
+    if: ${{ !inputs.publish_only && !inputs.registry_only }}
     name: Write the manual pages and completions
     runs-on: ubuntu-22.04
     steps:
@@ -53,7 +57,7 @@ jobs:
           if-no-files-found: error
 
   build:
-    if: ${{ !inputs.publish_only }}
+    if: ${{ !inputs.publish_only && !inputs.registry_only }}
     name: Build ${{ matrix.target }}
     needs: shell-help
     runs-on: ${{ matrix.runner }}
@@ -233,7 +237,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: ${{ always() && inputs.tag != '' && (needs.build.result == 'success' || inputs.publish_only) }}
+    if: ${{ always() && inputs.tag != '' && !inputs.registry_only && (needs.build.result == 'success' || inputs.publish_only) }}
     name: Publish the release assets
     needs: build
     runs-on: ubuntu-22.04
@@ -391,4 +395,44 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          TAG: ${{ inputs.tag }}
+
+  mcp-registry:
+    if: ${{ always() && inputs.tag != '' && (needs.publish.result == 'success' || inputs.registry_only) }}
+    name: List the release in the MCP Registry
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Install mcp-publisher
+        run: |
+          archive="$RUNNER_TEMP/mcp-publisher.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/modelcontextprotocol/registry/releases/download/v1.8.45/mcp-publisher_linux_amd64.tar.gz
+          echo "bc5788bfe84a5766eaed844a17116c12dc4ea1e90d840fa2fa723f7561d05a83  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" mcp-publisher
+        shell: bash
+      - name: Download the registry manifest of the release
+        run: gh release download "$TAG" --repo devops-infinity/ownpg-releases --pattern server.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+      - name: Publish it once
+        run: |
+          name="$(jq -r .name server.json)"
+          version="$(jq -r .version server.json)"
+          test "$version" = "${TAG#v}"
+          listed="$(curl -fsS --get --data-urlencode "search=$name" --data-urlencode "version=$version" https://registry.modelcontextprotocol.io/v0.1/servers |
+            jq --arg name "$name" --arg version "$version" '[.servers[].server | select(.name == $name and .version == $version)] | length')"
+          if [ "$listed" -gt 0 ]; then
+            echo "$name $version is listed already"
+            exit 0
+          fi
+          "$RUNNER_TEMP/bin/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/bin/mcp-publisher" publish
+        shell: bash
+        env:
           TAG: ${{ inputs.tag }}
