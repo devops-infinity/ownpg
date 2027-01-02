@@ -193,7 +193,7 @@ report_plan() {
 	local action="build and install" gate="skipped" setup="agent skill, shell completions, manual page" removed=""
 	if [[ $PRUNE_ONLY -eq 1 ]]; then
 		action="prune stale build data only"
-	elif [[ "$INSTALL_WAY" == release ]]; then
+	elif [[ "$INSTALL_METHOD" == release ]]; then
 		action="download and install $INSTALL_VERSION for $INSTALL_TARGET"
 	elif [[ $RUN_GATE -eq 1 ]]; then
 		gate="scripts/verify.sh"
@@ -339,7 +339,7 @@ main() {
 		report_plan
 		return 0
 	fi
-	if [[ "$INSTALL_WAY" == build ]]; then
+	if [[ "$INSTALL_METHOD" == build ]]; then
 		install_this_checkout
 	else
 		install_the_release

@@ -4,7 +4,7 @@
 INSTALL_PROGRAM="${INSTALL_PROGRAM:-}"
 MACHINE_SYSTEM="" MACHINE_ARCH="" MACHINE_LIBC="" MACHINE_LIBC_VERSION="" MACHINE_NAME=""
 BUILD_RUST="" BUILD_PROBLEM=""
-INSTALL_WAY="" INSTALL_VERSION="" INSTALL_TARGET="" INSTALLED_VERSION=""
+INSTALL_METHOD="" INSTALL_VERSION="" INSTALL_TARGET="" INSTALLED_VERSION=""
 STAGED_BINARY="" KEPT_BINARY="" KEPT_TARGET="" STAGED_FILE=""
 
 declare -F log_line >/dev/null || log_line() { printf '[%s] %s\n' "$1" "$2" >&2; }
@@ -42,32 +42,32 @@ use_newer_bash() {
 }
 
 detect_libc() {
-	local answer first
-	answer="$(ldd --version 2>&1 || true)"
-	first="${answer%%$'\n'*}"
-	if [[ "$answer" == *musl* ]]; then
+	local ldd_output first_line
+	ldd_output="$(ldd --version 2>&1 || true)"
+	first_line="${ldd_output%%$'\n'*}"
+	if [[ "$ldd_output" == *musl* ]]; then
 		MACHINE_LIBC=musl
-		[[ ! "$answer" =~ Version[[:space:]]+([0-9.]+) ]] || MACHINE_LIBC_VERSION="${BASH_REMATCH[1]}"
+		[[ ! "$ldd_output" =~ Version[[:space:]]+([0-9.]+) ]] || MACHINE_LIBC_VERSION="${BASH_REMATCH[1]}"
 		return 0
 	fi
-	if [[ ! "$first" =~ ^ldd\ .*[[:space:]]([0-9]+\.[0-9]+)[0-9.]*$ ]]; then
-		first="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
-		[[ "$first" =~ ^glibc[[:space:]]+([0-9]+\.[0-9]+) ]] || return 0
+	if [[ ! "$first_line" =~ ^ldd\ .*[[:space:]]([0-9]+\.[0-9]+)[0-9.]*$ ]]; then
+		first_line="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+		[[ "$first_line" =~ ^glibc[[:space:]]+([0-9]+\.[0-9]+) ]] || return 0
 	fi
 	MACHINE_LIBC=glibc
 	MACHINE_LIBC_VERSION="${BASH_REMATCH[1]}"
 }
 
 detect_machine() {
-	local system machine shown note=""
+	local system machine system_label note=""
 	system="$(uname -s)"
 	machine="$(uname -m)"
 	MACHINE_LIBC=""
 	MACHINE_LIBC_VERSION=""
 	case "$system" in
-	Linux) MACHINE_SYSTEM=linux shown=Linux ;;
-	Darwin) MACHINE_SYSTEM=macos shown=macOS ;;
-	MINGW* | MSYS* | CYGWIN* | Windows_NT) MACHINE_SYSTEM=windows shown=Windows ;;
+	Linux) MACHINE_SYSTEM=linux system_label=Linux ;;
+	Darwin) MACHINE_SYSTEM=macos system_label=macOS ;;
+	MINGW* | MSYS* | CYGWIN* | Windows_NT) MACHINE_SYSTEM=windows system_label=Windows ;;
 	*) stop_install "unknown platform: $system; this script installs on Linux and macOS only" ;;
 	esac
 	case "$machine" in
@@ -84,7 +84,7 @@ detect_machine() {
 		detect_libc
 		note=" with ${MACHINE_LIBC:-an unknown C library}${MACHINE_LIBC_VERSION:+ $MACHINE_LIBC_VERSION}"
 	fi
-	MACHINE_NAME="$shown on ${MACHINE_ARCH/aarch64/arm64}$note"
+	MACHINE_NAME="$system_label on ${MACHINE_ARCH/aarch64/arm64}$note"
 }
 
 manifest_value() {
@@ -153,10 +153,10 @@ version_in() {
 }
 
 program_version() {
-	local answer
+	local version_output
 	[[ -f "$1" && -x "$1" ]] || return 0
-	answer="$(with_timeout 30 "$1" --version 2>/dev/null)" || return 0
-	version_in "$answer"
+	version_output="$(with_timeout 30 "$1" --version 2>/dev/null)" || return 0
+	version_in "$version_output"
 }
 
 has_any_file() {
@@ -196,7 +196,7 @@ missing_build_tools() {
 }
 
 find_rust() {
-	local repository="$1" minimum="$2" answer version="" host="" pinned expected line
+	local repository="$1" minimum_version="$2" rustc_details version="" host="" pinned_channel expected_host_pattern line
 	if ! command -v cargo >/dev/null 2>&1 && [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]]; then
 		export PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
 	fi
@@ -204,11 +204,11 @@ find_rust() {
 		BUILD_PROBLEM="it has no Rust toolchain"
 		return 0
 	fi
-	answer="$(cd -- "$repository" && RUSTUP_AUTO_INSTALL=0 rustc -vV 2>/dev/null)" || answer=""
-	if [[ -z "$answer" ]]; then
-		pinned="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$repository/rust-toolchain.toml" 2>/dev/null || true)"
-		if [[ -n "$pinned" ]] && rustup --version >/dev/null 2>&1; then
-			BUILD_RUST="Rust $pinned, which rustup installs first"
+	rustc_details="$(cd -- "$repository" && RUSTUP_AUTO_INSTALL=0 rustc -vV 2>/dev/null)" || rustc_details=""
+	if [[ -z "$rustc_details" ]]; then
+		pinned_channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$repository/rust-toolchain.toml" 2>/dev/null || true)"
+		if [[ -n "$pinned_channel" ]] && rustup --version >/dev/null 2>&1; then
+			BUILD_RUST="Rust $pinned_channel, which rustup installs first"
 		else
 			BUILD_PROBLEM="its Rust toolchain does not start"
 		fi
@@ -219,76 +219,76 @@ find_rust() {
 		"host: "*) host="${line#host: }" ;;
 		"release: "*) version="${line#release: }" ;;
 		esac
-	done <<<"$answer"
+	done <<<"$rustc_details"
 	case "$MACHINE_SYSTEM" in
-	macos) expected="^$MACHINE_ARCH-apple-darwin" ;;
-	windows) expected="^$MACHINE_ARCH-.*windows" ;;
-	*) expected="^$MACHINE_ARCH-.*linux" ;;
+	macos) expected_host_pattern="^$MACHINE_ARCH-apple-darwin" ;;
+	windows) expected_host_pattern="^$MACHINE_ARCH-.*windows" ;;
+	*) expected_host_pattern="^$MACHINE_ARCH-.*linux" ;;
 	esac
-	if [[ -n "$host" && ! "$host" =~ $expected ]]; then
+	if [[ -n "$host" && ! "$host" =~ $expected_host_pattern ]]; then
 		BUILD_PROBLEM="its Rust toolchain builds for $host"
-	elif [[ -n "$version" && -n "$minimum" && "$(version_order "$version" "$minimum")" == older ]]; then
-		BUILD_PROBLEM="its Rust $version is older than $minimum, which the build needs"
+	elif [[ -n "$version" && -n "$minimum_version" && "$(version_order "$version" "$minimum_version")" == older ]]; then
+		BUILD_PROBLEM="its Rust $version is older than $minimum_version, which the build needs"
 	else
 		BUILD_RUST="Rust${version:+ $version}"
 	fi
 }
 
 find_build_problem() {
-	local repository="$1" missing
+	local repository="$1" missing_tools
 	shift
 	BUILD_RUST=""
 	BUILD_PROBLEM=""
 	find_rust "$repository" "$(manifest_value rust-version "$repository")"
 	[[ -z "$BUILD_PROBLEM" ]] || return 0
-	missing="$(missing_build_tools "$@")"
-	[[ -n "$missing" ]] || return 0
-	missing="${missing//$'\n'/, }"
-	missing="${missing/cc/a C compiler}"
-	missing="${missing/libclang/libclang with its headers}"
-	BUILD_PROBLEM="it lacks what the build needs: $missing"
+	missing_tools="$(missing_build_tools "$@")"
+	[[ -n "$missing_tools" ]] || return 0
+	missing_tools="${missing_tools//$'\n'/, }"
+	missing_tools="${missing_tools/cc/a C compiler}"
+	missing_tools="${missing_tools/libclang/libclang with its headers}"
+	BUILD_PROBLEM="it lacks what the build needs: $missing_tools"
 }
 
 find_released_file() {
-	local repository="$1" target answer
+	local repository="$1" target found_release
 	local -a command_line=(find --releases "$RELEASES_URL" --program "$INSTALL_PROGRAM" --version "$INSTALL_VERSION" --glibc "$MACHINE_LIBC_VERSION")
 	while IFS= read -r target; do
 		[[ -z "$target" ]] || command_line+=(--target "$target")
 	done <<<"$(machine_targets "$repository")"
 	[[ " ${command_line[*]} " == *" --target "* ]] ||
 		stop_install "this machine is $MACHINE_NAME, and $BUILD_PROBLEM; no release holds a file for it, so install what the build needs, then run this again"
-	answer="$(python3 "$repository/scripts/tasks/fetch-release.py" "${command_line[@]}")" ||
+	found_release="$(python3 "$repository/scripts/tasks/fetch-release.py" "${command_line[@]}")" ||
 		stop_install "this machine is $MACHINE_NAME, and $BUILD_PROBLEM; the released file could not be found either, so check the network, then run this again"
-	INSTALL_VERSION="${answer%% *}"
-	INSTALL_TARGET="${answer#* }"
+	INSTALL_VERSION="${found_release%% *}"
+	INSTALL_TARGET="${found_release#* }"
 }
 
 plan_install() {
-	local repository="$1" directory="$2" installed="$2/$INSTALL_PROGRAM" place is_step_back=0
+	local repository="$1" directory="$2" installed_binary="$2/$INSTALL_PROGRAM" destination_phrase is_step_back=0
 	INSTALL_VERSION="$(manifest_value version "$repository")"
-	INSTALLED_VERSION="$(program_version "$installed")"
-	INSTALL_WAY=build
+	INSTALLED_VERSION="$(program_version "$installed_binary")"
+	INSTALL_METHOD=build
 	if [[ -n "$BUILD_PROBLEM" && -n "${RELEASES_URL:-}" ]]; then
-		INSTALL_WAY=release
+		INSTALL_METHOD=release
 		find_released_file "$repository"
 	fi
-	place="in $directory"
+	destination_phrase="in $directory"
 	if [[ -n "$INSTALLED_VERSION" ]]; then
 		case "$(version_order "$INSTALL_VERSION" "$INSTALLED_VERSION")" in
-		same) place+=", in place of the same version" ;;
-		newer) place+=", in place of $INSTALLED_VERSION" ;;
+		same) destination_phrase+=", in place of the same version" ;;
+		newer) destination_phrase+=", in place of $INSTALLED_VERSION" ;;
 		older)
-			place+=", in place of $INSTALLED_VERSION, which is newer, so this is a step back"
+			destination_phrase+=", in place of $INSTALLED_VERSION, which is newer, so this is a step back"
 			is_step_back=1
 			;;
 		esac
-	elif [[ -e "$installed" ]]; then
-		place+=", in place of a copy that does not start"
+	elif [[ -e "$installed_binary" ]]; then
+		destination_phrase+=", in place of a copy that does not start"
 	fi
-	if [[ "$INSTALL_WAY" == build ]]; then
-		log_line PLAN "this machine is $MACHINE_NAME, with ${BUILD_RUST:-Rust}; building $INSTALL_PROGRAM $INSTALL_VERSION from this checkout and installing it $place"
+	if [[ "$INSTALL_METHOD" == build ]]; then
+		log_line PLAN "this machine is $MACHINE_NAME, with ${BUILD_RUST:-Rust}; building $INSTALL_PROGRAM $INSTALL_VERSION from this checkout and installing it $destination_phrase"
 	else
-		log_line PLAN "this machine is $MACHINE_NAME, and $BUILD_PROBLEM; installing the released $INSTALL_PROGRAM $INSTALL_VERSION for $INSTALL_TARGET $place"
+		log_line PLAN "this machine is $MACHINE_NAME, and $BUILD_PROBLEM; installing the released $INSTALL_PROGRAM $INSTALL_VERSION for $INSTALL_TARGET $destination_phrase"
 	fi
 	[[ $is_step_back -eq 0 ]] || log_line WARNING "$INSTALL_PROGRAM $INSTALLED_VERSION is installed, and the older $INSTALL_VERSION takes its place"
 }
@@ -303,11 +303,11 @@ install_released_file() {
 }
 
 require_install_directory() {
-	local directory="$1" hint="${2:-pass --dir with a folder you own}" existing="$1"
-	while [[ ! -e "$existing" && "$existing" != / ]]; do
-		existing="$(dirname -- "$existing")"
+	local directory="$1" hint="${2:-pass --dir with a folder you own}" existing_ancestor="$1"
+	while [[ ! -e "$existing_ancestor" && "$existing_ancestor" != / ]]; do
+		existing_ancestor="$(dirname -- "$existing_ancestor")"
 	done
-	[[ -d "$existing" && -w "$existing" ]] || stop_install "cannot write to $directory; $hint"
+	[[ -d "$existing_ancestor" && -w "$existing_ancestor" ]] || stop_install "cannot write to $directory; $hint"
 	[[ ! -d "$directory/$INSTALL_PROGRAM" ]] || stop_install "$directory/$INSTALL_PROGRAM is a folder, so no binary can be installed there; move that folder away, or $hint"
 }
 
@@ -344,7 +344,7 @@ keep_old_binary() {
 }
 
 install_binary() {
-	local binary="$1" directory="$2" wanted="${3:-}" target="$2/$INSTALL_PROGRAM" version status=0
+	local binary="$1" directory="$2" wanted_version="${3:-}" target="$2/$INSTALL_PROGRAM" version status=0 failure_message
 	[[ -x "$binary" ]] || stop_install "the build did not produce $binary; if cargo wrote it to target/TRIPLE/PROFILE because CARGO_BUILD_TARGET or build.target in .cargo/config.toml is set, unset that setting and run this again"
 	require_install_directory "$directory"
 	mkdir -p -- "$directory" || stop_install "cannot create $directory; pass --dir with a folder you own"
@@ -368,9 +368,9 @@ install_binary() {
 		fi
 		stop_install "the new binary does not run, so $target was left as it was: ${version:-no output}"
 	fi
-	if [[ -n "$wanted" && "$(version_in "$version")" != "$wanted" ]]; then
+	if [[ -n "$wanted_version" && "$(version_in "$version")" != "$wanted_version" ]]; then
 		discard_staged_binary
-		stop_install "the new binary says it is $version and not $wanted, so $target was left as it was"
+		stop_install "the new binary says it is $version and not $wanted_version, so $target was left as it was"
 	fi
 	keep_old_binary "$target" || {
 		discard_staged_binary
@@ -383,10 +383,10 @@ install_binary() {
 	STAGED_BINARY=""
 	KEPT_TARGET="$target"
 	with_timeout 30 "$target" --version >/dev/null 2>&1 || {
-		status="the new binary does not start as $target, so it was removed"
-		[[ -z "$KEPT_BINARY" ]] || status="the new binary does not start as $target, so the old one is back"
+		failure_message="the new binary does not start as $target, so it was removed"
+		[[ -z "$KEPT_BINARY" ]] || failure_message="the new binary does not start as $target, so the old one is back"
 		discard_staged_binary
-		stop_install "$status"
+		stop_install "$failure_message"
 	}
 	KEPT_TARGET=""
 	discard_staged_binary
@@ -407,48 +407,48 @@ path_line() {
 }
 
 warn_unless_first_on_path() {
-	local directory="$1" installed="$1/$INSTALL_PROGRAM" copy first="" others=""
+	local directory="$1" installed_binary="$1/$INSTALL_PROGRAM" copy first_copy="" other_copies=""
 	case ":$PATH:" in
 	*":$directory:"*) ;;
 	*) log_line WARNING "$directory is not on PATH; $(path_line "$directory")" ;;
 	esac
 	while IFS= read -r copy; do
-		[[ -n "$copy" && ! "$copy" -ef "$installed" ]] || break
-		[[ -n "$first" ]] && others+=", and $copy" || first="$copy"
+		[[ -n "$copy" && ! "$copy" -ef "$installed_binary" ]] || break
+		[[ -n "$first_copy" ]] && other_copies+=", and $copy" || first_copy="$copy"
 	done <<<"$(type -aP "$INSTALL_PROGRAM" 2>/dev/null || true)"
-	[[ -z "$first" ]] || log_line WARNING "the shell runs $first, not $installed; remove that copy$others, or put $directory first on PATH"
+	[[ -z "$first_copy" ]] || log_line WARNING "the shell runs $first_copy, not $installed_binary; remove that copy$other_copies, or put $directory first on PATH"
 }
 
-process_facts() {
+ps_field() {
 	LC_ALL=C ps -o "$1=" -p "$2" 2>/dev/null || true
 }
 
 started_before() {
-	local elapsed installed_at
-	elapsed="$(process_facts etime "$1")"
-	[[ "${elapsed//[[:space:]]/}" =~ ^(([0-9]+)-)?(([0-9]+):)?([0-9]+):([0-9]+)$ ]] || return 1
-	elapsed=$((10#${BASH_REMATCH[2]:-0} * 86400 + 10#${BASH_REMATCH[4]:-0} * 3600 + 10#${BASH_REMATCH[5]} * 60 + 10#${BASH_REMATCH[6]}))
+	local elapsed_seconds installed_at
+	elapsed_seconds="$(ps_field etime "$1")"
+	[[ "${elapsed_seconds//[[:space:]]/}" =~ ^(([0-9]+)-)?(([0-9]+):)?([0-9]+):([0-9]+)$ ]] || return 1
+	elapsed_seconds=$((10#${BASH_REMATCH[2]:-0} * 86400 + 10#${BASH_REMATCH[4]:-0} * 3600 + 10#${BASH_REMATCH[5]} * 60 + 10#${BASH_REMATCH[6]}))
 	installed_at="$(stat -c %Y "$2" 2>/dev/null || true)"
 	[[ "$installed_at" =~ ^[0-9]+$ ]] || installed_at="$(stat -f %m "$2" 2>/dev/null || true)"
 	[[ "$installed_at" =~ ^[0-9]+$ ]] || return 1
-	(($(date +%s) - elapsed < installed_at))
+	(($(date +%s) - elapsed_seconds < installed_at))
 }
 
 runs_the_replaced_program() {
-	local process="$1" target="$2" program
-	if [[ -d "/proc/$process" ]]; then
-		program="$(readlink "/proc/$process/exe" 2>/dev/null || true)"
+	local pid="$1" target="$2" program
+	if [[ -d "/proc/$pid" ]]; then
+		program="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
 		[[ "$program" == */"${target##*/} (deleted)" && "${program%/*}" -ef "${target%/*}" ]]
 		return
 	fi
-	program="$(process_facts comm "$process")"
-	[[ "$program" == /* && "$program" -ef "$target" ]] && started_before "$process" "$target"
+	program="$(ps_field comm "$pid")"
+	[[ "$program" == /* && "$program" -ef "$target" ]] && started_before "$pid" "$target"
 }
 
 serves_clients() {
-	local words
-	words="$(process_facts args "$1")"
-	[[ "$words" =~ ^[^[:space:]]*$INSTALL_PROGRAM([[:space:]]+-.*)?[[:space:]]*$ || " $words " == *" serve "* ]]
+	local ps_arguments
+	ps_arguments="$(ps_field args "$1")"
+	[[ "$ps_arguments" =~ ^[^[:space:]]*$INSTALL_PROGRAM([[:space:]]+-.*)?[[:space:]]*$ || " $ps_arguments " == *" serve "* ]]
 }
 
 version_of_process() {
@@ -463,69 +463,69 @@ version_of_process() {
 }
 
 start_of_process() {
-	local months=JanFebMarAprMayJunJulAugSepOctNovDec month day clock year before
-	read -r _ month day clock year <<<"$(process_facts lstart "$1")"
-	before="${months%%"${month:-none}"*}"
-	if [[ "$before" == "$months" || ! "${day:-}" =~ ^[0-9]+$ ]]; then
+	local months=JanFebMarAprMayJunJulAugSepOctNovDec month day clock year months_before
+	read -r _ month day clock year <<<"$(ps_field lstart "$1")"
+	months_before="${months%%"${month:-none}"*}"
+	if [[ "$months_before" == "$months" || ! "${day:-}" =~ ^[0-9]+$ ]]; then
 		printf 'an unknown time\n'
 		return 0
 	fi
-	printf '%s-%02d-%02d %s\n' "$year" "$((${#before} / 3 + 1))" "$((10#$day))" "${clock%:*}"
+	printf '%s-%02d-%02d %s\n' "$year" "$((${#months_before} / 3 + 1))" "$((10#$day))" "${clock%:*}"
 }
 
 service_restart_command() {
-	local process="$1" group unit label
-	local -a manager=(systemctl)
-	if [[ -r "/proc/$process/cgroup" ]]; then
-		group="$(tail -n 1 "/proc/$process/cgroup" 2>/dev/null || true)"
-		unit="${group##*/}"
+	local pid="$1" cgroup_line unit label
+	local -a systemctl_command=(systemctl)
+	if [[ -r "/proc/$pid/cgroup" ]]; then
+		cgroup_line="$(tail -n 1 "/proc/$pid/cgroup" 2>/dev/null || true)"
+		unit="${cgroup_line##*/}"
 		[[ "$unit" == *.service ]] || return 0
-		[[ "$group" != */user@*.service/* ]] || manager+=(--user)
-		[[ "$("${manager[@]}" show -p MainPID --value "$unit" 2>/dev/null || true)" == "$process" ]] || return 0
-		[[ ${#manager[@]} -gt 1 ]] || manager=(sudo systemctl)
-		printf '%s restart %s\n' "${manager[*]}" "$unit"
+		[[ "$cgroup_line" != */user@*.service/* ]] || systemctl_command+=(--user)
+		[[ "$("${systemctl_command[@]}" show -p MainPID --value "$unit" 2>/dev/null || true)" == "$pid" ]] || return 0
+		[[ ${#systemctl_command[@]} -gt 1 ]] || systemctl_command=(sudo systemctl)
+		printf '%s restart %s\n' "${systemctl_command[*]}" "$unit"
 	elif command -v launchctl >/dev/null 2>&1; then
-		label="$(launchctl list 2>/dev/null | awk -v process="$process" '$1 == process { print $3 }' || true)"
+		label="$(launchctl list 2>/dev/null | awk -v pid="$pid" '$1 == process { print $3 }' || true)"
 		[[ -z "$label" ]] || printf 'launchctl kickstart -k gui/%s/%s\n' "$EUID" "$label"
 	fi
 }
 
 list_old_servers() {
-	local target="$1/$INSTALL_PROGRAM" process words way restart has_session=0 restarts=""
-	local loads="each open session loads the new $INSTALL_PROGRAM with /mcp, or by starting a new session"
+	local target="$1/$INSTALL_PROGRAM" pid ps_arguments serving_mode restart_command has_session=0 restart_hints=""
+	local session_reload_hint="each open session loads the new $INSTALL_PROGRAM with /mcp, or by starting a new session"
 	if ! command -v pgrep >/dev/null 2>&1; then
-		log_line HINT "a server that runs already goes on with the old $INSTALL_PROGRAM, and without pgrep this script cannot list them; $loads"
+		log_line HINT "a server that runs already goes on with the old $INSTALL_PROGRAM, and without pgrep this script cannot list them; $session_reload_hint"
 		return 0
 	fi
-	while IFS= read -r process; do
-		[[ "$process" =~ ^[0-9]+$ ]] || continue
-		runs_the_replaced_program "$process" "$target" || continue
-		serves_clients "$process" || continue
-		words=" $(process_facts args "$process") "
-		restart="$(service_restart_command "$process")"
-		way="over stdio"
-		if [[ -n "$restart" ]]; then
-			way="as a service"
-			restarts+="process $process is a service, and this command loads the new $INSTALL_PROGRAM: $restart"$'\n'
-		elif [[ "$words" == *" --http "* ]]; then
-			way="over HTTP"
-			restarts+="process $process serves HTTP and belongs to no service; stop it and start it again to load the new $INSTALL_PROGRAM"$'\n'
+	while IFS= read -r pid; do
+		[[ "$pid" =~ ^[0-9]+$ ]] || continue
+		runs_the_replaced_program "$pid" "$target" || continue
+		serves_clients "$pid" || continue
+		ps_arguments=" $(ps_field args "$pid") "
+		restart_command="$(service_restart_command "$pid")"
+		serving_mode="over stdio"
+		if [[ -n "$restart_command" ]]; then
+			serving_mode="as a service"
+			restart_hints+="process $pid is a service, and this command loads the new $INSTALL_PROGRAM: $restart_command"$'\n'
+		elif [[ "$ps_arguments" == *" --http "* ]]; then
+			serving_mode="over HTTP"
+			restart_hints+="process $pid serves HTTP and belongs to no service; stop it and start it again to load the new $INSTALL_PROGRAM"$'\n'
 		else
 			has_session=1
 		fi
-		log_line WARNING "process $process still serves with the old $INSTALL_PROGRAM $(version_of_process "$process"), $way, since $(start_of_process "$process"); it was not stopped"
+		log_line WARNING "process $pid still serves with the old $INSTALL_PROGRAM $(version_of_process "$pid"), $serving_mode, since $(start_of_process "$pid"); it was not stopped"
 	done <<<"$(pgrep -u "$EUID" -x "$INSTALL_PROGRAM" 2>/dev/null || true)"
-	[[ $has_session -eq 0 ]] || log_line HINT "$loads"
-	while IFS= read -r restart; do
-		[[ -z "$restart" ]] || log_line HINT "$restart"
-	done <<<"$restarts"
-	[[ $has_session -eq 1 || -n "$restarts" ]] || log_line INFO "no running server uses an old $INSTALL_PROGRAM"
+	[[ $has_session -eq 0 ]] || log_line HINT "$session_reload_hint"
+	while IFS= read -r restart_command; do
+		[[ -z "$restart_command" ]] || log_line HINT "$restart_command"
+	done <<<"$restart_hints"
+	[[ $has_session -eq 1 || -n "$restart_hints" ]] || log_line INFO "no running server uses an old $INSTALL_PROGRAM"
 }
 
 absolute_or_default() {
-	local value="$1" fallback="$2"
-	[[ "$value" == /* ]] || value="$fallback"
-	printf '%s\n' "$value"
+	local env_path="$1" fallback="$2"
+	[[ "$env_path" == /* ]] || env_path="$fallback"
+	printf '%s\n' "$env_path"
 }
 
 data_home() {
@@ -542,7 +542,7 @@ discard_staged_file() {
 }
 
 write_output_of() {
-	local target="$1" directory name line
+	local target="$1" directory name command_text
 	shift
 	directory="$(dirname -- "$target")"
 	name="${target##*/}"
@@ -551,8 +551,8 @@ write_output_of() {
 	STAGED_FILE="$(mktemp "$directory/.$name.new.XXXXXX")" || return 1
 	if ! { run_help_command "$@" >"$STAGED_FILE" && chmod 0644 "$STAGED_FILE" && mv -f -- "$STAGED_FILE" "$target"; }; then
 		discard_staged_file
-		printf -v line '%q ' "$@"
-		step_problem "${CURRENT_STEP:-shell help}: $target was not written from ${line% }"
+		printf -v command_text '%q ' "$@"
+		step_problem "${CURRENT_STEP:-shell help}: $target was not written from ${command_text% }"
 		return 1
 	fi
 	STAGED_FILE=""

@@ -25,17 +25,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 EXIT_FAILURE = 1
-CHECKSUMS = "sha256.sum"
-SIGNATURE = "sha256.sum.minisig"
+CHECKSUMS_FILE = "sha256.sum"
+SIGNATURE_FILE = "sha256.sum.minisig"
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
 CHECKSUM_LINE = re.compile(r"([0-9a-f]{64}) [ *](\S+)")
 MAX_BYTES = 1 << 30
-SECONDS = 900
+DOWNLOAD_TIMEOUT_SECONDS = 900
 
 FIELD = 2**255 - 19
 ORDER = 2**252 + 27742317777372353535851937790883648493
-CURVE = -121665 * pow(121666, -1, FIELD) % FIELD
-ROOT = pow(2, (FIELD - 1) // 4, FIELD)
+CURVE_D = -121665 * pow(121666, -1, FIELD) % FIELD
+SQRT_MINUS_ONE = pow(2, (FIELD - 1) // 4, FIELD)
 
 
 class Stop(Exception):
@@ -49,20 +49,20 @@ def say(tag, text):
 def add_points(left, right):
     a = (left[1] - left[0]) * (right[1] - right[0]) % FIELD
     b = (left[1] + left[0]) * (right[1] + right[0]) % FIELD
-    c = 2 * left[3] * right[3] * CURVE % FIELD
+    c = 2 * left[3] * right[3] * CURVE_D % FIELD
     d = 2 * left[2] * right[2] % FIELD
     e, f, g, h = b - a, d - c, d + c, b + a
     return e * f % FIELD, g * h % FIELD, f * g % FIELD, e * h % FIELD
 
 
 def multiply_point(factor, point):
-    total = (0, 1, 1, 0)
+    product_point = (0, 1, 1, 0)
     while factor:
         if factor & 1:
-            total = add_points(total, point)
+            product_point = add_points(product_point, point)
         point = add_points(point, point)
         factor >>= 1
-    return total
+    return product_point
 
 
 def same_point(left, right):
@@ -72,16 +72,16 @@ def same_point(left, right):
     )
 
 
-def read_point(data):
-    number = int.from_bytes(data, "little")
-    sign, y = number >> 255, number & (2**255 - 1)
+def read_point(encoded_point):
+    encoded_number = int.from_bytes(encoded_point, "little")
+    sign, y = encoded_number >> 255, encoded_number & (2**255 - 1)
     if y >= FIELD:
         return None
-    square = (y * y - 1) * pow(CURVE * y * y + 1, -1, FIELD) % FIELD
-    x = pow(square, (FIELD + 3) // 8, FIELD)
-    if (x * x - square) % FIELD:
-        x = x * ROOT % FIELD
-    if (x * x - square) % FIELD or (x == 0 and sign):
+    x_squared = (y * y - 1) * pow(CURVE_D * y * y + 1, -1, FIELD) % FIELD
+    x = pow(x_squared, (FIELD + 3) // 8, FIELD)
+    if (x * x - x_squared) % FIELD:
+        x = x * SQRT_MINUS_ONE % FIELD
+    if (x * x - x_squared) % FIELD or (x == 0 and sign):
         return None
     if x & 1 != sign:
         x = FIELD - x
@@ -99,34 +99,34 @@ def ed25519_accepts(public_key, message, signature):
         return False
     digest = hashlib.sha512(signature[:32] + public_key + message).digest()
     challenge = int.from_bytes(digest, "little") % ORDER
-    right = add_points(commitment, multiply_point(challenge, key))
-    return same_point(multiply_point(factor, BASE), right)
+    right_side = add_points(commitment, multiply_point(challenge, key))
+    return same_point(multiply_point(factor, BASE), right_side)
 
 
-def decoded_line(line, size):
+def decode_line(line, size):
     try:
-        data = base64.b64decode(line, validate=True)
+        decoded_bytes = base64.b64decode(line, validate=True)
     except (binascii.Error, ValueError):
-        data = b""
-    if len(data) != size:
+        decoded_bytes = b""
+    if len(decoded_bytes) != size:
         raise Stop("a minisign key or signature is not in the form minisign writes")
-    return data
+    return decoded_bytes
 
 
 def signature_fits(key_text, message, signature_text):
-    key_lines, lines = key_text.splitlines(), signature_text.splitlines()
-    comment = "trusted comment: "
-    if len(key_lines) < 2 or len(lines) < 4 or not lines[2].startswith(comment):
+    key_lines, signature_lines = key_text.splitlines(), signature_text.splitlines()
+    comment_prefix = "trusted comment: "
+    if len(key_lines) < 2 or len(signature_lines) < 4 or not signature_lines[2].startswith(comment_prefix):
         raise Stop("a minisign key or signature is not in the form minisign writes")
-    key = decoded_line(key_lines[1], 42)
-    signed, over_comment = decoded_line(lines[1], 74), decoded_line(lines[3], 64)
-    if signed[:2] not in (b"ED", b"Ed") or signed[2:10] != key[2:10]:
+    key = decode_line(key_lines[1], 42)
+    signature_blob, comment_signature = decode_line(signature_lines[1], 74), decode_line(signature_lines[3], 64)
+    if signature_blob[:2] not in (b"ED", b"Ed") or signature_blob[2:10] != key[2:10]:
         return False
-    if signed[:2] == b"ED":
+    if signature_blob[:2] == b"ED":
         message = hashlib.blake2b(message).digest()
-    note = signed[10:] + lines[2][len(comment) :].encode()
-    return ed25519_accepts(key[10:], message, signed[10:]) and ed25519_accepts(
-        key[10:], note, over_comment
+    signed_comment = signature_blob[10:] + signature_lines[2][len(comment_prefix) :].encode()
+    return ed25519_accepts(key[10:], message, signature_blob[10:]) and ed25519_accepts(
+        key[10:], signed_comment, comment_signature
     )
 
 
@@ -137,31 +137,31 @@ def check_address(url):
         raise Stop(f"{url} is no https address")
 
 
-def read_with_curl(url, target):
+def download_with_curl(url, destination):
     command = ["curl", "--fail", "--location", "--silent", "--show-error"]
     command += ["--proto-redir", "=https,http" if url.startswith("http:") else "=https"]
-    command += ["--retry", "3", "--connect-timeout", "20", "--max-time", str(SECONDS)]
-    command += ["--max-filesize", str(MAX_BYTES), "--output", str(target)]
+    command += ["--retry", "3", "--connect-timeout", "20", "--max-time", str(DOWNLOAD_TIMEOUT_SECONDS)]
+    command += ["--max-filesize", str(MAX_BYTES), "--output", str(destination)]
     command += ["--write-out", "%{http_code} %{url_effective}", "--", url]
-    result = subprocess.run(
+    completed = subprocess.run(
         command, capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False
     )
-    status, _, landed = result.stdout.partition(" ")
+    status, _, landed_url = completed.stdout.partition(" ")
     if status == "404":
         return None
-    if result.returncode:
-        raise Stop(f"could not download {url}: {result.stderr.strip()}")
-    return landed
+    if completed.returncode:
+        raise Stop(f"could not download {url}: {completed.stderr.strip()}")
+    return landed_url
 
 
-def read_with_python(url, target):
+def download_with_python(url, destination):
     try:
         with (
-            urllib.request.urlopen(url, timeout=60) as answer,
-            target.open("wb") as file,
+            urllib.request.urlopen(url, timeout=60) as http_response,
+            destination.open("wb") as stream,
         ):
-            shutil.copyfileobj(answer, file)
-            return answer.geturl()
+            shutil.copyfileobj(http_response, stream)
+            return http_response.geturl()
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return None
@@ -170,40 +170,40 @@ def read_with_python(url, target):
         raise Stop(f"could not download {url}: {error}") from None
 
 
-def download(url, target):
+def download(url, destination):
     """Save url as target and return the address it landed on, or None for a 404."""
     check_address(url)
-    read = read_with_curl if shutil.which("curl") else read_with_python
-    landed = read(url, target)
-    if landed is None:
-        target.unlink(missing_ok=True)
-    return landed
+    fetch_url = download_with_curl if shutil.which("curl") else download_with_python
+    landed_url = fetch_url(url, destination)
+    if landed_url is None:
+        destination.unlink(missing_ok=True)
+    return landed_url
 
 
 def listed_checksums(text):
-    lines = (CHECKSUM_LINE.fullmatch(line.strip()) for line in text.splitlines())
-    return {line[2]: line[1] for line in lines if line}
+    matches = (CHECKSUM_LINE.fullmatch(line.strip()) for line in text.splitlines())
+    return {match[2]: match[1] for match in matches if match}
 
 
 def latest_version(releases, folder):
-    landed = download(f"{releases}/latest", folder / "latest.html")
-    found = VERSION.fullmatch((landed or "").rpartition("/v")[2])
+    landed_url = download(f"{releases}/latest", folder / "latest.html")
+    found = VERSION.fullmatch((landed_url or "").rpartition("/v")[2])
     if not found:
         raise Stop(f"{releases} names no latest release")
     return found[0]
 
 
 def needed_glibc(releases, version, target, folder):
-    file = folder / "manifest.json"
-    address = f"{releases}/download/v{version}/{target}-dist-manifest.json"
-    if download(address, file) is None:
+    manifest_path = folder / "manifest.json"
+    manifest_url = f"{releases}/download/v{version}/{target}-dist-manifest.json"
+    if download(manifest_url, manifest_path) is None:
         return None
     try:
-        systems = json.loads(file.read_text(encoding="utf-8"))["systems"].values()
-        asked = [
+        systems = json.loads(manifest_path.read_text(encoding="utf-8"))["systems"].values()
+        glibc_versions = [
             system["build_environment"]["linux"]["glibc_version"] for system in systems
         ]
-        return max((int(entry["major"]), int(entry["series"])) for entry in asked)
+        return max((int(glibc_version["major"]), int(glibc_version["series"])) for glibc_version in glibc_versions)
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -211,27 +211,27 @@ def needed_glibc(releases, version, target, folder):
 def runs_here(options, version, target, folder):
     if not target.endswith("-linux-gnu"):
         return True
-    needed = needed_glibc(options.releases, version, target, folder)
-    have = tuple(int(part) for part in re.findall(r"\d+", options.glibc)[:2])
-    if needed is None or not have:
+    needed_version = needed_glibc(options.releases, version, target, folder)
+    machine_version = tuple(int(part) for part in re.findall(r"\d+", options.glibc)[:2])
+    if needed_version is None or not machine_version:
         return False
-    if have < needed:
-        say("INFO", f"{target} needs glibc {needed[0]}.{needed[1]}, so it is left out")
-    return have >= needed
+    if machine_version < needed_version:
+        say("INFO", f"{target} needs glibc {needed_version[0]}.{needed_version[1]}, so it is left out")
+    return machine_version >= needed_version
 
 
 def find(options, folder):
-    sums = folder / CHECKSUMS
+    checksums_path = folder / CHECKSUMS_FILE
     version = options.version
-    base = f"{options.releases}/download"
-    if not version or download(f"{base}/v{version}/{CHECKSUMS}", sums) is None:
+    download_url = f"{options.releases}/download"
+    if not version or download(f"{download_url}/v{version}/{CHECKSUMS_FILE}", checksums_path) is None:
         version = latest_version(options.releases, folder)
-        if download(f"{base}/v{version}/{CHECKSUMS}", sums) is None:
-            raise Stop(f"release {version} has no {CHECKSUMS}")
-    names = listed_checksums(sums.read_text(encoding="utf-8"))
+        if download(f"{download_url}/v{version}/{CHECKSUMS_FILE}", checksums_path) is None:
+            raise Stop(f"release {version} has no {CHECKSUMS_FILE}")
+    checksums = listed_checksums(checksums_path.read_text(encoding="utf-8"))
     for target in options.target:
-        listed = f"{options.program}-{target}.tar.gz" in names
-        if listed and runs_here(options, version, target, folder):
+        is_listed = f"{options.program}-{target}.tar.gz" in checksums
+        if is_listed and runs_here(options, version, target, folder):
             print(version, target)
             return
     raise Stop(
@@ -240,23 +240,23 @@ def find(options, folder):
 
 
 def check_signature(key_file, folder):
-    message = (folder / CHECKSUMS).read_bytes()
-    text = (folder / SIGNATURE).read_text(encoding="utf-8")
+    message = (folder / CHECKSUMS_FILE).read_bytes()
+    text = (folder / SIGNATURE_FILE).read_text(encoding="utf-8")
     if not signature_fits(key_file.read_text(encoding="utf-8"), message, text):
-        raise Stop(f"the signature of {CHECKSUMS} does not fit {key_file}")
+        raise Stop(f"the signature of {CHECKSUMS_FILE} does not fit {key_file}")
 
 
 def unpack_program(archive, member, target):
-    with tarfile.open(archive, "r:gz") as files:
+    with tarfile.open(archive, "r:gz") as tar_archive:
         try:
-            entry = files.getmember(member)
+            tar_member = tar_archive.getmember(member)
         except KeyError:
-            entry = None
-        source = files.extractfile(entry) if entry and entry.isfile() else None
+            tar_member = None
+        source = tar_archive.extractfile(tar_member) if tar_member and tar_member.isfile() else None
         if source is None:
             raise Stop(f"{archive.name} holds no {member}")
-        with source, target.open("wb") as file:
-            shutil.copyfileobj(source, file)
+        with source, target.open("wb") as stream:
+            shutil.copyfileobj(source, stream)
     target.chmod(0o755)
 
 
@@ -264,21 +264,21 @@ def get(options, folder):
     target = options.target[0]
     name = f"{options.program}-{target}"
     archive = f"{name}.tar.gz"
-    base = f"{options.releases}/download/v{options.version}"
-    for file in (CHECKSUMS, SIGNATURE, archive):
-        say("INFO", f"downloading {file}")
-        if download(f"{base}/{file}", folder / file) is None:
-            raise Stop(f"release {options.version} has no {file}")
+    download_url = f"{options.releases}/download/v{options.version}"
+    for file_name in (CHECKSUMS_FILE, SIGNATURE_FILE, archive):
+        say("INFO", f"downloading {file_name}")
+        if download(f"{download_url}/{file_name}", folder / file_name) is None:
+            raise Stop(f"release {options.version} has no {file_name}")
     check_signature(options.public_key, folder)
-    listed = listed_checksums((folder / CHECKSUMS).read_text(encoding="utf-8"))
+    checksums = listed_checksums((folder / CHECKSUMS_FILE).read_text(encoding="utf-8"))
     with (folder / archive).open("rb") as file:
-        found = hashlib.file_digest(file, "sha256").hexdigest()
-    if listed.get(archive) != found:
-        raise Stop(f"the checksum of {archive} is not the one that {CHECKSUMS} lists")
+        computed_checksum = hashlib.file_digest(file, "sha256").hexdigest()
+    if checksums.get(archive) != computed_checksum:
+        raise Stop(f"the checksum of {archive} is not the one that {CHECKSUMS_FILE} lists")
     say("SUCCESS", f"the signature and the checksum of {archive} are right")
-    program = options.folder / options.program
-    unpack_program(folder / archive, f"{name}/{options.program}", program)
-    print(program)
+    program_path = options.folder / options.program
+    unpack_program(folder / archive, f"{name}/{options.program}", program_path)
+    print(program_path)
 
 
 def main():

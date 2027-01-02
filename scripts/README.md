@@ -25,7 +25,7 @@ Lifecycle order: setup, doctor, dev, verify, install, smoke, rehearse, release, 
   - `yank` (manual, remote): `bash scripts/tasks/release-yank.sh --yank`
   - `unyank` (manual, remote): `bash scripts/tasks/release-yank.sh --unyank`
 
-Every script takes `--dry-run`, `--json`, `--list`, `--last`, `--schema`, `--keep-going`, `--strict`, `--skip STEP`, `--yes`, `--approve ID`, `-v`, and step names. `verify` also takes `--changed` and `--parallel`.
+Every script takes `--dry-run`, `--json`, `--list`, `--last`, `--schema`, `--keep-going`, `--strict`, `--skip STEP`, `--yes`, `--approve ID`, `-v`, and step names. `verify` also takes `--changed` and `--parallel`, and `dev` takes `--fresh`.
 
 A destructive step runs with `--yes`. A remote step runs with `--approve ID`, and `--dry-run` prints that id.
 
