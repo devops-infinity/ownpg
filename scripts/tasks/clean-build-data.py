@@ -22,11 +22,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DAY = 86400
+SECONDS_PER_DAY = 86400
 GIGABYTE = 1 << 30
 REPLACED_BUILD_DAYS = 2
-DEPTH = 4
-LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+MAX_DEPTH = 4
+LOCK_FILES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 FOLDER_VARIABLES = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")
 BUILD_PROGRAMS = ("cargo", "rustc", "rustdoc", "clippy-driver")
 RELEASE_FOLDER = re.compile(r"distrib|dist-manifests|release-signature|registry(-.+)?")
@@ -35,7 +35,7 @@ UNIT_HASH = re.compile(r"[0-9a-f]{16}")
 VERSION = re.compile(r"(?<![0-9.])(\d+)\.(\d+)\.(\d+)(?![0-9])")
 PACKED_VERSION = re.compile(r"-(\d+)_(\d+)_(\d+)-")
 RELEASE_TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
-SAME_BUILD = (
+SAME_BUILD_KEYS = (
     "rustc",
     "features",
     "declared_features",
@@ -46,11 +46,11 @@ SAME_BUILD = (
     "config",
     "compile_kind",
 )
-COVERAGE = "raw coverage files"
-RELEASES = "files of earlier versions"
-BUILDS = "old builds"
-TEST_FILES = "old temporary files of tests"
-EVERYTHING = "all build data"
+COVERAGE_REASON = "raw coverage files"
+RELEASES_REASON = "files of earlier versions"
+BUILDS_REASON = "old builds"
+TEST_FILES_REASON = "old temporary files of tests"
+EVERYTHING_REASON = "all build data"
 
 
 class Stop(Exception):
@@ -59,10 +59,10 @@ class Stop(Exception):
 
 class Unit:
     def __init__(
-        self, paths, used, fingerprint=None, name="", own_hash=None, package=""
+        self, paths, used_at, fingerprint=None, name="", own_hash=None, package=""
     ):
         self.paths = paths
-        self.used = used
+        self.used_at = used_at
         self.is_finished = fingerprint is not None
         fingerprint = fingerprint or {}
         self.needs = [need[3] for need in fingerprint.get("deps", [])]
@@ -71,7 +71,7 @@ class Unit:
         self.key = (
             package,
             name,
-            *(json.dumps(fingerprint.get(key)) for key in SAME_BUILD),
+            *(json.dumps(fingerprint.get(key)) for key in SAME_BUILD_KEYS),
         )
         self.is_replaced = True
         self.order = 0
@@ -80,23 +80,23 @@ class Unit:
 class Removals:
     def __init__(self, target):
         self.device = target.stat().st_dev
-        self.chosen = {}
+        self.reasons_by_path = {}
 
     def add(self, reason, *paths):
         for path in paths:
             if path.lstat().st_dev == self.device:
-                self.chosen.setdefault(path, reason)
+                self.reasons_by_path.setdefault(path, reason)
 
     def sizes(self):
         """Space per reason. A file inside a folder that goes too counts for the first reason only."""
-        found, counted = {}, set()
-        for path, reason in self.chosen.items():
-            found[reason] = found.get(reason, 0) + size_of(path, counted)
-        return found
+        bytes_by_reason, counted_inodes = {}, set()
+        for path, reason in self.reasons_by_path.items():
+            bytes_by_reason[reason] = bytes_by_reason.get(reason, 0) + size_of(path, counted_inodes)
+        return bytes_by_reason
 
     def carry_out(self):
         problems = []
-        for path in self.chosen:
+        for path in self.reasons_by_path:
             try:
                 remove(path)
             except FileNotFoundError:
@@ -111,74 +111,74 @@ def say(tag, text):
     sys.stderr.flush()
 
 
-def in_gigabytes(size):
-    if size >= GIGABYTE:
-        return f"{size / GIGABYTE:.1f} GB"
-    return f"{size / (1 << 20):.1f} MB"
+def format_size(byte_count):
+    if byte_count >= GIGABYTE:
+        return f"{byte_count / GIGABYTE:.1f} GB"
+    return f"{byte_count / (1 << 20):.1f} MB"
 
 
 def children(folder):
     try:
-        with os.scandir(folder) as entries:
-            return sorted(entries, key=lambda entry: entry.name)
+        with os.scandir(folder) as directory_entries:
+            return sorted(directory_entries, key=lambda directory_entry: directory_entry.name)
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         return []
 
 
 def subfolders(folder):
     return [
-        Path(entry.path)
-        for entry in children(folder)
-        if entry.is_dir(follow_symlinks=False)
+        Path(directory_entry.path)
+        for directory_entry in children(folder)
+        if directory_entry.is_dir(follow_symlinks=False)
     ]
 
 
 def files_below(folder):
-    waiting = [folder]
-    while waiting:
-        for entry in children(waiting.pop()):
-            if entry.is_dir(follow_symlinks=False):
-                waiting.append(entry.path)
-            elif entry.is_file(follow_symlinks=False):
-                yield entry
+    pending_folders = [folder]
+    while pending_folders:
+        for directory_entry in children(pending_folders.pop()):
+            if directory_entry.is_dir(follow_symlinks=False):
+                pending_folders.append(directory_entry.path)
+            elif directory_entry.is_file(follow_symlinks=False):
+                yield directory_entry
 
 
 def statuses(path):
     status = path.lstat()
     if not stat.S_ISDIR(status.st_mode):
         return [status]
-    found = []
-    for entry in files_below(path):
+    file_statuses = []
+    for directory_entry in files_below(path):
         try:
-            found.append(entry.stat(follow_symlinks=False))
+            file_statuses.append(directory_entry.stat(follow_symlinks=False))
         except FileNotFoundError:
             continue
-    return found
+    return file_statuses
 
 
-def size_of(path, counted=None):
+def size_of(path, counted_inodes=None):
     """Space that comes back when the path goes: a file with a second link stays."""
-    counted = set() if counted is None else counted
+    counted_inodes = set() if counted_inodes is None else counted_inodes
     try:
-        files = {
+        bytes_by_inode = {
             status.st_ino: status.st_blocks * 512
             for status in statuses(path)
-            if status.st_nlink == 1 and status.st_ino not in counted
+            if status.st_nlink == 1 and status.st_ino not in counted_inodes
         }
     except FileNotFoundError:
         return 0
-    counted.update(files)
-    return sum(files.values())
+    counted_inodes.update(bytes_by_inode)
+    return sum(bytes_by_inode.values())
 
 
 def folder_size(folder):
-    blocks = {status.st_ino: status.st_blocks for status in statuses(folder)}
-    return sum(blocks.values()) * 512
+    blocks_by_inode = {status.st_ino: status.st_blocks for status in statuses(folder)}
+    return sum(blocks_by_inode.values()) * 512
 
 
-def last_change(path):
-    times = [status.st_mtime for status in statuses(path)]
-    return max(times, default=path.lstat().st_mtime)
+def last_changed_at(path):
+    modified_times = [status.st_mtime for status in statuses(path)]
+    return max(modified_times, default=path.lstat().st_mtime)
 
 
 def remove(path):
@@ -211,14 +211,14 @@ def is_inside(path, folder):
 
 
 def linux_programs():
-    for process in Path("/proc").iterdir():
-        if not process.name.isdigit():
+    for process_folder in Path("/proc").iterdir():
+        if not process_folder.name.isdigit():
             continue
         try:
-            name = (process / "comm").read_text().strip()
+            name = (process_folder / "comm").read_text().strip()
             if name.startswith(BUILD_PROGRAMS):
-                words = (process / "cmdline").read_bytes().decode(errors="replace")
-                yield name, [os.readlink(process / "cwd"), *words.split("\0")]
+                command_line = (process_folder / "cmdline").read_bytes().decode(errors="replace")
+                yield name, [os.readlink(process_folder / "cwd"), *command_line.split("\0")]
         except OSError:
             continue
 
@@ -240,10 +240,10 @@ def other_programs():
 
 def programs_at_work():
     """Names of the build programs that run in this project, tests included."""
-    source = linux_programs() if Path("/proc/self/cwd").exists() else other_programs()
+    programs = linux_programs() if Path("/proc/self/cwd").exists() else other_programs()
     try:
         return sorted(
-            {name for name, places in source if any(is_inside(p, ROOT) for p in places)}
+            {name for name, places in programs if any(is_inside(place, ROOT) for place in places)}
         )
     except FileNotFoundError:
         return ["a program that cannot be named without lsof"]
@@ -251,73 +251,73 @@ def programs_at_work():
 
 def hold_locks(profiles):
     """Take the locks of cargo, so a build that starts now waits. None when one is taken."""
-    held = []
+    held_locks = []
     for profile in profiles:
-        for name in LOCKS:
+        for name in LOCK_FILES:
             try:
                 lock = os.open(profile / name, os.O_RDWR | os.O_NOFOLLOW)
             except OSError:
                 continue
-            held.append(lock)
+            held_locks.append(lock)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                for taken in held:
-                    os.close(taken)
+                for held_lock in held_locks:
+                    os.close(held_lock)
                 return None
-    return held
+    return held_locks
 
 
 def is_profile(folder):
-    return any((folder / name).exists() for name in (".fingerprint", *LOCKS))
+    return any((folder / name).exists() for name in (".fingerprint", *LOCK_FILES))
 
 
 def find_folders(folder, depth=0):
     """Split a target folder into cargo's profile folders and everything else."""
-    profiles, others = [], []
+    profiles, other_folders = [], []
     for child in subfolders(folder):
         if is_profile(child):
             profiles.append(child)
             continue
-        inner = ([], [])
-        if child.name not in VERSIONED_FOLDERS and depth < DEPTH:
-            inner = find_folders(child, depth + 1)
-        if inner[0]:
-            profiles += inner[0]
-            others += inner[1]
+        nested_folders = ([], [])
+        if child.name not in VERSIONED_FOLDERS and depth < MAX_DEPTH:
+            nested_folders = find_folders(child, depth + 1)
+        if nested_folders[0]:
+            profiles += nested_folders[0]
+            other_folders += nested_folders[1]
         else:
-            others.append(child)
-    return profiles, others
+            other_folders.append(child)
+    return profiles, other_folders
 
 
-def read_unseen(path):
+def read_without_touching(path):
     """Cargo's own reading dates a unit through the access time, so this one leaves it as it was."""
-    before = path.stat()
-    file = os.open(path, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
-    with os.fdopen(file, encoding="utf-8") as stream:
+    previous_status = path.stat()
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
+    with os.fdopen(descriptor, encoding="utf-8") as stream:
         text = stream.read()
-    if path.stat().st_atime_ns != before.st_atime_ns:
-        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    if path.stat().st_atime_ns != previous_status.st_atime_ns:
+        os.utime(path, ns=(previous_status.st_atime_ns, previous_status.st_mtime_ns))
     return text
 
 
 def read_unit(package, folder, paths):
-    used, names = 0, []
-    for entry in children(folder):
-        status = entry.stat(follow_symlinks=False)
-        used = max(used, status.st_atime, status.st_mtime)
-        names.append(entry.name)
+    used_at, names = 0, []
+    for directory_entry in children(folder):
+        status = directory_entry.stat(follow_symlinks=False)
+        used_at = max(used_at, status.st_atime, status.st_mtime)
+        names.append(directory_entry.name)
     for name in names:
         if not name.endswith(".json"):
             continue
         try:
-            fingerprint = json.loads(read_unseen(folder / name))
-            text = read_unseen(folder / name[:-5]).strip()
-            own_hash = int.from_bytes(bytes.fromhex(text), "little")
-            return Unit(paths, used, fingerprint, name, own_hash, package)
+            fingerprint = json.loads(read_without_touching(folder / name))
+            hash_text = read_without_touching(folder / name[:-5]).strip()
+            own_hash = int.from_bytes(bytes.fromhex(hash_text), "little")
+            return Unit(paths, used_at, fingerprint, name, own_hash, package)
         except (OSError, ValueError, AttributeError, TypeError, IndexError):
-            return Unit(paths, used, {}, name, package=package)
-    return Unit(paths, used)
+            return Unit(paths, used_at, {}, name, package=package)
+    return Unit(paths, used_at)
 
 
 def units_by_package(profile):
@@ -336,24 +336,24 @@ def hash_in(name):
 
 def units_by_kind(profile):
     """The earlier layout, which the oldest supported Rust still writes: .fingerprint, deps, build."""
-    owned = {}
+    paths_by_hash = {}
     for part in ("deps", "build"):
         for entry in children(profile / part):
             if hash_in(entry.name) and not entry.is_symlink():
-                owned.setdefault(hash_in(entry.name), []).append(Path(entry.path))
+                paths_by_hash.setdefault(hash_in(entry.name), []).append(Path(entry.path))
     for folder in subfolders(profile / ".fingerprint"):
-        paths = owned.pop(hash_in(folder.name), [])
+        paths = paths_by_hash.pop(hash_in(folder.name), [])
         yield read_unit(folder.name[:-17], folder, [folder, *paths])
-    for paths in owned.values():
+    for paths in paths_by_hash.values():
         yield Unit(paths, 0)
 
 
 def units_by_hash(units):
-    found = {}
+    hash_groups = {}
     for unit in units:
         if unit.is_finished:
-            found.setdefault(unit.own_hash, []).append(unit)
-    return found
+            hash_groups.setdefault(unit.own_hash, []).append(unit)
+    return hash_groups
 
 
 def needed_by(unit, by_hash):
@@ -363,61 +363,61 @@ def needed_by(unit, by_hash):
 def project_packages():
     """Packages that Cargo.lock lists without a source are code of this project."""
     try:
-        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        lock_text = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
     except OSError:
         return None
-    entries = lock.split("[[package]]")[1:]
-    names = (re.search(r'^name = "(.+)"$', entry, re.MULTILINE) for entry in entries)
+    package_blocks = lock_text.split("[[package]]")[1:]
+    names = (re.search(r'^name = "(.+)"$', package_block, re.MULTILINE) for package_block in package_blocks)
     return {
         name[1]
-        for name, entry in zip(names, entries)
-        if name and not re.search(r"^source = ", entry, re.MULTILINE)
+        for name, package_block in zip(names, package_blocks)
+        if name and not re.search(r"^source = ", package_block, re.MULTILINE)
     }
 
 
 def mark_replaced(units, by_hash, packages):
     """A unit is still needed when the newest build of some project code uses it."""
-    newest = {}
+    newest_units = {}
     for unit in units:
         is_project_code = packages is None or unit.package in packages
-        if is_project_code and unit.used >= newest.get(unit.key, unit).used:
-            newest[unit.key] = unit
-    waiting = list(newest.values())
-    while waiting:
-        unit = waiting.pop()
+        if is_project_code and unit.used_at >= newest_units.get(unit.key, unit).used_at:
+            newest_units[unit.key] = unit
+    pending_units = list(newest_units.values())
+    while pending_units:
+        unit = pending_units.pop()
         if unit.is_replaced:
             unit.is_replaced = False
-            waiting += needed_by(unit, by_hash)
+            pending_units += needed_by(unit, by_hash)
 
 
 def date_by_users(units, by_hash):
     """A unit counts as used when a unit that needs it was, and it goes after that one."""
-    users = dict.fromkeys(units, 0)
+    user_counts = dict.fromkeys(units, 0)
     for unit in units:
         for needed in needed_by(unit, by_hash):
-            users[needed] += 1
-    waiting = [unit for unit in units if not users[unit]]
+            user_counts[needed] += 1
+    pending_units = [unit for unit in units if not user_counts[unit]]
     order = 0
-    while waiting:
-        unit = waiting.pop()
+    while pending_units:
+        unit = pending_units.pop()
         unit.order = order = order + 1
         for needed in needed_by(unit, by_hash):
-            needed.used = max(needed.used, unit.used)
-            users[needed] -= 1
-            if not users[needed]:
-                waiting.append(needed)
+            needed.used_at = max(needed.used_at, unit.used_at)
+            user_counts[needed] -= 1
+            if not user_counts[needed]:
+                pending_units.append(needed)
 
 
 def date_by_change(units):
     """Without one fingerprint in a profile, cargo writes a form that only its dates tell about."""
     for unit in units:
-        unit.used = max(last_change(path) for path in unit.paths)
+        unit.used_at = max(last_changed_at(path) for path in unit.paths)
         unit.is_finished = True
 
 
 def incremental_caches(profile):
     for folder in subfolders(profile / "incremental"):
-        yield Unit([folder], last_change(folder), {})
+        yield Unit([folder], last_changed_at(folder), {})
 
 
 def read_units(profiles):
@@ -430,42 +430,42 @@ def read_units(profiles):
         for unit in units:
             unit.key = (profile, *unit.key)
         by_profile[profile] = units
-    units = [unit for found in by_profile.values() for unit in found]
+    units = [unit for profile_units in by_profile.values() for unit in profile_units]
     by_hash = units_by_hash(units)
     mark_replaced(units, by_hash, packages)
     date_by_users(units, by_hash)
-    for profile, found in by_profile.items():
-        found += incremental_caches(profile)
+    for profile, profile_units in by_profile.items():
+        profile_units += incremental_caches(profile)
     return by_profile
 
 
 def choose_builds(profiles, stale_days, removals):
     """Pick the builds that go in any case, and give back the rest with the oldest first."""
-    now, kept = time.time(), []
+    now, kept_units = time.time(), []
     for profile, units in read_units(profiles).items():
-        left = []
+        remaining_units = []
         for unit in units:
-            days = (now - unit.used) / DAY
-            is_old = days > stale_days or (
-                unit.is_replaced and days > REPLACED_BUILD_DAYS
+            idle_days = (now - unit.used_at) / SECONDS_PER_DAY
+            is_old = idle_days > stale_days or (
+                unit.is_replaced and idle_days > REPLACED_BUILD_DAYS
             )
             if is_old or not unit.is_finished:
-                removals.add(BUILDS, *unit.paths)
+                removals.add(BUILDS_REASON, *unit.paths)
             else:
-                left.append(unit)
-        if not left:
-            removals.add(BUILDS, *leftovers(profile, now - stale_days * DAY))
-        kept += left
-    return sorted(kept, key=lambda unit: (not unit.is_replaced, unit.used, unit.order))
+                remaining_units.append(unit)
+        if not remaining_units:
+            removals.add(BUILDS_REASON, *leftovers(profile, now - stale_days * SECONDS_PER_DAY))
+        kept_units += remaining_units
+    return sorted(kept_units, key=lambda unit: (not unit.is_replaced, unit.used_at, unit.order))
 
 
-def leftovers(profile, limit):
+def leftovers(profile, cutoff_at):
     return [
-        Path(entry.path)
-        for entry in children(profile)
-        if entry.is_file(follow_symlinks=False)
-        and entry.name not in LOCKS
-        and entry.stat(follow_symlinks=False).st_mtime < limit
+        Path(directory_entry.path)
+        for directory_entry in children(profile)
+        if directory_entry.is_file(follow_symlinks=False)
+        and directory_entry.name not in LOCK_FILES
+        and directory_entry.stat(follow_symlinks=False).st_mtime < cutoff_at
     ]
 
 
@@ -479,8 +479,8 @@ def newest_release():
         )
     except FileNotFoundError:
         return None
-    tags = (RELEASE_TAG.fullmatch(line) for line in listing.stdout.split())
-    return max((as_version(tag) for tag in tags if tag), default=None)
+    tag_matches = (RELEASE_TAG.fullmatch(line) for line in listing.stdout.split())
+    return max((as_version(tag) for tag in tag_matches if tag), default=None)
 
 
 def as_version(match):
@@ -495,8 +495,8 @@ def version_in(name):
 def folder_version(folder):
     if version_in(folder.name):
         return version_in(folder.name)
-    names = [Path(entry.path) for entry in children(folder)]
-    for path in names:
+    child_paths = [Path(directory_entry.path) for directory_entry in children(folder)]
+    for path in child_paths:
         if path.name.endswith("dist-manifest.json"):
             try:
                 manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -505,38 +505,38 @@ def folder_version(folder):
                 continue
             if tag:
                 return as_version(tag)
-    return max(filter(None, (version_in(path.name) for path in names)), default=None)
+    return max(filter(None, (version_in(path.name) for path in child_paths)), default=None)
 
 
 def choose_other_folders(folders, stale_days, removals):
-    newest, limit = newest_release(), time.time() - stale_days * DAY
-    waiting = list(folders)
-    while waiting:
-        path = waiting.pop()
+    newest_version, cutoff_at = newest_release(), time.time() - stale_days * SECONDS_PER_DAY
+    pending_paths = list(folders)
+    while pending_paths:
+        path = pending_paths.pop()
         if path.is_dir() and path.name in (*VERSIONED_FOLDERS, "cache"):
-            waiting += [
-                Path(entry.path)
-                for entry in children(path)
-                if not entry.is_symlink() and entry.name not in LOCKS
+            pending_paths += [
+                Path(directory_entry.path)
+                for directory_entry in children(path)
+                if not directory_entry.is_symlink() and directory_entry.name not in LOCK_FILES
             ]
             continue
         is_release = bool(RELEASE_FOLDER.fullmatch(path.name))
         version = folder_version(path) if is_release else version_in(path.name)
-        if newest and version and version < newest:
-            removals.add(RELEASES, path)
-        elif not is_release and not version and last_change(path) < limit:
-            removals.add(TEST_FILES if path.name == "tmp" else BUILDS, path)
+        if newest_version and version and version < newest_version:
+            removals.add(RELEASES_REASON, path)
+        elif not is_release and not version and last_changed_at(path) < cutoff_at:
+            removals.add(TEST_FILES_REASON if path.name == "tmp" else BUILDS_REASON, path)
 
 
-def choose_over_limit(target, kept, limit_gb, removals):
+def choose_over_limit(target, kept_units, limit_gb, removals):
     if limit_gb is None:
         return
-    size = folder_size(target) - sum(removals.sizes().values())
-    for unit in kept:
-        if size <= limit_gb * GIGABYTE:
+    total_bytes = folder_size(target) - sum(removals.sizes().values())
+    for unit in kept_units:
+        if total_bytes <= limit_gb * GIGABYTE:
             return
-        size -= sum(size_of(path) for path in unit.paths)
-        removals.add(BUILDS, *unit.paths)
+        total_bytes -= sum(size_of(path) for path in unit.paths)
+        removals.add(BUILDS_REASON, *unit.paths)
 
 
 def clean_coverage(target, removals):
@@ -544,50 +544,50 @@ def clean_coverage(target, removals):
         say("INFO", "a coverage run is going on, so its raw files stay")
         return
     removals.add(
-        COVERAGE,
+        COVERAGE_REASON,
         *(
-            Path(entry.path)
-            for entry in files_below(target)
-            if entry.name.endswith(".profraw")
+            Path(directory_entry.path)
+            for directory_entry in files_below(target)
+            if directory_entry.name.endswith(".profraw")
         ),
     )
 
 
 def choose_all(target, options, removals):
     """Returns the locks of cargo, which stay taken until the removal is over."""
-    working = programs_at_work()
+    running_programs = programs_at_work()
     profiles, others = find_folders(target)
-    locks = None if working else hold_locks(profiles)
+    locks = None if running_programs else hold_locks(profiles)
     if locks is None:
-        named = f" ({', '.join(working)})" if working else ""
+        program_list = f" ({', '.join(running_programs)})" if running_programs else ""
         say(
             "WARNING",
-            f"a build of this project is running{named}, so the old builds stay until the next run",
+            f"a build of this project is running{program_list}, so the old builds stay until the next run",
         )
         return []
     if options.everything:
         removals.add(
-            EVERYTHING,
-            *(Path(entry.path) for entry in children(target) if not entry.is_symlink()),
+            EVERYTHING_REASON,
+            *(Path(directory_entry.path) for directory_entry in children(target) if not directory_entry.is_symlink()),
         )
         return locks
-    kept = choose_builds(profiles, options.stale_days, removals)
+    kept_units = choose_builds(profiles, options.stale_days, removals)
     choose_other_folders(others, options.stale_days, removals)
-    choose_over_limit(target, kept, options.limit_gb, removals)
+    choose_over_limit(target, kept_units, options.limit_gb, removals)
     return locks
 
 
-def report(sizes, before, after, options):
-    parts = ", ".join(
-        f"{reason} {in_gigabytes(size)}" for reason, size in sizes.items()
+def report(sizes, size_before, size_after, options):
+    summary = ", ".join(
+        f"{reason} {format_size(size)}" for reason, size in sizes.items()
     )
-    if options.dry_run and parts:
-        say("INFO", f"would clean {parts} from target/, which holds {before}")
-    elif parts:
-        shown_at_once = "PLAN" if os.environ.get("DEVKIT_VERB") else "SUCCESS"
-        say(shown_at_once, f"cleaned target/: {parts}; {before} before, {after} now")
+    if options.dry_run and summary:
+        say("INFO", f"would clean {summary} from target/, which holds {size_before}")
+    elif summary:
+        report_tag = "PLAN" if os.environ.get("DEVKIT_VERB") else "SUCCESS"
+        say(report_tag, f"cleaned target/: {summary}; {size_before} before, {size_after} now")
     elif not options.coverage_only:
-        say("INFO", f"nothing old to clean; target/ holds {before}")
+        say("INFO", f"nothing old to clean; target/ holds {size_before}")
 
 
 def clean(options):
@@ -599,9 +599,9 @@ def clean(options):
     removals = Removals(target)
     clean_coverage(target, removals)
     locks = [] if options.coverage_only else choose_all(target, options, removals)
-    sizes, before = removals.sizes(), in_gigabytes(folder_size(target))
+    sizes, size_before = removals.sizes(), format_size(folder_size(target))
     problems = [] if options.dry_run else removals.carry_out()
-    report(sizes, before, in_gigabytes(folder_size(target)), options)
+    report(sizes, size_before, format_size(folder_size(target)), options)
     for lock in locks:
         os.close(lock)
     if problems:
